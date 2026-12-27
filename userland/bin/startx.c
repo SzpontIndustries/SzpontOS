@@ -361,7 +361,11 @@ out:
     return passed ? READY : RENDER_FAILED;
 }
 
-static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) {
+static bool resource_error(int error) {
+    return error == EMFILE || error == ENFILE || error == ENOMEM || error == ENOBUFS || error == EAGAIN;
+}
+
+static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report, bool offscreen) {
     progress(report, LOAD);
     void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     void *gles = egl ? dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL) : NULL;
@@ -371,11 +375,15 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     GLuint shaders[2] = {0}, program = 0, texture = 0;
     struct probe_window probe = {0};
     bool initialized = false, current = false, passed = false;
+    bool inconclusive = false;
+    GLenum gl_error = GL_NO_ERROR;
     if (!egl || !gles) goto load_error;
 
 #define LOAD_FN(lib, name) __typeof__(&name) p_##name = dlsym(lib, #name); \
     if (!p_##name) goto load_error
     LOAD_FN(egl, eglGetPlatformDisplay);
+    LOAD_FN(egl, eglGetError);
+    LOAD_FN(egl, eglCreatePbufferSurface);
     LOAD_FN(egl, eglInitialize);
     LOAD_FN(egl, eglBindAPI);
     LOAD_FN(egl, eglChooseConfig);
@@ -420,23 +428,32 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
 
     /* Mesa's XCB platform accepts the exact peer-checked, authenticated socket. */
     progress(report, INIT);
+    errno = 0;
     display = p_eglGetPlatformDisplay(EGL_PLATFORM_XCB_EXT, conn, NULL);
-    if (display == EGL_NO_DISPLAY || !p_eglInitialize(display, NULL, NULL)) goto out;
+    if (display == EGL_NO_DISPLAY || !p_eglInitialize(display, NULL, NULL)) {
+        inconclusive = resource_error(errno);
+        goto out;
+    }
     initialized = true;
     progress(report, CONFIG);
-    const EGLint attrs[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+    const EGLint attrs[] = { EGL_SURFACE_TYPE, offscreen ? EGL_PBUFFER_BIT : EGL_WINDOW_BIT,
+                             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
                              EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE };
     EGLConfig config;
     EGLint count, visual;
-    if (!p_eglBindAPI(EGL_OPENGL_ES_API) || !p_eglChooseConfig(display, attrs, &config, 1, &count) ||
-        count != 1 || !p_eglGetConfigAttrib(display, config, EGL_NATIVE_VISUAL_ID, &visual) || !visual) goto out;
-
-    progress(report, WINDOW);
-    if (!open_probe_window(conn, visual, &probe)) goto out;
+    if (!p_eglBindAPI(EGL_OPENGL_ES_API) || !p_eglChooseConfig(display, attrs, &config, 1, &count)) goto out;
+    if (count != 1) { inconclusive = true; goto out; }
+    if (!offscreen) {
+        if (!p_eglGetConfigAttrib(display, config, EGL_NATIVE_VISUAL_ID, &visual) || !visual) goto out;
+        progress(report, WINDOW);
+        if (!open_probe_window(conn, visual, &probe)) goto out;
+    }
 
     progress(report, CONTEXT);
     const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-    surface = p_eglCreatePlatformWindowSurface(display, config, &probe.id, NULL);
+    const EGLint size[] = {EGL_WIDTH, PROBE_SIZE, EGL_HEIGHT, PROBE_SIZE, EGL_NONE};
+    surface = offscreen ? p_eglCreatePbufferSurface(display, config, size)
+                        : p_eglCreatePlatformWindowSurface(display, config, &probe.id, NULL);
     if (surface == EGL_NO_SURFACE) goto out;
     context = p_eglCreateContext(display, config, EGL_NO_CONTEXT, version);
     if (context == EGL_NO_CONTEXT || !p_eglMakeCurrent(display, surface, surface, context)) goto out;
@@ -444,7 +461,7 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     progress(report, RENDERER);
     const char *renderer = (const char *)p_glGetString(GL_RENDERER);
     if (!renderer || !*renderer) goto out;
-    fprintf(stderr, "[startx] Mesa GL_RENDERER: %s\n", renderer);
+    if (!offscreen) fprintf(stderr, "[startx] Mesa GL_RENDERER: %s\n", renderer);
     /* Mesa can silently substitute swrast for a failed hardware driver. */
     if (profile != SHADOW && (strcasestr(renderer, "softpipe") || strcasestr(renderer, "llvmpipe") ||
                               strcasestr(renderer, "swrast") || strcasestr(renderer, "software"))) goto out;
@@ -467,7 +484,7 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
         p_glCompileShader(shaders[i]);
         GLint compiled = GL_FALSE;
         p_glGetShaderiv(shaders[i], GL_COMPILE_STATUS, &compiled);
-        if (!compiled || p_glGetError() != GL_NO_ERROR) {
+        if ((gl_error = p_glGetError()) != GL_NO_ERROR || !compiled) {
             GLchar log[512] = {0};
             p_glGetShaderInfoLog(shaders[i], sizeof(log), NULL, log);
             fprintf(stderr, "[startx] Shader compilation failed: %s\n", log);
@@ -483,7 +500,7 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     p_glLinkProgram(program);
     GLint linked = GL_FALSE;
     p_glGetProgramiv(program, GL_LINK_STATUS, &linked);
-    if (!linked || p_glGetError() != GL_NO_ERROR) {
+    if ((gl_error = p_glGetError()) != GL_NO_ERROR || !linked) {
         GLchar log[512] = {0};
         p_glGetProgramInfoLog(program, sizeof(log), NULL, log);
         fprintf(stderr, "[startx] Program link failed: %s\n", log);
@@ -497,7 +514,7 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     p_glViewport(0, 0, PROBE_SIZE, PROBE_SIZE);
     p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
     p_glEnableVertexAttribArray(0);
-    if (p_glGetError() != GL_NO_ERROR) goto out;
+    if ((gl_error = p_glGetError()) != GL_NO_ERROR) goto out;
 
     progress(report, TEXTURE);
     p_glGenTextures(1, &texture);
@@ -508,14 +525,14 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     for (size_t frame = 0; frame < sizeof(patterns) / sizeof(patterns[0]); ++frame) {
         if (frame) progress(report, TEXTURE);
         p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, patterns[frame]);
-        if (p_glGetError() != GL_NO_ERROR) goto out;
+        if ((gl_error = p_glGetError()) != GL_NO_ERROR) goto out;
         progress(report, DRAW);
         p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        if (p_glGetError() != GL_NO_ERROR) goto out;
+        if ((gl_error = p_glGetError()) != GL_NO_ERROR) goto out;
         progress(report, READBACK);
         GLubyte pixels[PROBE_SIZE][PROBE_SIZE][4] = {0};
         p_glReadPixels(0, 0, PROBE_SIZE, PROBE_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        if (p_glGetError() != GL_NO_ERROR) goto out;
+        if ((gl_error = p_glGetError()) != GL_NO_ERROR) goto out;
         for (int y = 0; y < PROBE_SIZE; ++y) {
             for (int x = 0; x < PROBE_SIZE; ++x) {
                 /* ReadPixels starts at the bottom; X11 starts at the top. */
@@ -525,14 +542,23 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
                 }
             }
         }
+        if (offscreen) continue;
         progress(report, SWAP);
         if (!p_eglSwapBuffers(display, surface)) goto out;
         progress(report, PRESENT);
         if (!await_pattern(conn, &probe, frame)) goto out;
     }
     passed = true;
-    progress(report, CLEANUP);
 out:
+    if (offscreen) {
+        /* Preserve allocation errors before teardown overwrites them. A
+         * teardown failure alone says nothing about the rendered pixels. */
+        EGLint error = p_eglGetError();
+        if (passed || error == EGL_BAD_ALLOC || error == EGL_BAD_MATCH ||
+            gl_error == GL_OUT_OF_MEMORY || (current && p_glGetError() == GL_OUT_OF_MEMORY))
+            inconclusive = true;
+    }
+    if (passed || offscreen) progress(report, CLEANUP);
     if (current) {
         if (texture) p_glDeleteTextures(1, &texture);
         if (program) {
@@ -548,9 +574,11 @@ out:
     if (surface != EGL_NO_SURFACE && !p_eglDestroySurface(display, surface)) passed = false;
     if (initialized && !p_eglTerminate(display)) passed = false;
     if (!p_eglReleaseThread()) passed = false;
-    if (!close_probe_window(conn, &probe)) passed = false;
+    if (!offscreen && !close_probe_window(conn, &probe)) passed = false;
     dlclose(gles);
     dlclose(egl);
+    if (offscreen && xcb_connection_has_error(conn)) return RETRY;
+    if (offscreen && !passed && inconclusive) return FAILED;
     return passed ? READY : RENDER_FAILED;
 load_error:
     fprintf(stderr, "[startx] Mesa loader: %s\n", dlerror());
@@ -558,7 +586,7 @@ load_error:
     if (egl) dlclose(egl);
     /* EGL is optional for ShadowFB. Let launch_server run the independent
      * X11 PutImage/GetImage probe before accepting the 2D session. */
-    return RENDER_FAILED;
+    return offscreen ? FAILED : RENDER_FAILED;
 }
 
 /* Check the peer on every new socket before transmitting the cookie. */
@@ -595,7 +623,7 @@ static int probe_display(enum profile profile, int report, bool render) {
     if (reply[0] != 0 || reply[2] != 11 || reply[3]) return UNSAFE;
     xcb_connection_t *conn = NULL;
     int result = authenticated_display(&conn);
-    if (result == READY) result = render ? probe_mesa(conn, profile, report) : probe_shadow(conn, report);
+    if (result == READY) result = render ? probe_mesa(conn, profile, report, false) : probe_shadow(conn, report);
     if (conn) xcb_disconnect(conn);
     if (result == READY) progress(report, COMPLETE);
     return result;
@@ -781,20 +809,68 @@ static enum startup launch_server(const char *bin, const char *display, enum pro
     return await_display(profile, false);
 }
 
-enum { PING_INTERVAL = 2, PING_TIMEOUT = 5, PING_FAILURES = 3 };
+enum { PING_INTERVAL = 2, PING_TIMEOUT = 5, PING_FAILURES = 3,
+       RENDER_INTERVAL = 30, RENDER_TIMEOUT = 10, RENDER_RECHECK = 5,
+       RENDER_FAILURES = 3, CLOSE_GRACE = 15 };
+enum monitor_job { PING_XORG, CHECK_MESA, CLOSE_CLIENTS };
+
+static xcb_atom_t existing_atom(xcb_connection_t *conn, const char *name) {
+    xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(conn, xcb_intern_atom(conn, 1, strlen(name), name), NULL);
+    xcb_atom_t atom = reply ? reply->atom : XCB_NONE;
+    free(reply);
+    return atom;
+}
+
+/* Ask the WM to negotiate WM_DELETE_WINDOW for managed clients. Leave the
+ * desktop and greeter running so a pending logout or power request can win. */
+static int request_client_close(xcb_connection_t *conn) {
+    xcb_window_t root = xcb_setup_roots_iterator(xcb_get_setup(conn)).data->root;
+    xcb_atom_t list = existing_atom(conn, "_NET_CLIENT_LIST");
+    xcb_atom_t close = existing_atom(conn, "_NET_CLOSE_WINDOW");
+    if (!list || !close) return FAILED;
+    xcb_get_property_reply_t *reply = xcb_get_property_reply(conn,
+        xcb_get_property(conn, 0, root, list, XCB_ATOM_WINDOW, 0, 4096), NULL);
+    if (!reply || reply->format != 32 || reply->type != XCB_ATOM_WINDOW || reply->value_len > 4096 ||
+        reply->value_len > reply->length) {
+        free(reply);
+        return FAILED;
+    }
+    const xcb_window_t *windows = xcb_get_property_value(reply);
+    xcb_client_message_event_t event = {.response_type = XCB_CLIENT_MESSAGE, .format = 32, .type = close};
+    event.data.data32[0] = XCB_CURRENT_TIME;
+    event.data.data32[1] = 2; /* pager/session manager */
+    for (uint32_t i = 0; i < reply->value_len; ++i) {
+        event.window = windows[i];
+        xcb_send_event(conn, 0, root, XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                       (const char *)&event);
+    }
+    free(reply);
+    return xcb_flush(conn) > 0 ? READY : FAILED;
+}
 
 /* Keep even the X11 handshake and flush out of the supervisor. GetInputFocus
  * needs a server round trip, but neither touches scanout nor wakes DPMS. */
-static int monitor_display(int report) {
+static int monitor_display(int report, enum profile profile, enum monitor_job job) {
     signal(SIGTERM, SIG_DFL);
     signal(SIGHUP, SIG_DFL);
     signal(SIGPIPE, SIG_IGN);
     xcb_connection_t *conn = NULL;
+    errno = 0;
     int result = authenticated_display(&conn);
-    while (result == READY) {
+    if (result != READY && (resource_error(errno) ||
+                            (conn && xcb_connection_has_error(conn) == XCB_CONN_CLOSED_MEM_INSUFFICIENT)))
+        result = RETRY;
+    if (result == READY && job == CHECK_MESA) {
+        result = probe_mesa(conn, profile, report, true);
+        if (result == READY) progress(report, COMPLETE);
+    } else if (result == READY && job == CLOSE_CLIENTS) {
+        result = request_client_close(conn);
+    }
+    while (job == PING_XORG && result == READY) {
         xcb_get_input_focus_cookie_t request = xcb_get_input_focus(conn);
         xcb_get_input_focus_reply_t *reply = xcb_get_input_focus_reply(conn, request, NULL);
-        if (!reply || xcb_connection_has_error(conn)) result = FAILED;
+        int error = xcb_connection_has_error(conn);
+        if (!reply || error) result = error == XCB_CONN_CLOSED_MEM_INSUFFICIENT ? RETRY : FAILED;
         free(reply);
         if (result != READY) break;
         progress(report, COMPLETE);
@@ -804,11 +880,93 @@ static int monitor_display(int report) {
     return result;
 }
 
-enum session_end { SUPERVISOR_STOP, CLIENT_EXIT, SERVER_LOST };
+static pid_t start_monitor(enum profile profile, enum monitor_job job, int *report, int inherited) {
+    int pipefd[2];
+    if (pipe2(pipefd, O_NONBLOCK | O_CLOEXEC)) return -1;
+    pid_t pid = fork();
+    if (!pid) {
+        if (inherited >= 0) close(inherited);
+        close(pipefd[0]);
+        _exit(monitor_display(pipefd[1], profile, job));
+    }
+    close(pipefd[1]);
+    if (pid > 0) *report = pipefd[0];
+    else close(pipefd[0]);
+    return pid;
+}
+
+struct render_watch {
+    pid_t pid;
+    int report, failures;
+    int64_t deadline, grace;
+    unsigned char stage, last_driver_stage;
+    bool timed_out;
+};
+
+/* The ping process stays independent: neither an EGL stall nor an XCB
+ * heartbeat may advance or reset the other probe's deadline. */
+static void poll_renderer(struct render_watch *w, enum profile profile, int ping_fd,
+                          int64_t now, pid_t done, int status, bool heartbeat) {
+    if (w->pid > 0) {
+        unsigned char stage;
+        while (read(w->report, &stage, 1) == 1 && stage <= COMPLETE) {
+            w->stage = stage;
+            if (stage >= INIT && stage <= READBACK) w->last_driver_stage = stage;
+        }
+        if (done != w->pid) {
+            if (!w->timed_out && now >= w->deadline) {
+                w->timed_out = true;
+                kill(w->pid, SIGKILL);
+            }
+            return;
+        }
+        close(w->report);
+        w->pid = -1;
+        if (w->grace) return;
+        bool driver = w->stage >= INIT && w->stage <= READBACK;
+        bool crash = WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS ||
+                                             WTERMSIG(status) == SIGABRT || WTERMSIG(status) == SIGILL);
+        if (w->last_driver_stage && WIFEXITED(status) && WEXITSTATUS(status) == RENDER_FAILED) {
+            ++w->failures;
+        } else if (driver && (crash || (w->timed_out && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL))) {
+            ++w->failures;
+        } else {
+            /* Authentication, loader, allocation and teardown failures are
+             * inconclusive. Require consecutive independent driver failures. */
+            w->failures = 0;
+        }
+        if (w->failures)
+            fprintf(stderr, "[startx] Mesa %s at %s (%d/%d).\n", w->timed_out ? "timeout" : "failure",
+                    stages[w->last_driver_stage], w->failures, RENDER_FAILURES);
+        w->deadline = now + (w->failures ? RENDER_RECHECK : RENDER_INTERVAL) * 1000;
+        return;
+    }
+    /* Require a fresh round trip after the last failed render, and give
+     * waitpid priority over starting any new work. */
+    if (!heartbeat || done || w->grace) return;
+    bool closing = w->failures >= RENDER_FAILURES;
+    if (!closing && now < w->deadline) return;
+    w->pid = start_monitor(profile, closing ? CLOSE_CLIENTS : CHECK_MESA, &w->report, ping_fd);
+    if (w->pid < 0) {
+        w->failures = 0;
+        w->deadline = now + RENDER_RECHECK * 1000;
+        return;
+    }
+    w->stage = w->last_driver_stage = AUTH;
+    w->timed_out = false;
+    w->deadline = now + (closing ? PING_TIMEOUT : RENDER_TIMEOUT) * 1000;
+    if (closing) {
+        fputs("[startx] Persistent Mesa failure; requesting orderly client shutdown.\n", stderr);
+        w->grace = now + CLOSE_GRACE * 1000;
+    }
+}
+
+enum session_end { SUPERVISOR_STOP, CLIENT_EXIT, SERVER_LOST, RENDERER_LOST };
 
 /* Only clear PIDs after reaping them: finish must still stop a hung Xorg. */
-static enum session_end supervise_display(int *status) {
+static enum session_end supervise_display(enum profile profile, int *status) {
     enum session_end ended = SUPERVISOR_STOP;
+    struct render_watch render = {.pid = -1, .report = -1};
     pid_t probe = -1;
     int report = -1, failures = 0;
     int64_t deadline = 0;
@@ -833,6 +991,8 @@ static enum session_end supervise_display(int *status) {
         struct timespec ts;
         if (clock_gettime(CLOCK_MONOTONIC, &ts)) break;
         int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        bool heartbeat = false;
+        if (!render.deadline) render.deadline = now + RENDER_INTERVAL * 1000;
         if (probe > 0) {
             unsigned char beats[64];
             /* Consume late replies before evaluating the deadline, including
@@ -840,13 +1000,14 @@ static enum session_end supervise_display(int *status) {
             ssize_t n;
             do n = read(report, beats, sizeof(beats)); while (n < 0 && errno == EINTR);
             if (n > 0) {
+                heartbeat = true;
                 failures = 0;
                 deadline = now + (PING_INTERVAL + PING_TIMEOUT) * 1000;
             }
             if (done == probe) {
                 close(report);
                 probe = -1;
-                if (timed_out || WIFEXITED(*status)) {
+                if (timed_out || (WIFEXITED(*status) && WEXITSTATUS(*status) != RETRY)) {
                     fprintf(stderr, "[startx] Xorg %s (%d/%d).\n",
                             timed_out ? "reply timed out" : "probe connection lost",
                             ++failures, PING_FAILURES);
@@ -862,26 +1023,28 @@ static enum session_end supervise_display(int *status) {
             }
         } else if (failures >= PING_FAILURES) {
             /* Drain pending client exits (logout, rotation, installer) first. */
-            if (done) continue;
-            ended = SERVER_LOST;
-            break;
-        } else if (now >= deadline) {
-            int pipefd[2];
-            if (!pipe2(pipefd, O_NONBLOCK | O_CLOEXEC)) {
-                probe = fork();
-                if (!probe) {
-                    close(pipefd[0]);
-                    _exit(monitor_display(pipefd[1]));
-                }
-                close(pipefd[1]);
-                if (probe > 0) report = pipefd[0];
-                else close(pipefd[0]);
+            if (!done) {
+                ended = SERVER_LOST;
+                break;
             }
+        } else if (now >= deadline) {
+            probe = start_monitor(profile, PING_XORG, &report, render.pid > 0 ? render.report : -1);
             /* Local resource pressure is not evidence of an Xorg hang. */
             timed_out = false;
             deadline = now + (probe > 0 ? PING_TIMEOUT : PING_INTERVAL) * 1000;
         }
+        if (profile != SHADOW) {
+            poll_renderer(&render, profile, report, now, done, done ? *status : 0, heartbeat && !stopping);
+            if (!done && render.grace && now >= render.grace) {
+                ended = RENDERER_LOST;
+                break;
+            }
+        }
         if (!done) usleep(100000);
+    }
+    if (render.pid > 0) {
+        close(render.report);
+        stop_child(render.pid);
     }
     if (probe > 0) {
         close(report);
@@ -1011,8 +1174,19 @@ int main(int argc, char *argv[]) {
 
     /* PID 1 drains the terminal scope before creating another display. */
     int status;
-    enum session_end ended = supervise_display(&status);
+    enum session_end ended = supervise_display(profile, &status);
     if (!stopping) {
+        if (ended == RENDERER_LOST) {
+            pid_t done;
+            do done = waitpid(g_client_pid, &status, WNOHANG); while (done < 0 && errno == EINTR && !stopping);
+            if (done == g_client_pid) {
+                g_client_pid = -1;
+                ended = CLIENT_EXIT;
+            } else {
+                int code = finish(argc == 1 ? SESSION_ACCEL_LOST : 1);
+                return stopping && argc == 1 ? 0 : code;
+            }
+        }
         if (ended == SERVER_LOST) {
             return argc == 1 ? server_lost(profile) : finish(1);
         }
