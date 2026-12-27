@@ -125,8 +125,10 @@ public:
         std::string directory, filename, mime, lines, parent_lines;
         std::vector<Layer> inherited;
         std::vector<std::string> handlers; // ranked choices, then discovered paths in byte order
+        bool local_default{};
     public:
         bool valid() const { return !directory.empty(); }
+        bool has_local_default() const { return local_default; }
     };
     using Versions = std::map<std::string, Version>;
     using Choices = std::map<std::string, std::string>; // empty ID removes the override

@@ -1155,6 +1155,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         std::vector<std::string> defaults, added;
         std::set<std::string> decided, eligible, removed;
     } exact, parent;
+    size_t local_defaults = 0;
     exact.type = mime;
     parent.type = document_parent(mime);
     std::set<std::string> visited;
@@ -1186,6 +1187,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
                 if (primary) {
                     auto &lines = match == &exact ? version->lines : version->parent_lines;
                     lines = layer.defaults.extract(data);
+                    if (match == &exact) local_defaults = layer.defaults.ids.size();
                 } else version->inherited.push_back({path, layer.defaults.extract(data),
                                                       layer.added.extract(data), layer.removed.extract(data)});
             }
@@ -1236,8 +1238,14 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         available.erase(entry);
     };
     // A subtype override may explicitly select a plain-text-only editor.
-    for (const auto &id : exact.defaults)
-        if (exact.eligible.count(id) || parent.eligible.count(id)) append(id);
+    // The writable profile is read first. Only a usable exact override is
+    // local; a stale ID or a preference for the parent MIME type is not.
+    for (size_t i = 0; i < exact.defaults.size(); ++i) {
+        const auto &id = exact.defaults[i];
+        if (!exact.eligible.count(id) && !parent.eligible.count(id)) continue;
+        append(id);
+        if (version && i < local_defaults && !ordered.empty()) version->local_default = true;
+    }
     // Prefer the bundled manager over alphabetical discovery, subject to
     // the same eligibility, override and removal rules as other handlers.
     if (mime == "inode/directory" && exact.eligible.count("szponter.desktop")) append("szponter.desktop");
