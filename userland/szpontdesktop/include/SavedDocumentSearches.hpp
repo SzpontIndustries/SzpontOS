@@ -23,7 +23,8 @@ public:
             DocumentFilters filters{scope, kind, location};
             if (!text(name, 96) || search_key(name).empty() || !text(query, 512) ||
                 !text(minimum, 32) || !text(maximum, 32) || !text(from, 32) || !text(to, 32) ||
-                parse_ranges(filters) || (search_key(query).empty() && !filters.has_range())) return false;
+                parse_ranges(filters) || (search_key(query).empty() &&
+                (kind == DocumentKind::Content || !filters.has_range()))) return false;
             if (location.empty()) return !directory.filesystem && !directory.inode && !directory.generation;
             return directory.filesystem && text(location, 255) && location.front() == '/' &&
                    location.back() != '/' && location.find("/.") == location.npos &&
@@ -154,7 +155,7 @@ private:
             Entry e;
             unsigned scope, kind;
             if (!number(e.revision) || !e.revision || !number(scope) || scope > unsigned(DocumentScope::Bookmarks) ||
-                !number(kind) || kind > unsigned(DocumentKind::Image) || !number(e.directory.filesystem) ||
+                !number(kind) || kind > unsigned(DocumentKind::Content) || !number(e.directory.filesystem) ||
                 !number(e.directory.inode) || !number(e.directory.generation)) return false;
             e.scope = DocumentScope(scope);
             e.kind = DocumentKind(kind);

@@ -74,7 +74,13 @@ inline bool attach(std::vector<std::string> &args, const std::vector<File> &file
 
 inline bool opener_arguments(const std::vector<File> &files, bool open_parent, std::vector<std::string> &args) {
     if (open_parent && files.size() != 1) { errno = EINVAL; return false; }
-    args = {opener, open_parent ? containing_folder : document_separator};
+    args = {opener};
+    if (!open_parent && files.size() == 1 && files.front().line) {
+        const auto &file = files.front();
+        if (!file.column) { errno = EINVAL; return false; }
+        args.push_back("+" + std::to_string(file.line) + ":" + std::to_string(file.column));
+    }
+    args.push_back(open_parent ? containing_folder : document_separator);
     for (const auto &file : files) args.push_back(file.path);
     return attach(args, files);
 }

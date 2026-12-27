@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DocumentLaunch.hpp"
+#include "DocumentContentSearch.hpp"
 #include "XdgApp.hpp"
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
@@ -29,7 +30,7 @@ namespace SzpontDesktop {
 std::u32string search_key(std::string_view text);
 
 enum class DocumentScope { Both, Standard, Bookmarks };
-enum class DocumentKind { Any, Directory, File, Text, Image };
+enum class DocumentKind { Any, Directory, File, Text, Image, Content };
 
 struct DocumentFilters {
     DocumentScope scope;
@@ -37,6 +38,7 @@ struct DocumentFilters {
     std::string location;
     std::optional<off_t> min_size{}, max_size{};
     std::optional<time_t> modified_from{}, modified_before{};
+    file_version_t location_version{};
 
     bool has_range() const { return min_size || max_size || modified_from || modified_before; }
 
@@ -62,6 +64,9 @@ public:
         file_version_t version{}, parent{};
         off_t size{};
         time_t modified{};
+        DocumentHit hit{};
+
+        DocumentLaunch::File file() const { return {path(), version, parent, hit.line, hit.column}; }
 
         // Raw path components break ties even for Unicode-equivalent names.
         bool operator<(const Match &other) const {
@@ -97,6 +102,8 @@ public:
     size_t page{1};
     std::vector<Match> results;
     std::vector<std::string> locations;
+    std::optional<DocumentLaunch::File> opening;
+    bool stale{};
 
     DocumentSearch(std::u32string query, DocumentFilters filters)
         : filters_(std::move(filters)), query_(std::move(query)) {}
@@ -105,6 +112,12 @@ public:
 
     static std::shared_ptr<DocumentSearch> start(std::u32string query, DocumentFilters filters) {
         return submit(std::make_shared<DocumentSearch>(std::move(query), std::move(filters)));
+    }
+
+    std::shared_ptr<DocumentSearch> verify(DocumentLaunch::File file) const {
+        auto job = std::make_shared<DocumentSearch>(query_, filters_);
+        job->opening = std::move(file);
+        return submit(std::move(job));
     }
 
     std::shared_ptr<DocumentSearch> adjacent(bool backward) const {
@@ -134,6 +147,7 @@ private:
 
     const DocumentFilters filters_;
     const std::u32string query_;
+    std::optional<DocumentContentSearch> content_;
     std::optional<Match> boundary_;
     bool backward_{};
 
@@ -141,7 +155,10 @@ private:
         std::unique_ptr<std::shared_ptr<DocumentSearch>> owner(static_cast<std::shared_ptr<DocumentSearch> *>(arg));
         auto &job = **owner;
         try {
-            job.scan();
+            if (!job.location_current()) job.failed = true;
+            else if (job.opening) job.stale = !job.position_current();
+            else job.scan();
+            if (!job.cancelled && !job.location_current()) job.failed = true;
             if (job.backward_) {
                 std::reverse(job.results.begin(), job.results.end());
                 // Insertions or removals before the cursor can shift the first page.
@@ -157,6 +174,38 @@ private:
     static bool canonical(const std::string &path) {
         char resolved[PATH_MAX];
         return realpath(path.c_str(), resolved) && path == resolved;
+    }
+
+    bool location_current() const {
+        file_version_t now{};
+        return filters_.location.empty() || (!szpont_lversion(filters_.location.c_str(), &now) &&
+               DocumentLaunch::same_object(now, filters_.location_version));
+    }
+
+    bool position_current() const {
+        const auto &file = *opening;
+        auto slash = file.path.rfind('/');
+        auto directory = file.path.substr(0, slash ? slash : 1);
+        file_version_t now{}, parent{};
+        return canonical(file.path) && !access(file.path.c_str(), R_OK) &&
+               !szpont_lversion(file.path.c_str(), &now) && DocumentLaunch::same_object(now, file.version) &&
+               now.changes == file.version.changes && !szpont_lversion(directory.c_str(), &parent) &&
+               DocumentLaunch::same_object(parent, file.parent);
+    }
+
+    bool search_content(Match &match) {
+        if (match.size <= 0) return false;
+        if (size_t(match.size) > DocumentContentSearch::max_bytes) { partial = true; return false; }
+        int fd = open(match.path().c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) { partial = true; return false; }
+        struct Handle { int fd; ~Handle() { close(fd); } } handle{fd};
+        struct stat st{};
+        file_version_t version{};
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != match.size ||
+            fversion(fd, &version) || !DocumentLaunch::same_object(version, match.version) ||
+            version.changes != match.version.changes) { partial = true; return false; }
+        match.hit = content_->find(fd, match.size, cancelled, partial);
+        return !cancelled && match.hit.line;
     }
 
     static std::string trim(std::string value) {
@@ -193,10 +242,10 @@ private:
         if (wanted != DocumentKind::Any && (kind == DocumentKind::Directory) != (wanted == DocumentKind::Directory))
             return;
         auto key = search_key(name);
-        auto pos = key.find(query_);
+        auto pos = content_ ? 0 : key.find(query_);
         if (pos == key.npos) return;
         Match match{kind, dir, name, std::move(key), pos, version, parent, st.st_size, st.st_mtime};
-        if (wanted == DocumentKind::Text || wanted == DocumentKind::Image) {
+        if (content_ || wanted == DocumentKind::Text || wanted == DocumentKind::Image) {
             // Pin the version before probing; current() verifies it again after the read.
             auto path = match.path();
             if (szpont_lversion(path.c_str(), &match.version) || match.version.inode != inode) {
@@ -209,7 +258,9 @@ private:
             if (mime == "text/plain" || XdgRegistry::document_parent(mime) == "text/plain")
                 match.kind = DocumentKind::Text;
             else if (mime.compare(0, 6, "image/") == 0) match.kind = DocumentKind::Image;
-            if (match.kind != wanted) return;
+            if (content_) {
+                if (match.kind != DocumentKind::Text || !search_content(match)) return;
+            } else if (match.kind != wanted) return;
         }
         // Keep only the nearest page on the requested side of the exclusive
         // cursor. A backwards scan ranks in reverse until publication.
@@ -311,6 +362,10 @@ private:
                     S_ISDIR(st.st_mode) && !access(root.c_str(), R_OK | X_OK)) locations.push_back(root);
             }
             return;
+        }
+        if (filters_.kind == DocumentKind::Content) {
+            if (query_.empty() || query_.size() > DocumentContentSearch::max_query) { failed = true; return; }
+            content_.emplace(query_);
         }
         if (!filters_.location.empty()) {
             // A removed bookmark or remapped XDG folder must never widen the search.

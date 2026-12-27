@@ -187,6 +187,7 @@ private:
     void toggle_files();
     void cycle_scope(bool reset = false);
     void cycle_kind();
+    void toggle_content();
     void toggle_locations();
     void toggle_saved();
     void show_saved(const char *message = nullptr);
@@ -222,7 +223,7 @@ private:
     std::shared_ptr<DocumentSearch> documents_, pending_search_;
     uint64_t search_generation_{};
     std::shared_ptr<SzpontUI::Button> mode_, scope_button_, kind_button_, location_button_, clear_filters_;
-    std::shared_ptr<SzpontUI::Button> previous_page_, next_page_, mark_;
+    std::shared_ptr<SzpontUI::Button> previous_page_, next_page_, mark_, content_button_;
     std::shared_ptr<SzpontUI::TextBox> date_from_, date_to_, min_size_, max_size_;
     const char *range_error_{};
     void reset_ranges();
