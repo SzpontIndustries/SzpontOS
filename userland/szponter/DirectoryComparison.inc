@@ -1,6 +1,5 @@
 // Worker-only. A missing side is inferred only after successfully enumerating
 // both parents (or proving that one of their ancestors is absent).
-constexpr size_t comparison_limit = 8192;
 
 Result comparison_names(Progress &p, int fd, const file_version_t &version,
                         std::set<std::string> &names, size_t room) {
@@ -153,10 +152,36 @@ Result compare_directories(Progress &p, const Request &req) {
     return result;
 }
 
+// Inside the publication epoch, also verify the complete ancestry: a pinned
+// leaf directory could otherwise have been moved under a replacement root.
+Result check_comparison_fence(TransferLog &log) {
+    auto &journal = *log.owner;
+    if (!journal.comparison) return ok();
+    auto &data = *journal.comparison;
+    auto path = log.current->source.path.substr(data.roots[data.from].path.size() + 1);
+    for (unsigned side = 0; side < 2; ++side) {
+        auto &root = data.roots[side];
+        std::vector<DirectoryLevel> levels;
+        for (size_t start = 0, pos = path.find('/'); pos != path.npos; pos = path.find('/', start)) {
+            auto &row = data.rows.at(path.substr(0, pos));
+            levels.push_back({path.substr(start, pos - start), row.sides[side].version});
+            start = pos + 1;
+        }
+        Request base{Operation::DirectoryTree, {}, root.path, {}, root.version};
+        int fd;
+        file_version_t version{};
+        auto r = tree_parent(base, levels, levels.size(), fd, version);
+        if (fd >= 0) finish(fd, r);
+        if (!r.ok) return r;
+    }
+    return check(journal.path, journal.base);
+}
+
 // Reopen each component against its listing identity. Only create missing
 // ancestors of selected files, and pin those identities for later siblings.
-Result comparison_parent(Progress &p, Comparison &data, unsigned side, const std::string &relative,
+Result comparison_parent(Progress &p, UndoJournal &journal, unsigned side, const std::string &relative,
                          bool create, file_version_t &parent, std::vector<std::string> &report) {
+    auto &data = *journal.comparison;
     auto &root = data.roots[side];
     Request base{Operation::DirectoryTree, {}, root.path, {}, root.version};
     std::vector<DirectoryLevel> levels;
@@ -167,15 +192,28 @@ Result comparison_parent(Progress &p, Comparison &data, unsigned side, const std
         auto end = relative.find('/', start);
         if (r.ok && end != relative.npos) {
             auto path = relative.substr(0, end);
-            auto &identity = data.rows.at(path).sides[side].version;
+            auto &row = data.rows.at(path);
+            auto &identity = row.sides[side].version;
             DirectoryLevel level{relative.substr(start, end - start), identity};
+            level.needs_sync = create && row.state == SyncState::NeedsSync;
             if (!identity.filesystem && !create) r = fail(EAGAIN, "missing source parent");
-            else r = tree_level(p, fd, parent, level, false);
+            if (r.ok && !identity.filesystem) {
+                // An interrupted mkdir without a captured identity is never
+                // adopted by name. mkdirat must still prove vacancy on retry.
+                row.state = SyncState::Creating;
+                r = journal.save();
+            }
+            if (r.ok) r = tree_level(p, fd, parent, level, false);
             if (level.created) {
                 report.push_back("Utworzono katalog: " + root.path + "/" + path);
                 p.gate = Gate::Open;
             }
-            if (r.ok) identity = level.identity;
+            if (level.needs_sync && level.identity.filesystem && (level.created || r.ok)) {
+                identity = level.identity;
+                row.state = r.ok ? SyncState::Created : SyncState::NeedsSync;
+                auto saved = journal.save();
+                if (!saved.ok) r = saved;
+            }
             levels.push_back(std::move(level));
         }
         if (fd >= 0) finish(fd, r);
@@ -184,70 +222,237 @@ Result comparison_parent(Progress &p, Comparison &data, unsigned side, const std
     }
 }
 
-Result synchronize(Progress &p, Request &req) {
-    if (!req.comparison || req.comparison->from > 1) return fail(EINVAL, "comparison");
-    auto &data = *req.comparison;
-    unsigned from = data.from, to = 1 - from;
-    for (auto &[path, row] : data.rows) if (row.selected && row.selectable && row.sides[from].mode) ++p.count;
-    if (!p.count) return fail(EINVAL, "empty comparison selection");
-    Result summary = ok();
-    size_t done = 0;
+Result review_comparison(UndoJournal &journal) {
+    auto &data = *journal.comparison;
+    data.checkpoint = journal.base;
     for (auto &[path, row] : data.rows) {
-        if (!row.selected || !row.selectable || !row.sides[from].mode) continue;
-        p.gate = Gate::Open;
-        if (p.stop) break;
-        ++p.item;
-        Request copy{Operation::Copy, data.roots[from].path + "/" + path,
-                     data.roots[to].path + "/" + path, row.sides[from].version};
-        copy.target_version = row.sides[to].version;
-        file_version_t parent{};
-        auto r = comparison_parent(p, data, from, path, false, parent, summary.report);
-        if (r.ok) r = check(copy.source, copy.version);
-        if (r.ok) r = comparison_parent(p, data, to, path, true, copy.directory, summary.report);
+        row.selected = row.selectable = false;
+        switch (row.state) {
+        case SyncState::Pending: row.status = "Oczekuje"; row.selectable = true; break;
+        case SyncState::Skipped: row.status = "Pominięto"; break;
+        case SyncState::Done: row.status = "Potwierdzono → " + encode_path(row.publication.path); break;
+        case SyncState::Existing: row.status.clear(); break;
+        case SyncState::Missing: row.status = "Katalog do utworzenia"; break;
+        case SyncState::Creating: row.status = "Niepotwierdzone utworzenie katalogu"; break;
+        case SyncState::NeedsSync: row.status = "Utworzono katalog · trwałość niepewna"; break;
+        case SyncState::Created: row.status = "Utworzono katalog"; break;
+        case SyncState::Active: {
+            auto &item = journal.active.items.front();
+            auto &steps = item.plan->steps;
+            row.selected = true;
+            row.selectable = !item.skipped && (steps.empty() || !steps.front().done);
+            row.status = "Przerwany transfer · najpierw wznów";
+            if (item.skipped) row.status = "Potwierdź pominięcie";
+            else if (!steps.empty()) {
+                auto &step = steps.front();
+                if (step.done) row.status = "Kopia potwierdzona · zakończ zapis";
+                else if (step.sync_failed) row.status = "Opublikowano · trwałość niepewna";
+                else if (!step.published_name.empty()) row.status = "Niepewna publikacja";
+                if (!step.published_name.empty()) row.status += " → " + encode_path(step.published_name);
+            }
+            break;
+        }
+        }
+    }
+    auto r = ok();
+    r.detail = "Synchronizacja · " + std::string(data.from ? "B → A" : "A → B");
+    r.comparison = journal.comparison;
+    return r;
+}
+
+// Only a new, explicit selection in the refreshed preview can authorize a
+// different document version. Directory identities and active intents stay fixed.
+Result recompare(Progress &p, Request &req, UndoJournal &journal) {
+    auto &data = *journal.comparison;
+    auto view = review_comparison(journal);
+    auto scan = compare_directories(p, req);
+    if (!scan.ok) return scan;
+    for (auto &[path, row] : data.rows) {
+        if (row.state != SyncState::Pending && row.state != SyncState::Active) continue;
+        auto found = scan.comparison->rows.find(path);
+        if (row.state == SyncState::Active) {
+            row.status += " · " + (found == scan.comparison->rows.end() ? "Brak wpisu" : found->second.status);
+            continue;
+        }
+        row.selectable = false;
+        if (found == scan.comparison->rows.end()) { row.status = "Brak wpisu"; continue; }
+        auto &now = found->second;
+        row.status = "Ponowne porównanie: " + now.status;
+        if (!now.selectable || !S_ISREG(now.sides[data.from].mode)) continue;
+        bool valid = true;
+        for (size_t pos = path.find('/'); pos != path.npos; pos = path.find('/', pos + 1)) {
+            auto prefix = path.substr(0, pos);
+            auto &old = data.rows.at(prefix);
+            auto &current = scan.comparison->rows.at(prefix);
+            for (unsigned side = 0; side < 2; ++side) {
+                auto v = old.sides[side].version;
+                auto w = current.sides[side].version;
+                if ((v.filesystem || w.filesystem) && !same_object(v, w)) valid = false;
+            }
+        }
+        if (!valid) { row.status = "Zmieniono katalog nadrzędny"; continue; }
+        row.selectable = row.reconsidered = true;
+        for (unsigned side = 0; side < 2; ++side) row.sides[side] = now.sides[side];
+    }
+    return view;
+}
+
+Result sync_document(Progress &p, UndoJournal &journal, const std::string &path, Comparison::Row &row,
+                     std::vector<std::string> &report) {
+    auto &data = *journal.comparison;
+    auto &log = journal.active;
+    unsigned from = data.from, to = 1 - from;
+    Request copy{Operation::Copy, data.roots[from].path + "/" + path,
+                 data.roots[to].path + "/" + path, row.sides[from].version};
+    copy.target_version = row.sides[to].version;
+    auto r = comparison_parent(p, journal, from, path, false, copy.compared_parent, report);
+    if (r.ok && !log.id) r = check(copy.source, copy.version);
+    if (r.ok) r = comparison_parent(p, journal, to, path, true, copy.directory, report);
+    if (!r.ok) return r;
+    if (log.id) {
+        r = guard_boot(log, false);
+        if (r.ok && !log.items.front().skipped) r = reconcile(p, log, log.items.front());
+        if (!r.ok) return r;
+    }
+    if (!log.id || pending_item(log, log.items.front())) {
+        r = check(copy.source, copy.version);
         if (r.ok && copy.target_version.filesystem) r = check(copy.destination, copy.target_version);
         else if (r.ok) {
             struct stat st{};
             if (!lstat(copy.destination.c_str(), &st)) r = fail(EAGAIN, "destination appeared");
             else if (errno != ENOENT) r = fail(errno, "inspect destination");
         }
-        if (p.stop) break;
-        if (r.ok) {
-            copy.compared_parent = parent;
-            p.irreversible = false;
-            show_capacity(p, {});
-            r = dispatch_journal(p, copy);
-            if (r.history_loaded) {
-                summary.history_loaded = true;
-                summary.history = std::move(r.history);
+        if (!r.ok || p.stop) return r.ok ? cancelled() : r;
+        if (!log.id) {
+            row.state = SyncState::Active;
+            r = begin_transfer(p, copy, log);
+            if (!r.ok) return r;
+        }
+        p.irreversible = false;
+        p.log = &log;
+        r = execute(p, copy);
+        p.log = nullptr;
+        if (!r.ok || log.error || r.sync_failed || r.cleanup_failed) return r;
+    }
+    auto &item = log.items.front();
+    if (item.skipped) {
+        row.state = SyncState::Skipped;
+        report.push_back("Pominięto: " + path);
+    } else {
+        auto &plan = *item.plan;
+        if (plan.steps.empty() || !plan.steps.front().done || plan.steps.front().sync_failed)
+            return fail(EAGAIN, "Niepotwierdzona kopia");
+        row.state = SyncState::Done;
+        row.publication = {plan.steps.front().published_name, plan.tree.front().staged};
+        report.push_back(copy.source + " → " + branch_path(item, plan.steps.front()));
+    }
+    // One CAS records both the final name/version and the undo receipt.
+    r = promote(log, false);
+    r.published = !item.skipped;
+    log = {};
+    log.owner = &journal;
+    return r;
+}
+
+Result synchronize(Progress &p, Request &req) {
+    if (!req.comparison || req.comparison->from > 1) return fail(EINVAL, "comparison");
+    UndoJournal journal;
+    auto r = journal.load(true);
+    if (!r.ok) return r;
+    auto &preview = *req.comparison;
+    const bool fresh = !preview.checkpoint.filesystem;
+    if (fresh) {
+        if (req.operation != Operation::Synchronize || journal.comparison || journal.active.id || journal.trash.id)
+            return fail(EBUSY, "Sprawdź niedokończoną operację w historii");
+        struct stat st{};
+        if (!fstatat(journal.fd, "rename", &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT)
+            return fail(EBUSY, "Sprawdź dziennik zmiany nazw");
+        journal.comparison = std::make_shared<Comparison>();
+        auto &plan = *journal.comparison;
+        plan.from = preview.from;
+        for (unsigned i = 0; i < 2; ++i) plan.roots[i] = preview.roots[i];
+        for (auto &[path, row] : preview.rows) {
+            if (!row.selected || !row.selectable || !S_ISREG(row.sides[plan.from].mode)) continue;
+            plan.rows.emplace(path, row);
+            for (size_t pos = path.find('/'); pos != path.npos; pos = path.find('/', pos + 1)) {
+                auto prefix = path.substr(0, pos);
+                auto &parent = plan.rows.try_emplace(prefix, preview.rows.at(prefix)).first->second;
+                parent.state = parent.sides[1 - plan.from].mode ? SyncState::Existing : SyncState::Missing;
             }
         }
+    } else if (!journal.comparison || !same(preview.checkpoint, journal.base))
+        return fail(EAGAIN, "Zmieniono plan — otwórz historię ponownie");
+    if (req.operation == Operation::DiscardComparison) {
+        if (!p.commit()) return cancelled();
+        journal.comparison.reset();
+        r = journal.active.id ? promote(journal.active, false) : journal.save();
+        if (r.ok) r.detail = "Porzucono plan. Zachowano pliki i katalogi.";
+        return r;
+    }
+    auto &data = *journal.comparison;
+    r = comparison_boot(data, fresh);
+    if (!r.ok) return r;
+    if (req.operation == Operation::Recompare) return recompare(p, req, journal);
+    std::vector<std::string> queue;
+    std::string skipped;
+    for (auto &[path, row] : data.rows) {
+        auto it = preview.rows.find(path);
+        bool selected = it != preview.rows.end() && it->second.selectable && it->second.selected;
+        if (row.state == SyncState::Active) {
+            if (req.skip_active && !selected) {
+                skipped = path;
+                row.state = SyncState::Skipped;
+            } else if (it != preview.rows.end() && it->second.selected) queue.insert(queue.begin(), path);
+            else return fail(EBUSY, "Najpierw zaznacz przerwany transfer");
+        } else if (row.state == SyncState::Pending && selected) {
+            if (it->second.reconsidered) for (unsigned side = 0; side < 2; ++side) row.sides[side] = it->second.sides[side];
+            queue.push_back(path);
+        }
+    }
+    if (queue.empty() && skipped.empty()) return fail(EINVAL, "Brak zaznaczonych dokumentów");
+    p.count = queue.size();
+    if (p.stop) return cancelled();
+    if (!skipped.empty()) {
+        if (!p.commit()) return cancelled();
+        r = promote(journal.active, false);
+        journal.active = {};
+        journal.active.owner = &journal;
+    } else r = journal.save();
+    if (!r.ok) return r;
+    auto summary = ok();
+    if (!skipped.empty()) summary.report.push_back("Pominięto przerwany transfer: " + skipped);
+    size_t done = 0;
+    for (auto &path : queue) {
+        p.gate = Gate::Open;
+        if (p.stop) { r = cancelled(); break; }
+        ++p.item;
+        auto &row = data.rows.at(path);
+        r = sync_document(p, journal, path, row, summary.report);
+        summary.published |= r.published;
         if (!r.ok) {
             summary.report.push_back(path + ": " + r.detail);
             summary.report.insert(summary.report.end(), r.report.begin(), r.report.end());
-            summary.error = r.error;
-            summary.capacity = r.capacity;
-            summary.recovery = r.recovery;
-            summary.trash_recovery = r.trash_recovery;
-            summary.recovery_review = r.recovery_review;
-            summary.cleanup_failed = r.cleanup_failed;
-            summary.sync_failed = r.sync_failed;
-            summary.published |= r.published;
-            if (r.remaining || r.recovery.id || r.error == ENOSPC || r.error == EBUSY || r.cleanup_failed || r.published || p.stop) {
-                summary.remaining = std::move(r.remaining);
-                break;
-            }
-            continue;
+            break; // Never checkpoint again after an indeterminate save.
         }
-        if (r.skipped) summary.report.push_back("Pominięto: " + path);
-        else {
-            ++done;
-            summary.published = true;
-            summary.report.push_back(copy.source + " → " + parent_of(copy.destination) + "/" + r.published_name);
-        }
+        if (row.state == SyncState::Done) ++done;
     }
-    summary.ok = done == p.count;
-    if (p.stop && !summary.ok && !summary.error) summary.error = ECANCELED;
-    summary.detail = std::string(p.stop ? "Anulowano. " : "") + "Skopiowano: " + std::to_string(done) + "/" + std::to_string(p.count);
-    if (p.item < p.count) summary.report.push_back("Nie rozpoczęto: " + std::to_string(p.count - p.item));
+    size_t waiting = 0;
+    for (auto &[path, row] : data.rows) if (row.state == SyncState::Pending || row.state == SyncState::Active) ++waiting;
+    if (r.ok && !waiting) {
+        journal.comparison.reset();
+        r = journal.save();
+    }
+    summary.ok = r.ok;
+    summary.error = r.error;
+    summary.capacity = r.capacity;
+    summary.sync_failed = r.sync_failed;
+    summary.cleanup_failed = r.cleanup_failed;
+    summary.detail = "Skopiowano: " + std::to_string(done) + "/" + std::to_string(queue.size());
+    if (!r.ok) summary.report.push_back(r.detail);
+    if (waiting || !r.ok) summary.report.push_back("Otwórz historię, aby sprawdzić i wznowić synchronizację.");
+    if (r.ok) {
+        summary.history_loaded = true;
+        for (auto &group : journal.groups) summary.history.push_back(group.describe());
+    }
     return summary;
 }

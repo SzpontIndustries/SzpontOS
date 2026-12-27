@@ -896,6 +896,7 @@ Result before_publish(TransferLog &log, const Tree &tree, const std::string &dst
                       const std::string &temporary, Naming naming);
 Result published_step(TransferLog &log, bool renamed);
 Result awaiting_sync(TransferLog &log);
+Result check_comparison_fence(TransferLog &log);
 
 void show_capacity(Progress &p, Capacity value) {
     p.capacity = value;
@@ -1243,6 +1244,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             Source current;
             r = pin_parent(dst, current, expected.directory);
             if (r.ok && from.version.filesystem) r = pin_parent(src, current, from.version);
+            if (r.ok && progress.log) r = check_comparison_fence(*progress.log);
             if (!r.ok) break;
             if (merge) {
                 r = merge->verify();
@@ -3680,7 +3682,8 @@ int open_directory_tree(const Request &request) {
 void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
     job.result_ = job.request_.operation == Operation::Compare ? compare_directories(job.progress_, job.request_)
-                : job.request_.operation == Operation::Synchronize ? synchronize(job.progress_, job.request_)
+                : (job.request_.operation == Operation::Synchronize || job.request_.operation == Operation::Recompare ||
+                   job.request_.operation == Operation::DiscardComparison) ? synchronize(job.progress_, job.request_)
                 : job.request_.operation == Operation::History ? journaled(job.progress_, job.request_)
                                                              : dispatch_journal(job.progress_, job.request_);
     job.progress_.phase = Phase::Finished;

@@ -151,7 +151,10 @@ struct TrashLog {
     bool archive(Archive &a);
 };
 
+#include "ComparisonJournal.inc"
+
 struct UndoJournal {
+    std::shared_ptr<Comparison> comparison;
     TrashLog trash;
     TransferLog active{};
     std::string dir, path;
@@ -163,7 +166,8 @@ struct UndoJournal {
     bool decode(std::string &data) {
         unsigned long sum;
         const bool has_trash = !data.compare(0, 4, "SZU4");
-        const bool latest = !data.compare(0, 4, "SZU3");
+        const bool syncing = !data.compare(0, 4, "SZU5");
+        const bool latest = syncing || !data.compare(0, 4, "SZU3");
         const bool pending = latest || !data.compare(0, 4, "SZU2");
         if (data.size() < 20 || (!pending && !has_trash && data.compare(0, 4, "SZU1"))) return false;
         memcpy(&sum, data.data() + data.size() - sizeof(sum), sizeof(sum));
@@ -177,7 +181,14 @@ struct UndoJournal {
         groups.resize(n);
         for (auto &g : groups) if (!in.group(g) || !ids.insert(g.id).second) return false;
         active.owner = this;
-        if (pending && (!archive_transfer(in, active) || ids.count(active.id))) return false;
+        unsigned copying = pending;
+        if (syncing && (!in.number(copying) || copying > 1)) return false;
+        if (copying && (!archive_transfer(in, active) || ids.count(active.id))) return false;
+        if (syncing) {
+            comparison = std::make_shared<Comparison>();
+            if (!archive_comparison(in, *comparison, active, dir)) return false;
+            comparison->checkpoint = base;
+        }
         if (has_trash && !trash.archive(in)) return false;
         return in.pos == data.size();
     }
@@ -210,7 +221,7 @@ struct UndoJournal {
         struct stat st{};
         if (fstat(input, &st) || fversion(input, &base)) r = fail(errno, "inspect undo history");
         else if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0077) ||
-                 st.st_size < 0 || size_t(st.st_size) > 2 * journal_limit) r = fail(EINVAL, "unsafe or oversized undo history");
+                 st.st_size < 0 || size_t(st.st_size) > 3 * journal_limit) r = fail(EINVAL, "unsafe or oversized undo history");
         std::string bytes;
         if (r.ok) bytes.resize(st.st_size);
         for (size_t pos = 0; pos < bytes.size();) {
@@ -223,6 +234,7 @@ struct UndoJournal {
         if (r.ok) r = check(path, base);
         if (r.ok && !decode(bytes)) r = fail(EINVAL, "corrupt undo history; file preserved");
         if (r.ok && trash.id && !allow_trash) return fail(EBUSY, "Review pending Trash operation first");
+        if (r.ok && comparison && !allow_trash) return fail(EBUSY, "Sprawdź synchronizację w historii");
         return r;
     }
 
@@ -242,13 +254,20 @@ struct UndoJournal {
             records.push_back(std::move(record));
         }
         groups.erase(groups.begin(), groups.end() - records.size());
-        std::string bytes = trash.id ? "SZU4" : active.id ? "SZU3" : "SZU1";
+        std::string bytes = comparison ? "SZU5" : trash.id ? "SZU4" : active.id ? "SZU3" : "SZU1";
         bytes.reserve(size);
         Archive out{bytes, false};
         size_t count = groups.size();
         out.number(count);
         for (auto it = records.rbegin(); it != records.rend(); ++it) bytes += *it;
-        if (trash.id) {
+        if (comparison) {
+            unsigned copying = active.id != 0;
+            out.limit = 2 * journal_limit;
+            if (trash.id || !out.number(copying) || (copying && !archive_transfer(out, active)))
+                return fail(EFBIG, "Transfer synchronizacji");
+            out.limit = 3 * journal_limit;
+            if (!archive_comparison(out, *comparison, active, dir)) return fail(EINVAL, "Plan synchronizacji");
+        } else if (trash.id) {
             out.limit = bytes.size() + journal_limit;
             if (active.id || !trash.archive(out)) return fail(EFBIG, "cannot encode Trash operation");
         } else if (active.id) {
@@ -297,6 +316,7 @@ struct UndoJournal {
 #include "TrashJournal.inc"
 
 Result dispatch_journal(Progress &, Request &);
+Result review_comparison(UndoJournal &);
 
 Result journaled(Progress &p, Request &request) {
     const auto op = request.operation;
@@ -320,6 +340,13 @@ Result journaled(Progress &p, Request &request) {
         result.history.clear();
         for (auto &g : groups) result.history.push_back(g.describe());
     };
+    if (journal.comparison) {
+        if (op == Operation::OpenTrash) return execute(p, request);
+        if (op != Operation::History) return fail(EBUSY, "Najpierw sprawdź synchronizację w historii");
+        result = review_comparison(journal);
+        describe();
+        return result;
+    }
     if (journal.trash.id || op == Operation::ResumeTrash || op == Operation::StopTrash) {
         result = trash_journal(p, request, journal);
         if (!journal.trash.error) describe();

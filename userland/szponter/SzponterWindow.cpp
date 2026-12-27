@@ -338,7 +338,7 @@ public:
         direction->set_visible(false);
         rescan->set_visible(false);
         direction->on_click.connect([this] {
-            if (!pending.comparison) return;
+            if (!pending.comparison || pending.comparison->checkpoint.filesystem) return;
             pending.comparison->from ^= 1;
             for (auto &entry : pending.comparison->rows) entry.second.selected = false;
             preview_comparison();
@@ -402,11 +402,16 @@ public:
         };
         lines = {"A: " + display(data.roots[0].path), "B: " + display(data.roots[1].path),
                  "[ ] Zaznacz pliki. Zmiana kierunku czyści wybór. Brakujące katalogi nadrzędne zostaną utworzone."};
+        bool recovery = data.checkpoint.filesystem;
+        if (recovery) lines[2] = std::string(data.from ? "B → A" : "A → B") +
+            " · Zaznacz pozycje do wznowienia. Ponowne porównanie wymaga nowego wyboru zmienionych plików.";
         changes.assign(lines.size(), nullptr);
         size_t count = 0, index = 0;
+        pending.skip_active = false;
         constexpr size_t page_size = 128;
         for (auto &[name, row] : data.rows) {
             if (row.status.empty()) continue;
+            if (row.state == FileOperations::Comparison::State::Active && !row.selected) pending.skip_active = true;
             if (row.selected) ++count;
             if (index++ / page_size != page) continue;
             bool enabled = row.selectable && row.sides[data.from].mode;
@@ -419,9 +424,10 @@ public:
         later->set_enabled((page + 1) * page_size < index);
         if (index > page_size) lines[2] = "Strona " + std::to_string(page + 1) + "/" +
             std::to_string((index + page_size - 1) / page_size) + " · " + lines[2];
-        direction->set_text(data.from ? "Kierunek: B → A" : "Kierunek: A → B");
-        discard->set_text("Kopiuj: " + std::to_string(count));
-        discard->set_enabled(count != 0);
+        direction->set_text(recovery ? "Porzuć plan…" : data.from ? "Kierunek: B → A" : "Kierunek: A → B");
+        discard->set_text(pending.skip_active ? "Pomiń i kontynuuj…" :
+                          (recovery ? "Wznów: " : "Kopiuj: ") + std::to_string(count));
+        discard->set_enabled(count != 0 || pending.skip_active);
     }
 
     void toggle_change() {
@@ -1260,10 +1266,22 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             same_object(directory_, pending.directory)) begin_name_edit(NameEdit::DirectoryTree, pending.name);
         update();
     });
+    report_->direction->on_click.connect([this] {
+        auto &pending = report_->pending;
+        if (!pending.comparison || !pending.comparison->checkpoint.filesystem || executor_.active() || waiting_ || closing_) return;
+        auto job = pending;
+        job.operation = Operation::DiscardComparison;
+        report_->done->on_click();
+        dialog_->present("Porzucić plan synchronizacji?", "Usunięty zostanie plan i zapis przerwanego transferu. Pliki, kopie tymczasowe i katalogi pozostaną na dysku.",
+                         "Porzuć plan", [this, job = std::move(job)]() mutable {
+            if (!executor_.active() && !waiting_ && !closing_) run_comparison(std::move(job));
+        });
+    });
     report_->rescan->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_) return;
         auto scan = std::move(report_->pending);
-        scan.comparison.reset();
+        if (scan.comparison && scan.comparison->checkpoint.filesystem) scan.operation = Operation::Recompare;
+        else scan.comparison.reset();
         report_->done->on_click();
         run_comparison(std::move(scan));
     });
@@ -1281,6 +1299,10 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             return accept_collection(std::move(job));
         }
         if (report_->pending.comparison) return report_->toggle_change();
+        if (report_->pending.operation == Operation::Synchronize) {
+            report_->done->on_click();
+            return load_history(true);
+        }
         if (report_->pending.operation == Operation::Compare) return report_->rescan->on_click();
         if (!report_->groups.empty()) return report_->choose_keeper();
         if (report_->pending.operation == Operation::ResumeTrash || report_->pending.operation == Operation::Resume || report_->pending.operation == Operation::ResumeRename) {
@@ -1312,6 +1334,17 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             auto job = std::move(report_->pending);
             report_->done->on_click();
             job.operation = Operation::Synchronize;
+            if (job.skip_active) {
+                for (auto &[name, row] : job.comparison->rows) {
+                    if (row.state != FileOperations::Comparison::State::Active) continue;
+                    auto message = FileOperations::encode_path(name) +
+                        "\nZapis tego transferu zostanie usunięty. Pliki pozostaną na dysku. Wznowić pozostałe zaznaczone?";
+                    return dialog_->present("Pominąć przerwany transfer?", message, "Pomiń", [this, job = std::move(job)]() mutable {
+                        if (!executor_.active() && !waiting_ && !closing_) run_comparison(std::move(job));
+                    });
+                }
+                return;
+            }
             return run_comparison(std::move(job));
         }
         if (!report_->groups.empty()) return confirm_duplicates();
@@ -4142,7 +4175,8 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
                        operation == Operation::Permissions ? "Zmiana praw" :
                        operation == Operation::Duplicate ? "Duplikuj" :
                        operation == Operation::FindDuplicates ? "Duplikaty" :
-                       operation == Operation::Compare ? "Porównanie" :
+                       operation == Operation::Compare || operation == Operation::Recompare ? "Porównanie" :
+                       operation == Operation::DiscardComparison ? "Porzucanie planu" :
                        operation == Operation::Synchronize ? "Synchronizacja" :
                        operation == Operation::CreateDirectory ? "New folder" :
                        operation == Operation::DirectoryTree ? "Hierarchia katalogów" :
@@ -4255,7 +4289,8 @@ void SzponterWindow::poll_operation() {
                    operation_navigation_ == navigation_ && current_directory();
     // Batch reports belong to their snapshot, independent of the active view.
     // Suppress stale confirmations for single operations after navigation.
-    if (!current && result.ok && result.report.empty() && !result.emptied.filesystem &&
+    if (!current && result.ok && result.report.empty() && !result.emptied.filesystem && !result.comparison &&
+        active_operation_ != Operation::DiscardComparison &&
         active_operation_ != Operation::Restore && active_operation_ != Operation::Trash &&
         active_operation_ != Operation::Undo && active_operation_ != Operation::History &&
         active_operation_ != Operation::Resume && active_operation_ != Operation::Rollback &&
@@ -4592,9 +4627,14 @@ void SzponterWindow::run_comparison(FileOperations::Request request) {
     request.trash_root = trash_root_;
     bool copying = request.operation == Operation::Synchronize;
     FileOperations::Request scan{Operation::Compare, request.source, request.destination, request.version, request.directory};
-    start_operation(std::move(request), [this, copying, scan = std::move(scan)](auto result, auto, bool current) mutable {
+    auto action = request.operation;
+    start_operation(std::move(request), [this, copying, action, scan = std::move(scan)](auto result, auto, bool current) mutable {
         if (copying && current) refresh_operation(result.detail);
-        if (result.remaining || result.recovery.id) return show_report(std::move(result));
+        if (action == Operation::DiscardComparison) return paste_status(result.detail);
+        if (copying || (action == Operation::Recompare && !result.comparison)) {
+            if (result.report.empty()) result.report.push_back(result.detail);
+            return show_report(std::move(result), {Operation::Synchronize, {}, {}});
+        }
         if (!copying && !result.comparison) {
             if (result.error == ECANCELED) return paste_status(result.detail);
             result.report.push_back(result.detail);
@@ -4772,6 +4812,10 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->later->set_visible(false);
     report_->direction->set_visible(comparing);
     report_->rescan->set_visible(comparing);
+    if (report_->pending.operation == Operation::Synchronize) {
+        report_->retry->set_visible(true);
+        report_->retry->set_text("Otwórz historię");
+    }
     if (report_->pending.operation == Operation::Compare) {
         report_->retry->set_visible(true);
         report_->retry->set_text(comparing ? "Zaznacz / odznacz" : "Porównaj ponownie");
@@ -4798,6 +4842,12 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
 void SzponterWindow::load_history(bool present) {
     if (executor_.active() || waiting_ || closing_ || report_->is_visible()) return;
     start_operation({Operation::History, {}, {}}, [this, present](auto result, auto, bool) {
+        if (result.comparison) {
+            auto &roots = result.comparison->roots;
+            FileOperations::Request view{Operation::Compare, roots[0].path, roots[1].path, roots[0].version, roots[1].version};
+            view.comparison = std::move(result.comparison);
+            return show_report(std::move(result), std::move(view));
+        }
         if (result.recovery.id) return show_report(std::move(result));
         if (!result.ok) return paste_status(result.detail);
         if (!present) return;

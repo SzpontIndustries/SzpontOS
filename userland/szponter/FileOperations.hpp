@@ -30,6 +30,7 @@ struct DuplicateFile {
 using DuplicateGroup = std::vector<DuplicateFile>;
 
 struct Comparison {
+    enum class State : unsigned { Pending, Active, Done, Skipped, Existing, Missing, Creating, NeedsSync, Created };
     struct Side {
         file_version_t version{};
         mode_t mode{};
@@ -39,10 +40,15 @@ struct Comparison {
         Side sides[2];
         std::string status;
         bool selectable{}, selected{};
+        State state{};
+        Source publication{};
+        bool reconsidered{};
     };
     Source roots[2];
     std::map<std::string, Row> rows;
     unsigned from{};
+    file_version_t checkpoint{};
+    unsigned long boot_cookie{};
 };
 
 struct Properties {
@@ -173,7 +179,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -243,6 +249,7 @@ struct Request {
     std::shared_ptr<Comparison> comparison{};
     file_version_t compared_parent{}; // Source parent for comparison-bound copies.
     file_version_t target_version{}; // Zero means absent at comparison time.
+    bool skip_active{}; // Explicit confirmation to retire just the interrupted copy.
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||
                                   operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };
