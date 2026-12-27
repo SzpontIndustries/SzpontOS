@@ -31,14 +31,18 @@ constexpr const char *usage =
     "       xdg-open --review [--print0 | --choose | --app ID] ([--] PATH... | --files0-from=FILE)\n"
     "       xdg-open (--filter-mime TYPE | --filter-app ID) ([--] PATH... | --files0-from=FILE)\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
+    "       xdg-open [--choose | --app ID] [--remember] [--remaining0=FILE] --positions0-from=FILE\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
     "       xdg-open --show-in-folder --files0-from=FILE\n"
     "  --show-in-folder       Open each distinct containing directory once in the default file manager\n"
     "  --files0-from=FILE     Read NUL-terminated literal paths from FILE (- for stdin)\n"
-    "                         At most 4096 paths and 512 KiB including NULs\n"
-    "  --base-directory=DIR   With --files0-from, require relative paths beneath DIR (no ..)\n"
+    "  --positions0-from=FILE Read literal PATH NUL LINE NUL COLUMN NUL records (- for stdin)\n"
+    "                         Open each match separately in SzpontEdit or system nano (UTF-8).\n"
+    "                         Both input formats: at most 4096 records and 512 KiB including NULs.\n"
+    "  --base-directory=DIR   For either input format, require relative paths beneath DIR (no ..)\n"
     "                         Filters, --print0 and --remaining0 preserve the literal records.\n"
-    "  --remaining0=FILE      After launch attempts, save pending paths for --files0-from in input order\n"
+    "  --remaining0=FILE      Save pending paths in input order; retry with --files0-from, or\n"
+    "                         --positions0-from for collections with line and column fields.\n"
     "                         Same limits; empty on success. Excludes unselected and stale documents.\n"
     "                         Retry from the same directory or specify the collection base again.\n"
     "                         Repeat --show-in-folder if needed.\n"
@@ -104,6 +108,8 @@ struct Options {
     bool remember{};
     std::string id;
     const char *files0_from{};
+    bool positioned_list{};
+    std::vector<Position> positions;
     const char *base_directory{};
     OpenCollectionRoot root;
     const char *remaining0{};
@@ -136,7 +142,6 @@ struct Options {
             operands.assign(argv + first, argv + argc);
             return true;
         }
-        constexpr std::string_view files_prefix = "--files0-from=";
         constexpr std::string_view base_prefix = "--base-directory=";
         constexpr std::string_view remaining_prefix = "--remaining0=";
         bool options = true;
@@ -162,12 +167,10 @@ struct Options {
                 } else remaining0 = argv[i] + remaining_prefix.size();
                 if (!*remaining0 || !strcmp(remaining0, "-")) return false;
             }
-            else if (arg == "--files0-from" || arg.substr(0, files_prefix.size()) == files_prefix) {
-                if (files0_from) return false;
-                if (arg == "--files0-from") {
-                    if (++i == argc) return false;
-                    files0_from = argv[i];
-                } else files0_from = argv[i] + files_prefix.size();
+            else if (auto key = arg.substr(0, arg.find('=')); key == "--files0-from" || key == "--positions0-from") {
+                if (files0_from || (key == arg && ++i == argc)) return false;
+                positioned_list = key == "--positions0-from";
+                files0_from = key == arg ? argv[i] : argv[i] + key.size() + 1;
                 if (!*files0_from) return false;
             }
             else if (arg == "--line" || arg == "--column") {
@@ -235,6 +238,8 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
+        if (positioned_list && (position.line || position.column || folder || review || state || failures.name ||
+                                (mode != Mode::Open && mode != Mode::App && mode != Mode::Choose))) return false;
         if (retry_unknown && !resume && !failures.retry) return false;
         if (failures.relocate && !failures.retry && !failures.inspect) return false;
         if ((!failures.indices.empty() && !failures.retry) || (failures.accept && failures.indices.empty())) return false;
@@ -280,7 +285,7 @@ struct Options {
             }
         }
         if (files0_from && !operands.empty()) {
-            fputs("xdg-open: --files0-from cannot be combined with path arguments\n", stderr);
+            fputs("xdg-open: collection input cannot be combined with path arguments\n", stderr);
             return false;
         }
         return (files0_from || !operands.empty()) && (!remember || mode == Mode::Choose || mode == Mode::App);
@@ -301,26 +306,43 @@ struct Options {
         }
         size_t total = 0;
         char buffer[8192];
-        std::string path;
+        std::string path, field;
+        Position location;
         auto fail = [&](const char *reason) {
-            fprintf(stderr, "xdg-open: --files0-from=%s: record %zu: %s\n", files0_from, operands.size() + 1, reason);
+            fprintf(stderr, "xdg-open: --%s=%s: record %zu: %s\n", positioned_list ? "positions0-from" : "files0-from",
+                    files0_from, operands.size() + 1, reason);
             return false;
         };
         for (;;) {
             ssize_t n = read(fd, buffer, sizeof(buffer));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) return fail(strerror(errno));
-            if (!n) return path.empty() || fail("missing final NUL");
+            if (!n) return (path.empty() && field.empty()) ||
+                           fail(positioned_list ? "incomplete position record" : "missing final NUL");
             for (ssize_t i = 0; i < n; ++i) {
                 if (++total > max_bytes) return fail("input exceeds 512 KiB");
                 if (operands.size() == max_paths) return fail("more than 4096 paths");
                 if (buffer[i]) {
-                    if (path.size() == PATH_MAX - 1) return fail("path too long");
-                    path += buffer[i];
+                    if (path.empty() && field.size() == PATH_MAX - 1) return fail("path too long");
+                    field += buffer[i];
                     continue;
                 }
-                if (path.empty()) return fail("empty path");
-                if (base_directory && !failures.name && !root.valid_record(path)) return fail("invalid relative collection path");
+                // Retain the path until both coordinates have been terminated and validated.
+                if (path.empty()) {
+                    if (field.empty()) return fail("empty path");
+                    path.swap(field);
+                    if (base_directory && !failures.name && !root.valid_record(path)) return fail("invalid relative collection path");
+                    if (positioned_list) continue;
+                } else if (!location.line) {
+                    if (!Position::number(field, location.line)) return fail("invalid or out-of-range line");
+                    field.clear();
+                    continue;
+                } else {
+                    if (!Position::number(field, location.column)) return fail("invalid or out-of-range column");
+                    field.clear();
+                    positions.push_back(location);
+                    location = {};
+                }
                 operands.push_back(std::move(path));
                 path.clear();
             }
@@ -677,6 +699,10 @@ int finish(Options &options, const std::vector<Batch> &batches, size_t launched,
             continue;
         }
         bytes.append(options.files0_from ? options.operands[doc->input_index] : doc->operand).push_back('\0');
+        if (options.positioned_list) {
+            bytes.append(std::to_string(doc->position.line)).push_back('\0');
+            bytes.append(std::to_string(doc->position.column)).push_back('\0');
+        }
         ++count;
     }
     const char *stage;
@@ -850,7 +876,7 @@ int main(int argc, char **argv) {
                 continue;
             }
         }
-        auto &doc = documents.emplace_back(options.position);
+        auto &doc = documents.emplace_back(options.positioned_list ? options.positions[i] : options.position);
         doc.input_index = i;
         errno = 0;
         bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options, collection) :
@@ -1003,6 +1029,7 @@ int main(int argc, char **argv) {
             batches[entry->second].documents.push_back(std::move(doc));
             continue;
         }
+        if (options.remember) choices[doc.mime] = handler.app.id;
         if (doc.position.line) {
             if (!doc.current()) return doc.invalid();
             const auto format = handler.app.position_format();
@@ -1011,8 +1038,12 @@ int main(int argc, char **argv) {
                         printable(handler.app.id).c_str());
                 return AssociationError;
             }
+            // Both receivers accept only one +LINE argument per invocation,
+            // even though SzpontEdit accepts %F for unpositioned documents.
+            batches.push_back({&handler, {}});
+            batches.back().documents.push_back(std::move(doc));
+            continue;
         }
-        if (options.remember) choices[doc.mime] = handler.app.id;
         const auto limit = mode == Mode::Reset ? documents.size() : handler.app.document_batch_size();
         auto batch = std::find_if(batches.begin(), batches.end(), [&](const Batch &candidate) {
             return candidate.documents.size() < limit && Handler::key(candidate.handler->app) == Handler::key(handler.app);
@@ -1059,7 +1090,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
     auto display_error = [&] {
         if (report.name) for (const auto &batch : batches) if (!batch.rejected)
             for (const auto &doc : batch.documents) report.mark(doc.input_index, report.DisplayError);
-        return options.base_directory || report.name ? finish(options, batches, 0, LaunchError) : int(LaunchError);
+        return options.base_directory || options.positioned_list || report.name ? finish(options, batches, 0, LaunchError) : int(LaunchError);
     };
     if (!display || !*display) {
         fputs("xdg-open: no graphical session (DISPLAY is not set)\n", stderr);
