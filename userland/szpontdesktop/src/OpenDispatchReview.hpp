@@ -205,6 +205,7 @@ struct Dispatch {
 
     bool replay_correction(Reader &in);
     int relocate(Options &options, std::vector<Batch> &saved, const std::string &terminal);
+    int export_pending(Options &options, const std::vector<Batch> &saved, const file_version_t &source);
 
     bool replay(Reader &in) {
         size_t result, error, count, group = 0;
@@ -270,7 +271,9 @@ struct Dispatch {
     int restore(Options &options, std::vector<Batch> &batches, Review &review, const std::string &terminal) {
         auto name = options.resume ? options.resume : options.discard ? options.discard : options.review_state;
         std::vector<Batch> saved;
-        if (!journal.load(name, options.resume || options.apply, [&](Reader &in, bool plan) {
+        file_version_t source{};
+        if ((options.export_pending && szpont_lversion(name, &source)) ||
+            !journal.load(name, options.resume || options.apply, [&](Reader &in, bool plan) {
                 return plan ? decode(in, options, saved) : replay(in);
             })) {
             fputs("xdg-open: invalid, inaccessible or busy dispatch journal\n", stderr);
@@ -293,6 +296,7 @@ struct Dispatch {
             doc.mapped_record = &item.record;
             doc.check_access = true;
         }
+        if (options.export_pending) return export_pending(options, saved, source);
         if (options.replacement || options.failures.relocate) return relocate(options, saved, terminal);
         file_version_t now{};
         bool base_ok = base.empty() || (options.root.prepare(base.c_str()) &&

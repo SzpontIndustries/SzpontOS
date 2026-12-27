@@ -58,7 +58,7 @@ constexpr const char *usage =
     "  --relocate-base=DIR    With --review-report, preview a new root without writing or launching.\n"
     "                         With --retry-report, save and retry matching records under DIR.\n"
     "                         Rooted reports only; no links in records. Copies require explicit approval.\n"
-    "  --index=N              Restrict retry to this original 1-based index (repeatable)\n"
+    "  --index=N              Restrict retry or export to this original 1-based index (repeatable)\n"
     "  --accept-changed       Approve changed documents or directories for indexed retries or repairs\n"
     "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
     "                         Lines and character columns start at 1; column defaults to 1\n"
@@ -89,7 +89,11 @@ constexpr const char *usage =
     "                         Changed identities require --index=N --accept-changed. MIME and app must match.\n"
     "                         No symlinks. Unknown deliveries still require --retry-unknown on resume.\n"
     "  --discard=FILE Remove a dispatch journal without launching anything\n"
-    "  --retry-unknown With --resume or --retry-report, repeat unknown deliveries (may open duplicates)\n";
+    "  --export-pending0=FILE With --review-report or --review-state, create a new NUL list without\n"
+    "                         launching or updating the source. Uses absolute paths, saved positions\n"
+    "                         and corrections; supports --index and --relocate-base. Stale entries\n"
+    "                         block export. Retry with --files0-from or --positions0-from as indicated.\n"
+    "  --retry-unknown Include unknown deliveries in retries or exports (may open duplicates)\n";
 
 enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp, Print0 };
 struct Position {
@@ -139,6 +143,7 @@ struct Options {
     const char *base_directory{};
     OpenCollectionRoot root;
     const char *remaining0{};
+    const char *export_pending{};
     OpenRemainder report;
     std::vector<std::string> operands;
     std::vector<DocumentLaunch::File> approved;
@@ -186,6 +191,11 @@ struct Options {
                     base_directory = argv[i];
                 } else base_directory = argv[i] + base_prefix.size();
                 if (!*base_directory) return false;
+            }
+            else if (arg == "--export-pending0" || arg.find("--export-pending0=") == 0) {
+                if (export_pending || (arg == "--export-pending0" && ++i == argc)) return false;
+                export_pending = arg == "--export-pending0" ? argv[i] : argv[i] + sizeof("--export-pending0=") - 1;
+                if (!*export_pending || !strcmp(export_pending, "-")) return false;
             }
             else if (arg == "--remaining0" || arg.substr(0, remaining_prefix.size()) == remaining_prefix) {
                 if (remaining0) return false;
@@ -280,12 +290,14 @@ struct Options {
         }
         if (positioned_list && (position.line || position.column || folder ||
                                 mode == Mode::List || mode == Mode::Query || mode == Mode::Reset)) return false;
-        if (retry_unknown && !resume && !failures.retry) return false;
+        if (export_pending && ((!review_state && !failures.inspect) || apply || replacement || failures.accept)) return false;
+        if (retry_unknown && !resume && !failures.retry && !export_pending) return false;
         bool correction = (review_state && (failures.relocate || replacement)) || (failures.inspect && replacement);
         if (replacement && (!correction || failures.relocate || failures.indices.size() != 1)) return false;
         if (apply && !correction) return false;
         if (failures.relocate && !failures.retry && !failures.inspect && !correction) return false;
-        if ((!failures.indices.empty() && !failures.retry && !correction) || (failures.accept && failures.indices.empty())) return false;
+        if ((!failures.indices.empty() && !failures.retry && !correction && !export_pending) ||
+            (failures.accept && failures.indices.empty())) return false;
         if (failures.name) {
             if (remaining0 || remember || position.line || position.column ||
                 (mode != Mode::Open && mode != Mode::App && mode != Mode::Choose)) return false;
@@ -491,7 +503,7 @@ struct OpenDocument : Document {
 
     bool prepare_path(const std::string &arg, const Options &options, const OpenCollectionRoot *collection) {
         check_access = options.failures.name;
-        if (options.failures.relocate || (options.failures.retry && !options.failures.items[input_index].mapped.empty())) {
+        if (options.failures.relocate || (options.failures.created && !options.failures.items[input_index].mapped.empty())) {
             root = collection;
             mapped_record = &arg;
             if (!root->snapshot(arg, path, directory, version, &operand)) {
@@ -749,6 +761,7 @@ struct Batch {
 
 #include "OpenDispatchReview.hpp"
 #include "OpenDispatchRelocation.hpp"
+#include "OpenPendingExport.hpp"
 
 int finish(Options &options, const std::vector<Batch> &batches, size_t launched, int status) {
     auto &report = options.failures;
@@ -902,7 +915,7 @@ int main(int argc, char **argv) {
     Review review;
     std::vector<Batch> batches;
     if (options.resume || options.review_state || options.discard) {
-        const auto terminal = options.discard ? std::string{} : DesktopConfig::load().terminal;
+        const auto terminal = options.discard || options.export_pending ? std::string{} : DesktopConfig::load().terminal;
         if (int error = dispatch.restore(options, batches, review, terminal)) return error;
         if (!options.resume) return 0;
         return launch(options, batches, review, dispatch, terminal, {}, {});
@@ -910,6 +923,7 @@ int main(int argc, char **argv) {
     auto &report = options.failures;
     if (report.name) {
         int result = report.start(options);
+        if (!result && options.export_pending) return PendingExport(options).from_report();
         if (result || report.inspect) return result;
     } else if (options.base_directory && !options.root.prepare(options.base_directory)) {
         perror("xdg-open: --base-directory");

@@ -224,6 +224,15 @@ struct OpenCollectionReport {
             if ((!indices.empty() && *indices.rbegin() > items.size()) || (folder && options.mode != Mode::Open))
                 return Usage;
             options.folder = folder;
+            // Export resolves only selected roots, after staging the output.
+            if (options.export_pending) {
+                if (!journal.aliases(report_file)) return Conflict;
+                if (relocate && !rooted) {
+                    fputs("xdg-open: export relocation requires a rooted report\n", stderr);
+                    return Usage;
+                }
+                return 0;
+            }
             if (options.replacement) return repair(options.operands, options.replacement, options.apply);
             if (relocate) {
                 if (!rooted) {
@@ -315,17 +324,22 @@ struct OpenCollectionReport {
     int repair(const std::vector<std::string> &args, const std::string &path, bool apply);
     bool capture_mapped(size_t i, const OpenCollectionRoot &root, const Document &doc, bool ready, int error);
 
-    bool capture(size_t i, const Document &doc, bool ready, int error) {
-        auto &item = items[i];
+    static Reason changed_guard(const Item &item, const file_version_t &root, const Document &doc) {
         auto different = [](const auto &old, const auto &now) {
             return old.filesystem && now.filesystem && !DocumentLaunch::same_object(old, now);
         };
-        bool moved = different(item.base, identity);
+        if (different(item.base, root)) return BaseChanged;
         bool changed = different(item.file, doc.version) || different(item.parent, doc.directory) ||
             (item.file.filesystem && doc.version.filesystem && item.file.changes != doc.version.changes) ||
             (!item.path.empty() && !doc.path.empty() && item.path != doc.path);
-        if ((moved || changed) && (!accept || !ready)) {
-            mark(i, moved ? BaseChanged : Changed);
+        return changed ? Changed : Unsent;
+    }
+
+    bool capture(size_t i, const Document &doc, bool ready, int error) {
+        auto &item = items[i];
+        auto change = changed_guard(item, identity, doc);
+        if (change != Unsent && (!accept || !ready)) {
+            mark(i, change);
             fprintf(stderr, "xdg-open: record %zu changed; review before --index=%zu --accept-changed\n", i + 1, i + 1);
             return false;
         }
