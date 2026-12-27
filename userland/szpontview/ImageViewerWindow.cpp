@@ -1567,8 +1567,22 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::optional<Recipe> recipe;
     const std::optional<Preset> requested;
     std::optional<Preset> preset;
-    Frame output_frame(PngSize image) const {
+    struct Row {
+        enum State : uint8_t { Unpublished, Staged, Sync, Saved } state{};
+        Failure failure{};
+        std::string path, temporary, result;
+        file_version_t staged{};
+        std::optional<file_version_t> previous;
+        PngProof proof;
+        PngSize source;
+        // Exact cursor frame on the EXIF-normalized source, never a relative preset.
+        std::optional<Frame> edit;
+        bool ready{}, conflict{}, skipped{}, source_changed{};
+    };
+    bool individual{};
+    Frame output_frame(const Row &row, PngSize image) const {
         if (!image.valid()) return {};
+        if (individual) return row.edit.value_or(Frame::original(image));
         if (preset) return preset->resolve(image);
         auto frame = Frame::original(image);
         auto crop = recipe ? recipe->crop(image) : PngRegion{0, 0, image};
@@ -1580,21 +1594,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
         else if (!(crop.size == image)) frame.crop = crop;
         return frame;
     }
-    PngSize output_size(PngSize image) const {
+    PngSize output_size(const Row &row, PngSize image) const {
         if (pages) return image;
-        auto frame = output_frame(image);
+        auto frame = output_frame(row, image);
         return frame.valid(image) ? frame.region().size : PngSize{};
     }
-    struct Row {
-        enum State : uint8_t { Unpublished, Staged, Sync, Saved } state{};
-        Failure failure{};
-        std::string path, temporary, result;
-        file_version_t staged{};
-        std::optional<file_version_t> previous;
-        PngProof proof;
-        PngSize source;
-        bool ready{}, conflict{}, skipped{};
-    };
     const bool originals;
     BatchExportJournal journal;
     bool overwrite{};
@@ -1629,7 +1633,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::shared_ptr<TextBox> destination = std::make_shared<TextBox>();
     std::shared_ptr<TextBox> limit = std::make_shared<TextBox>();
     std::shared_ptr<CheckBox> copies = std::make_shared<CheckBox>("Keep both; off: skip conflicts", true);
-    std::shared_ptr<CheckBox> edits = std::make_shared<CheckBox>("Apply current crop and orientation");
+    std::shared_ptr<CheckBox> edits = std::make_shared<CheckBox>("Current crop and orientation");
+    std::shared_ptr<CheckBox> per_image = std::make_shared<CheckBox>("Use each image’s edits");
     std::shared_ptr<Label> parameters = std::make_shared<Label>();
     std::shared_ptr<CheckBox> pixels = std::make_shared<CheckBox>("Nearest (pixel art)");
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
@@ -1676,7 +1681,6 @@ struct ImageViewerWindow::BatchWindow final : Window {
             place(std::make_shared<Label>("Name pattern ({page} = 0001)"), 14, 48, 258);
             place(limit, 278, 48, 412);
             limit->set_text(pages->pattern);
-            replace->set_text("New copy for changed output");
         } else if (originals) {
             open_results->set_text("Open copies");
             place(std::make_shared<Label>("JPEG, PNG, BMP · original names, extensions and embedded metadata"), 14, 48, 676);
@@ -1688,9 +1692,18 @@ struct ImageViewerWindow::BatchWindow final : Window {
             place(std::make_shared<Label>("Max edge (px, blank = original)"), 14, 48, 258);
             place(limit, 278, 48, 108);
             place(pixels, 406, 48, 280);
-            place(edits, 324, 84, 366);
+            copies->set_text("Keep both; off: skip");
+            place(edits, 220, 84, 240);
+            place(per_image, 464, 84, 226);
+            per_image->on_toggled.connect([this](bool on) {
+                if (!active && !started && !preview) {
+                    if (on) edits->set_checked(false);
+                    controls();
+                    describe_mode();
+                }
+            });
         }
-        place(copies, 14, 84, 306);
+        place(copies, 14, 84, originals || pages ? 306 : 202);
         place(parameters, 14, 116, 676, 26);
         place(list, 14, 146, 676, 142);
         edits->on_toggled.connect([this](bool) { if (!active && !started && !preview) describe_mode(); });
@@ -1736,6 +1749,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
             int index = list->selected();
             if (index < 0 || size_t(index) >= rows.size() || !rows[index].conflict)
                 return message->set_text("Select a changed source or output first.");
+            if (individual && rows[index].source_changed)
+                return message->set_text("Restore the original source or start a new batch for the changed image.");
             resolve = index;
             preview = false;
             prepare(false);
@@ -1797,9 +1812,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
             uint32_t index{};
             auto failure = journal.last_failure(index);
             if (failure != Failure::Clear && index < rows.size()) rows[index].failure = failure;
-            for (auto &row : rows) {
+            for (size_t i = 0; i < rows.size(); ++i) {
                 if (task.cancelled) return ECANCELED;
+                auto &row = rows[i];
                 if (row.state != Row::Unpublished) verify(row, task);
+                audit_source(i);
                 row.ready = false;
             }
             return 0;
@@ -1838,9 +1855,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
         destination->set_enabled(editable && !started);
         browse->set_enabled(editable && !started);
         replace_files->set_enabled(editable);
-        limit->set_enabled(editable && !started && !preset);
-        pixels->set_enabled(editable && !started && !preset);
-        edits->set_enabled(editable && !started && !preset);
+        const bool options = editable && !started && !preset;
+        per_image->set_enabled(options);
+        limit->set_enabled(options && !per_image->is_checked());
+        pixels->set_enabled(options && !per_image->is_checked());
+        edits->set_enabled(options && !per_image->is_checked());
+        replace->set_text(pages || per_image->is_checked() ? "New copy for changed output" : "Use current source / new copy");
         copies->set_enabled(editable);
         cancel->set_text(active ? "Cancel" : "Close");
         back->set_enabled(!active && !blocked && (preview || (!started && !pages)));
@@ -1858,7 +1878,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         }
         if (originals) return parameters->set_text("Byte-for-byte from disk · unsaved edits and view transforms are excluded.");
         if (preset) return parameters->set_text("Preset · " + preset->description());
-        parameters->set_text(edits->is_checked() ? "Preview captures the current image’s applied crop, rotation and flips." :
+        if (per_image->is_checked()) return parameters->set_text("Exact crop, orientation and resize per image");
+        parameters->set_text(edits->is_checked() ? "Current crop, rotation and flips for all images" :
                                                   "Disk originals · no manual crop, rotation or flips");
     }
     void select_sources(int selected) {
@@ -1875,7 +1896,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         message->set_text(pages ? "All listed images will be included in order. Choose a folder and preview pages." :
                           originals ? "Ctrl / Shift to select disk originals. Preview before copying." :
                           preset ? "Ctrl / Shift to select. Images outside the crop bounds will be skipped." :
-                                   "Ctrl / Shift to select. Max edge applies after cropping.");
+                                   "Ctrl / Shift to select. Per-image mode uses original pixels for unedited images.");
         controls();
     }
     void submit(std::shared_ptr<Export> job) {
@@ -1945,7 +1966,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         File png(published ? row.path : row.temporary, O_NOFOLLOW);
         if (!published) evidence.outcome = Export::Unknown;
         Snapshot checked;
-        int error = row.source.valid() ? row.proof.verify_png(png.fd, task.cancelled, output_size(row.source)) :
+        int error = row.source.valid() ? row.proof.verify_png(png.fd, task.cancelled, output_size(row, row.source)) :
                                          row.proof.verify(png.fd, task.cancelled);
         if (error || !checked.capture(png.fd) ||
             !checked.matches_token(row.staged) || checked.version.changes != row.staged.changes ||
@@ -2062,17 +2083,21 @@ struct ImageViewerWindow::BatchWindow final : Window {
         BatchExportJournal::Codec io{bytes, reading};
         constexpr uint32_t spb1 = 0x31425053, spb2 = 0x32425053, spb3 = 0x33425053;
         constexpr uint32_t spb4 = 0x34425053; // Full preset, independent of the account catalog.
+        constexpr uint32_t spb5 = 0x35425053; // Per-row exact frame or identity, no global scaling.
         constexpr uint32_t spc1 = 0x31435053; // Disk copies, no pixel recipe.
         constexpr uint32_t spp1 = 0x31505053; // Ordered sheet inputs followed by page publication records.
-        uint32_t magic = pages ? spp1 : originals ? spc1 : preset ? spb4 : spb3, count = rows.size();
+        uint32_t magic = pages ? spp1 : originals ? spc1 : individual ? spb5 : preset ? spb4 : spb3, count = rows.size();
         uint8_t flags = keep | ((originals ? overwrite : nearest) << 1) | (recipe.has_value() << 2);
-        if (!io.scalar(magic) || (pages ? magic != spp1 : originals ? magic != spc1 : magic != spb1 && magic != spb2 && magic != spb3 && magic != spb4) ||
+        if (!io.scalar(magic) || (pages ? magic != spp1 : originals ? magic != spc1 :
+            magic != spb1 && magic != spb2 && magic != spb3 && magic != spb4 && magic != spb5) ||
             !io.scalar(count) || !count || count > 4096 ||
             !io.scalar(flags) || flags > (magic == spb3 ? 7 : 3) || !io.scalar(longest) || longest < 0 || longest > PngSize::max_side ||
             !io.path(folder) || folder.empty() || !io.token(parent) || !parent.filesystem) return false;
         if (originals && (longest || flags == 3)) return false;
+        if (magic == spb5 && (longest || flags > 1)) return false;
         if (pages && (longest || flags > 1 || !pages->transfer(io, sources, count))) return false;
         if (reading) {
+            individual = magic == spb5;
             preset.reset();
             if (magic == spb4) preset.emplace();
             recipe.reset();
@@ -2118,13 +2143,21 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     image_extension(entry.path) != image_extension(row.path) ||
                     (row.state != Row::Unpublished && row.proof.length != st.st_size))) return false;
             }
-            if (magic == spb3 || magic == spb4) {
+            if (magic == spb3 || magic == spb4 || individual) {
                 if (!io.scalar(row.source.width) || !io.scalar(row.source.height)) return false;
+                if (individual) {
+                    uint8_t edited = row.edit.has_value();
+                    if (!io.scalar(edited) || edited > 1) return false;
+                    if (edited) {
+                        if (reading) row.edit.emplace();
+                        if (!row.source.valid() || !row.edit->transfer(io) || !row.edit->restorable(row.source)) return false;
+                    }
+                }
                 // Legacy stages have a proof but no measured dimensions.
                 if (!(row.source == PngSize{})) {
-                    auto size = output_size(row.source);
+                    auto size = output_size(row, row.source);
                     if (!size.valid() || (row.state != Row::Unpublished && uint64_t(row.proof.length) > size.png_bound())) return false;
-                } else if ((recipe || preset) && row.state != Row::Unpublished) return false;
+                } else if ((recipe || preset || individual) && row.state != Row::Unpublished) return false;
             }
             if (!row.path.empty() && (parent_path(row.path) != folder || row.path.size() < 5 ||
                 (!originals && row.path.compare(row.path.size() - 4, 4, ".png")) || !names.insert(row.path).second ||
@@ -2154,17 +2187,18 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (folder.empty() || folder.find('\0') != std::string::npos || folder.size() >= 256)
                 return message->set_text("Enter an existing output folder");
             longest = 0;
+            individual = !pages && !originals && !preset && per_image->is_checked();
             if (pages) {
                 pages->pattern = limit->text();
                 if (!pages->valid_pattern()) return message->set_text("Use one {page} and a .png suffix, e.g. album-{page}.png");
-            } else for (char c : limit->text()) {
+            } else if (!individual) for (char c : limit->text()) {
                 if (c < '0' || c > '9' || (longest = longest * 10 + c - '0') > PngSize::max_side)
                     return message->set_text("Use a maximum edge of 1–16384 pixels");
             }
-            if (!pages && !longest && !limit->text().empty()) return message->set_text("Leave blank for original size");
-            nearest = preset ? preset->frame.resize.nearest : pixels->is_checked();
+            if (!pages && !individual && !longest && !limit->text().empty()) return message->set_text("Leave blank for original size");
+            nearest = preset ? preset->frame.resize.nearest : !individual && pixels->is_checked();
             recipe.reset();
-            if (!preset && edits->is_checked()) {
+            if (!individual && !preset && edits->is_checked()) {
                 if (!owner.current_ || owner.loading_ || owner.pasting_ || owner.transforming() || owner.cropping_)
                     return message->set_text("Open an image and finish applying edits before previewing.");
                 auto frame = owner.painted_.frame();
@@ -2181,6 +2215,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 if (pages || all || list->selected_indices().count(i)) sources->push_back(choices[i]);
             if (sources->empty()) return message->set_text("Select at least one image");
             rows.assign(pages ? pages->count(sources->size()) : sources->size(), {});
+            if (individual) for (size_t i = 0; i < rows.size(); ++i) {
+                const auto &edit = (*sources)[i].edit;
+                if (!edit) continue;
+                if (edit->cursor >= edit->frames.size() || !edit->frames[edit->cursor].restorable(edit->reference))
+                    return message->set_text("Invalid collection edits for image " + std::to_string(i + 1));
+                rows[i].source = edit->reference;
+                rows[i].edit = edit->frames[edit->cursor];
+            }
         }
         keep = copies->is_checked();
         overwrite = originals && !keep && replace_files->is_checked();
@@ -2287,6 +2329,13 @@ struct ImageViewerWindow::BatchWindow final : Window {
         row.result = row.conflict ? "Destination changed" : row.state == Row::Staged ? "Staged; publish" : "Ready";
     }
 
+    // Source drift is independent of the proof for an already published PNG.
+    void audit_source(size_t i) {
+        if (!individual) return;
+        Snapshot named;
+        rows[i].source_changed = (*sources)[i].audit(named) != Entry::Valid;
+    }
+
     // Worker only. The UI reads the plan after the ready_export handoff.
     int plan(Worker &engine, Export &task) {
         if (rows.size() > 4096) return E2BIG;
@@ -2311,7 +2360,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         for (size_t i = 0; i < rows.size(); ++i) {
             if (task.cancelled) return ECANCELED;
             auto &row = rows[i];
-            row.ready = row.conflict = false;
+            row.ready = row.conflict = row.source_changed = false;
             if (pages) {
                 plan_page(i, names, task);
                 continue;
@@ -2320,17 +2369,23 @@ struct ImageViewerWindow::BatchWindow final : Window {
             const bool resolve_this = int(i) == resolve;
             if (!resolve_this && row.state != Row::Unpublished) {
                 // Published copies remain valid independently of the originals.
-                if (!verify(row, task) || row.state != Row::Staged) continue;
+                if (!verify(row, task) || row.state != Row::Staged) {
+                    audit_source(i);
+                    continue;
+                }
             }
             Snapshot file, dir_before, dir_after;
             auto path = parent_path(entry.path);
             if (!dir_before.lookup(path, true) || !file.lookup(entry.path) || !dir_after.lookup(path, true)) {
+                row.source_changed = individual;
                 row.result = strerror(errno);
                 continue;
             }
-            if (!S_ISREG(file.info.st_mode) || !dir_before.same_object(dir_after) || (!resolve_this && !entry.accepts(file))) {
+            if (!S_ISREG(file.info.st_mode) || !dir_before.same_object(dir_after) ||
+                ((!resolve_this || individual) && !entry.accepts(file))) {
+                row.source_changed = individual;
                 row.conflict = true;
-                row.result = "Source or folder changed";
+                row.result = individual ? "Restore original" : "Source or folder changed";
                 continue;
             }
             if (originals && (file.info.st_size <= 0 || image_extension(entry.path).empty())) {
@@ -2345,7 +2400,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     row.result = strerror(error);
                     continue;
                 }
-                row = {};
+                Row replacement;
+                if (individual) {
+                    replacement.source = row.source;
+                    replacement.edit = row.edit;
+                }
+                row = std::move(replacement);
                 row.path = std::move(chosen);
             }
             entry.pinned = file;
@@ -2404,13 +2464,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 if (task.cancelled) return ECANCELED;
                 row.ready = false;
                 row.conflict = input.conflict;
+                audit_source(i);
                 row.result = input.error ? input.error : "Cannot measure image";
                 continue;
             }
-            auto result = output_size(size);
+            auto result = output_size(row, size);
             if (!result.valid() || (row.source.valid() && !(row.source == size))) {
                 row.ready = false;
                 row.conflict = row.source.valid();
+                row.source_changed = individual && row.conflict;
                 row.result = row.conflict ? "Source dimensions changed" : "Skipped: incompatible crop or dimensions";
                 continue;
             }
@@ -2478,6 +2540,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             output.rebuilding = output.confirmed = true;
         }
         int error = row.state == Row::Unpublished ? convert(engine, output) : resume_stage(engine, output);
+        if (error) audit_source(cursor);
         row.failure = BatchExportJournal::classify(error);
         if (journal_error) {
             journal.note(cursor, journal.sync_pending ? Failure::Unsynced : row.failure);
@@ -2529,7 +2592,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         }
         auto source = doc.original.oriented_size();
         if (!(source == rows[cursor].source)) return EAGAIN;
-        output.frame = output_frame(source);
+        output.frame = output_frame(rows[cursor], source);
         if (!output.frame.valid(source)) return EINVAL;
         const auto &scale = output.frame.resize;
         if (!(scale == Frame::original(source).resize)) {
@@ -2587,6 +2650,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 pages = requested_pages;
                 if (pages) limit->set_text(pages->pattern);
                 recipe.reset();
+                individual = false;
+                per_image->set_checked(false);
                 preset = requested;
                 if (preset) {
                     limit->set_text("");
@@ -2604,6 +2669,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             limit->set_text(pages ? pages->pattern : longest ? std::to_string(longest) : "");
             pixels->set_checked(nearest);
             edits->set_checked(recipe.has_value());
+            per_image->set_checked(individual);
             copies->set_checked(keep);
             replace_files->set_checked(overwrite);
             report(false);
@@ -2655,7 +2721,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         else describe_mode();
         capacity->set_text(preview ? estimate : "");
         log_capacity->set_text(preview ? log_estimate : "");
-        size_t saved = 0, pending = 0, sync = 0, unfinished = 0;
+        size_t saved = 0, pending = 0, sync = 0, unfinished = 0, changed = 0;
         std::vector<ListEntry> items;
         for (size_t i = 0; i < rows.size(); ++i) {
             auto &row = rows[i];
@@ -2670,12 +2736,23 @@ struct ImageViewerWindow::BatchWindow final : Window {
             auto reason = row.failure == Failure::Clear ? std::string{} :
                 std::string(BatchExportJournal::describe(row.failure)) + " · ";
             std::string dimensions;
-            auto size = output_size(row.source);
+            auto size = output_size(row, row.source);
             if (size.valid()) dimensions = " · " + std::to_string(size.width) + "×" + std::to_string(size.height);
             if (row.state != Row::Unpublished) dimensions += " · " + std::to_string(row.proof.length) + " B";
             else if (originals && row.ready) dimensions += " · " + std::to_string((*sources)[i].pinned.info.st_size) + " B";
             else if (size.valid()) dimensions += " · ≤" + std::to_string(size.png_bound()) + " B";
+            if (individual && row.edit) {
+                dimensions += " · ";
+                dimensions += orientation_name(row.edit->transform);
+                if (row.edit->cropped(row.source)) dimensions += " · cropped";
+                if (!(row.edit->resize == Frame::original(row.source).resize))
+                    dimensions += row.edit->resize.nearest ? " · nearest" : " · smooth";
+            }
             auto prefix = pages ? "#" + std::to_string(i + 1) + " · " + pages->range(i, sources->size()) + " · " : std::string{};
+            if (row.source_changed) {
+                ++changed;
+                prefix += "Source changed or missing · ";
+            }
             items.push_back({prefix + reason + row.result + dimensions + "   " + row.path.substr(row.path.rfind('/') + 1),
                              (*sources)[pages ? pages->first(i) : i].path, {}});
         }
@@ -2684,7 +2761,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         controls();
         totals->set_text(std::to_string(saved) + " confirmed · " + std::to_string(sync) + " need sync · " +
                          std::to_string(unfinished) +
-                         " failed/unfinished" + (preview ? " · " + std::to_string(pending) + " ready" : ""));
+                         " failed/unfinished" + (preview ? " · " + std::to_string(pending) + " ready" : "") +
+                         (changed ? " · " + std::to_string(changed) + " source issues" : ""));
         if (!preview) progress->set_value(float(saved) / rows.size());
         message->set_text(!started ? "Review output names before exporting." : preview ?
             "Ctrl/Shift: select confirmed files or retry ready rows." :
@@ -3446,6 +3524,7 @@ void ImageViewerWindow::choose_batch(std::optional<Preset> preset, bool original
                 entry.pinned = displayed_;
                 entry.version = displayed_.token();
                 entry.parent = current_->source_parent;
+                if (!originals && !preset) entry.edit = collection_edit(painted_.history);
             }
             files.push_back(std::move(entry));
         }
@@ -5578,7 +5657,13 @@ void ImageViewerWindow::receive_render() try {
             if (current_->collection) {
                 // Published worker snapshots (audit, export, profile save) are immutable.
                 auto files = std::make_shared<Files>(*current_->collection);
-                (*files)[current_->position].edit = collection_edit(job->view.history);
+                auto &entry = (*files)[current_->position];
+                entry.edit = collection_edit(job->view.history);
+                if (!has_choice(entry)) {
+                    entry.pinned = current_->expected;
+                    entry.version = current_->expected.token();
+                    entry.parent = current_->source_parent;
+                }
                 current_->collection = std::move(files);
                 collection_dirty_ = true;
             }
