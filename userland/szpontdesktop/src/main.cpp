@@ -15,6 +15,8 @@
 #include <SzpontSession/login_session.h>
 #include <SzpontSession/session_settings.h>
 #include <X11/extensions/dpms.h>
+#include <X11/keysym.h>
+#include <deque>
 #include <atomic>
 #include <cstring>
 #include <cstdio>
@@ -477,6 +479,7 @@ public:
           panel_(wm_), launcher_(apps_), session_(clipboard_), remaining_(wm_) {}
 
     ~DesktopSession() {
+        app_.cancel_timer(document_timer_);
         if (history_.fd >= 0) app_.unwatch_fd(history_.fd);
         clipboard_.on_history_changed = {};
         app_.cancel_timer(maintenance_);
@@ -583,19 +586,12 @@ public:
             openers_.push_back(pid);
             wm_.expect_launch(startup, pid, "szponter");
         };
+        launcher_.on_pick_documents = [this] { pick_documents(); };
         launcher_.on_document = [this](const DocumentLaunch::File &file, bool open_parent) {
             panel_.set_launcher_active(false);
             if (logout_ != Logout::Idle) return;
-            // xdg-open validates the target and announces the actual handler's PID and startup token.
-            std::vector<std::string> args{DocumentLaunch::opener,
-                                          open_parent ? DocumentLaunch::containing_folder : "--", file.path};
-            if (!DocumentLaunch::attach(args, {file})) return report_stale_result();
-            auto startup = wm_.startup_context(false);
-            auto pid = XdgApp::launch_command(std::move(args), {},
-                                              XdgApp::LaunchMode::Inherit, &startup);
-            if (pid <= 0) return panel_.report("Cannot open file location or document", "Nie można otworzyć folderu lub dokumentu");
-            children_.push_back(pid);
-            openers_.push_back(pid);
+            documents_.push_back({file, open_parent});
+            open_next_document();
         };
         panel_.on_launch = [this](const XdgApp &app) { launch(app); };
         launcher_.on_action = panel_.on_action = [this](std::string id, std::string action) {
@@ -663,7 +659,29 @@ public:
                 restore_focus();
                 return true;
             }
-            return wm_.handle_event(event);
+            if (picker_ && picker_->is_visible()) {
+                auto *handle = static_cast<X11WindowData *>(picker_->backend_handle());
+                if (handle && event.type == ButtonPress && event.xbutton.window == handle->x_win)
+                    focus_popup(*picker_);
+                if (handle && event.type == KeyPress && (event.xkey.state & Mod1Mask)) {
+                    auto key = XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0);
+                    if ((key == XK_F4 || key == XK_w) && picker_focused()) {
+                        picker_->close();
+                        return true;
+                    }
+                }
+            }
+            // The WM grabs Super on the root. Let it consume the chord first
+            // so releasing Super doesn't also toggle the launcher.
+            bool handled = wm_.handle_event(event);
+            if (!event.xany.send_event && (event.type == KeyPress || event.type == KeyRelease) &&
+                event.xkey.window == backend_.root_window()) {
+                auto key = XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0);
+                if (key == XK_Super_L || key == XK_Super_R) super_down_ = event.type == KeyPress;
+                else if (handled && super_down_ && key == XK_o && event.type == KeyPress &&
+                         !(event.xkey.state & (ControlMask | ShiftMask | Mod1Mask))) pick_documents();
+            }
+            return handled;
         });
         // Establish the login snapshot before the event loop and autostart.
         install_config_watch(sources_.watch());
@@ -677,6 +695,8 @@ public:
         refresh_session();
         if (!scan_timer_) start_scan();
         maintenance_ = app_.set_interval(1000, [this]() {
+            // Release the X window outside the close / on_paths signal stack.
+            if (picker_ && !picker_->is_visible()) picker_.reset();
             history_.poll();
             if (config_scan_ && config_scan_->done) complete_config();
             if (!config_scan_ && !config_timer_ && ++config_ticks_ >= 5) start_config();
@@ -700,6 +720,7 @@ public:
     }
 
     void finish() {
+        stop_documents();
         history_.finish();
         clipboard_.shutdown();
         end_trial(false);
@@ -1182,6 +1203,7 @@ private:
 
     void refresh_shell() {
         refresh_panel();
+        if (picker_ && picker_->is_visible()) layout_picker();
         if (launcher_.is_visible()) launcher_.open(workarea_, panel_.launcher_anchor_x());
         if (session_.is_visible()) session_.open(workarea_, panel_.panel_right_x());
         if (remaining_.is_visible()) remaining_.present(workarea_, false);
@@ -1211,7 +1233,83 @@ private:
     }
 
     void restore_focus() {
+        if (picker_ && picker_->is_visible()) return focus_popup(*picker_);
         wm_.activate_window(wm_.focused_client());
+    }
+
+    bool picker_focused() const {
+        auto *handle = static_cast<X11WindowData *>(picker_->backend_handle());
+        Window_X11 focus{};
+        int revert{};
+        XGetInputFocus(backend_.display(), &focus, &revert);
+        return handle && focus == handle->x_win;
+    }
+
+    void layout_picker() {
+        picker_->set_title(shell_text("Open document", "Otwórz dokument"));
+        Size size{std::min(workarea_.width, ui_px(720)), std::min(workarea_.height, ui_px(552))};
+        if (picker_->size() != size) picker_->resize(size);
+        picker_->set_position({workarea_.x + (workarea_.width - size.width) / 2,
+                               workarea_.y + (workarea_.height - size.height) / 2});
+    }
+
+    void pick_documents() {
+        if (logout_ != Logout::Idle) return show_remaining(true);
+        launcher_.dismiss();
+        session_.dismiss();
+        panel_.set_launcher_active(false);
+        panel_.set_session_active(false);
+        if (picker_ && picker_->is_visible()) return focus_popup(*picker_);
+        picker_ = std::make_shared<FilePicker>(shell_text("Open document", "Otwórz dokument"), false, "");
+        picker_->set_override_redirect(true);
+        picker_->set_multiple(true);
+        picker_->on_close.connect([this] {
+            if (picker_focused()) wm_.activate_window(wm_.focused_client());
+        });
+        picker_->on_paths.connect([this](const std::vector<FilePicker::OpenFile> &files) {
+            if (logout_ != Logout::Idle) return;
+            for (const auto &file : files)
+                documents_.push_back({{file.path, file.version, file.parent}, false});
+            open_next_document();
+        });
+        layout_picker();
+        picker_->show();
+        focus_popup(*picker_);
+    }
+
+    void stop_documents() {
+        documents_.clear();
+        document_pid_ = 0;
+        app_.cancel_timer(document_timer_);
+        document_timer_ = 0;
+        if (picker_ && picker_->is_visible()) picker_->close();
+        picker_.reset();
+    }
+
+    void open_next_document() {
+        // xdg-open accepts one sealed operand and exits after dispatching the
+        // handler. Wait for that dispatch, not for the application to close.
+        if (document_pid_ || logout_ != Logout::Idle) return;
+        while (!documents_.empty()) {
+            const auto &[file, parent] = documents_.front();
+            std::vector<std::string> args{DocumentLaunch::opener,
+                                          parent ? DocumentLaunch::containing_folder : "--", file.path};
+            bool attached = DocumentLaunch::attach(args, {file});
+            if (attached) {
+                auto startup = wm_.startup_context(false);
+                auto pid = XdgApp::launch_command(std::move(args), {}, XdgApp::LaunchMode::Inherit, &startup);
+                if (pid > 0) {
+                    children_.push_back(pid);
+                    document_pid_ = pid;
+                    if (!document_timer_) document_timer_ = app_.set_interval(50, [this] { reap(); });
+                    return;
+                }
+            }
+            panel_.report_document_error(file.path, !attached);
+            documents_.pop_front();
+        }
+        app_.cancel_timer(document_timer_);
+        document_timer_ = 0;
     }
 
     void request_installer() {
@@ -1336,6 +1434,7 @@ private:
         end_trial(false);
         if (logout_ != Logout::Idle) return show_remaining(true);
         logout_action_ = action;
+        stop_documents();
         early_shortcuts_.clear();
         recent_launches_.clear();
         launcher_.dismiss();
@@ -1404,6 +1503,15 @@ private:
             if (pid <= 0) break;
             wm_.expire_launches(pid);
             children_.erase(std::remove(children_.begin(), children_.end(), pid), children_.end());
+            if (pid == document_pid_) {
+                if (!WIFEXITED(status) || WEXITSTATUS(status))
+                    panel_.report_document_error(documents_.front().file.path,
+                        WIFEXITED(status) && WEXITSTATUS(status) == DocumentLaunch::stale_result);
+                documents_.pop_front();
+                document_pid_ = 0;
+                open_next_document();
+                continue;
+            }
             auto opener = std::find(openers_.begin(), openers_.end(), pid);
             if (opener != openers_.end()) {
                 openers_.erase(opener);
@@ -1462,6 +1570,12 @@ private:
     WallpaperManager wallpaper_;
     PanelWindow panel_;
     LauncherWindow launcher_;
+    bool super_down_{};
+    std::shared_ptr<FilePicker> picker_;
+    struct DocumentRequest { DocumentLaunch::File file; bool parent; };
+    std::deque<DocumentRequest> documents_;
+    pid_t document_pid_{};
+    TimerId document_timer_{};
     LaunchHistory history_;
     std::vector<std::string> recent_launches_, early_shortcuts_;
     SessionMenu session_;

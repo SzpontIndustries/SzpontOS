@@ -184,7 +184,19 @@ void PanelWindow::report(std::string english, std::string polish) {
     message_ = std::move(english);
     polish_message_ = std::move(polish);
     message_until_ = time(nullptr) + 4;
+    update_layout();
     update();
+}
+
+void PanelWindow::report_document_error(const std::string &path, bool stale) {
+    std::string name = path.substr(path.rfind('/') + 1);
+    for (char &c : name) if (static_cast<unsigned char>(c) < 32) c = ' ';
+    if (!message_.empty()) {
+        document_errors_.emplace_back(std::move(name), stale);
+        return;
+    }
+    if (stale) report("File conflict: " + name, "Konflikt wersji: " + name);
+    else report("Cannot open: " + name, "Nie można otworzyć: " + name);
 }
 
 void PanelWindow::set_launcher_active(bool active) {
@@ -213,6 +225,11 @@ void PanelWindow::update_time() {
     SessionClock clock(now);
     if (!message_.empty() && now >= message_until_) {
         message_.clear();
+        if (!document_errors_.empty()) {
+            auto &[name, stale] = document_errors_.front();
+            report_document_error(name, stale);
+            document_errors_.pop_front();
+        } else update_layout();
         update();
     }
     if (clock_time_ == clock.time && clock_date_ == clock.short_date) return;
@@ -302,6 +319,10 @@ void PanelWindow::update_layout() {
     }
     left_bound += ui_px(8);
     int right_bound = std::max(left_bound + start_w, clock_rect_.x - ui_px(12));
+    const int message_space = message_.empty() ? 0 :
+        std::min(ui_px(280), std::max(0, right_bound - left_bound - start_w - cell_w_ - ui_px(8)));
+    if (align_ == "left") right_bound -= message_space;
+    else left_bound += message_space;
     int avail_for_icons = std::max(0, right_bound - left_bound - start_w - ui_px(8));
     int max_visible = avail_for_icons > 0 ? std::max(0, (avail_for_icons + gap) / (cell_w_ + gap)) : 0;
     int visible_count = std::min(static_cast<int>(items_.size()), max_visible);
@@ -326,7 +347,8 @@ void PanelWindow::update_layout() {
     }
 
     if (align_ != "left") {
-        message_rect_ = {left_bound, pad_y, std::max(0, start_x - left_bound - ui_px(10)), inner_h};
+        int msg_x = left_bound - message_space;
+        message_rect_ = {msg_x, pad_y, std::max(0, start_x - msg_x - ui_px(10)), inner_h};
     } else {
         int msg_x = (item_rects_.empty() ? start_rect_.right() : item_rects_.back().right()) + ui_px(12);
         message_rect_ = {msg_x, pad_y, std::max(0, clock_rect_.x - msg_x - ui_px(10)), inner_h};
@@ -857,7 +879,8 @@ static bool load_scope(int fd, DocumentScope &scope) {
 
 LauncherWindow::LauncherWindow(AppCatalog apps)
     : Window({480, 520}, shell_text("Applications", "Aplikacje")), history_(std::make_shared<Button>()),
-      remove_(std::make_shared<Button>()), mode_(std::make_shared<Button>()), scope_button_(std::make_shared<Button>()),
+      remove_(std::make_shared<Button>()), pick_(std::make_shared<Button>()),
+      mode_(std::make_shared<Button>()), scope_button_(std::make_shared<Button>()),
       scope_(ProfileIO::read_profile<DocumentScope>(scope_profile(), DocumentScope::Both, load_scope)),
       apps_(std::move(apps)),
       actions_(std::make_shared<Button>()),
@@ -871,6 +894,8 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     scope_button_->on_click.connect([this] { cycle_scope(); });
     add_child(history_);
     add_child(remove_);
+    add_child(pick_);
+    pick_->on_click.connect([this] { if (on_pick_documents) on_pick_documents(); });
     history_->on_click.connect([this] { toggle_recent(); });
     remove_->on_click.connect([this] { remove_recent(false); });
     set_close_guard([this] { dismiss(); return false; });
@@ -1214,6 +1239,7 @@ void LauncherWindow::launch(int index) {
 }
 
 void LauncherWindow::open(Rect area, int anchor_center_x) {
+    pick_->set_text(shell_text("Open document (Super+O)", "Otwórz dokument (Super+O)"));
     if (index_collation_ != shell_collation) set_apps(apps_);
     const char *placeholder = shell_text("Search applications", "Szukaj aplikacji");
     set_title(recent_ ? shell_text("Recent applications", "Ostatnie aplikacje") :
@@ -1273,7 +1299,8 @@ void LauncherWindow::layout_controls() {
         scope_button_->set_bounds({pad, y, width() - 2 * pad, row});
         y += row + pad;
     }
-    list_->set_bounds({pad, y, width() - 2 * pad, std::max(0, height() - pad - y)});
+    pick_->set_bounds({pad, height() - pad - row, width() - 2 * pad, row});
+    list_->set_bounds({pad, y, width() - 2 * pad, std::max(0, pick_->bounds().y - pad - y)});
 }
 
 void LauncherWindow::on_paint(Painter &painter) {

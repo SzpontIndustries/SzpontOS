@@ -3,6 +3,7 @@
 #include <SzpontUI/SzpontUI.hpp>
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include "XdgApp.hpp"
 
@@ -47,6 +48,7 @@ public:
     void refresh(SzpontUI::Size screen, const DesktopConfig &config, AppCatalog apps);
     void update_time();
     void report(std::string english, std::string polish);
+    void report_document_error(const std::string &path, bool stale);
     void translate();
     int launcher_anchor_x() const;
     int panel_right_x() const;
@@ -139,6 +141,7 @@ private:
     std::string align_{"center"};
     std::string clock_time_, clock_date_, message_, polish_message_;
     time_t message_until_{0};
+    std::deque<std::pair<std::string, bool>> document_errors_;
     int cell_w_{44};
     int first_{0};
     int hovered_item_{-1};
@@ -154,6 +157,7 @@ class LauncherWindow final : public SzpontUI::Window {
 public:
     explicit LauncherWindow(AppCatalog apps);
     ~LauncherWindow() override;
+    std::function<void()> on_pick_documents;
     std::function<void(const DocumentLaunch::File &, bool)> on_document;
     std::function<void(const DocumentLaunch::File &, bool)> on_directory;
     std::function<void()> on_stale_document;
@@ -186,7 +190,7 @@ private:
     void remove_recent(bool all);
     bool recent_{};
     std::vector<std::string> recent_ids_;
-    std::shared_ptr<SzpontUI::Button> history_, remove_;
+    std::shared_ptr<SzpontUI::Button> history_, remove_, pick_;
     void cancel_search();
     void find_documents(std::u32string query);
     void finish_search();
