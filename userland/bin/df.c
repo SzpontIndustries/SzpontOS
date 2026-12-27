@@ -1,17 +1,16 @@
 #include <errno.h>
-#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/statfs.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 
 struct mount_entry {
     struct mount_entry *next;
     char *source;
     char *dir;
-    size_t len;
 };
 
 static bool human, inodes;
@@ -49,7 +48,7 @@ static int read_mounts(struct mount_entry **head) {
         }
         size_t len = strlen(dir);
         while (len > 1 && dir[len - 1] == '/') dir[--len] = '\0';
-        *entry = (struct mount_entry){.source = line, .dir = dir, .len = len};
+        *entry = (struct mount_entry){.source = line, .dir = dir};
         *tail = entry;
         tail = &entry->next;
         line = NULL;
@@ -64,15 +63,14 @@ static int read_mounts(struct mount_entry **head) {
     return status;
 }
 
-static const struct mount_entry *find_mount(const struct mount_entry *entry, const char *path) {
-    const struct mount_entry *best = NULL;
+/* SzpontOS assigns st_dev per mount slot. Follow links in the kernel so
+ * relative paths and symlinks crossing mounts select the target volume. */
+static const struct mount_entry *find_mount(const struct mount_entry *entry, dev_t device) {
     for (; entry; entry = entry->next) {
-        size_t n = entry->len;
-        if (best && n <= best->len) continue;
-        if (!strncmp(path, entry->dir, n) && (n == 1 || !path[n] || path[n] == '/'))
-            best = entry;
+        struct stat root;
+        if (stat(entry->dir, &root) == 0 && root.st_dev == device) return entry;
     }
-    return best;
+    return NULL;
 }
 
 /* A 128-bit product has at most 39 decimal digits. */
@@ -119,23 +117,23 @@ static void print_row(const char *source, const char *total, const char *used,
 }
 
 static int report(const char *operand, const struct mount_entry *mounts) {
-    char resolved[PATH_MAX];
-    const char *path = operand ? realpath(operand, resolved) : mounts->dir;
-    struct statfs s;
-    if (!path || statfs(path, &s) < 0) {
-        fprintf(stderr, "df: %s: %s\n", operand ? operand : path, strerror(errno));
+    const char *path = operand ? operand : mounts->dir;
+    struct statvfs s;
+    struct stat object;
+    if (statvfs(path, &s) < 0 || (operand && stat(path, &object) < 0)) {
+        fprintf(stderr, "df: %s: %s\n", path, strerror(errno));
         return 1;
     }
-    const struct mount_entry *mount = operand ? find_mount(mounts, path) : mounts;
+    const struct mount_entry *mount = operand ? find_mount(mounts, object.st_dev) : mounts;
     if (!mount) {
         fprintf(stderr, "df: %s: no matching mount\n", operand);
         return 1;
     }
 
-    uint64_t unit = inodes ? 1 : (s.f_frsize ? s.f_frsize : s.f_bsize);
+    uint64_t unit = inodes ? 1 : s.f_frsize;
     uint64_t total = inodes ? s.f_files : s.f_blocks;
     uint64_t free_count = inodes ? s.f_ffree : s.f_bfree;
-    uint64_t avail = inodes ? free_count : s.f_bavail;
+    uint64_t avail = inodes ? s.f_favail : s.f_bavail;
     char size[COUNT_SIZE] = "-", used[COUNT_SIZE] = "-", available[COUNT_SIZE] = "-", percent[8] = "-";
     if (unit && total && total != UINT64_MAX) {
         format_count(size, total, unit);

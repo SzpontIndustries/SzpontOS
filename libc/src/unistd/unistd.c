@@ -654,51 +654,39 @@ int statfs(const char *path, struct statfs *buf) {
     return (int)__check_syscall(__syscall2(SYS_statfs, (int64_t)path, (int64_t)buf));
 }
 
-int statvfs(const char *path, struct statvfs *buf) {
-    struct statfs s;
-    int ret = statfs(path, &s);
-    if (ret != 0)
-        return ret;
-
-    buf->f_bsize = s.f_bsize;
-    buf->f_frsize = s.f_frsize ? s.f_frsize : s.f_bsize;
-    buf->f_blocks = s.f_blocks;
-    buf->f_bfree = s.f_bfree;
-    buf->f_bavail = s.f_bavail;
-    buf->f_files = s.f_files;
-    buf->f_ffree = s.f_ffree;
-    buf->f_favail = s.f_ffree;
-    buf->f_fsid = s.f_fsid[0];
-    buf->f_flag = s.f_flags;
-    buf->f_namemax = s.f_namelen;
-    return 0;
-}
-
 int fstatfs(int fd, struct statfs *buf) {
     return (int)__check_syscall(__syscall2(SYS_fstatfs, (int64_t)fd, (int64_t)buf));
 }
 
-int fstatvfs(int fd, struct statvfs *buf) {
-    struct statfs s;
-    if (fstatfs(fd, &s) < 0)
-        return -1;
+static int statfs_to_statvfs(const struct statfs *s, struct statvfs *buf) {
     if (!buf) {
         errno = EFAULT;
         return -1;
     }
-    memset(buf, 0, sizeof(struct statvfs));
-    buf->f_bsize = s.f_bsize;
-    buf->f_frsize = s.f_frsize;
-    buf->f_blocks = s.f_blocks;
-    buf->f_bfree = s.f_bfree;
-    buf->f_bavail = s.f_bavail;
-    buf->f_files = s.f_files;
-    buf->f_ffree = s.f_ffree;
-    buf->f_favail = s.f_ffree;
-    buf->f_fsid = s.f_fsid[0];
-    buf->f_flag = s.f_flags;
-    buf->f_namemax = s.f_namelen;
+    *buf = (struct statvfs){
+        .f_bsize = s->f_bsize,
+        .f_frsize = s->f_frsize ? s->f_frsize : s->f_bsize,
+        .f_blocks = s->f_blocks,
+        .f_bfree = s->f_bfree,
+        .f_bavail = s->f_bavail,
+        .f_files = s->f_files,
+        .f_ffree = s->f_ffree,
+        .f_favail = s->f_ffree,
+        .f_fsid = s->f_fsid[0] | ((unsigned long)s->f_fsid[1] << 32),
+        .f_flag = s->f_flags & (ST_RDONLY | ST_NOSUID),
+        .f_namemax = s->f_namelen,
+    };
     return 0;
+}
+
+int statvfs(const char *path, struct statvfs *buf) {
+    struct statfs s;
+    return statfs(path, &s) < 0 ? -1 : statfs_to_statvfs(&s, buf);
+}
+
+int fstatvfs(int fd, struct statvfs *buf) {
+    struct statfs s;
+    return fstatfs(fd, &s) < 0 ? -1 : statfs_to_statvfs(&s, buf);
 }
 
 int rmdir(const char *pathname) {

@@ -9,14 +9,23 @@
 #include <fs/devfs.h>
 #include <fs/pipe.h>
 #include <mm/heap.h>
+#include <mm/pmm.h>
 #include <sched/process.h>
 #include <sched/sched.h>
 #include <kernel/string.h>
 #include <kernel/spinlock.h>
 #include <kernel/kprint.h>
 
+/* Mounted roots live for the lifetime of the filesystem. Account payload
+ * pages separately from inode metadata (including directory entries). */
+typedef struct tmpfs_volume {
+    spinlock_t lock;
+    size_t pages, used_pages, inodes, used_inodes;
+} tmpfs_volume_t;
+
 typedef struct tmpfs_node {
     vfs_node_t node;
+    tmpfs_volume_t *volume;
     void *data;
     size_t capacity;
     struct tmpfs_node **children;
@@ -29,6 +38,41 @@ typedef struct tmpfs_node {
     spinlock_t lock;
     uint32_t refs; /* Directory entry, lookup pins and open file descriptions. */
 } tmpfs_node_t;
+
+static int tmpfs_statfs(vfs_node_t *root, struct statfs *stats) {
+    tmpfs_node_t *dir = (tmpfs_node_t *)root;
+    tmpfs_volume_t *v = dir->volume;
+    stats->f_type = 0x01021994;
+    stats->f_bsize = stats->f_frsize = PAGE_SIZE;
+    memcpy(stats->f_fsid, &dir->version.filesystem, sizeof(stats->f_fsid));
+    spinlock_acquire(&v->lock);
+    stats->f_blocks = v->pages;
+    stats->f_bavail = stats->f_bfree = v->pages - v->used_pages;
+    stats->f_files = v->inodes;
+    stats->f_ffree = v->inodes - v->used_inodes;
+    spinlock_release(&v->lock);
+    return 0;
+}
+
+static size_t tmpfs_pages(size_t bytes) {
+    return bytes / PAGE_SIZE + (bytes % PAGE_SIZE != 0);
+}
+
+/* Charge once at publication, not for hard links. An unlinked open file
+ * continues to consume its quota until the final reference is dropped. */
+static int tmpfs_attach(tmpfs_node_t *file, tmpfs_volume_t *v) {
+    size_t pages = tmpfs_pages(file->capacity);
+    spinlock_acquire(&v->lock);
+    if (v->used_inodes == v->inodes || pages > v->pages - v->used_pages) {
+        spinlock_release(&v->lock);
+        return -28;
+    }
+    ++v->used_inodes;
+    v->used_pages += pages;
+    file->volume = v;
+    spinlock_release(&v->lock);
+    return 0;
+}
 
 static vfs_ops_t g_tmpfs_file_ops;
 static vfs_ops_t g_tmpfs_dir_ops;
@@ -96,6 +140,13 @@ static int tmpfs_release(vfs_node_t *node) {
     tmpfs_node_t *tnode = (tmpfs_node_t *)node;
     if (__atomic_sub_fetch(&tnode->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         if (tnode->alias) tmpfs_release(&tnode->alias->node);
+        tmpfs_volume_t *v = tnode->volume;
+        if (v) {
+            spinlock_acquire(&v->lock);
+            --v->used_inodes;
+            v->used_pages -= tmpfs_pages(tnode->capacity);
+            spinlock_release(&v->lock);
+        }
         kfree(tnode->data);
         kfree(tnode->children);
         kfree(tnode);
@@ -162,6 +213,32 @@ static ssize_t tmpfs_file_read(vfs_node_t *node, off_t offset, size_t size, void
     return (ssize_t)size;
 }
 
+/* Caller holds the inode lock. Reserve before growing, without keeping
+ * the volume lock across a potentially large allocation and copy. */
+static int tmpfs_grow(tmpfs_node_t *file, size_t required) {
+    if (required <= file->capacity) return 0;
+    tmpfs_volume_t *v = file->volume;
+    size_t pages = tmpfs_pages(required);
+    size_t extra = pages - tmpfs_pages(file->capacity);
+    spinlock_acquire(&v->lock);
+    if (extra > v->pages - v->used_pages) {
+        spinlock_release(&v->lock);
+        return -28;
+    }
+    v->used_pages += extra;
+    spinlock_release(&v->lock);
+    void *data = krealloc(file->data, pages * PAGE_SIZE);
+    if (!data) {
+        spinlock_acquire(&v->lock);
+        v->used_pages -= extra;
+        spinlock_release(&v->lock);
+        return -12;
+    }
+    file->data = data;
+    file->capacity = pages * PAGE_SIZE;
+    return 0;
+}
+
 static ssize_t tmpfs_file_write(vfs_node_t *node, off_t offset, size_t size, const void *buffer) {
     tmpfs_node_t *tnode = (tmpfs_node_t *)node;
     if (!tnode || !buffer)
@@ -171,20 +248,10 @@ static ssize_t tmpfs_file_write(vfs_node_t *node, off_t offset, size_t size, con
     if (offset < 0 || size > (size_t)-1 - 512 - (size_t)offset) return -27;
     spinlock_acquire(&tnode->lock);
     size_t required = (size_t)offset + size;
-    if (required > tnode->capacity) {
-        size_t new_cap = (required > tnode->capacity * 2) ? (required + 512) : (tnode->capacity * 2 + 512);
-        void *new_data = kmalloc(new_cap);
-        if (!new_data) {
-            spinlock_release(&tnode->lock);
-            return -1;
-        }
-
-        if (tnode->data && tnode->node.length > 0) {
-            memcpy(new_data, tnode->data, tnode->node.length);
-            kfree(tnode->data);
-        }
-        tnode->data = new_data;
-        tnode->capacity = new_cap;
+    int rc = tmpfs_grow(tnode, required);
+    if (rc) {
+        spinlock_release(&tnode->lock);
+        return rc;
     }
 
     if ((size_t)offset > node->length)
@@ -205,19 +272,26 @@ static int tmpfs_truncate(vfs_node_t *node, off_t length) {
         return -1;
 
     spinlock_acquire(&tnode->lock);
-    if ((size_t)length > tnode->capacity) {
-        size_t new_cap = (size_t)length + 512;
-        void *new_data = kzalloc(new_cap);
-        if (!new_data) {
+    int rc = tmpfs_grow(tnode, length);
+    if (rc) {
+        spinlock_release(&tnode->lock);
+        return rc;
+    }
+    size_t capacity = tmpfs_pages(length) * PAGE_SIZE;
+    if (capacity < tnode->capacity) {
+        void *data = capacity ? kmalloc(capacity) : NULL;
+        if (capacity && !data) {
             spinlock_release(&tnode->lock);
-            return -1;
+            return -12;
         }
-        if (tnode->data && tnode->node.length > 0) {
-            memcpy(new_data, tnode->data, tnode->node.length);
-            kfree(tnode->data);
-        }
-        tnode->data = new_data;
-        tnode->capacity = new_cap;
+        if (length) memcpy(data, tnode->data, length);
+        kfree(tnode->data);
+        tnode->data = data;
+        tmpfs_volume_t *v = tnode->volume;
+        spinlock_acquire(&v->lock);
+        v->used_pages -= (tnode->capacity - capacity) / PAGE_SIZE;
+        spinlock_release(&v->lock);
+        tnode->capacity = capacity;
     }
     if ((size_t)length > node->length)
         memset((char *)tnode->data + node->length, 0, (size_t)length - node->length);
@@ -291,6 +365,7 @@ static int tmpfs_add_child(tmpfs_node_t *parent, tmpfs_node_t *child) {
     for (size_t i = 0; i < parent->child_count; ++i)
         if (!strcmp(parent->children[i]->node.name, child->node.name)) { error = -17; break; }
     if (!error) error = tmpfs_reserve_child_locked(parent);
+    if (!error && !child->alias) error = tmpfs_attach(child, parent->volume);
     if (!error && child->alias) {
         tmpfs_node_t *inode = child->alias;
         spinlock_acquire(&inode->lock);
@@ -722,6 +797,7 @@ static vfs_ops_t g_tmpfs_file_ops = {.read = tmpfs_file_read,
                                      .truncate = tmpfs_truncate};
 
 static vfs_ops_t g_tmpfs_dir_ops = {.version = tmpfs_version, .stage = tmpfs_stage,
+                                    .statfs = tmpfs_statfs,
                                     .get_metadata = tmpfs_get_metadata, .set_times = tmpfs_set_times,
                                     .readdir = tmpfs_dir_readdir,
                                     .retain = tmpfs_retain,
@@ -752,8 +828,22 @@ static vfs_ops_t g_tmpfs_symlink_ops = {.version = tmpfs_version,
 
 vfs_node_t *tmpfs_create_fs(const char *name, mode_t mode, uid_t uid, gid_t gid) {
     tmpfs_node_t *root = tmpfs_alloc_node(name, VFS_TYPE_DIRECTORY, mode, uid, gid);
-    if (root) root->version.filesystem = vfs_unique_id();
-    return root ? &root->node : NULL;
+    if (!root) return NULL;
+    /* Fixed per-mount ceilings: half the free pages at mount time for
+     * payloads, one inode per two payload pages. No physical preallocation. */
+    tmpfs_volume_t *v = kzalloc(sizeof(*v));
+    if (v) {
+        v->lock = SPINLOCK_INIT;
+        v->pages = pmm_get_free_memory() / PAGE_SIZE / 2;
+        v->inodes = v->pages / 2;
+    }
+    if (!v || tmpfs_attach(root, v)) {
+        kfree(v);
+        tmpfs_release(&root->node);
+        return NULL;
+    }
+    root->version.filesystem = vfs_unique_id();
+    return &root->node;
 }
 
 void tmpfs_init(void) {

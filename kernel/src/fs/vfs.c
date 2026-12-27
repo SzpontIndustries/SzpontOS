@@ -9,7 +9,6 @@
 #include <sched/sched.h>
 #include <sched/waitqueue.h>
 #include <mm/heap.h>
-#include <mm/pmm.h>
 #include <kernel/string.h>
 #include <kernel/kprint.h>
 #include <kernel/spinlock.h>
@@ -550,25 +549,26 @@ int vfs_statfs(vfs_node_t *node, struct statfs *stats) {
     vfs_node_t *root = mount->node;
     const char *type = mount->info.type;
     memset(stats, 0, sizeof(*stats));
-    stats->f_flags = mount->info.flags;
+    spinlock_acquire(&g_vfs_lock);
+    uint32_t flags = mount->info.flags;
+    spinlock_release(&g_vfs_lock);
     stats->f_namelen = sizeof(node->name) - 1;
     stats->f_frsize = stats->f_bsize = PAGE_SIZE;
     if (root->ops && root->ops->statfs) {
         int rc = root->ops->statfs(root, stats);
-        if (!rc) {
-            stats->f_flags |= mount->info.flags & SZPONT_MS_OWNER_ONLY;
-            if (stats->f_namelen >= VFS_NAME_CAPACITY) stats->f_namelen = VFS_NAME_CAPACITY - 1;
-        }
-        return rc;
+        if (rc) return rc;
+        if (stats->f_namelen >= VFS_NAME_CAPACITY) stats->f_namelen = VFS_NAME_CAPACITY - 1;
+    } else {
+        /* Generated files and unbounded ramfs have no block or inode pool. */
+        if (!strcmp(type, "devfs")) stats->f_type = 0x1373;
+        else if (!strcmp(type, "procfs")) stats->f_type = 0x9fa0;
+        else if (!strcmp(type, "sysfs")) stats->f_type = 0x62656572;
+        else if (!strcmp(type, "ramfs")) stats->f_type = 0x858458f6;
+        else return -95;
+        stats->f_fsid[0] = vfs_device_id(node);
+        stats->f_fsid[1] = stats->f_type;
     }
-    if (!strcmp(type, "devfs")) stats->f_type = 0x1373;
-    else if (!strcmp(type, "procfs")) stats->f_type = 0x9fa0;
-    else if (!strcmp(type, "sysfs")) stats->f_type = 0x62656572;
-    else {
-        stats->f_type = !strcmp(type, "tmpfs") ? 0x01021994 : 0x858458f6;
-        stats->f_blocks = pmm_get_total_memory() / PAGE_SIZE;
-        stats->f_bavail = stats->f_bfree = pmm_get_free_memory() / PAGE_SIZE;
-    }
+    stats->f_flags |= flags & (VFS_MOUNT_RO | SZPONT_MS_OWNER_ONLY);
     return 0;
 }
 

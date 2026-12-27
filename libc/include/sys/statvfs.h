@@ -18,7 +18,7 @@ struct statvfs {
     fsfilcnt_t f_files;      /* Total file nodes in file system */
     fsfilcnt_t f_ffree;      /* Total free file nodes */
     fsfilcnt_t f_favail;     /* Free nodes available to non-privileged user */
-    unsigned long f_fsid;    /* File system ID */
+    unsigned long f_fsid;    /* Both 32-bit statfs ID words, low word first */
     unsigned long f_flag;    /* Mount flags */
     unsigned long f_namemax; /* Maximum filename length */
 };
@@ -43,8 +43,8 @@ int fstatfs(int fd, struct statfs *buf);
 int statvfs(const char *path, struct statvfs *buf);
 int fstatvfs(int fd, struct statvfs *buf);
 
-#define ST_RDONLY 1
-#define ST_NOSUID 2
+#define ST_RDONLY 1UL
+#define ST_NOSUID 2UL
 
 #ifdef __cplusplus
 }

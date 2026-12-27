@@ -394,10 +394,21 @@ static int ext2_bitmap_bit(ext2_fs_t *fs, uint32_t bitmap_block, uint32_t bit,
     return rc;
 }
 
+static bool ext2_can_use_reserve(const ext2_superblock_t *sb) {
+    process_t *proc = sched_get_current_process();
+    if (!proc || !proc->euid || proc->euid == sb->s_def_resuid) return true;
+    if (!sb->s_def_resgid) return false;
+    if (proc->egid == sb->s_def_resgid) return true;
+    for (int i = 0; i < proc->ngroups; ++i)
+        if (proc->groups[i] == sb->s_def_resgid) return true;
+    return false;
+}
+
 static int ext2_alloc_block(ext2_fs_t *fs, uint32_t *out, ext2_edit_t *edit) {
     if (!fs || !out || fs->readonly) return fs && fs->readonly ? EROFS_ERR : EINVAL_ERR;
     /* Writable mounts validate both levels of counters against the bitmaps. */
-    if (!fs->sb.s_free_blocks_count) return ENOSPC_ERR;
+    if (!fs->sb.s_free_blocks_count || (fs->sb.s_free_blocks_count <= fs->sb.s_r_blocks_count &&
+                                      !ext2_can_use_reserve(&fs->sb))) return ENOSPC_ERR;
     for (uint32_t group = 0; group < fs->group_count; ++group) {
         ext2_group_desc_t *gd = &fs->group_descs[group];
         if (!gd->bg_free_blocks_count) continue;
@@ -1725,6 +1736,9 @@ static int ext2_statfs(vfs_node_t *node, struct statfs *stats) {
     if (!info || !stats) return EINVAL_ERR;
     EXT2_GUARD(info->fs);
     ext2_superblock_t *sb = &info->fs->sb;
+    /* Read-only mounts need not have passed the writable bitmap checks. */
+    if (sb->s_free_blocks_count > sb->s_blocks_count || sb->s_r_blocks_count > sb->s_blocks_count ||
+        sb->s_free_inodes_count > sb->s_inodes_count) return EIO_ERR;
     memset(stats, 0, sizeof(*stats));
     stats->f_type = EXT2_MAGIC;
     stats->f_bsize = stats->f_frsize = info->fs->block_size;
