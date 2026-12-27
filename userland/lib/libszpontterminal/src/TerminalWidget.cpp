@@ -588,6 +588,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
     search_words_->set_visible(false);
     search_regex_->set_visible(false);
     search_copy_->set_visible(false);
+    search_export_->set_visible(false);
     search_prev_->set_visible(false);
     search_next_->set_visible(false);
     search_close_->set_visible(false);
@@ -602,6 +603,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
     search_words_->on_toggled.connect(change_mode);
     search_regex_->on_toggled.connect(change_mode);
     search_copy_->on_click.connect([this]() { copy_match(); search_box_->set_focus(); });
+    search_export_->on_click.connect([this] { export_text(TerminalSession::ExportRange::MatchingLines); });
     search_prev_->on_click.connect([this]() { run_search(-1); });
     search_next_->on_click.connect([this]() { run_search(1); });
     search_close_->on_click.connect([this]() { toggle_search(); });
@@ -611,6 +613,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
     add_child(search_words_);
     add_child(search_regex_);
     add_child(search_copy_);
+    add_child(search_export_);
     add_child(search_prev_);
     add_child(search_next_);
     add_child(search_close_);
@@ -830,7 +833,7 @@ void TerminalWidget::update_layout_metrics() {
     if (search_open_) {
         int sw = std::min(width() - ui_px(24), ui_px(420));
         bool stacked = sw < ui_px(370);
-        int sh = ui_px(stacked ? 146 : 118);
+        int sh = ui_px(stacked ? 174 : 118);
         search_bar_rect_ = {width() - sw - ui_px(16), canvas_rect_.y + ui_px(8), sw, sh};
         int btn = ui_px(26);
         int inner_h = ui_px(28);
@@ -841,9 +844,14 @@ void TerminalWidget::update_layout_metrics() {
         search_case_->arrange({left, by + inner_h, stacked ? available : split, inner_h});
         search_words_->arrange({left + split, by + (stacked ? 2 : 1) * inner_h, available - split, inner_h});
         int options_y = by + (stacked ? 3 : 2) * inner_h;
-        int copy_width = std::min(ui_px(110), available * 40 / 100);
-        search_regex_->arrange({left, options_y, available - copy_width, inner_h});
-        search_copy_->arrange({left + available - copy_width, options_y, copy_width, inner_h});
+        int actions_y = options_y + (stacked ? inner_h : 0);
+        int actions_width = stacked ? available : std::min(ui_px(242), available * 62 / 100);
+        int actions_left = left + available - actions_width;
+        int copy_width = actions_width * 45 / 100;
+        search_regex_->arrange({left, options_y, stacked ? available : available - actions_width, inner_h});
+        search_copy_->arrange({actions_left, actions_y, copy_width, inner_h});
+        search_export_->arrange({actions_left + copy_width + ui_px(4), actions_y,
+                                 actions_width - copy_width - ui_px(4), inner_h});
         search_close_->arrange({search_bar_rect_.right() - btn - ui_px(6), by, btn, inner_h});
         search_next_->arrange({search_close_->pos().x - btn - ui_px(4), by, btn, inner_h});
         search_prev_->arrange({search_next_->pos().x - btn - ui_px(4), by, btn, inner_h});
@@ -1079,6 +1087,7 @@ void TerminalWidget::toggle_search() {
     search_words_->set_visible(search_open_);
     search_regex_->set_visible(search_open_);
     search_copy_->set_visible(search_open_);
+    search_export_->set_visible(search_open_ && mode_ == Mode::Interactive);
     search_prev_->set_visible(search_open_);
     search_next_->set_visible(search_open_);
     search_close_->set_visible(search_open_);
@@ -1100,6 +1109,7 @@ void TerminalWidget::run_search(int steps, bool preserve_anchor) {
     if (!search_open_) return;
     const auto &q = search_box_->text();
     if (!steps || !state_.search) {
+        search_export_->set_enabled(false);
         state_.search.reset();
         if (!preserve_anchor) state_.session->screen_.search_anchor = {-1, 0};
         state_.active_match = -1;
@@ -1121,6 +1131,7 @@ void TerminalWidget::refresh_search() {
     auto &sess = *state_.session;
     auto &index = *state_.search;
     if (sess.frame_) {
+        search_export_->set_enabled(false);
         state_.search_pending = true;
         return;
     }
@@ -1132,6 +1143,7 @@ void TerminalWidget::refresh_search() {
         if (!app) {
             while (!sess.scan(index, sess.total_lines())) {}
         } else if (!sess.scan(index, 256)) {
+            search_export_->set_enabled(false);
             state_.search_pending = true;
             state_.search_timer = app->set_timeout(1, [weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
                 auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
@@ -1148,6 +1160,7 @@ void TerminalWidget::refresh_search() {
     auto &anchor = sess.screen_.search_anchor;
     const auto &hits = index.matches;
     const int count = int(hits.size());
+    search_export_->set_enabled(count > 0 && index.error.empty());
     const int steps = std::exchange(state_.search_steps, 0);
     const bool reveal = std::exchange(state_.reveal_match, false);
     if (!count) {
@@ -1252,15 +1265,28 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
         return show_notice("Export already in progress");
     menu_open_ = false;
     if (state_.session->frame_) return show_notice("Screen updating; retry export");
-    auto text = state_.session->export_snapshot(range);
-    if (!text) return show_notice("Export exceeds SzpontEdit's 2 MiB limit; select less text");
+    const bool matching = range == TerminalSession::ExportRange::MatchingLines;
+    if (matching) {
+        if (!search_open_ || !state_.search) return show_notice("Enter a search query first");
+        refresh_search();
+        if (state_.search_pending || state_.search_revision != state_.session->text_revision_)
+            return show_notice("Search still in progress");
+        if (!state_.search->error.empty()) return show_notice(state_.search->error);
+        if (state_.search->matches.empty()) return show_notice("No matches to export");
+    }
+    // Freeze bytes before entering the picker; the live index can change on the next PTY dispatch.
+    auto text = matching ? state_.session->matching_lines(*state_.search) : state_.session->export_snapshot(range);
+    if (!text) return show_notice(matching ? "Export exceeds SzpontEdit's 2 MiB limit; narrow the search" :
+                                             "Export exceeds SzpontEdit's 2 MiB limit; select less text");
     if (text->empty()) return show_notice("No text to export");
     auto job = std::make_shared<ExportJob>();
     job->session = state_.session;
     job->text = std::move(*text);
     bool selection = range == TerminalSession::ExportRange::Selection;
-    export_picker_ = std::make_shared<FilePicker>(selection ? "Export selection" : "Export history", true,
-        selection ? "selection.txt" : "history.txt", window(), std::vector<FilePicker::Filter>{{"Text", {".txt"}}});
+    export_picker_ = std::make_shared<FilePicker>(matching ? "Export matching lines" :
+        selection ? "Export selection" : "Export history", true,
+        matching ? "matches.txt" : selection ? "selection.txt" : "history.txt", window(),
+        std::vector<FilePicker::Filter>{{"Text", {".txt"}}});
     export_picker_->on_save().connect([weak = weak_from_this(), job](const FilePicker::SaveTarget &target) {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
         if (self && !self->closing() && self->state_.session == job->session.lock()) self->prepare_export(job, target);

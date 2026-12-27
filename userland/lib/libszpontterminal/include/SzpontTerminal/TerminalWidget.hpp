@@ -225,6 +225,7 @@ private:
     std::shared_ptr<SzpontUI::CheckBox> search_words_{std::make_shared<SzpontUI::CheckBox>("Whole words (Ctrl+W)")};
     std::shared_ptr<SzpontUI::CheckBox> search_regex_{std::make_shared<SzpontUI::CheckBox>("Regex (Ctrl+R)")};
     std::shared_ptr<SzpontUI::Button> search_copy_{std::make_shared<SzpontUI::Button>("Copy match")};
+    std::shared_ptr<SzpontUI::Button> search_export_{std::make_shared<SzpontUI::Button>("Export lines…")};
     std::shared_ptr<SzpontUI::Button> search_prev_{std::make_shared<SzpontUI::Button>("<")};
     std::shared_ptr<SzpontUI::Button> search_next_{std::make_shared<SzpontUI::Button>(">")};
     std::shared_ptr<SzpontUI::Button> search_close_{std::make_shared<SzpontUI::Button>("x")};

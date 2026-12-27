@@ -170,9 +170,10 @@ public:
     const std::vector<Cell> &visible_row(int screen_row) const;
 
     std::string extract_text(TermCoord a, TermCoord b) const;
-    enum class ExportRange { Selection, History };
+    enum class ExportRange { Selection, History, MatchingLines };
     // Capture on the PTY dispatch thread. Never return a truncated document.
-    std::optional<std::string> export_snapshot(ExportRange range) const;
+    std::optional<std::string> export_snapshot(ExportRange range, std::string_view query = {},
+        bool case_sensitive = false, bool whole_words = false, bool regex = false) const;
     std::pair<TermCoord, TermCoord> word_bounds_at(int abs_line, int col) const;
     std::vector<SearchMatch> search(std::string_view query, bool case_sensitive = false,
                                     bool whole_words = false, bool regex = false) const;
@@ -207,6 +208,8 @@ private:
     };
     bool scan(SearchIndex &index, int budget) const;
     bool scan_regex(SearchIndex &index, int budget) const;
+    std::optional<std::string> matching_lines(const SearchIndex &index) const;
+    std::pair<TermCoord, TermCoord> logical_bounds(int line) const;
     uint64_t text_revision_{}, history_epoch_{}, dropped_rows_{};
     bool begin_spawn(int cols, int rows, const std::string &shell_path,
                      const std::vector<std::string> &args, const std::string &title,

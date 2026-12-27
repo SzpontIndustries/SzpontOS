@@ -2424,7 +2424,37 @@ std::string TerminalSession::extract_text(TermCoord a, TermCoord b) const {
     return *extract_range({a, b}, SIZE_MAX);
 }
 
-std::optional<std::string> TerminalSession::export_snapshot(ExportRange range) const {
+std::optional<std::string> TerminalSession::matching_lines(const SearchIndex &index) const {
+    if (!index.error.empty()) return std::nullopt;
+    std::string out;
+    int previous_end = -1;
+    // Hits are ordered relative to the original history head. Skip all later
+    // occurrences on the same logical line, including its continuation rows.
+    for (const auto &hit : index.matches) {
+        const int line = hit.first.line - index.origin;
+        if (line <= previous_end) continue;
+        auto [first, last] = logical_bounds(line);
+        if (previous_end >= 0) {
+            if (out.size() == SzpontUI::max_text_bytes) return std::nullopt;
+            out += '\n';
+        }
+        auto text = extract_range({first, last}, SzpontUI::max_text_bytes - out.size());
+        if (!text) return std::nullopt;
+        out += *text;
+        previous_end = last.line;
+    }
+    return out;
+}
+
+std::optional<std::string> TerminalSession::export_snapshot(ExportRange range, std::string_view query,
+        bool case_sensitive, bool whole_words, bool regex) const {
+    if (range == ExportRange::MatchingLines) {
+        if (frame_) return std::nullopt;
+        if (query.empty()) return std::string{};
+        SearchIndex index(query, case_sensitive, whole_words, regex);
+        while (!scan(index, total_lines())) {}
+        return matching_lines(index);
+    }
     if (range == ExportRange::Selection) {
         const auto &sel = screen_.selection;
         if (!sel.active) return std::string{};
@@ -2562,15 +2592,17 @@ Link TerminalSession::infer_path(TermCoord point) const {
     return match;
 }
 
+std::pair<TermCoord, TermCoord> TerminalSession::logical_bounds(int line) const {
+    int first = line, last = line;
+    while (first && line_at(first - 1).wrapped) --first;
+    while (last + 1 < total_lines() && line_at(last).wrapped) ++last;
+    return {{first, 0}, {last, cols_ - 1}};
+}
+
 std::pair<TermCoord, TermCoord> TerminalSession::unit_at(TermCoord p, int clicks) const {
     p = graphic_at(p);
     if (clicks == 2) return word_bounds_at(p.line, p.col);
-    if (clicks == 3) {
-        int first = p.line, last = p.line;
-        while (first && line_at(first - 1).wrapped) --first;
-        while (last + 1 < total_lines() && line_at(last).wrapped) ++last;
-        return {{first, 0}, {last, cols_ - 1}};
-    }
+    if (clicks == 3) return logical_bounds(p.line);
     return {p, {p.line, p.col + line_at(p.line).cells[p.col].width - 1}};
 }
 
