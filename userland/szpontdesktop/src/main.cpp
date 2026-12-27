@@ -7,6 +7,7 @@
 #include "Config.hpp"
 #include "ClipboardManager.hpp"
 #include "LaunchHistory.hpp"
+#include "DisplayProfile.hpp"
 #include "Shell.hpp"
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
@@ -141,237 +142,6 @@ public:
         applied_ = -1;
         if (captured_ && !original_.install(display))
             fputs("[szpontdesktop] Cannot restore X11 screen power settings.\n", stderr);
-    }
-};
-
-class DisplayProfile {
-    static constexpr const char *leaf = ".szpontos-display";
-    static constexpr const char *header = "SzpontDisplay 3\n";
-    static constexpr const char *v2 = "SzpontDisplay 2\n";
-    static constexpr size_t limit = 16;
-    struct Entry { std::string id, key, topology; };
-    std::vector<Entry> entries_;
-
-    static size_t output_length(const std::string &key) {
-        if (key.empty() || key.size() >= 1024 || key.find_first_of("\r\n\t\0", 0, 4) != std::string::npos) return 0;
-        size_t end = key.size();
-        for (int i = 0; i < 11; ++i) {
-            auto space = key.rfind(' ', end - 1);
-            if (!space || space == std::string::npos || space + 1 == end || end - space > 21) return 0;
-            for (size_t j = space + 1; j < end; ++j) if (key[j] < '0' || key[j] > '9') return 0;
-            end = space;
-        }
-        return end;
-    }
-
-    bool parse() {
-        if (original_.empty()) return true;
-        bool old = !original_.compare(0, strlen(v2), v2);
-        if (!old && original_.compare(0, strlen(header), header)) {
-            if (!output_length(original_)) return false;
-            entries_.push_back({"legacy", original_, "-"});
-            return true;
-        }
-        for (size_t pos = strlen(old ? v2 : header); pos < original_.size();) {
-            auto end = original_.find('\n', pos), tab = original_.find('\t', pos);
-            if (entries_.size() == limit || end == std::string::npos || tab >= end) return false;
-            std::string topology = "-"; // Unbound v2 or single-key entry.
-            if (!old) {
-                topology = original_.substr(pos, tab - pos);
-                if (topology != "-" && (topology.empty() || topology.size() > 20 ||
-                    topology.find_first_not_of("0123456789") != std::string::npos)) return false;
-                pos = tab + 1;
-                tab = original_.find('\t', pos);
-                if (tab >= end) return false;
-            }
-            Entry entry{original_.substr(pos, tab - pos), original_.substr(tab + 1, end - tab - 1), topology};
-            auto &id = entry.id;
-            if (id != "legacy" && (id.size() < 2 || id.size() > 21 || (id[0] != 'E' && id[0] != 'F') ||
-                id.find_first_not_of("0123456789", 1) != std::string::npos)) return false;
-            if ((id == "legacy" && topology != "-") || !output_length(entry.key)) return false;
-            entries_.push_back(std::move(entry));
-            pos = end + 1;
-        }
-        return !entries_.empty();
-    }
-    std::string home_, path_, original_;
-    int dir_{-1};
-    file_version_t parent_{}, before_{};
-
-    static bool same_object(const file_version_t &a, const file_version_t &b) {
-        return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
-    }
-
-    bool attached() const {
-        file_version_t now{};
-        struct stat st{};
-        return !szpont_lversion(home_.c_str(), &now) && same_object(parent_, now) &&
-               !fstat(dir_, &st) && S_ISDIR(st.st_mode) && st.st_uid == geteuid();
-    }
-
-    bool matches(const file_version_t &expected) const {
-        file_version_t now{};
-        if (!attached()) return false;
-        if (szpont_lversion(path_.c_str(), &now)) return !expected.filesystem && errno == ENOENT;
-        return same_object(now, expected) && now.changes == expected.changes;
-    }
-
-    static bool sync_fd(int fd) {
-        int rc;
-        do { rc = fsync(fd); } while (rc && errno == EINTR);
-        return !rc;
-    }
-
-    // Only refresh the directory counter: other settings may have been saved
-    // in HOME during the preview. Never refresh the expected file version.
-    int publish(const std::string &from, const file_version_t &source, const file_version_t *target) const {
-        for (int i = 0; i < 4; ++i) {
-            auto epoch = szpont_tree_epoch();
-            file_version_t current{};
-            if (!attached() || fversion(dir_, &current) || !same_object(parent_, current)) return EAGAIN;
-            if (!szpont_publish_sibling(from.c_str(), target ? path_.c_str() : nullptr, &source,
-                    target && target->filesystem ? target : nullptr, &current, epoch)) return 0;
-            int error = errno;
-            if (error != EAGAIN || epoch == szpont_tree_epoch()) return error;
-        }
-        return EAGAIN;
-    }
-
-    int replace(const std::string &data, const file_version_t &expected, file_version_t &staged,
-                const std::function<bool()> &valid) const {
-        std::string name;
-        int fd = -1;
-        for (int i = 0; i < 16; ++i) {
-            unsigned char random[12];
-            if (getentropy(random, sizeof(random))) return errno;
-            name = ".display-";
-            for (auto b : random) name += "0123456789abcdef"[b & 15];
-            fd = openat(dir_, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-            if (fd >= 0 || errno != EEXIST) break;
-        }
-        if (fd < 0) return errno;
-        auto temp = home_ + "/" + name;
-        int error = 0;
-        for (size_t pos = 0; pos < data.size();) {
-            auto n = write(fd, data.data() + pos, data.size() - pos);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) { error = EIO; break; }
-            pos += n;
-        }
-        if (!error && !sync_fd(fd)) error = EIO;
-        if (fversion(fd, &staged) || !staged.filesystem) error = EIO;
-        if (close(fd)) error = EIO;
-        if (!error && valid && !valid()) error = ECANCELED;
-        if (!error) error = publish(temp, staged, &expected);
-        if (error && staged.filesystem) publish(temp, staged, nullptr);
-        return error;
-    }
-
-public:
-    DisplayProfile() = default;
-    DisplayProfile(const DisplayProfile &) = delete;
-    ~DisplayProfile() { if (dir_ >= 0) close(dir_); }
-    const DisplayMode *preferred(const std::vector<DisplayMode> &modes, const DisplayMode &current) const {
-        // Newest confirmation wins across all outputs sharing a CRTC.
-        for (auto &entry : entries_) {
-            if (entry.topology != current.topology_id) continue;
-            for (auto &mode : modes)
-                if (mode.crtc == current.crtc && mode.monitor_id == entry.id && mode.key == entry.key) return &mode;
-        }
-        return nullptr;
-    }
-    bool unchanged() const { return matches(before_); }
-
-    bool capture() {
-        if (session_system_only()) return false;
-        auto home = getenv("HOME");
-        if (!home || *home != '/' || strlen(home) + sizeof("/.display-000000000000") > 256) return false;
-        home_ = home;
-        path_ = home_ + "/" + leaf;
-        dir_ = open(home, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (dir_ < 0 || fversion(dir_, &parent_) || !attached()) return false;
-        struct stat st{};
-        if (lstat(path_.c_str(), &st)) return errno == ENOENT && matches(before_);
-        if (!S_ISREG(st.st_mode)) return false;
-        int fd = openat(dir_, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0) return false;
-        char bytes[limit * 1070 + 32];
-        bool ok = !fversion(fd, &before_) && before_.filesystem && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
-                  st.st_uid == geteuid() && st.st_nlink == 1 && !(st.st_mode & 0022) &&
-                  st.st_size >= 0 && st.st_size < off_t(sizeof(bytes));
-        size_t used = 0;
-        while (ok && used < sizeof(bytes)) {
-            auto n = read(fd, bytes + used, sizeof(bytes) - used);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) { ok = n == 0; break; }
-            used += n;
-        }
-        if (close(fd) || !ok || used != size_t(st.st_size) || !matches(before_)) return false;
-        original_.assign(bytes, used);
-        return parse();
-    }
-
-    bool migrate(const std::vector<DisplayMode> &modes, const std::function<bool()> &valid) {
-        // Bind old approvals once, only on the original connector with the
-        // exact timings. Preserve entries for devices that are still absent.
-        bool changed = false;
-        for (auto &entry : entries_) {
-            if (entry.topology != "-") continue;
-            for (auto &m : modes) {
-                if (m.key != entry.key || (entry.id != "legacy" && entry.id != m.monitor_id)) continue;
-                entry.id = m.monitor_id;
-                entry.topology = m.topology_id;
-                changed = true;
-                break;
-            }
-        }
-        return !changed || save(valid) == DisplayReply::Kept;
-    }
-
-    DisplayReply commit(const DisplayMode &mode, const std::vector<DisplayMode> &snapshot,
-                        const std::function<bool()> &valid) {
-        if (!output_length(mode.key) || mode.monitor_id.empty() || mode.topology_id.empty()) return DisplayReply::SaveFailed;
-        entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry &entry) {
-            if (entry.topology != "-" && entry.topology != mode.topology_id) return false;
-            return std::any_of(snapshot.begin(), snapshot.end(), [&](const DisplayMode &peer) {
-                return peer.current && peer.crtc == mode.crtc && (entry.id == peer.monitor_id || entry.id == "legacy") &&
-                       !entry.key.compare(0, output_length(entry.key), peer.name);
-            });
-        }), entries_.end());
-        entries_.insert(entries_.begin(), Entry{mode.monitor_id, mode.key, mode.topology_id});
-        if (entries_.size() > limit) entries_.pop_back();
-        return save(valid);
-    }
-
-private:
-    DisplayReply save(const std::function<bool()> &valid) {
-        if (!matches(before_)) return DisplayReply::ProfileConflict;
-        std::string data = header;
-        for (auto &entry : entries_) data += entry.topology + "\t" + entry.id + "\t" + entry.key + "\n";
-        file_version_t ours{};
-        int error = replace(data, before_, ours, valid);
-        if (error == ECANCELED) return DisplayReply::Rejected;
-        if (error) return error == EEXIST || error == EAGAIN || !matches(before_)
-            ? DisplayReply::ProfileConflict : DisplayReply::SaveFailed;
-
-        bool synced = sync_fd(dir_);
-        bool active = synced && valid();
-        if (!matches(ours)) return DisplayReply::ProfileConflict;
-        if (active) {
-            before_ = ours;
-            original_ = std::move(data);
-            return DisplayReply::Kept;
-        }
-
-        // Rename succeeded. Compensate only against the exact staged version,
-        // including when the original entry was absent.
-        file_version_t restored{};
-        error = before_.filesystem ? replace(original_, ours, restored, {}) : publish(path_, ours, nullptr);
-        if (error && !matches(ours)) return DisplayReply::ProfileConflict;
-        if (error) return synced ? DisplayReply::RollbackFailed : DisplayReply::SyncUncertain;
-        bool undo_synced = sync_fd(dir_);
-        if (!matches(restored)) return DisplayReply::ProfileConflict;
-        return synced && undo_synced ? DisplayReply::Rejected : DisplayReply::SyncUncertain;
     }
 };
 
@@ -1146,13 +916,22 @@ private:
         if (observed != topology_) {
             topology_ = std::move(observed);
             settling_ = !topology_.empty();
+            profile_retries_ = 0;
             settle_at_ = now + std::chrono::milliseconds(400);
             return;
         }
         if (!settling_ || now < settle_at_) return;
         settling_ = false;
         DisplayProfile profile;
-        if (!profile.capture() || !profile.migrate(modes, [&] { return snapshot_valid(modes); })) return;
+        auto captured = profile.capture();
+        if (captured != DisplayReply::Kept) {
+            if (captured != DisplayReply::SaveFailed && profile_retries_++ < 3) {
+                settling_ = true;
+                settle_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            }
+            return;
+        }
+        if (!snapshot_valid(modes) || !profile.migrate(modes, [&] { return snapshot_valid(modes); })) return;
         std::vector<XID> handled;
         auto initial = modes;
         for (auto &output : initial) {
@@ -1238,7 +1017,9 @@ private:
             if (m.output != uint32_t(data[2]) || m.mode != uint32_t(data[3]) ||
                 m.config_time != uint32_t(data[4])) continue;
             auto profile = std::make_unique<DisplayProfile>();
-            if (!profile->capture()) return reply(owner, serial, DisplayReply::SaveFailed);
+            auto captured = profile->capture();
+            if (captured != DisplayReply::Kept) return reply(owner, serial, captured);
+            if (!snapshot_valid(modes) || !display_owner(owner)) return reply(owner, serial, DisplayReply::Rejected);
             if (!backend_.change_mode(m, previous_)) break;
             previous_modes_.clear();
             for (const auto &old : modes) if (old.current) previous_modes_.push_back(old);
@@ -1708,6 +1489,7 @@ private:
     DisplayRecovery recovery_{};
     std::vector<DisplayMode> previous_modes_;
     unsigned display_ticks_{};
+    unsigned profile_retries_{};
     Window_X11 trial_owner_{};
     unsigned trial_serial_{};
     TimerId trial_timer_{};
