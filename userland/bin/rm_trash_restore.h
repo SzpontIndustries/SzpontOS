@@ -84,8 +84,25 @@ typedef struct {
     const char *wanted;
     unsigned matches;
     intent_t selected;
+    intent_t *requests;
+    unsigned *hits;
+    size_t count;
+    bool ids0;
     char home[PATH_CAP];
 } restore_search_t;
+
+/* Looking up an already issued ID must never create a new session token. */
+static int existing_session(intent_t *in) {
+    if (in->source.filesystem >> 63) return 0;
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/.szponter-boot-%u", (unsigned)geteuid());
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno;
+    int error = private_file(fd, sizeof(in->cookie));
+    if (!error) error = transfer_bytes(fd, &in->cookie, sizeof(in->cookie), false);
+    if (close(fd) && !error) error = errno;
+    return error ? error : check_boot(in, NULL);
+}
 
 /* Bind the printed ID to the pair and its containers, not to unrelated
  * insertions in those directories. Also bind the original parent if present. */
@@ -106,6 +123,9 @@ static int identify_pair(trash_t *t, const char *name, restore_search_t *search)
     if (!error) error = inspect(&payload, 0);
     if (error == ENOENT) return 0; /* reservation or pending restore */
     if (error) return error;
+    struct stat st;
+    if (lstat(payload.path, &st)) return errno;
+    if (st.st_uid != geteuid()) return EACCES;
     if (szpont_lversion(record.path, &record.version)) return errno;
     if (record.version.filesystem != payload.version.filesystem) return EXDEV;
     error = read_original(&record, t->volume, in.path);
@@ -124,13 +144,21 @@ static int identify_pair(trash_t *t, const char *name, restore_search_t *search)
     if (!check_prefixes(parent) && szpont_lversion(parent, &in.parent))
         memset(&in.parent, 0, sizeof(in.parent));
     entry_t unrelated = {0};
-    error = check_boot(&in, &unrelated);
+    error = search->requests ? existing_session(&in) : check_boot(&in, &unrelated);
     if (error) return error;
     intent_t key;
     memcpy(&key, &in, sizeof(key));
     key.root.changes = key.files.changes = key.info.changes = key.parent.changes = 0;
     snprintf(in.id, sizeof(in.id), "%016lx", intent_checksum(&key));
-    if (search->wanted) {
+    if (search->requests) {
+        for (size_t i = 0; i < search->count; ++i) {
+            if (strcmp(in.id, search->requests[i].id)) continue;
+            memcpy(&search->requests[i], &in, sizeof(in));
+            ++search->hits[i];
+        }
+    } else if (search->ids0) {
+        if (fwrite(in.id, 1, sizeof(in.id), stdout) != sizeof(in.id)) return EIO;
+    } else if (search->wanted) {
         if (!strcmp(in.id, search->wanted)) {
             search->selected = in;
             ++search->matches;
@@ -220,6 +248,7 @@ static int find_pairs(restore_search_t *search) {
             for (int shared = 0; shared <= 1; ++shared) {
                 int problem = scan_trash(search, volume, shared, v.filesystem);
                 if (problem && !search->wanted) report("inspect volume Trash", volume, problem);
+                if (problem == EIO || problem == ENOMEM) error = problem;
             }
         }
         if (ferror(mounts)) error = EIO;
@@ -246,29 +275,27 @@ static int restore_folder(const char *arg, entry_t *dir) {
     return szpont_lversion(folder, &dir->version) ? errno : 0;
 }
 
-static int plan_restore(journal_t *j, trash_move_t *m, const char *id, const entry_t *folder) {
-    restore_search_t search = {.wanted = id};
-    int error = find_pairs(&search);
-    if (error) return error;
+static int plan_restore(journal_t *j, trash_move_t *m, const char *home, const entry_t *folder) {
     intent_t *in = &m->intent;
-    *in = search.selected;
     if (folder) {
         char original[PATH_CAP];
         strcpy(original, in->path);
-        error = join_path(in->path, folder->path, strrchr(original, '/') + 1);
+        int error = join_path(in->path, folder->path, strrchr(original, '/') + 1);
         if (error) return error;
         if (strcmp(original, in->path)) in->parent = folder->version;
     }
     if (!in->parent.filesystem) return ENOENT;
     if (in->parent.filesystem != in->source.filesystem) return EXDEV;
-    if (reserved(in->path) || inside(in->path, search.home) || inside(search.home, in->path) ||
+    if (reserved(in->path) || inside(in->path, home) || inside(home, in->path) ||
         inside(in->path, j->dir.path) || inside(j->dir.path, in->path)) return EINVAL;
     return reopen_move(m);
 }
 
 /* One no-replace rename for the entire tree, followed by a distinct guarded
  * unlink. On replay only the exact moved inode can authorize cleanup. */
-static int restore_step(journal_t *j, trash_move_t *m, bool cleanup, bool fresh) {
+enum restore_action { PROBE_NEW, PROBE_CURRENT, SAVE_RESTORE, MOVE_PAYLOAD, CLEAN_RECORD };
+
+static int restore_step(journal_t *j, trash_move_t *m, enum restore_action action) {
     trash_t *t = &m->trash;
     file_version_t moved = m->intent.source;
     if (m->intent.directory && (moved.filesystem >> 63)) ++moved.changes;
@@ -280,8 +307,8 @@ static int restore_step(journal_t *j, trash_move_t *m, bool cleanup, bool fresh)
         if (!error) error = verify(&t->root);
         if (!error) error = walk_directory(&t->files, t->root.path, NULL);
         if (!error) error = walk_directory(&t->info, t->root.path, NULL);
-        if (!error && !fresh) error = verify(&m->log);
-        if (!error) {
+        if (!error && action >= MOVE_PAYLOAD) error = verify(&m->log);
+        if (!error && j->fd >= 0) {
             file_version_t journal;
             error = check_prefixes(j->dir.path);
             if (!error && szpont_lversion(j->dir.path, &journal)) error = errno;
@@ -294,19 +321,30 @@ static int restore_step(journal_t *j, trash_move_t *m, bool cleanup, bool fresh)
             error = slot(m->src.path, &moved, &target);
             if (payload && target) return EEXIST;
         }
+        if (!error && (payload || target)) {
+            struct stat st;
+            if (lstat(payload ? m->dst : m->src.path, &st)) error = errno;
+            else if (st.st_uid != geteuid() || (bool)S_ISDIR(st.st_mode) != m->intent.directory) error = EACCES;
+        }
+        if (!error && record) {
+            char original[PATH_CAP] = {0};
+            error = read_original(&m->record, t->volume, original);
+            if (!error && strcmp(strrchr(original, '/') + 1, strrchr(m->src.path, '/') + 1)) error = EAGAIN;
+        }
         if (error) return error;
         if (epoch != szpont_tree_epoch()) continue;
         if (payload == target || (payload && !record)) return EAGAIN;
-        if (cleanup) {
+        if (action == CLEAN_RECORD) {
             if (!target) return EAGAIN;
             if (!record) return 0;
             if (!szpont_publish_sibling(m->record.path, NULL, &m->record.version, NULL,
                                         &t->info.version, epoch)) return 0;
         } else {
-            if (target) return fresh ? EEXIST : 0;
+            if (target) return action == SAVE_RESTORE || action == PROBE_NEW ? EEXIST : 0;
             if (access(m->parent.path, W_OK | X_OK) || access(t->files.path, W_OK | X_OK) ||
                 access(t->info.path, W_OK | X_OK)) return errno;
-            if (fresh) return save_intent(j, m);
+            if (action == PROBE_NEW || action == PROBE_CURRENT) return 0;
+            if (action == SAVE_RESTORE) return save_intent(j, m);
             if (!szpont_publish_tree(m->dst, m->src.path, &m->intent.source,
                                      &m->parent.version, epoch)) return 0;
         }
@@ -316,23 +354,23 @@ static int restore_step(journal_t *j, trash_move_t *m, bool cleanup, bool fresh)
     return EAGAIN;
 }
 
-static int finish_restore(journal_t *j, trash_move_t *m, bool fresh) {
+static int finish_restore(journal_t *j, trash_move_t *m, bool fresh, bool batch) {
     int files = -1, parent = -1, info = -1;
     int error = pin_directory(&m->trash.files, &files);
     if (!error) error = pin_directory(&m->parent, &parent);
     if (!error) error = pin_directory(&m->trash.info, &info);
-    if (!error && fresh) error = restore_step(j, m, false, true);
+    if (!error && fresh) error = restore_step(j, m, SAVE_RESTORE);
     if (!error && fsync(j->fd)) error = errno;
-    if (!error) error = restore_step(j, m, false, false);
+    if (!error) error = restore_step(j, m, MOVE_PAYLOAD);
     if (parent >= 0 && fsync(parent) && !error) error = errno;
     if (files >= 0 && fsync(files) && !error) error = errno;
     if (!error) error = reopen_move(m);
-    if (!error) error = restore_step(j, m, true, false);
+    if (!error) error = restore_step(j, m, CLEAN_RECORD);
     if (info >= 0 && fsync(info) && !error) error = errno;
     if (info >= 0 && close(info) && !error) error = errno;
     if (parent >= 0 && close(parent) && !error) error = errno;
     if (files >= 0 && close(files) && !error) error = errno;
-    return error ? error : update_log(j, m, NULL);
+    return error || batch ? error : update_log(j, m, NULL);
 }
 
 static int trash_restore(const char *id, const char *destination) {
@@ -344,11 +382,18 @@ static int trash_restore(const char *id, const char *destination) {
     if (!error) {
         error = load_intent(&j, &m, id, 2);
         bool fresh = error == ENOENT;
-        if (fresh) error = plan_restore(&j, &m, id, destination ? &folder : NULL);
+        if (fresh) {
+            restore_search_t search = {.wanted = id};
+            error = find_pairs(&search);
+            if (!error) {
+                m.intent = search.selected;
+                error = plan_restore(&j, &m, search.home, destination ? &folder : NULL);
+            }
+        }
         else if (!error) error = reopen_move(&m);
         if (!error && destination && (strcmp(folder.path, m.parent.path) ||
             !identity(folder.version, m.parent.version))) error = EAGAIN;
-        if (!error) error = finish_restore(&j, &m, fresh);
+        if (!error) error = finish_restore(&j, &m, fresh, false);
     }
     if (j.fd >= 0 && close(j.fd) && !error) error = errno;
     if (error) {
@@ -358,12 +403,14 @@ static int trash_restore(const char *id, const char *destination) {
     return error != 0;
 }
 
-static int trash_contents(void) {
+static int trash_contents(bool ids0) {
     journal_t j = {.fd = -1};
     int error = open_journal(&j, NULL, true);
     if (!error) {
-        restore_search_t search = {0};
+        restore_search_t search = {.ids0 = ids0};
         error = find_pairs(&search);
+    }
+    if (!error && !ids0) {
         DIR *dir = fdopendir(j.fd);
         if (!dir) error = errno;
         else {

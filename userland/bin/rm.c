@@ -354,8 +354,10 @@ static int usage(void) {
                     "       rm --trash [--dry-run] [-v] --files0-from=FILE\n"
                     "       FILE: NUL-terminated paths (- for stdin), up to 4096 paths / 512 KiB\n"
                     "       rm --trash-list\n"
-                    "       rm --trash-contents\n"
+                    "       rm --trash-contents [--ids0]\n"
                     "       rm --trash-restore ID [DIRECTORY]\n"
+                    "       rm --trash-restore [--dry-run] [-v] --ids0-from=FILE [DIRECTORY]\n"
+                    "       --ids0 writes NUL-terminated IDs; use FILE=- for stdin (up to 4096 IDs).\n"
                     "       rm --trash-resume ID... | rm --trash-rollback ID...\n"
                     "Rollback cancels reservations; published moves are only synced.\n");
     return 1;
@@ -364,11 +366,28 @@ static int usage(void) {
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--trash-list"))
         return argc == 2 ? recover_operations(LIST, 0, NULL) : usage();
-    if (argc > 1 && !strcmp(argv[1], "--trash-contents"))
-        return argc == 2 ? trash_contents() : usage();
+    if (argc > 1 && !strcmp(argv[1], "--trash-contents")) {
+        if (argc == 2) return trash_contents(false);
+        if (argc == 3 && !strcmp(argv[2], "--ids0")) return trash_contents(true);
+        return usage();
+    }
     if (argc > 1 && !strcmp(argv[1], "--trash-restore")) {
-        if (argc < 3 || argc > 4 || !valid_id(argv[2])) return usage();
-        return trash_restore(argv[2], argc == 4 ? argv[3] : NULL);
+        if ((argc == 3 || argc == 4) && valid_id(argv[2]))
+            return trash_restore(argv[2], argc == 4 ? argv[3] : NULL);
+        const char *file = NULL, *destination = NULL;
+        bool preview = false, options = true;
+        for (int i = 2; i < argc; ++i) {
+            const char *arg = argv[i];
+            if (options && !strcmp(arg, "--")) options = false;
+            else if (options && !strcmp(arg, "--dry-run")) preview = true;
+            else if (options && (!strcmp(arg, "-v") || !strcmp(arg, "--verbose"))) verbose = true;
+            else if (options && !strncmp(arg, "--ids0-from=", 12)) {
+                if (file || !arg[12]) return usage();
+                file = arg + 12;
+            } else if (!destination && (!options || *arg != '-')) destination = arg;
+            else return usage();
+        }
+        return file ? trash_restore_batch(file, destination, preview) : usage();
     }
     if (argc > 1 && (!strcmp(argv[1], "--trash-resume") || !strcmp(argv[1], "--trash-rollback"))) {
         if (argc < 3) return usage();

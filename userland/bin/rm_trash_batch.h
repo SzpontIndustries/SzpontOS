@@ -91,16 +91,28 @@ static int read_batch(batch_t *b, entry_t *parents, const char *file) {
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             if (n < 0) error = errno;
-            else if (len) error = EINVAL;
+            else if (len && !parents && b->count < BATCH_MAX) {
+                /* An unterminated final ID is invalid even if all 16 digits arrived. */
+                ++b->count;
+            } else if (len) error = EINVAL;
             break;
         }
         for (ssize_t i = 0; i < n && !error; ++i) {
             if (++total > BATCH_BYTES) error = E2BIG;
             else if (!buf[i]) {
                 path[len] = 0;
-                error = add_document(b, parents, path, journal, home);
+                if (parents) error = add_document(b, parents, path, journal, home);
+                else if (b->count == BATCH_MAX) error = E2BIG;
+                else {
+                    /* Keep malformed slots so preview can diagnose later records too. */
+                    if (valid_id(path)) strcpy(b->items[b->count].id, path);
+                    ++b->count;
+                }
                 len = 0;
-            } else if (len == PATH_CAP - 1) error = ENAMETOOLONG;
+            } else if (len == PATH_CAP - 1) {
+                /* Oversized IDs are invalid; drain through NUL for further diagnostics. */
+                if (parents) error = ENAMETOOLONG;
+            }
             else path[len++] = buf[i];
         }
     }
@@ -223,6 +235,12 @@ static int read_private(entry_t *log, void *out, size_t size) {
     return error ? error : verify(log);
 }
 
+static bool restore_collision(const intent_t *a, const intent_t *b) {
+    return !strcmp(a->id, b->id) || inside(a->path, b->path) || inside(b->path, a->path) ||
+           (identity(a->parent, b->parent) && !strcmp(strrchr(a->path, '/'), strrchr(b->path, '/'))) ||
+           (identity(a->files, b->files) && !strcmp(a->leaf, b->leaf));
+}
+
 static int load_batch(journal_t *j, const char *id, trash_move_t *plan, trash_move_t *step,
                       batch_t **result, size_t *index) {
     int error = batch_names(j, id, plan, step);
@@ -240,14 +258,20 @@ static int load_batch(journal_t *j, const char *id, trash_move_t *plan, trash_mo
     char home[PATH_CAP];
     error = batch_home(home);
     if (error) return error;
-    unsigned long sum = 0;
+    bool restore = b->items[0].format == 2;
+    unsigned long sum = restore ? strtoul(id, NULL, 16) : 0;
     for (size_t i = 0; i < b->count; ++i) {
         intent_t *in = &b->items[i];
-        if (in->format != BATCH_FORMAT || in->checksum != intent_checksum(in) || memcmp(in->id, id, 17) ||
+        if (in->format != (restore ? 2 : BATCH_FORMAT) || in->checksum != intent_checksum(in) ||
+            (restore ? in->id[16] || !valid_id(in->id) : memcmp(in->id, id, 17)) ||
             batch_paths(in->path, j->dir.path, home) || (*in->volume && !canonical(in->volume)) ||
             !memchr(in->leaf, 0, NAME_CAP) || !*in->leaf || dot(in->leaf) || strchr(in->leaf, '/') ||
-            in->metadata.filesystem || !in->source.filesystem || in->source.filesystem != in->parent.filesystem ||
+            (restore ? in->metadata.filesystem != in->source.filesystem : !!in->metadata.filesystem) ||
+            !in->source.filesystem || in->source.filesystem != in->parent.filesystem ||
             in->directory > 1 || in->shared > 1) return EINVAL;
+        if (restore)
+            for (size_t k = 0; k < i; ++k)
+                if (restore_collision(in, &b->items[k])) return EINVAL;
         sum = (sum ^ in->checksum) * 1099511628211UL;
     }
     if (sum != b->checksum) return EINVAL;
@@ -258,9 +282,11 @@ static int load_batch(journal_t *j, const char *id, trash_move_t *plan, trash_mo
     /* Staging adds a private temporary name and the metadata version. */
     intent_t original;
     memcpy(&original, cursor, sizeof(original));
-    strcpy(original.id, id);
-    original.metadata = (file_version_t){0};
-    original.checksum = intent_checksum(&original);
+    if (!restore) {
+        strcpy(original.id, id);
+        original.metadata = (file_version_t){0};
+        original.checksum = intent_checksum(&original);
+    }
     for (*index = 0; *index < b->count; ++*index)
         if (!memcmp(&original, &b->items[*index], sizeof(original))) return 0;
     return EINVAL;
@@ -359,6 +385,19 @@ static int run_batch(journal_t *j, batch_t *b, trash_move_t *plan, trash_move_t 
     return error ? error : update_log(j, step, NULL);
 }
 
+static int publish_batch(journal_t *j, batch_t *b, trash_move_t *plan, trash_move_t *step) {
+    int error = batch_names(j, b->id, plan, step);
+    if (error) return error;
+    memcpy(&step->intent, &b->items[0], sizeof(step->intent));
+    error = save_intent(j, step);
+    if (!error) error = save_batch(j, plan, b);
+    if (error && !plan->log.version.filesystem && step->log.version.filesystem)
+        update_log(j, step, NULL);
+    return error;
+}
+
+#include "rm_trash_restore_batch.h"
+
 static int trash_batch(const char *file, bool preview) {
     batch_t *b = calloc(1, sizeof(*b) + BATCH_MAX * sizeof(intent_t));
     entry_t *parents = calloc(BATCH_MAX, sizeof(*parents));
@@ -376,14 +415,7 @@ static int trash_batch(const char *file, bool preview) {
             snprintf(b->id, sizeof(b->id), "%016lx", key);
             error = plan_batch(b, parents, &j);
         }
-        if (!error) error = batch_names(&j, b->id, &plan, &step);
-        if (!error) {
-            memcpy(&step.intent, &b->items[0], sizeof(step.intent));
-            error = save_intent(&j, &step);
-            if (!error) error = save_batch(&j, &plan, b);
-            if (error && !plan.log.version.filesystem && step.log.version.filesystem)
-                update_log(&j, &step, NULL);
-        }
+        if (!error) error = publish_batch(&j, b, &plan, &step);
         if (!error) {
             fprintf(stderr, "rm: Trash operation %s (%lu entries)\n", b->id, b->count);
             error = run_batch(&j, b, &plan, &step, 0, RESUME);
@@ -404,7 +436,9 @@ static int recover_batch(journal_t *j, const char *id, enum recovery_action acti
     size_t index = 0;
     int error = load_batch(j, id, &plan, &step, &b, &index);
     if (error == ENOENT && !b && action != LIST) return recover_one(j, id, action);
-    if (!error) error = run_batch(j, b, &plan, &step, index, action);
+    if (!error && b->items[0].format == 2)
+        error = run_restore_batch(j, b, &plan, &step, index, action);
+    else if (!error) error = run_batch(j, b, &plan, &step, index, action);
     free(b);
     return error ? report("resolve Trash batch", id, error) : 0;
 }
