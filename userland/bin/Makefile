@@ -71,6 +71,7 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/sudo \
     $(ROOTFS_DIR)/usr/bin/szpontdetected \
     $(ROOTFS_DIR)/usr/bin/tail \
+    $(ROOTFS_DIR)/usr/bin/tee \
     $(ROOTFS_DIR)/usr/bin/top \
     $(ROOTFS_DIR)/usr/bin/uptime \
     $(ROOTFS_DIR)/usr/bin/useradd \
