@@ -2144,6 +2144,10 @@ Result change_permissions(Properties &item, mode_t rwx) {
                       actual.st_dev != st.st_dev || actual.st_ino != st.st_ino)) result = fail(EAGAIN, "Zmieniono wpis lub prawa");
     if (result.ok) result = check(source.path, source.version);
     if (result.ok && fchmod(fd, requested)) result = fail(errno, "Zmiana praw");
+    if (result.ok && retry([&] { return fsync(fd); })) {
+        result = fail(errno, "Zmieniono prawa, nie potwierdzono zapisu na dysku");
+        result.sync_failed = true;
+    }
     if (result.ok) {
         file_version_t after{};
         if (fstat(fd, &actual) || fversion(fd, &after)) result = fail(errno, "Prawa zapisane, odczyt nieudany");
@@ -2171,6 +2175,14 @@ struct Measurement {
         if (!errors++) result = fail(error, path.c_str());
     }
 
+    void count(const std::string &path, const struct stat &st) {
+        if (!seen.emplace(st.st_dev, st.st_ino).second) return;
+        ++progress.total_entries;
+        if (!S_ISREG(st.st_mode)) return;
+        if (st.st_size < 0 || size_t(st.st_size) > SIZE_MAX - progress.total_bytes.load()) skip(path, EOVERFLOW);
+        else progress.total_bytes += st.st_size;
+    }
+
     void walk(int parent, const char *name, const std::string &path, const struct stat &expected,
               const file_version_t *root = nullptr) {
         if (progress.cancelled()) return;
@@ -2184,13 +2196,18 @@ struct Measurement {
         else if (fversion(fd, &version)) {
             if ((root && root->filesystem) || (errno != ENOTSUP && errno != ENOSYS)) error = errno;
         } else if (root && root->filesystem && !same(*root, version)) error = EAGAIN;
-        if (!error && !seen.emplace(st.st_dev, st.st_ino).second) error = ELOOP;
+        if (!error && seen.count({st.st_dev, st.st_ino})) {
+            if (close(fd)) skip(path, errno);
+            return;
+        }
         DIR *dir = error ? nullptr : fdopendir(fd);
         if (!dir) {
             skip(path, error ? error : errno);
             close(fd);
             return;
         }
+        if (root && !progress.count) seen.emplace(st.st_dev, st.st_ino); // Single folder: contents only.
+        else count(path, st);
         while (!progress.cancelled()) {
             errno = 0;
             auto *entry = readdir(dir);
@@ -2202,15 +2219,11 @@ struct Measurement {
             const char *leaf = entry->d_name;
             if (!strcmp(leaf, ".") || !strcmp(leaf, "..")) continue;
             auto child = path + "/" + leaf;
-            ++progress.total_entries;
             if (fstatat(fd, leaf, &st, AT_SYMLINK_NOFOLLOW)) skip(child, errno);
             else if (S_ISDIR(st.st_mode)) {
                 if (!fits(child)) skip(child, ENAMETOOLONG);
                 else walk(fd, leaf, child, st);
-            } else if (S_ISREG(st.st_mode) && seen.emplace(st.st_dev, st.st_ino).second) {
-                if (st.st_size < 0 || size_t(st.st_size) > SIZE_MAX - progress.total_bytes.load()) skip(child, EOVERFLOW);
-                else progress.total_bytes += st.st_size;
-            }
+            } else count(child, st);
         }
         if (!progress.cancelled()) {
             file_version_t after{};
@@ -2224,14 +2237,27 @@ struct Measurement {
 };
 
 Result measure(Progress &progress, const Request &request) {
-    struct stat st{};
-    if (lstat(request.source.c_str(), &st)) return fail(errno, "Pomiar");
-    if (!S_ISDIR(st.st_mode) || (!request.version.filesystem &&
-        (st.st_dev != request.version.generation || st.st_ino != request.version.inode))) return fail(EAGAIN, "Podmieniono katalog");
     Measurement scan{progress, {}};
-    scan.walk(AT_FDCWD, request.source.c_str(), request.source, st, &request.version);
+    auto visit = [&](const Source &source) {
+        Properties item{};
+        auto result = inspect(source, item);
+        if (!result.ok) return scan.skip(source.path, result.error);
+        if (source.version.filesystem && !same(source.version, item.source.version)) return scan.skip(source.path, EAGAIN);
+        if (S_ISDIR(item.metadata.st_mode)) {
+            scan.walk(AT_FDCWD, source.path.c_str(), source.path, item.metadata, &source.version);
+            if (!progress.cancelled() && source.version.filesystem) {
+                auto verified = check(source.path, source.version);
+                if (!verified.ok) scan.skip(source.path, verified.error);
+            }
+        } else scan.count(source.path, item.metadata);
+    };
+    if (request.sources.empty()) visit({request.source, request.version});
+    for (const auto &source : request.sources) {
+        if (progress.cancelled()) break;
+        ++progress.item;
+        visit(source);
+    }
     if (progress.cancelled()) return cancelled();
-    if (!scan.errors && request.version.filesystem) return check(request.source, request.version);
     if (scan.errors) scan.result.detail = "Błędy: " + std::to_string(scan.errors) + ". Pierwszy: " + scan.result.detail;
     return scan.result;
 }
