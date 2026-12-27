@@ -3468,6 +3468,12 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
     });
     choices_->on_activated.connect([this](int index) {
         if (browsing_) return activate_history(index);
+        if (document_row_ >= 0 && index >= document_row_) {
+            dismiss();
+            if (saving_document_ && on_cancel_document) on_cancel_document();
+            else if (!saved_document_.empty() && on_open_document) on_open_document(index != document_row_);
+            return;
+        }
         if (index == 4) {
             browsing_ = true;
             choices_->set_selected(0);
@@ -3481,6 +3487,12 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
         if (index == 2 && on_logout) on_logout(Action::Restart);
         if (index == 3 && on_logout) on_logout(Action::PowerOff);
     });
+}
+
+void SessionMenu::document_status(bool saving, std::string path) {
+    saving_document_ = saving;
+    saved_document_ = std::move(path);
+    if (is_visible()) open(area_, right_x_);
 }
 
 bool SessionMenu::back() {
@@ -3582,7 +3594,13 @@ void SessionMenu::activate_history(int index) {
             on_copy(ClipboardManager::joined);
             return dismiss();
         }
-    } else if (combining_ && index == 7) clipboard_.reset_selection();
+    } else if (combining_ && index == 7) {
+        std::string snapshot;
+        if (!saving_document_ && on_save_document && clipboard_.compose(&snapshot) == ClipboardManager::Result::Ready) {
+            dismiss();
+            return on_save_document(std::move(snapshot));
+        }
+    } else if (combining_ && index == 8) clipboard_.reset_selection();
     else if (!combining_ && index == 5) {
         removing_ = false;
         managing_pins_ = !managing_pins_;
@@ -3731,6 +3749,9 @@ void SessionMenu::open(Rect area, int right_x) {
                 break;
             }
             rows.push_back({title, preview, {}});
+            rows.push_back({saving_document_ ? shell_text("Saving document…", "Zapisywanie dokumentu…")
+                                             : shell_text("Save as document…", "Zapisz jako dokument…"),
+                            text.empty() ? title : std::to_string(text.size()) + " B · UTF-8", {}});
             rows.push_back({std::string(shell_text("Reset selection", "Wyzeruj wybór")) + " (" +
                             std::to_string(selection.size()) + ")", {}, {}});
         }
@@ -3772,6 +3793,12 @@ void SessionMenu::open(Rect area, int right_x) {
     } else {
         rows = {{settings, {}, "szpontsettings"}, {logout, {}, {}}, {restart, {}, {}}, {off, {}, {}}};
         if (clipboard_.available()) rows.push_back({history, *detail ? detail : status, {}});
+        document_row_ = static_cast<int>(rows.size());
+        if (saving_document_) rows.push_back({shell_text("Cancel document save", "Anuluj zapis dokumentu"), {}, {}});
+        else if (!saved_document_.empty()) {
+            rows.push_back({shell_text("Open in SzpontEdit", "Otwórz w SzpontEdit"), clipboard_preview(saved_document_), {}});
+            rows.push_back({shell_text("Show in Szponter", "Pokaż w Szponterze"), {}, {}});
+        }
     }
     int count = std::min(12, static_cast<int>(rows.size()));
     choices_->set_entries(std::move(rows), is_visible());
@@ -3786,7 +3813,7 @@ void SessionMenu::open(Rect area, int right_x) {
     auto font = current_theme().default_font();
     int labels = std::max({text_width(settings, font), text_width(logout, font),
                            text_width(restart, font), text_width(off, font), text_width(history, font)});
-    int w = std::min(std::max(ui_px(browsing_ ? 510 : 213), labels + ui_px(88)), area.width - ui_px(24));
+    int w = std::min(std::max(ui_px(browsing_ || saving_document_ || !saved_document_.empty() ? 510 : 213), labels + ui_px(88)), area.width - ui_px(24));
     if (filter_->is_visible()) ++count;
     int h = std::min(area.height - ui_px(10), count * (ThemeManager::instance().control_height() + ui_px(4)) + ui_px(16));
     if (w <= 0 || h <= 0) return;

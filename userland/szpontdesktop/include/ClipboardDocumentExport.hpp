@@ -1,0 +1,123 @@
+#pragma once
+
+#include "DocumentLaunch.hpp"
+#include <SzpontUI/Core/Utf8.hpp>
+#include <SzpontUI/Widgets/Controls.hpp>
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace SzpontDesktop {
+
+struct ClipboardDocumentExport {
+    enum class Result { Saved, Unsynced, Conflict, NoSpace, Denied, Cancelled, CleanupFailed, Failed };
+    SzpontUI::FilePicker::SaveTarget target;
+    std::string text;
+    file_version_t published{}, parent{};
+    pthread_t thread{};
+    std::atomic<bool> cancel{}, done{};
+    Result result{Result::Failed};
+
+    static void *run(void *data) {
+        auto &job = *static_cast<ClipboardDocumentExport *>(data);
+        try { job.result = job.save(); }
+        catch (const std::bad_alloc &) { job.result = Result::Failed; }
+        job.done = true;
+        return nullptr;
+    }
+
+private:
+    static Result error() {
+        switch (errno) {
+        case ENOSPC: return Result::NoSpace;
+        case EACCES: case EPERM: case EROFS: return Result::Denied;
+        case EEXIST: case EAGAIN: case ENOENT: return Result::Conflict;
+        default: return Result::Failed;
+        }
+    }
+
+    static bool sync(int fd) {
+        while (fsync(fd)) if (errno != EINTR) return false;
+        return true;
+    }
+
+    Result write_text(int fd) const {
+        for (size_t pos = 0; pos < text.size();) {
+            if (cancel) return Result::Cancelled;
+            auto n = write(fd, text.data() + pos, std::min<size_t>(16384, text.size() - pos));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return error();
+            if (!n) return Result::Failed;
+            pos += n;
+        }
+        return sync(fd) ? Result::Saved : error();
+    }
+
+    Result publish(int dir, const char *temp) {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            auto epoch = szpont_tree_epoch();
+            if (!epoch || fversion(dir, &parent) || !DocumentLaunch::same_object(parent, target.parent))
+                return Result::Conflict;
+            if (cancel) return Result::Cancelled;
+            // The guarded rename is the commit point. Never adopt a newer
+            // destination version, even when retrying an unrelated tree race.
+            if (!szpont_publish_sibling(temp, target.path.c_str(), &published,
+                    target.version ? &*target.version : nullptr, &parent, epoch)) {
+                file_version_t after{};
+                if (!sync(dir) || fversion(dir, &after)) return Result::Unsynced;
+                parent = after;
+                return Result::Saved;
+            }
+            if (errno != EAGAIN) return error();
+            if (epoch == szpont_tree_epoch()) break;
+        }
+        return Result::Conflict;
+    }
+
+    Result stage(int dir, const char *name, const char *temp) {
+        if (fversion(dir, &parent) || !DocumentLaunch::same_object(parent, target.parent)) return Result::Conflict;
+        if (cancel) return Result::Cancelled;
+        int fd = openat(dir, name, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd < 0) return error();
+        auto status = write_text(fd);
+        if (fversion(fd, &published)) status = Result::Failed;
+        if (close(fd) && status == Result::Saved) status = error();
+        if (status == Result::Saved) status = sync(dir) ? publish(dir, temp) : error();
+        if (status != Result::Saved && status != Result::Unsynced) {
+            if (!published.filesystem || szpont_publish_file(temp, nullptr, 0, &published, nullptr) || !sync(dir))
+                return Result::CleanupFailed;
+        }
+        return status;
+    }
+
+    Result save() {
+        const auto &path = target.path;
+        if (text.empty() || text.find('\0') != text.npos || !SzpontUI::Utf8::valid(text) ||
+            path.empty() || path.front() != '/' || path.size() >= PATH_MAX || path.find('\0') != path.npos)
+            return Result::Failed;
+        if (target.conflict()) return Result::Conflict;
+        struct stat st{};
+        if (target.version) {
+            if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode)) return Result::Conflict;
+            if (access(path.c_str(), W_OK)) return error();
+        }
+        auto slash = path.rfind('/');
+        auto folder = path.substr(0, slash ? slash : 1);
+        unsigned long nonce;
+        if (getentropy(&nonce, sizeof(nonce))) return Result::Failed;
+        auto name = ".sz-clip-" + std::to_string(nonce);
+        auto temp = path.substr(0, slash + 1) + name;
+        if (temp == path || temp.size() >= PATH_MAX) return Result::Failed;
+        int dir = open(folder.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir < 0) return error();
+        auto status = stage(dir, name.c_str(), temp.c_str());
+        if (close(dir) && status == Result::Saved) return Result::Unsynced;
+        return status;
+    }
+};
+
+} // namespace SzpontDesktop

@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include "Config.hpp"
 #include "ClipboardManager.hpp"
+#include "ClipboardDocumentExport.hpp"
 #include "LaunchHistory.hpp"
 #include "DisplayProfile.hpp"
 #include "Shell.hpp"
@@ -386,6 +387,8 @@ public:
           panel_(wm_), launcher_(apps_), session_(clipboard_), remaining_(wm_) {}
 
     ~DesktopSession() {
+        app_.cancel_timer(export_timer_);
+        if (export_job_) pthread_join(export_job_->thread, nullptr);
         app_.cancel_timer(document_timer_);
         if (history_.fd >= 0) app_.unwatch_fd(history_.fd);
         if (pin_job_) app_.unwatch_fd(pin_job_->fd);
@@ -554,6 +557,32 @@ public:
         };
         panel_.on_pin = [this](const std::string &id, bool pin) { pin_app(id, pin); };
         session_.on_settings = [this]() { launch("szpontsettings"); };
+        session_.on_save_document = [this](std::string text) { save_clipboard_document(std::move(text)); };
+        session_.on_cancel_document = [this] {
+            panel_.set_session_active(false);
+            if (export_job_) export_job_->cancel = true;
+            restore_focus();
+        };
+        session_.on_open_document = [this](bool folder) {
+            panel_.set_session_active(false);
+            restore_focus();
+            if (logout_ != Logout::Idle || saved_document_.path.empty()) return;
+            if (folder) {
+                DocumentRequest request;
+                request.selection.files.push_back(saved_document_);
+                request.parent = true;
+                documents_.push_back(std::move(request));
+                return open_next_document();
+            }
+            std::vector<std::string> args{"/usr/bin/szpontedit", DocumentLaunch::document_separator, saved_document_.path};
+            if (!DocumentLaunch::attach(args, {saved_document_})) return report_stale_result();
+            auto startup = wm_.startup_context(true);
+            auto pid = XdgApp::launch_command(std::move(args), {}, XdgApp::LaunchMode::Inherit, &startup);
+            if (pid <= 0) return panel_.report("Cannot open document", "Nie można otworzyć dokumentu");
+            children_.push_back(pid);
+            openers_.push_back(pid);
+            wm_.expect_launch(startup, pid, "szpontedit");
+        };
         clipboard_.on_history_changed = [this] {
             session_.refresh_history();
             if (logout_ != Logout::ClipboardDecision) return;
@@ -1576,11 +1605,73 @@ private:
     }
 
     void layout_picker() {
-        picker_->set_title(shell_text("Open document", "Otwórz dokument"));
+        if (export_bytes_) picker_->set_title(std::string(shell_text("Save as document", "Zapisz jako dokument")) +
+                                              " · " + std::to_string(export_bytes_) + " B · UTF-8");
+        else picker_->set_title(shell_text("Open document", "Otwórz dokument"));
         Size size{std::min(workarea_.width, ui_px(720)), std::min(workarea_.height, ui_px(552))};
         if (picker_->size() != size) picker_->resize(size);
         picker_->set_position({workarea_.x + (workarea_.width - size.width) / 2,
                                workarea_.y + (workarea_.height - size.height) / 2});
+    }
+
+    void save_clipboard_document(std::string text) {
+        panel_.set_session_active(false);
+        if (logout_ != Logout::Idle || export_job_) return;
+        if (picker_ && picker_->is_visible()) return focus_popup(*picker_);
+        export_bytes_ = text.size();
+        picker_ = std::make_shared<FilePicker>(shell_text("Save as document", "Zapisz jako dokument"), true,
+                                               shell_text("Clipboard.txt", "Schowek.txt"));
+        picker_->set_override_redirect(true);
+        picker_->set_save_extension(".txt");
+        picker_->on_close.connect([this] {
+            if (picker_focused()) wm_.activate_window(wm_.focused_client());
+        });
+        // Signal copies callbacks during emission. Move the bytes only once,
+        // leaving the picker with no clipboard data after approval.
+        auto snapshot = std::make_shared<std::string>(std::move(text));
+        picker_->on_save().connect([this, snapshot](const FilePicker::SaveTarget &target) {
+            if (logout_ != Logout::Idle || export_job_ || snapshot->empty()) return;
+            auto job = std::make_unique<ClipboardDocumentExport>();
+            job->text.swap(*snapshot);
+            job->target = target;
+            if (pthread_create(&job->thread, nullptr, ClipboardDocumentExport::run, job.get()))
+                return panel_.report("Cannot start document save", "Nie można rozpocząć zapisu dokumentu");
+            export_job_ = std::move(job);
+            session_.document_status(true);
+            export_timer_ = app_.set_interval(40, [this] { poll_clipboard_document(); });
+        });
+        layout_picker();
+        picker_->show();
+        focus_popup(*picker_);
+    }
+
+    void poll_clipboard_document() {
+        if (!export_job_ || !export_job_->done) return;
+        app_.cancel_timer(export_timer_);
+        export_timer_ = 0;
+        auto job = std::move(export_job_);
+        pthread_join(job->thread, nullptr);
+        using Result = ClipboardDocumentExport::Result;
+        if (job->result == Result::Saved || job->result == Result::Unsynced)
+            saved_document_ = {job->target.path, job->published, job->parent};
+        session_.document_status(false, saved_document_.path);
+        if (logout_ != Logout::Idle) {
+            if (job->result == Result::Saved) {
+                wait_for_clients();
+                return schedule_review();
+            }
+            cancel_logout();
+        }
+        switch (job->result) {
+        case Result::Saved: return panel_.report("Document saved — open from Session", "Zapisano dokument — otwórz z menu Sesja");
+        case Result::Unsynced: return panel_.report("Document published; sync unconfirmed", "Zapisano dokument bez potwierdzenia synchronizacji");
+        case Result::Cancelled: return panel_.report("Document save cancelled", "Anulowano zapis dokumentu");
+        case Result::Conflict: return panel_.report("Destination changed; save again", "Cel zmieniony — zapisz ponownie");
+        case Result::NoSpace: return panel_.report("Document not saved: disk full", "Nie zapisano dokumentu: brak miejsca");
+        case Result::Denied: return panel_.report("Document not saved: access denied", "Nie zapisano dokumentu: odmowa dostępu");
+        case Result::CleanupFailed: return panel_.report("Check temporary file in destination", "Sprawdź plik tymczasowy w katalogu docelowym");
+        case Result::Failed: return panel_.report("Document save failed", "Błąd zapisu dokumentu");
+        }
     }
 
     void pick_documents() {
@@ -1590,6 +1681,7 @@ private:
         panel_.set_launcher_active(false);
         panel_.set_session_active(false);
         if (picker_ && picker_->is_visible()) return focus_popup(*picker_);
+        export_bytes_ = 0;
         picker_ = std::make_shared<FilePicker>(shell_text("Open document", "Otwórz dokument"), false, "");
         picker_->set_override_redirect(true);
         picker_->set_multiple(true);
@@ -1923,6 +2015,10 @@ private:
         panel_.set_launcher_active(false);
         panel_.set_session_active(false);
         if (install_prompt_ && install_prompt_->is_visible()) install_dialog_->dismiss();
+        if (export_job_) {
+            logout_ = Logout::Saving;
+            return panel_.report("Waiting for document save…", "Oczekiwanie na zapis dokumentu…");
+        }
         panel_.report("Signing out… Alt+Q for options", "Wylogowywanie… Alt+Q: opcje");
         wait_for_clients();
         schedule_review();
@@ -2104,7 +2200,7 @@ private:
         if (review_timer_) return;
         review_timer_ = app_.set_timeout(delay, [this] {
             review_timer_ = 0;
-            if (logout_ == Logout::Idle) return;
+            if (logout_ == Logout::Idle || export_job_) return;
             if (logout_ == Logout::PinCancel || logout_ == Logout::HistoryCancel ||
                 logout_ == Logout::SearchCancel || logout_ == Logout::ClipboardCancel) return cancel_logout();
             reap();
@@ -2368,6 +2464,10 @@ private:
     LauncherWindow launcher_;
     bool super_down_{};
     std::shared_ptr<FilePicker> picker_;
+    size_t export_bytes_{};
+    std::unique_ptr<ClipboardDocumentExport> export_job_;
+    TimerId export_timer_{};
+    DocumentLaunch::File saved_document_;
     struct DocumentRequest {
         DocumentSearch::Selection selection;
         bool parent{};
