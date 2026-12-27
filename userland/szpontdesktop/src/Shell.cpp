@@ -932,12 +932,13 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     add_child(search_);
     saved_name_ = std::make_shared<TextBox>();
     add_child(saved_name_);
-    for (auto *button : {&saved_button_, &save_button_, &rename_button_, &delete_button_}) {
+    for (auto *button : {&saved_button_, &save_button_, &rename_button_, &delete_button_, &update_button_}) {
         *button = std::make_shared<Button>();
         add_child(*button);
     }
     using Edit = SavedDocumentSearches::Edit;
     saved_button_->on_click.connect([this] { toggle_saved(); });
+    update_button_->on_click.connect([this] { update_saved(); });
     save_button_->on_click.connect([this] { edit_saved(Edit::Create); });
     rename_button_->on_click.connect([this] { edit_saved(Edit::Rename); });
     delete_button_->on_click.connect([this] { edit_saved(Edit::Remove); });
@@ -984,7 +985,15 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     actions_->on_click.connect([this] { if (recent_) remove_recent(true); else toggle_actions(); });
     search_->on_text_changed.connect([this](const std::string &) { if (action_app_.empty()) filter(); });
     search_->on_return_pressed.connect([this](const std::string &) { launch(list_->selected()); });
-    list_->on_selected.connect([this](int) { update_button(); update(); });
+    list_->on_selected.connect([this](int index) {
+        if (choosing_location_ && candidate_ >= 0 && candidate_ != index) {
+            candidate_ = -1;
+            retry_revision_ = 0;
+            edit_status_ = nullptr;
+        }
+        update_button();
+        update();
+    });
     list_->on_activated.connect([this](int index) { launch(index); });
 }
 
@@ -1011,6 +1020,7 @@ LauncherWindow::~LauncherWindow() { cancel_search(); }
 
 void LauncherWindow::toggle_files() {
     if (!action_app_.empty()) return;
+    clear_location_choice();
     browsing_saved_ = false;
     choosing_location_ = false;
     recent_ = false;
@@ -1022,12 +1032,22 @@ void LauncherWindow::toggle_files() {
 }
 
 void LauncherWindow::toggle_locations() {
+    clear_location_choice();
     choosing_location_ = !choosing_location_;
+    picker_scope_ = scope_;
     filter();
     if (!choosing_location_) search_->set_focus();
 }
 
+void LauncherWindow::clear_location_choice() {
+    location_choices_.clear();
+    candidate_ = -1;
+    retry_revision_ = 0;
+    edit_status_ = nullptr;
+}
+
 void LauncherWindow::toggle_content() {
+    if (choosing_location_ && editing_) return;
     kind_ = kind_ == DocumentKind::Content ? DocumentKind::Any : DocumentKind::Content;
     if (choosing_location_) { update_button(); return; }
     filter();
@@ -1035,6 +1055,7 @@ void LauncherWindow::toggle_content() {
 }
 
 void LauncherWindow::cycle_kind() {
+    if (choosing_location_ && editing_) return;
     kind_ = kind_ == DocumentKind::Any ? DocumentKind::Text :
             kind_ == DocumentKind::Text ? DocumentKind::Image :
             kind_ == DocumentKind::Image ? DocumentKind::Directory : DocumentKind::Any;
@@ -1050,6 +1071,13 @@ void LauncherWindow::reset_ranges() {
 
 void LauncherWindow::cycle_scope(bool reset) {
     if (!files_) return;
+    if (!reset && editing_ && !location_.empty() && !choosing_location_) return toggle_locations();
+    clear_location_choice();
+    if (choosing_location_ && editing_ && !reset) {
+        picker_scope_ = picker_scope_ == DocumentScope::Both ? DocumentScope::Standard :
+                        picker_scope_ == DocumentScope::Standard ? DocumentScope::Bookmarks : DocumentScope::Both;
+        return filter();
+    }
     location_.clear();
     location_version_ = {};
     if (reset) {
@@ -1078,6 +1106,7 @@ void LauncherWindow::cycle_scope(bool reset) {
 
 void LauncherWindow::toggle_recent() {
     if (!action_app_.empty()) return;
+    clear_location_choice();
     browsing_saved_ = false;
     choosing_location_ = false;
     files_ = false;
@@ -1112,6 +1141,7 @@ void LauncherWindow::remove_recent(bool all) {
 }
 
 void LauncherWindow::cancel_search() {
+    if (choosing_location_) clear_location_choice();
     marked_.clear();
     ++search_generation_;
     auto *app = Application::instance();
@@ -1205,12 +1235,21 @@ const char *SavedDocumentSearches::Entry::parse_ranges(DocumentFilters &filters)
 }
 
 SavedDocumentSearches::Entry LauncherWindow::criteria() const {
-    return {saved_name_->text(), search_->text(), scope_, kind_, location_, location_version_,
-            min_size_->text(), max_size_->text(), date_from_->text(), date_to_->text()};
+    SavedDocumentSearches::Entry value{saved_name_->text(), search_->text(), scope_, kind_, location_, location_version_,
+                                      min_size_->text(), max_size_->text(), date_from_->text(), date_to_->text()};
+    if (choosing_location_ && documents_ && candidate_ >= 0 && size_t(candidate_) < location_choices_.size()) {
+        value.scope = picker_scope_;
+        value.location = candidate_ ? documents_->locations[candidate_ - 1] : std::string{};
+        value.directory = location_choices_[candidate_];
+    }
+    return value;
 }
 
 void LauncherWindow::toggle_saved() {
     if (!files_) return;
+    copy_draft_.reset();
+    if (choosing_location_ && candidate_ >= 0 && candidate_ == list_->selected()) copy_draft_ = criteria();
+    clear_location_choice();
     browsing_saved_ = !browsing_saved_;
     choosing_location_ = false;
     if (browsing_saved_) {
@@ -1246,6 +1285,10 @@ void LauncherWindow::edit_saved(SavedDocumentSearches::Edit edit) {
     if (!browsing_saved_) return;
     using Edit = SavedDocumentSearches::Edit;
     auto value = criteria();
+    if (edit == Edit::Create && copy_draft_) {
+        value = *copy_draft_;
+        value.name = saved_name_->text();
+    }
     int index = list_->selected();
     if (edit != Edit::Create && (index < 0 || size_t(index) >= saved_.entries().size())) return;
     if (edit != Edit::Remove && search_key(value.name).empty()) {
@@ -1257,8 +1300,18 @@ void LauncherWindow::edit_saved(SavedDocumentSearches::Edit edit) {
         saved_status_ = shell_text("Check name, query and filters", "Sprawdź nazwę, zapytanie i filtry");
         return update();
     }
+    bool editing_target = editing_ && edit != Edit::Create &&
+                          saved_.entries()[index].revision == editing_->revision;
     auto status = saved_.edit(edit, index, std::move(value));
     if (status == ProfileSave::Saved || status == ProfileSave::PublishedUnsynced) {
+        if (edit == Edit::Create && copy_draft_) {
+            copy_draft_.reset();
+            return restore_saved(int(saved_.entries().size()) - 1);
+        }
+        if (editing_target) {
+            if (edit == Edit::Rename) editing_ = saved_.entries().back();
+            else editing_.reset();
+        }
         saved_name_->set_text({});
         show_saved(status == ProfileSave::Saved ? nullptr : shell_text("Disk sync pending", "Nie potwierdzono zapisu na dysk"));
         if (edit != Edit::Remove) list_->set_selected(int(saved_.entries().size()) - 1);
@@ -1278,6 +1331,7 @@ void LauncherWindow::restore_saved(int index) {
     if (!saved_.refresh() || std::none_of(saved_.entries().begin(), saved_.entries().end(), [&](const auto &now) {
         return now.name == e.name && now.revision == e.revision;
     })) return show_saved(shell_text("Search changed or unavailable", "Wyszukiwanie zmienione lub niedostępne"));
+    editing_ = e;
     scope_ = e.scope;
     kind_ = e.kind;
     location_ = e.location;
@@ -1288,6 +1342,48 @@ void LauncherWindow::restore_saved(int index) {
     date_from_->set_text(e.from);
     date_to_->set_text(e.to);
     toggle_saved();
+}
+
+void LauncherWindow::update_saved() {
+    if (!files_ || browsing_saved_ || !editing_ || !marked_.empty()) return;
+    auto value = criteria();
+    value.name = editing_->name;
+    value.revision = retry_revision_ ? retry_revision_ : editing_->revision;
+    if (choosing_location_ && (!documents_ || candidate_ < 0 || candidate_ != list_->selected() ||
+                               size_t(candidate_) >= location_choices_.size())) return;
+    auto report = [this](const char *message) {
+        edit_status_ = message;
+        update_button();
+        update();
+    };
+    if (!value.valid()) return report(shell_text("Check query and filters", "Sprawdź zapytanie i filtry"));
+    if (!value.location_current()) return report(shell_text("Folder changed. Reopen F5", "Katalog zmieniony. Otwórz F5 ponownie"));
+    auto status = saved_.edit(SavedDocumentSearches::Edit::Update, -1, value);
+    if (status == ProfileSave::Conflict || status == ProfileSave::Indeterminate) {
+        retry_revision_ = 0;
+        if (!saved_.refresh()) return report(shell_text("Read failed. Retry", "Błąd odczytu. Ponów zapis"));
+        for (const auto &now : saved_.entries()) {
+            if (now.name != value.name) continue;
+            if (now.revision == editing_->revision)
+                return report(shell_text("Conflict. Retry save", "Konflikt. Ponów zapis"));
+            // Only an explicit second action may replace this exact revision.
+            retry_revision_ = now.revision;
+            return report(shell_text("Changed. Overwrite or F11: copy", "Zmieniono. Nadpisz lub F11: kopia"));
+        }
+        return report(shell_text("Entry gone. F11: save copy", "Brak wpisu. F11: zapisz kopię"));
+    }
+    if (status != ProfileSave::Saved && status != ProfileSave::PublishedUnsynced)
+        return report(shell_text("Save failed. Retry", "Błąd zapisu. Spróbuj ponownie"));
+    editing_ = saved_.entries().back();
+    scope_ = editing_->scope;
+    location_ = editing_->location;
+    location_version_ = editing_->directory;
+    choosing_location_ = false;
+    clear_location_choice();
+    filter();
+    report(status == ProfileSave::PublishedUnsynced ? shell_text("Disk sync pending", "Nie potwierdzono zapisu na dysk") :
+           saved_.temporary() ? shell_text("Updated for session", "Zmieniono w tej sesji") : shell_text("Updated", "Zaktualizowano"));
+    search_->set_focus();
 }
 
 bool LauncherWindow::check_location() {
@@ -1308,9 +1404,11 @@ void LauncherWindow::find_documents(std::u32string query) {
     DocumentFilters filters{scope_, kind_, location_};
     range_error_ = nullptr;
     if (choosing_location_) {
+        if (editing_) filters.scope = picker_scope_;
         query.clear();
         filters.location.clear();
     } else {
+        if (!check_location()) return;
         filters.location_version = location_version_;
         range_error_ = criteria().parse_ranges(filters);
         if (kind_ == DocumentKind::Content && query.size() > DocumentContentSearch::max_query)
@@ -1407,9 +1505,21 @@ void LauncherWindow::show_results(bool preserve_view) {
     int selected = 0;
     if (choosing_location_) {
         entries.push_back({shell_text("All locations", "Wszystkie lokalizacje"), {}, ":folder"});
+        location_choices_.assign(1, {});
         for (const auto &path : documents_->locations) {
-            if (path == location_) selected = int(entries.size());
-            entries.push_back({path.substr(path.rfind('/') + 1), path, ":folder"});
+            file_version_t version{};
+            if (szpont_lversion(path.c_str(), &version)) version = {};
+            location_choices_.push_back(version);
+            std::string title = path.substr(path.rfind('/') + 1);
+            if (!version.filesystem) title = shell_text("Unavailable", "Niedostępny");
+            else if (editing_ && !editing_->location.empty()) {
+                bool same = DocumentLaunch::same_object(editing_->directory, version);
+                if (same) selected = int(entries.size());
+                title = (same ? shell_text("Same folder: ", "Ten sam katalog: ") :
+                         path == editing_->location ? shell_text("Replacement: ", "Podmieniony katalog: ") :
+                         shell_text("Different folder: ", "Inny katalog: ")) + title;
+            } else if (path == location_) selected = int(entries.size());
+            entries.push_back({std::move(title), path, ":folder"});
         }
     } else {
         for (const auto &match : documents_->results) {
@@ -1519,6 +1629,10 @@ void LauncherWindow::set_apps(AppCatalog apps) {
 
 void LauncherWindow::filter(const std::string *restore_id) {
     if (browsing_saved_) return;
+    if (files_) {
+        retry_revision_ = 0;
+        edit_status_ = nullptr;
+    }
     cancel_search();
     const auto query = recent_ ? std::u32string{} : search_key(search_->text());
     if (files_) return find_documents(query);
@@ -1591,12 +1705,19 @@ void LauncherWindow::update_button() {
     saved_button_->set_text(browsing_saved_ ? shell_text("Back (F11)", "Wstecz (F11)") : shell_text("Saved (F11)", "Zapisane (F11)"));
     saved_name_->set_visible(browsing_saved_);
     for (auto &b : {save_button_, rename_button_, delete_button_}) b->set_visible(browsing_saved_);
-    pick_->set_visible(!browsing_saved_);
+    bool editing = files_ && !browsing_saved_ && editing_ && marked_.empty();
+    update_button_->set_visible(editing);
+    update_button_->set_enabled(editing && (!choosing_location_ || candidate_ >= 0));
+    update_button_->set_text(retry_revision_ ? shell_text("Overwrite", "Nadpisz") :
+                             choosing_location_ ? shell_text("Confirm", "Zatwierdź") : shell_text("Update", "Aktualizuj"));
+    pick_->set_visible(!browsing_saved_ && !editing);
     remove_->set_visible(recent_);
     remember_->set_visible(recent_);
     bool filters = files_ && !browsing_saved_;
     history_->set_visible(!filters);
     content_button_->set_visible(filters);
+    content_button_->set_enabled(!choosing_location_ || !editing_);
+    kind_button_->set_enabled(!choosing_location_ || !editing_);
     content_button_->set_text(kind_ == DocumentKind::Content ? shell_text("Names (F12)", "Nazwy (F12)") :
                               shell_text("Content (F12)", "Treść (F12)"));
     scope_button_->set_visible(filters);
@@ -1624,7 +1745,7 @@ void LauncherWindow::update_button() {
                              files_ ? shell_text("Search files and folders", "Szukaj plików i katalogów") : shell_text("Search applications", "Szukaj aplikacji"));
     if (browsing_saved_) {
         saved_name_->set_placeholder(shell_text("New search name", "Nowa nazwa wyszukiwania"));
-        save_button_->set_text(shell_text("Save current", "Zapisz bieżące"));
+        save_button_->set_text(copy_draft_ ? shell_text("Save copy", "Zapisz kopię") : shell_text("Save current", "Zapisz bieżące"));
         rename_button_->set_text(shell_text("Rename", "Zmień nazwę"));
         delete_button_->set_text(shell_text("Delete", "Usuń"));
         actions_->set_text(shell_text("Run (F10)", "Uruchom (F10)"));
@@ -1655,8 +1776,9 @@ void LauncherWindow::update_button() {
             ? shell_text("Unmark (F1)", "Odznacz (F1)") : shell_text("Mark (F1)", "Zaznacz (F1)"));
         previous_page_->set_text(shell_text("Previous (F2)", "Wstecz (F2)"));
         next_page_->set_text(shell_text("Next (F3)", "Dalej (F3)"));
-        std::string label = scope_ == DocumentScope::Standard ? shell_text("Standard folders", "Katalogi standardowe") :
-                            scope_ == DocumentScope::Bookmarks ? shell_text("Bookmarks", "Zakładki") :
+        auto scope = choosing_location_ && editing_ ? picker_scope_ : scope_;
+        std::string label = scope == DocumentScope::Standard ? shell_text("Standard folders", "Katalogi standardowe") :
+                            scope == DocumentScope::Bookmarks ? shell_text("Bookmarks", "Zakładki") :
                             shell_text("Folders + bookmarks", "Katalogi + zakładki");
         label += " (F8)";
         if (scope_unsaved_) label += shell_text(" — unsaved", " — niezapisane");
@@ -1729,9 +1851,23 @@ void LauncherWindow::launch(int index) {
     if (choosing_location_) {
         if (!documents_ || !documents_->done || search_failed_ || index < 0 ||
             size_t(index) > documents_->locations.size()) return;
+        if (size_t(index) >= location_choices_.size()) return;
         auto path = index ? documents_->locations[index - 1] : std::string{};
-        file_version_t version{};
-        if (index && (szpont_lversion(path.c_str(), &version) || !version.filesystem)) return filter();
+        auto version = location_choices_[index];
+        file_version_t now{};
+        if (index && (!version.filesystem || szpont_lversion(path.c_str(), &now) ||
+                      !DocumentLaunch::same_object(version, now))) return filter();
+        if (editing_) {
+            candidate_ = index;
+            retry_revision_ = 0;
+            edit_status_ = !index ? shell_text("Confirm all locations", "Potwierdź wszystkie lokalizacje") :
+                DocumentLaunch::same_object(editing_->directory, version) ?
+                shell_text("Confirm same folder", "Potwierdź ten sam katalog") :
+                shell_text("Confirm different folder", "Potwierdź inny katalog");
+            update_button();
+            update();
+            return;
+        }
         location_ = std::move(path);
         location_version_ = version;
         toggle_locations();
@@ -1784,6 +1920,9 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 
 void LauncherWindow::dismiss() {
     cancel_search();
+    clear_location_choice();
+    editing_.reset();
+    copy_draft_.reset();
     browsing_saved_ = false;
     files_ = false;
     reset_ranges();
@@ -1849,6 +1988,7 @@ void LauncherWindow::layout_controls() {
         min_size_->set_bounds({x, y, field, row});
         max_size_->set_bounds({x + field + gap, y, field, row});
         y += row + gap;
+        if (editing_) y += ui_px(21);
     }
     int footer_tab = std::min(tab, (width() - 2 * pad - 2 * gap) / 3);
     mark_->set_bounds({pad, footer, footer_tab, row});
@@ -1856,6 +1996,7 @@ void LauncherWindow::layout_controls() {
     int pick_x = pad + (files_ ? footer_tab + gap : 0);
     int pick_end = files_ && marked_.empty() ? saved_button_->bounds().x - gap : width() - pad;
     pick_->set_bounds({pick_x, footer, pick_end - pick_x, row});
+    update_button_->set_bounds(pick_->bounds());
     int bottom = pick_->bounds().y - gap;
     if (files_) {
         previous_page_->set_bounds({pad, bottom - row, tab, row});
@@ -1892,6 +2033,13 @@ void LauncherWindow::on_paint(Painter &painter) {
         };
         label(date_from_->bounds(), shell_text("Modified", "Modyfikacja"));
         label(min_size_->bounds(), shell_text("Size", "Rozmiar"));
+        if (editing_) {
+            std::string status = edit_status_ ? edit_status_ : shell_text("Editing", "Edycja");
+            status += " · " + editing_->name;
+            if (choosing_location_ && !editing_->location.empty()) status += " · " + editing_->location;
+            painter.draw_text({ui_px(14), list_->bounds().y - ui_px(21), width() - ui_px(28), ui_px(21)},
+                              status, theme.caption_font(), theme.text_secondary());
+        }
     }
     if (files_ && !choosing_location_ && ready && !documents_->results.empty()) {
         std::string status = shell_text("Page ", "Strona ") + std::to_string(documents_->page);
@@ -1927,6 +2075,8 @@ void LauncherWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_F6) toggle_files();
     else if (event.keysym() == XK_F7) toggle_recent();
     else if (files_ && event.keysym() == XK_F11) toggle_saved();
+    else if (files_ && !browsing_saved_ && event.modifiers().ctrl && event.keysym() == XK_s && !retry_revision_)
+        update_saved();
     else if (browsing_saved_) {
         if (event.keysym() == XK_Escape) toggle_saved();
         else if (event.keysym() == XK_F10) launch(list_->selected());

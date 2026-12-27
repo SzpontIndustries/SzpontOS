@@ -19,6 +19,16 @@ public:
         unsigned long revision{};
 
         const char *parse_ranges(DocumentFilters &filters) const;
+        bool location_current() const {
+            if (location.empty()) return true;
+            char resolved[PATH_MAX];
+            struct stat st{};
+            file_version_t now{};
+            return realpath(location.c_str(), resolved) && location == resolved &&
+                   !lstat(location.c_str(), &st) && S_ISDIR(st.st_mode) &&
+                   !access(location.c_str(), R_OK | X_OK) && !szpont_lversion(location.c_str(), &now) &&
+                   DocumentLaunch::same_object(directory, now);
+        }
         bool valid() const {
             DocumentFilters filters{scope, kind, location};
             if (!text(name, 96) || search_key(name).empty() || !text(query, 512) ||
@@ -32,7 +42,7 @@ public:
         }
     };
 
-    enum class Edit { Create, Rename, Remove };
+    enum class Edit { Create, Update, Rename, Remove };
     using Save = SzpontUI::ProfileSave;
     using List = std::vector<Entry>;
     const List &entries() const { return entries_; }
@@ -48,13 +58,16 @@ public:
     }
 
     Save edit(Edit action, int index, Entry value) {
-        if (action != Edit::Create && (index < 0 || size_t(index) >= entries_.size())) return Save::Conflict;
+        if ((action == Edit::Rename || action == Edit::Remove) &&
+            (index < 0 || size_t(index) >= entries_.size())) return Save::Conflict;
         List next;
         auto prepare = [&](List &current) {
             // Replay just this operation against the locked snapshot. A fresh
             // token also distinguishes a deleted and recreated name.
             if (action != Edit::Create) {
-                const auto &base = entries_[index];
+                // Updates carry the revision restored into the editor, independent
+                // of list refreshes or selection changes while editing.
+                const auto &base = action == Edit::Update ? value : entries_[index];
                 auto found = std::find_if(current.begin(), current.end(), [&](const Entry &e) {
                     return e.name == base.name && e.revision == base.revision;
                 });
@@ -68,6 +81,7 @@ public:
             }
             if (action != Edit::Remove) {
                 if (current.size() >= limit || !value.valid()) return Save::Failed;
+                if (action != Edit::Rename && !value.location_current()) return Save::Failed;
                 if (duplicate(current, value.name)) return Save::Conflict;
                 if (getentropy(&value.revision, sizeof(value.revision)) || !value.revision) return Save::Failed;
                 current.push_back(std::move(value));
@@ -94,7 +108,8 @@ public:
             }
             return true;
         }, error, [&](const std::string &path, int) {
-            return attached() && path == directory_ + '/' + profile_ + ".conf";
+            return attached() && path == directory_ + '/' + profile_ + ".conf" &&
+                   ((action != Edit::Update && action != Edit::Create) || next.back().location_current());
         });
     }
 
