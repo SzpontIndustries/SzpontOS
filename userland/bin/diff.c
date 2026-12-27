@@ -11,11 +11,14 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "diff_encoding.h"
 
 enum { MAX_BYTES = 16 * 1024 * 1024, MAX_LINES = 500000 };
 static int context = 3;
 static bool brief, text_mode, ignore_all, ignore_change, ignore_trailing;
 static bool recursive, new_file;
+static bool decoded;
+static Encoding encodings[2];
 
 struct line {
     uint32_t start, end, hash;
@@ -129,6 +132,41 @@ static bool verify(struct document *doc) {
         }
         if (changed) return problem(doc->name, "file changed while reading");
     }
+    return true;
+}
+
+/* Only replace the raw snapshot after verify() has checked its bytes. */
+static bool decode_document(struct document *doc, Encoding enc) {
+    const unsigned char *p = doc->data;
+    if (enc == AUTO) {
+        if (doc->size >= 2 && unit16(p, UTF16LE) == 0xfeff) enc = UTF16LE;
+        else if (doc->size >= 2 && unit16(p, UTF16BE) == 0xfeff) enc = UTF16BE;
+        else enc = UTF8;
+    }
+    /* At most three UTF-8 bytes per input byte (legacy punctuation). */
+    char *out = malloc(doc->size * (enc == UTF8 ? 1 : 3) + 1);
+    if (!out) return problem(doc->name, "out of memory");
+    size_t used = 0;
+    bool cr = false;
+    for (size_t i = 0; i < doc->size;) {
+        unsigned c;
+        int width = decode_scalar(enc, p + i, doc->size - i, &c);
+        if (width <= 0 || !c || ((enc == UTF16LE || enc == UTF16BE) &&
+            ((c < 32 && c != '\t' && c != '\n' && c != '\r' && c != '\f') ||
+             (c >= 127 && c < 160) || c == 0xfffe || c == 0xffff))) {
+            static const char *names[] = {"auto", "UTF-8", "UTF-16LE", "UTF-16BE", "Windows-1250", "ISO-8859-2"};
+            fprintf(stderr, "diff: %s: invalid %s text at byte %zu\n", doc->name, names[enc], i + 1);
+            free(out);
+            return false;
+        }
+        if ((i || c != 0xfeff) && !(cr && c == '\n'))
+            used += encode_utf8(out + used, c == '\r' ? '\n' : c);
+        cr = c == '\r';
+        i += width;
+    }
+    free(doc->data);
+    doc->data = (unsigned char *)out;
+    doc->size = used;
     return true;
 }
 
@@ -297,9 +335,30 @@ static void show_line(char op, struct document *doc, int index) {
     if (doc->data[line.end-1] != '\n') put("\n\\ No newline at end of file\n");
 }
 
+static void label(const struct document *doc) {
+    const char *name = doc->missing ? "/dev/null" : doc->name;
+    if (!decoded) { put(name); put("\n"); return; }
+    /* Escape non-UTF-8 filenames and record delimiters. Use the optional
+     * header field to distinguish logical lines from raw LF records. */
+    size_t len = strlen(name);
+    while (len) {
+        unsigned c;
+        int n = decode_scalar(UTF8, (const unsigned char *)name, len, &c);
+        if (n <= 0 || c < 32 || c == 127) {
+            char escape[5];
+            snprintf(escape, sizeof(escape), "\\x%02X", (unsigned char)*name);
+            put(escape);
+            n = 1;
+        } else emit(name, n);
+        name += n;
+        len -= n;
+    }
+    put("\tSzpontEdit UTF-8 logical lines\n");
+}
+
 static void unified(void) {
-    put("--- "); put(old.missing ? "/dev/null" : old.name);
-    put("\n+++ "); put(new.missing ? "/dev/null" : new.name); put("\n");
+    put("--- "); label(&old);
+    put("+++ "); label(&new);
     int pos = 0, x = 0, y = 0;
     while (pos < length) {
         int first = pos;
@@ -341,6 +400,7 @@ static int different(const char *kind, const char *a, const char *b) {
 }
 
 static int compare(void) {
+    if (decoded && (!decode_document(&old, encodings[0]) || !decode_document(&new, encodings[1]))) return 2;
     if (old.size == new.size && !memcmp(old.data, new.data, old.size)) return 0;
     bool binary = !text_mode && (memchr(old.data, 0, old.size) || memchr(new.data, 0, new.size));
     if (!binary && (!brief || ignore_change || ignore_all || ignore_trailing)) {
@@ -414,7 +474,17 @@ static int compare_files(const struct document pair[2]) {
     int result = 2;
     if (open_document(&old) && open_document(&new)) {
         /* Keep the full second read for coarse timestamps within the document limit. */
-        if (brief && !ignore_all && !ignore_change && !ignore_trailing && !old.input && !new.input &&
+        if (decoded && old.input && new.input) {
+            if (load(&old) && verify(&old)) {
+                new.size = old.size;
+                new.data = malloc(old.size + 1);
+                if (!new.data) problem(new.name, "out of memory");
+                else {
+                    memcpy(new.data, old.data, old.size);
+                    result = compare();
+                }
+            }
+        } else if (!decoded && brief && !ignore_all && !ignore_change && !ignore_trailing && !old.input && !new.input &&
             (old.missing || S_ISREG(old.initial.st_mode)) && (new.missing || S_ISREG(new.initial.st_mode)) &&
             ((old.initial.st_mtim.tv_nsec && new.initial.st_mtim.tv_nsec) ||
              old.initial.st_size > MAX_BYTES || new.initial.st_size > MAX_BYTES)) {
@@ -672,7 +742,7 @@ static int walk(int depth, bool missing_left, bool missing_right) {
         problem(paths[0], "both operands are missing");
         return 2;
     }
-    if (pair[0].input && pair[1].input) return 0;
+    if (!decoded && pair[0].input && pair[1].input) return 0;
     mode_t a = pair[0].input ? S_IFREG : pair[0].initial.st_mode & S_IFMT;
     mode_t b = pair[1].input ? S_IFREG : pair[1].initial.st_mode & S_IFMT;
     if (!recursive) {
@@ -705,10 +775,32 @@ static const char usage[] =
     "  -N, --new-file             treat missing files as empty\n"
     "  -q, --brief                report only whether files differ\n"
     "  -a, --text                 treat NUL-containing files as text\n"
+    "  --encoding ENC             compare logical lines, emit UTF-8 (both files)\n"
+    "  --old-encoding ENC         decode FILE1 (other side defaults to auto)\n"
+    "  --new-encoding ENC         decode FILE2 (other side defaults to auto)\n"
+    "  ENC: auto (BOM or UTF-8), UTF-8, UTF-16LE, UTF-16BE, Windows-1250\n"
+    "       (cp1250), ISO-8859-2 (latin2). CR, LF and CRLF compare alike.\n"
     "  -b, --ignore-space-change  ignore changes in whitespace amount\n"
     "  -w, --ignore-all-space     ignore whitespace except newlines\n"
     "  -Z, --ignore-trailing-space ignore whitespace at line ends\n"
     "Use - for standard input. Exit: 0 equal, 1 different, 2 error.\n";
+
+static bool encoding_option(const char *arg, char **argv, int *index) {
+    const char *names[] = {"--old-encoding", "--new-encoding", "--encoding"};
+    for (int side = 0; side < 3; ++side) {
+        size_t n = strlen(names[side]);
+        if (strncmp(arg, names[side], n) || (arg[n] && arg[n] != '=')) continue;
+        const char *value = arg[n] ? arg + n + 1 : argv[++*index];
+        Encoding enc;
+        if (!value || !*value) error(arg, "expected encoding name");
+        if (!parse_encoding(value, &enc)) error(value, "unsupported encoding");
+        if (side != 1) encodings[0] = enc;
+        if (side != 0) encodings[1] = enc;
+        decoded = true;
+        return true;
+    }
+    return false;
+}
 
 static void set_context(const char *s) {
     if (!s || !*s) error("-U", "expected context line count");
@@ -738,6 +830,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(arg, "--recursive")) recursive = true;
         else if (!strcmp(arg, "--new-file")) new_file = true;
         else if (!strcmp(arg, "--text")) text_mode = true;
+        else if (encoding_option(arg, argv, &i)) continue;
         else if (!strcmp(arg, "--ignore-space-change")) ignore_change = true;
         else if (!strcmp(arg, "--ignore-all-space")) ignore_all = true;
         else if (!strcmp(arg, "--ignore-trailing-space")) ignore_trailing = true;

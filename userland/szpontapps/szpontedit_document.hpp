@@ -290,13 +290,14 @@ struct ChangeFragment {
     std::optional<char> ending; // independent separator edit; zero means EOF
 };
 
-// Native diff counts LF records (a bare CR is data). Keep byte ranges in
-// the expanded UTF-8 snapshot, independent of TextArea's logical lines.
+// Raw patches address expanded LF records. Decoded patches address logical
+// UTF-8 lines and splice the target's separator map alongside the text.
 struct UnifiedPatch {
     struct Hunk {
-        size_t begin{}, end{}, line{};
-        std::string replacement;
+        size_t begin{}, end{}, line{}, ending_end{};
+        std::string replacement, endings;
     };
+    bool logical_lines{};
     std::string target;
     std::vector<Hunk> hunks;
 

@@ -4341,7 +4341,7 @@ bool UnifiedPatch::parse(FileJob &job) {
         return unicode.serialize(out, job.error);
     };
     std::string bytes;
-    if (!expand(job.buffer, target, true) || !expand(job.document.baseline, bytes, false)) return false;
+    if (!expand(job.document.baseline, bytes, false)) return false;
     std::string_view input(bytes);
     auto record = [&](std::string_view &line) {
         auto end = input.find('\n');
@@ -4352,11 +4352,28 @@ bool UnifiedPatch::parse(FileJob &job) {
     };
     // Names are opaque labels. Only the picker snapshot is ever opened.
     std::string_view header;
-    for (auto prefix : {"--- ", "+++ "})
+    constexpr std::string_view marker = "\tSzpontEdit UTF-8 logical lines";
+    for (auto prefix : {"--- ", "+++ "}) {
         if (!record(header) || !consume(header, prefix) || header.empty()) return false;
+        bool marked = header.size() > marker.size() && header.substr(header.size() - marker.size()) == marker;
+        if (*prefix == '-') logical_lines = marked;
+        else if (marked != logical_lines) return false;
+    }
+    if (logical_lines) {
+        if (job.document.baseline.encoding != Encoding::Utf8 || bytes.find('\r') != bytes.npos) {
+            job.error = "Expected a UTF-8 patch with LF records.";
+            return false;
+        }
+        target = job.buffer.text;
+    } else if (!expand(job.buffer, target, true)) return false;
 
+    const auto format = logical_lines ? " · keep " + job.buffer.format() : std::string{};
     size_t old = 0, updated = 0, offset = 0, logical = 1, rows = 0;
     bool new_eof = false;
+    auto mismatch = [&]() {
+        job.error = "Patch context mismatch at line " + std::to_string(logical) + ". Buffer kept.";
+        return false;
+    };
     auto advance = [&](size_t end) {
         while (offset < end) {
             char c = target[offset++];
@@ -4371,7 +4388,7 @@ bool UnifiedPatch::parse(FileJob &job) {
             a - old != b - updated || (!hunks.empty() && a == old)) return false;
         for (; old < a; ++old) {
             auto end = target.find('\n', offset);
-            if (end == target.npos) return false;
+            if (end == target.npos) return mismatch();
             advance(end + 1);
         }
         updated = b;
@@ -4379,7 +4396,8 @@ bool UnifiedPatch::parse(FileJob &job) {
         hunk.begin = offset;
         hunk.line = logical;
         auto &fragment = job.fragments.emplace_back();
-        fragment.title = "Patch at line " + std::to_string(logical);
+        fragment.title = "Patch at line " + std::to_string(logical) + format;
+        size_t reuse = logical - 1;
         bool changed = false, inserting = false;
         while (old < a + removed || updated < b + added) {
             std::string_view line;
@@ -4394,52 +4412,94 @@ bool UnifiedPatch::parse(FileJob &job) {
             bool eof = consume(input, "\\ No newline at end of file\n");
             std::string_view data(line.data() + 1, eof ? line.size() - 1 : line.size());
             if (data.empty()) return false;
+            if (op == ' ') reuse = logical - 1;
             if (op != '+') {
                 if (++old > a + removed) return false;
-                if (target.compare(offset, data.size(), data) || (eof && offset + data.size() != target.size())) {
-                    job.error = "Patch context mismatch at line " + std::to_string(logical) + ". Buffer kept.";
-                    return false;
-                }
+                if (target.compare(offset, data.size(), data) || (eof && offset + data.size() != target.size()))
+                    return mismatch();
                 advance(offset + data.size());
             }
             if (op != '-') {
                 if (new_eof || ++updated > b + added) return false;
+                // A replacement inherits deleted separators in order. Extra
+                // lines use the document default; context always keeps its tag.
+                if (logical_lines && !eof)
+                    hunk.endings += reuse < logical - 1 ? job.buffer.endings[reuse++] : job.buffer.preferred;
                 hunk.replacement.append(data);
                 new_eof = eof;
             }
             if (!patch_row(fragment, op, data, rows)) return false;
         }
         hunk.end = offset;
-        if (!changed || (new_eof && offset != target.size()) ||
-            !target.compare(hunk.begin, offset - hunk.begin, hunk.replacement)) return false;
+        hunk.ending_end = logical - 1;
+        if (new_eof && offset != target.size()) return mismatch();
+        if (!changed || !target.compare(hunk.begin, offset - hunk.begin, hunk.replacement)) return false;
     }
     return !hunks.empty() && apply(job, true);
 }
 
 bool UnifiedPatch::apply(FileJob &job, bool preview) const {
     if (hunks.size() != job.fragments.size()) return false;
-    size_t cursor = 0, first = 0;
-    std::string result;
+    size_t cursor = 0, first = 0, ending = 0;
+    std::string result, tags;
     for (size_t i = 0; i < hunks.size(); ++i) {
         if (!preview && !job.fragments[i].selected) continue;
         auto &h = hunks[i];
         if (!first) first = h.line;
         result.append(target, cursor, h.begin - cursor);
         result += h.replacement;
+        if (logical_lines) {
+            tags.append(job.buffer.endings, ending, h.line - 1 - ending);
+            tags += h.endings;
+            ending = h.ending_end;
+        }
         cursor = h.end;
     }
     result.append(target, cursor);
-    if (!first || result == target) return false;
-    std::string_view content(result);
-    if (job.buffer.encoding == Encoding::Utf8Bom && !consume(content, "\xef\xbb\xbf")) {
-        job.error = "Patch would remove the document BOM.";
+    if (!first) return false;
+    Buffer out;
+    if (logical_lines) {
+        tags.append(job.buffer.endings, ending);
+        // EOF belongs to the target, including when the last hunk deletes
+        // the unterminated line and exposes a previous context separator.
+        if (!target.empty() && !result.empty()) {
+            if (target.back() == '\n' && result.back() != '\n') {
+                result += '\n';
+                tags += job.buffer.endings.back();
+            } else if (target.back() != '\n' && result.back() == '\n') {
+                result.pop_back();
+                tags.pop_back();
+            }
+        }
+        out.text = std::move(result);
+        out.endings = std::move(tags);
+        out.encoding = job.buffer.encoding;
+    } else {
+        std::string_view content(result);
+        if (job.buffer.encoding == Encoding::Utf8Bom && !consume(content, "\xef\xbb\xbf")) {
+            job.error = "Patch would remove the document BOM.";
+            return false;
+        }
+        out = normalize_lines(content, job.buffer.encoding);
+    }
+    if (out.text == job.buffer.text && out.endings == job.buffer.endings) {
+        job.error = "No changes after preserving the document format.";
         return false;
     }
-    auto out = normalize_lines(content, job.buffer.encoding);
     out.preferred = job.buffer.preferred;
     out.converted = job.buffer.converted;
     std::string encoded;
-    if (!out.serialize(encoded, job.error)) return false;
+    bool unsupported = false;
+    if (!out.serialize(encoded, job.error, &unsupported)) {
+        if (!unsupported) return false;
+        // Keep unrelated hunks selectable. Only the selected result must
+        // round-trip through the target code page before committing the edit.
+        if (!preview) {
+            job.error += " Change the document encoding first. Buffer kept.";
+            return false;
+        }
+        job.error.clear();
+    }
     if (!preview) {
         job.start_line = first;
         job.buffer = std::move(out);
