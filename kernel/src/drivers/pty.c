@@ -119,7 +119,7 @@ typedef struct pty_pair {
     bool slave_hung_up;
 } pty_pair_t;
 
-enum { PTY_DATA, PTY_SUFFIX, PTY_EOL, PTY_EOF };
+enum { PTY_DATA, PTY_SUFFIX, PTY_MARK, PTY_EOL, PTY_EOF };
 enum { PTY_HIDDEN = 255 }; /* Distinguish unechoed data from visible zero-width suffixes. */
 
 static void pty_rebuild_edit(pty_pair_t *pty, size_t count);
@@ -295,6 +295,26 @@ static int pty_get_termios(pty_pair_t *pty, uintptr_t arg) {
     return copy_to_user(arg, &settings, sizeof(settings)) ? 0 : -14;
 }
 
+/* A valid 0xff needs escaping only if it survives seven-bit stripping. */
+static size_t pty_input_reserve(const pty_pair_t *pty) {
+    unsigned mask = TTY_IFLAG_PARMRK | TTY_IFLAG_ISTRIP;
+    return (pty->term.c_iflag & mask) == TTY_IFLAG_PARMRK ? 2 : 1;
+}
+
+static void pty_publish_input(pty_pair_t *pty, bool complete) {
+    if (!complete) {
+        /* Even after earlier records drain, the editable line must leave
+         * room for the largest encoding (also after TCSETS). */
+        size_t editable = pty->m2s_count - pty->m2s_ready;
+        if (PTY_BUFFER_SIZE - editable >= pty_input_reserve(pty)) return;
+        pty->m2s_kind[(pty->m2s_head + PTY_BUFFER_SIZE - 1) % PTY_BUFFER_SIZE] = PTY_EOL;
+    }
+    pty->m2s_ready = pty->m2s_count;
+    pty->cursor.after_erase = false;
+    pty->pending_width = NULL;
+    if (pty->term.c_lflag & TTY_LFLAG_ICANON) pty_rebuild_edit(pty, 0);
+}
+
 static void pty_apply_locked(pty_pair_t *pty, termios_t settings, bool flush) {
     bool was_canon = pty->term.c_lflag & TTY_LFLAG_ICANON;
     bool canon = settings.c_lflag & TTY_LFLAG_ICANON;
@@ -334,6 +354,7 @@ static void pty_apply_locked(pty_pair_t *pty, termios_t settings, bool flush) {
         /* Deliver pending raw input as a record before the next edited line. */
         pty->m2s_kind[(pty->m2s_head + PTY_BUFFER_SIZE - 1) % PTY_BUFFER_SIZE] = PTY_EOL;
     }
+    if (canon) pty_publish_input(pty, false);
     pty_notify_slaves_locked(pty, PTY_READ_EVENTS);
     vfs_poll_notify(pty->master_node, PTY_WRITE_EVENTS);
     pty_output_changed(pty);
@@ -351,7 +372,7 @@ static bool pty_echo_fits(const pty_pair_t *pty, size_t n) {
 }
 
 static bool pty_master_writable(const pty_pair_t *pty) {
-    if (pty->slave_hung_up || pty->m2s_count == PTY_BUFFER_SIZE) return false;
+    if (pty->slave_hung_up || PTY_BUFFER_SIZE - pty->m2s_count < pty_input_reserve(pty)) return false;
     unsigned flags = pty->term.c_lflag;
     if (flags & TTY_LFLAG_ECHO) return pty_echo_fits(pty, pty_output_reserve(pty, true));
     if ((flags & TTY_LFLAG_ICANON) && (flags & TTY_LFLAG_ECHONL))
@@ -566,14 +587,18 @@ static void pty_edit_byte(pty_pair_t *pty, size_t slot) {
 static void pty_rebuild_edit(pty_pair_t *pty, size_t count) {
     pty->edit_cluster = (pty_cluster_t){0};
     pty->edit_utf8.remaining = 0;
-    for (; count; --count) pty_edit_byte(pty, pty_back(pty->m2s_head, count));
+    for (; count; --count) {
+        size_t slot = pty_back(pty->m2s_head, count);
+        if (pty->m2s_kind[slot] != PTY_MARK) pty_edit_byte(pty, slot);
+    }
 }
 
 static size_t pty_cluster_size(const pty_pair_t *pty, size_t head, size_t left) {
     size_t n = 0;
     while (n < left) {
         ++n;
-        if (pty->m2s_kind[pty_back(head, n)] != PTY_SUFFIX) break;
+        uint8_t kind = pty->m2s_kind[pty_back(head, n)];
+        if (kind != PTY_SUFFIX && kind != PTY_MARK) break;
     }
     return n;
 }
@@ -684,12 +709,18 @@ static bool pty_reprint(pty_pair_t *pty, uint8_t c) {
     pty_cursor_t preview = pty->cursor;
     size_t length = pty_echo(pty, c, false, &preview);
     length += pty_echo(pty, '\n', true, &preview);
-    for (size_t i = n; i; --i)
-        length += pty_echo(pty, pty->m2s_buf[pty_back(pty->m2s_head, i)], false, &preview);
+    for (size_t i = n; i; --i) {
+        size_t slot = pty_back(pty->m2s_head, i);
+        if (pty->m2s_kind[slot] != PTY_MARK)
+            length += pty_echo(pty, pty->m2s_buf[slot], false, &preview);
+    }
     if (!pty_echo_fits(pty, length)) return false;
     pty_echo(pty, c, false, NULL);
     pty_echo(pty, '\n', true, NULL);
-    for (size_t i = n; i; --i) pty_echo_data(pty, pty_back(pty->m2s_head, i));
+    for (size_t i = n; i; --i) {
+        size_t slot = pty_back(pty->m2s_head, i);
+        if (pty->m2s_kind[slot] != PTY_MARK) pty_echo_data(pty, slot);
+    }
     return true;
 }
 
@@ -724,7 +755,10 @@ static bool pty_input(pty_pair_t *pty, uint8_t c) {
     if (eof && pty->m2s_count > pty->m2s_ready) {
         pty->m2s_kind[pty_back(pty->m2s_head, 1)] = PTY_EOL;
     } else {
-        if (pty->m2s_count == PTY_BUFFER_SIZE) return false;
+        /* Reserve the complete encoding before changing echo or edit state.
+         * EOF is a queue token, never an input byte. */
+        size_t slots = !eof && c == 0xff ? pty_input_reserve(pty) : 1;
+        if (PTY_BUFFER_SIZE - pty->m2s_count < slots) return false;
         size_t slot = pty->m2s_head;
         bool show = !eof && (echo || (newline && (flags & TTY_LFLAG_ECHONL)));
         bool echo_nl = newline || (!canon && c == '\n');
@@ -744,23 +778,21 @@ static bool pty_input(pty_pair_t *pty, uint8_t c) {
             if (echo_nl) pty_echo(pty, c, true, NULL);
             else pty_echo_data(pty, slot);
         } else pty->echo_width[slot] = PTY_HIDDEN;
-        pty->m2s_kind[slot] = eof ? PTY_EOF : eol ? PTY_EOL : PTY_DATA;
+        pty->m2s_kind[slot] = PTY_DATA;
         if (canon && !eof && !eol) pty_edit_byte(pty, slot);
+        if (slots == 2) {
+            /* The second byte belongs to the same editable character. */
+            slot = (slot + 1) % PTY_BUFFER_SIZE;
+            pty->m2s_buf[slot] = c;
+            pty->m2s_kind[slot] = PTY_MARK;
+            pty->echo_width[slot] = PTY_HIDDEN;
+        }
+        if (eof || eol) pty->m2s_kind[slot] = eof ? PTY_EOF : PTY_EOL;
         pty->m2s_head = (slot + 1) % PTY_BUFFER_SIZE;
-        ++pty->m2s_count;
+        pty->m2s_count += slots;
     }
     pty->literal_next = false;
-    if (canon && !pty->m2s_ready && pty->m2s_count == PTY_BUFFER_SIZE && !eof) {
-        /* A full unterminated line must be drainable as a separate record. */
-        pty->m2s_kind[pty_back(pty->m2s_head, 1)] = PTY_EOL;
-        eol = true;
-    }
-    if (!canon || eof || eol) {
-        pty->cursor.after_erase = false;
-        pty->pending_width = NULL;
-        if (canon) pty_rebuild_edit(pty, 0);
-        pty->m2s_ready = pty->m2s_count;
-    }
+    pty_publish_input(pty, !canon || eof || eol);
     return true;
 }
 
@@ -784,7 +816,7 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
                 break;
             }
         }
-        char c = input[written++ % sizeof(input)];
+        uint8_t c = input[written++ % sizeof(input)];
         spinlock_acquire(&pty->lock);
         if (pty->slave_hung_up) {
             --written;
@@ -793,10 +825,14 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
             break;
         }
 
+        /* VLNEXT quotes control processing, not input byte normalization. */
+        if (pty->term.c_iflag & TTY_IFLAG_ISTRIP) c &= 0x7f;
+        if ((pty->term.c_iflag & TTY_IFLAG_IUCLC) && (pty->term.c_lflag & TTY_LFLAG_IEXTEN) &&
+            c >= 'A' && c <= 'Z') c += 'a' - 'A';
         bool quoted = pty->literal_next;
         if (!quoted && (pty->term.c_iflag & TTY_IFLAG_IXON)) {
-            bool stop = c && c == (char)pty->term.c_cc[TTY_VSTOP];
-            bool start = c && c == (char)pty->term.c_cc[TTY_VSTART];
+            bool stop = pty_cc(pty, TTY_VSTOP, c);
+            bool start = pty_cc(pty, TTY_VSTART, c);
             if (!pty->manual_stop && (stop || start || (pty->term.c_iflag & TTY_IFLAG_IXANY))) {
                 if (pty->stopped != stop) {
                     pty->stopped = stop;
@@ -812,11 +848,11 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
         /* Signal handling if ISIG is enabled: route strictly to foreground process group */
         if (!quoted && c && (pty->term.c_lflag & TTY_LFLAG_ISIG)) {
             int sig = 0;
-            if (c == (char)pty->term.c_cc[TTY_VINTR]) {
+            if (pty_cc(pty, TTY_VINTR, c)) {
                 sig = SIGINT;
-            } else if (c == (char)pty->term.c_cc[TTY_VQUIT]) {
+            } else if (pty_cc(pty, TTY_VQUIT, c)) {
                 sig = SIGQUIT;
-            } else if (c == (char)pty->term.c_cc[TTY_VSUSP]) {
+            } else if (pty_cc(pty, TTY_VSUSP, c)) {
                 sig = SIGTSTP;
             }
 
