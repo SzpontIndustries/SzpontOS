@@ -17,7 +17,8 @@
 
 namespace SzpontDesktop {
 
-enum class Placement { Floating, Left, Right, Horizontal, Vertical, Maximized };
+enum class Placement { Floating, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight,
+                       Horizontal, Vertical, Maximized };
 enum class WindowLayer { Lower, Normal, Upper, ActiveFullscreen };
 enum class WindowKind { Normal, Dialog, Utility, Passive, Desktop, Dock };
 enum WindowAction : unsigned {
@@ -312,6 +313,7 @@ private:
     bool super_alone_{false};
     Time desktop_key_release_{};
     Time layer_key_release_{};
+    Time direction_key_release_[4]{};
     Time workspace_key_release_[workspace_count]{};
     mutable std::unordered_map<std::string, Atom> atom_cache_;
     Atom atom(const char *name) const;

@@ -66,8 +66,45 @@ Point reference(Rect geometry, Insets margins, int gravity) {
 }
 
 void save_floating(ClientWindow &window) {
+    if (window.fullscreen || window.placement != Placement::Floating) return;
     window.saved = window.geometry;
     window.saved_extents = window.extents;
+}
+
+// Signed outer edges; a zero row spans the full workarea height. Tiles
+// constrain both axes without advertising either EWMH maximization flag.
+Point tile_edges(Placement placement) {
+    switch (placement) {
+        case Placement::Left: return {-1, 0};
+        case Placement::Right: return {1, 0};
+        case Placement::TopLeft: return {-1, -1};
+        case Placement::TopRight: return {1, -1};
+        case Placement::BottomLeft: return {-1, 1};
+        case Placement::BottomRight: return {1, 1};
+        default: return {};
+    }
+}
+
+Placement side_tile(int side, int row) {
+    if (row < 0) return side < 0 ? Placement::TopLeft : Placement::TopRight;
+    if (row > 0) return side < 0 ? Placement::BottomLeft : Placement::BottomRight;
+    return side < 0 ? Placement::Left : Placement::Right;
+}
+
+Placement directional_placement(Placement current, KeySym key) {
+    const auto tile = tile_edges(current);
+    if (key == XK_Left || key == XK_Right)
+        return side_tile(key == XK_Left ? -1 : 1, tile.y);
+    const int step = key == XK_Up ? -1 : 1;
+    if (tile.x && tile.y != step) return side_tile(tile.x, tile.y + step);
+    return step < 0 ? Placement::Maximized : Placement::Floating;
+}
+
+Placement drop_placement(Point pointer, Rect area) {
+    const int side = pointer.x <= area.left() + ui_px(8) ? -1 : pointer.x >= area.right() - ui_px(9) ? 1 : 0;
+    const int row = pointer.y <= area.top() + ui_px(5) ? -1 : pointer.y >= area.bottom() - ui_px(6) ? 1 : 0;
+    if (side) return side_tile(side, row);
+    return row < 0 ? Placement::Maximized : Placement::Floating;
 }
 
 bool horizontal(Placement placement) {
@@ -91,8 +128,9 @@ unsigned geometry_mask(const ClientWindow &window, unsigned mask) {
 Rect clamp_frame(Rect bounds, Insets margins, Rect area, Placement placement) {
     const int max_x = std::max(area.x, area.right() - bounds.width - margins.horizontal());
     const int max_y = std::max(area.y, area.bottom() - bounds.height - margins.vertical());
-    bounds.x = placement == Placement::Right ? max_x : std::clamp(bounds.x, area.x, max_x);
-    bounds.y = std::clamp(bounds.y, area.y, max_y);
+    const auto tile = tile_edges(placement);
+    bounds.x = tile.x > 0 ? max_x : std::clamp(bounds.x, area.x, max_x);
+    bounds.y = tile.y > 0 ? max_y : std::clamp(bounds.y, area.y, max_y);
     return bounds;
 }
 
@@ -167,11 +205,18 @@ struct SizeGrid {
     }
 };
 
-Size fit_size(const NormalHints &h, Size wanted, Size available) {
+Size fit_size(const NormalHints &h, Size wanted, Size available, bool tiled = false) {
     SizeGrid widths(h.minimum.width, h.maximum.width, h.base.width, h.increment.width, available.width);
     SizeGrid heights(h.minimum.height, h.maximum.height, h.base.height, h.increment.height, available.height);
     Size snapped{widths.floor(wanted.width), heights.floor(wanted.height)};
     if (h.min_aspect.is_empty()) return snapped;
+
+    // First try the tile on the workarea's valid grid. Only exceed the
+    // tile when no legal aspect/increment pair fits inside it.
+    if (tiled) {
+        widths.last = snapped.width;
+        heights.last = snapped.height;
+    }
 
     // ICCCM subtracts only an explicit base for aspect ratios. Search one
     // axis so even exact ratios on sparse, different grids can be satisfied.
@@ -195,6 +240,7 @@ Size fit_size(const NormalHints &h, Size wanted, Size available) {
             if (!cost) break;
         }
     }
+    if (distance < 0 && tiled) return fit_size(h, wanted, available);
     return best; // No feasible aspect: keep bounds and grid.
 }
 }
@@ -1103,17 +1149,12 @@ Rect WindowManager::constrain(const ClientWindow &window, Rect geometry, Point e
     const int extra_h = margins.vertical();
     const auto area = area_for(window);
     Size available{std::max(1, area.width - extra_w), std::max(1, area.height - extra_h)};
-    if (window.placement == Placement::Left || window.placement == Placement::Right) {
-        int half = area.width / 2;
-        int limit = (window.placement == Placement::Left ? half : area.width - half) - extra_w;
-        if (limit >= window.hints.minimum.width) available.width = limit;
-    }
     // Keep the opposite edge stationary even when the pointer leaves the work area.
     if (edges.x < 0) available.width = std::max(1, geometry.right() - area.x);
     if (edges.x > 0) available.width = std::max(1, area.right() - geometry.x - extra_w);
     if (edges.y < 0) available.height = std::max(1, geometry.bottom() - area.y);
     if (edges.y > 0) available.height = std::max(1, area.bottom() - geometry.y - extra_h);
-    auto size = fit_size(window.hints, geometry.size(), available);
+    auto size = fit_size(window.hints, geometry.size(), available, tile_edges(window.placement).x != 0);
     if (edges.x < 0) geometry.x += geometry.width - size.width;
     if (edges.y < 0) geometry.y += geometry.height - size.height;
     geometry.width = size.width;
@@ -1464,17 +1505,18 @@ Rect WindowManager::restored_geometry(const ClientWindow &window) const {
 Rect WindowManager::placement_geometry(const ClientWindow &window, Rect geometry) const {
     const auto area = area_for(window);
     const auto placement = window.placement;
-    const bool tiled = placement == Placement::Left || placement == Placement::Right;
-    if (horizontal(placement) || tiled) {
+    const auto tile = tile_edges(placement);
+    const auto margins = frame_extents(window);
+    // Split the outer frame first. Right and bottom get the odd pixels.
+    if (horizontal(placement) || tile.x) {
         geometry.x = area.x;
-        geometry.width = area.width;
-        if (placement == Placement::Left) geometry.width /= 2;
-        if (placement == Placement::Right) geometry.width -= geometry.width / 2;
-        geometry.width -= 2 * border_thickness(window);
+        const int width = tile.x < 0 ? area.width / 2 : tile.x > 0 ? area.width - area.width / 2 : area.width;
+        geometry.width = std::max(1, width - margins.horizontal());
     }
-    if (vertical(placement) || tiled) {
+    if (vertical(placement) || tile.x) {
         geometry.y = area.y;
-        geometry.height = area.height - 2 * border_thickness(window) - title_height(window);
+        const int height = tile.y < 0 ? area.height / 2 : tile.y > 0 ? area.height - area.height / 2 : area.height;
+        geometry.height = std::max(1, height - margins.vertical());
     }
     return constrain(window, geometry);
 }
@@ -3089,14 +3131,25 @@ bool WindowManager::handle_event(const XEvent &event) {
             if (drag_.button && event.xbutton.button != drag_.button) return true;
             drag_.time = event.xbutton.time;
             auto &window = *drag_.window;
-            const bool snap = !drag_.keyboard && drag_.edges == Point{};
-            if (!drag_.keyboard) update_drag(Point{event.xbutton.x_root, event.xbutton.y_root} - drag_.start);
-            finish_drag(false);
-            if (snap) {
-                if (event.xbutton.y_root <= workarea_.top() + ui_px(5)) request_placement(window, Placement::Maximized);
-                else if (event.xbutton.x_root <= workarea_.left() + ui_px(8)) request_placement(window, Placement::Left);
-                else if (event.xbutton.x_root >= workarea_.right() - ui_px(9)) request_placement(window, Placement::Right);
+            const Point pointer{event.xbutton.x_root, event.xbutton.y_root};
+            if (!drag_.keyboard && drag_.edges == Point{}) {
+                if (pointer == drag_.start) {
+                    finish_drag(true);
+                    return true;
+                }
+                const auto target = drop_placement(pointer, area_for(window));
+                if (target != Placement::Floating && window.allows(CanMaximize)) {
+                    // Motion updated the live floating position. Restore the
+                    // pre-grab snapshot without displaying an intermediate frame.
+                    window.saved = drag_.saved;
+                    window.saved_extents = drag_.saved_extents;
+                    finish_drag(false);
+                    request_placement(window, target);
+                    return true;
+                }
             }
+            if (!drag_.keyboard) update_drag(pointer - drag_.start);
+            finish_drag(false);
             return true;
         }
         case KeyPress:
@@ -3135,6 +3188,7 @@ bool WindowManager::handle_event(const XEvent &event) {
             if (event.type == KeyRelease) {
                 if (key == XK_d) desktop_key_release_ = event.xkey.time;
                 if (key == XK_t) layer_key_release_ = event.xkey.time;
+                if (key >= XK_Left && key <= XK_Down) direction_key_release_[key - XK_Left] = event.xkey.time;
                 if (key >= XK_1 && key <= XK_4) workspace_key_release_[key - XK_1] = event.xkey.time;
                 break;
             }
@@ -3160,10 +3214,11 @@ bool WindowManager::handle_event(const XEvent &event) {
                     if (!layer_key_release_ || event.xkey.time != layer_key_release_)
                         apply_state(*focused_, 2, {atom("_NET_WM_STATE_ABOVE")}, false);
                 }
-                else if (key == XK_Left) request_placement(*focused_, Placement::Left);
-                else if (key == XK_Right) request_placement(*focused_, Placement::Right);
-                else if (key == XK_Up) request_placement(*focused_, Placement::Maximized);
-                else if (key == XK_Down) request_placement(*focused_, Placement::Floating);
+                else if (key >= XK_Left && key <= XK_Down && direction_key_release_[key - XK_Left] != event.xkey.time) {
+                    if (focused_->fullscreen && key == XK_Down)
+                        request_placement(*focused_, Placement::Floating);
+                    else request_placement(*focused_, directional_placement(focused_->placement, key));
+                }
                 return true;
             }
             if (!(event.xkey.state & Mod1Mask)) break;
