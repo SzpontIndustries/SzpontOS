@@ -6,6 +6,7 @@
 #include <SzpontUI/Gfx/Artwork.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
+#include "PickerLocations.hpp"
 #include <X11/keysym.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -366,6 +367,7 @@ struct BookmarkJob {
     enum class Operation { Load, Add, Remove } operation;
     std::string path, error;
     Bookmarks entries;
+    PickerLocations::Places locations;
     bool loaded{};
 
     void execute() {
@@ -490,15 +492,19 @@ struct PickerIdentity {
 
 struct PickerViewProfile {
     using Fields = ProfileIO::Entries;
+    const uid_t account = geteuid();
     std::string directory = ProfileIO::profile_directory();
     std::string name;
+    const std::string location_key;
     Fields base;
     Fields dirty;
 
-    explicit PickerViewProfile(bool save) : name(save ? "file-picker-save" : "file-picker-open") {}
+    PickerViewProfile(bool save, const std::string &app)
+        : name(save ? "file-picker-save" : "file-picker-open"),
+          location_key(PickerLocations::location_key(account, app)) {}
 
     bool attached() const {
-        return !directory.empty() && directory == ProfileIO::profile_directory();
+        return account == geteuid() && !directory.empty() && directory == ProfileIO::profile_directory();
     }
 };
 
@@ -547,7 +553,8 @@ void save_picker_view_profile(PickerViewProfile &profile, ProfileIO::Entries &ch
     // submission, but drop coalesced edits that returned to our baseline.
     for (auto &[key, value] : changes) {
         auto old = profile.base.find(key);
-        if (old != profile.base.end() && old->second == value) profile.dirty.erase(key);
+        // An acceptance is a new use even if another instance changed our baseline.
+        if (key != profile.location_key && old != profile.base.end() && old->second == value) profile.dirty.erase(key);
         else profile.dirty[key] = std::move(value);
     }
     if (profile.dirty.empty()) return;
@@ -816,7 +823,8 @@ struct PickerIO {
     std::unique_ptr<Job> pending, ready, retired;
     std::unique_ptr<BookmarkJob> bookmark_pending, bookmark_ready;
     PickerViewProfile profile;
-    const uid_t account = geteuid();
+    const uid_t account = profile.account;
+    const std::string home;
     const std::string recent_name = "file-picker-recent-" + std::to_string(account);
     std::list<RecentEdit> recent_pending;
     bool recent_error{};
@@ -824,7 +832,8 @@ struct PickerIO {
     PickerSnapshot discarded;
     bool stopping{};
 
-    explicit PickerIO(bool save) : profile(save) {}
+    PickerIO(bool save, const std::string &app, const std::string &home_path)
+        : profile(save, app), home(home_path) {}
 
     ~PickerIO() {
         if (fd >= 0) ::close(fd);
@@ -952,7 +961,12 @@ struct PickerIO {
                 catch (const std::bad_alloc &) { /* Preferences are best effort. */ }
             }
             if (bookmarks && (!done || bookmarks->operation != BookmarkJob::Operation::Load)) {
-                try { bookmarks->execute(); }
+                try {
+                    if (profile.attached()) {
+                        bookmarks->locations = PickerLocations::load(parent_dir(profile.directory), home);
+                        bookmarks->execute();
+                    }
+                }
                 catch (const std::bad_alloc &) { bookmarks->loaded = false; bookmarks->error = "Out of memory"; }
                 pthread_mutex_lock(&mutex);
                 bookmark_ready = std::move(bookmarks);
@@ -1355,6 +1369,16 @@ struct PickerIO {
             return scan(job);
         }
         auto &target = job.target;
+        // A remembered location can only start a directory scan. In particular,
+        // a folder replaced by a file must never become an initial selection.
+        if (job.action == Action::Initial && target.empty()) {
+            auto saved = profile.base.find(profile.location_key);
+            if (profile.attached() && saved != profile.base.end())
+                target = PickerLocations::directory(saved->second);
+            if (target.empty()) target = PickerLocations::directory(home);
+            if (target.empty()) target = "/";
+            return scan(job);
+        }
         if (target.front() != '/') {
             char cwd[256];
             if (!getcwd(cwd, sizeof(cwd))) return errno;
@@ -1524,6 +1548,7 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Switch> remember{std::make_shared<Switch>("Remember opens")};
     bool showing_recent{};
     std::optional<RecentEdit> approved;
+    std::string approved_directory;
     std::shared_ptr<Button> add{std::make_shared<Button>("Add bookmark")};
     std::shared_ptr<Button> remove{std::make_shared<Button>("Remove bookmark")};
     std::shared_ptr<TextBox> folder_name{std::make_shared<NavigationInput<TextBox>>()};
@@ -1554,6 +1579,7 @@ struct FilePicker::Content : Widget {
     int cursor{-1}, pending_cursor{-1};
     std::string home_path, bookmark_error;
     Bookmarks bookmarks;
+    PickerLocations::Places locations;
     bool bookmark_busy{};
     int bookmark_ticks{};
     std::string draft, pending_parent;
@@ -1698,12 +1724,13 @@ struct FilePicker::Content : Widget {
         home->on_click.connect([this] { request(Action::Browse, home_path); });
         add->on_click.connect([this] { change_bookmarks(Operation::Add, directory); });
         remove->on_click.connect([this] {
-            if (places->selected() >= 0) change_bookmarks(Operation::Remove, bookmarks[places->selected()]);
+            if (selected_bookmark()) change_bookmarks(Operation::Remove, places->item_at(places->selected()).detail);
         });
-        places->on_selected.connect([this](int index) {
-            request(Action::Browse, bookmarks[index]);
-        });
-        places->on_activated.connect([this](int index) { request(Action::Browse, bookmarks[index]); });
+        auto browse_place = [this](int index) {
+            if (index >= 0) request(Action::Browse, places->item_at(index).detail);
+        };
+        places->on_selected.connect(browse_place);
+        places->on_activated.connect(browse_place);
         update_buttons();
         add_child(folder_name);
         add_child(create);
@@ -2226,16 +2253,12 @@ struct FilePicker::Content : Widget {
         update();
     }
 
-    void start(std::string start) {
+    void start(std::string start, const std::string &application) {
         const char *value = getenv("HOME");
         home_path = value && *value == '/' ? value : "/";
-        if (start.empty()) {
-            start = home_path;
-            if (start.back() != '/') start += '/';
-        }
         if (save) draft = start.substr(start.find_last_of('/') + 1);
         path->set_text(start);
-        io = std::make_shared<PickerIO>(save);
+        io = std::make_shared<PickerIO>(save, application, home_path);
         if (int error = PickerIO::start(io)) {
             io.reset();
             status = std::strerror(error);
@@ -2265,12 +2288,21 @@ struct FilePicker::Content : Widget {
         else request(Action::Browse, pending_parent);
     }
 
+    bool selected_bookmark() const {
+        return places->selected() >= static_cast<int>(locations.size());
+    }
+
+    int place_index(const std::string &target) const {
+        for (int i = 0; i < places->item_count(); ++i)
+            if (places->item_at(i).detail == target) return i;
+        return -1;
+    }
+
     void update_buttons() {
         back->set_enabled(position() > 0);
         forward->set_enabled(position() + 1 < static_cast<int>(history.size()));
-        add->set_enabled(!bookmark_busy && !directory.empty() &&
-                         std::find(bookmarks.begin(), bookmarks.end(), directory) == bookmarks.end());
-        remove->set_enabled(!bookmark_busy && places->selected() >= 0);
+        add->set_enabled(!bookmark_busy && !directory.empty() && place_index(directory) < 0);
+        remove->set_enabled(!bookmark_busy && selected_bookmark());
         update_collection_buttons();
     }
 
@@ -2337,19 +2369,24 @@ struct FilePicker::Content : Widget {
     void receive_bookmarks(BookmarkJob &job) {
         bookmark_busy = false;
         bookmark_error = job.error;
-        if (job.loaded && bookmarks != job.entries) {
-            std::string selected = places->selected() < 0 ? directory : bookmarks[places->selected()];
+        if (locations != job.locations || (job.loaded && bookmarks != job.entries)) {
+            std::string selected = places->selected() < 0 ? directory : places->item_at(places->selected()).detail;
             if (job.operation == Operation::Add && job.path == directory) selected = job.path;
-            bookmarks = std::move(job.entries);
+            if (job.loaded) bookmarks = std::move(job.entries);
+            locations = std::move(job.locations);
             std::vector<ListEntry> rows;
-            int index = -1;
+            std::set<std::string_view> seen;
+            for (const auto &[label, target] : locations) {
+                rows.push_back({label, target, ":folder"});
+                seen.insert(target);
+            }
             for (const auto &entry : bookmarks) {
-                if (entry == selected) index = static_cast<int>(rows.size());
+                if (seen.count(entry)) continue;
                 auto title = entry == "/" ? entry : entry.substr(entry.find_last_of('/') + 1);
                 rows.push_back({std::move(title), entry, ":folder"});
             }
             places->set_entries(std::move(rows));
-            places->set_selected(index);
+            places->set_selected(place_index(selected));
         }
         update_buttons();
         update();
@@ -2388,6 +2425,11 @@ struct FilePicker::Content : Widget {
         clear_choices();
         files->set_selected(-1);
         if (approved) io->edit_recent(std::move(*approved));
+        if (!io->profile.location_key.empty() && valid_bookmark(approved_directory)) {
+            // Protect trailing whitespace in a directory name from INI trimming.
+            if (approved_directory.back() == ' ' || approved_directory.back() == '\t') approved_directory += '/';
+            io->change_view(io->profile.location_key, approved_directory);
+        }
         io->stop();
         io.reset();
     }
@@ -2494,7 +2536,9 @@ struct FilePicker::Content : Widget {
             if (!batch.items.empty()) approved = std::move(batch);
         }
         auto keep_alive = picker.weak_from_this().lock();
+        approved_directory = parent_dir(multiple ? job.paths.back().path : job.target);
         picker.close();
+        approved_directory.clear();
         approved.reset();
         if (io) return;
         if (multiple) picker.on_paths(job.paths);
@@ -2695,8 +2739,7 @@ struct FilePicker::Content : Widget {
             refresh_error = false;
             if (!refreshing) {
                 enter_directory(*job, destination);
-                auto place = std::find(bookmarks.begin(), bookmarks.end(), directory);
-                places->set_selected(place == bookmarks.end() ? -1 : static_cast<int>(place - bookmarks.begin()));
+                places->set_selected(place_index(directory));
                 update_buttons();
                 create->set_enabled(true);
                 folder_name->set_text({});
@@ -2761,7 +2804,7 @@ struct FilePicker::Content : Widget {
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
         int y = places->bounds().y - ui_px(28);
-        painter.draw_text({places->bounds().x, y, places->width(), ui_px(28)}, "Bookmarks",
+        painter.draw_text({places->bounds().x, y, places->width(), ui_px(28)}, "Places",
                           theme.caption_font(), theme.text_secondary());
         auto heading = (files->multiple_ ? std::to_string(files->marks_.size()) + " selected · " : "") +
                        (showing_recent ? "Recent documents" : directory);
@@ -2785,8 +2828,7 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
       content_(std::make_shared<Content>(*this, save, std::move(filters))) {
     set_root_widget(content_);
     on_close.connect([this] { content_->stop(); });
-    content_->start(initial);
-    content_->path->set_focus();
+    std::string application = getprogname();
     auto *handle = static_cast<X11WindowData *>(backend_handle());
     auto *owner = parent ? static_cast<X11WindowData *>(parent->backend_handle()) : nullptr;
     auto *display = X11Backend::instance().display();
@@ -2803,11 +2845,14 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
                         reinterpret_cast<const unsigned char *>(&modal_state), 1);
         XClassHint hint{};
         if (owner && XGetClassHint(display, owner->x_win, &hint)) {
+            if (hint.res_class && *hint.res_class) application = hint.res_class;
             XSetClassHint(display, handle->x_win, &hint);
             if (hint.res_name) XFree(hint.res_name);
             if (hint.res_class) XFree(hint.res_class);
         }
     }
+    content_->start(initial, application);
+    content_->path->set_focus();
 }
 
 FilePicker::~FilePicker() { content_->stop(); }
