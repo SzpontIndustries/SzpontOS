@@ -180,6 +180,21 @@ std::string special_key(uint32_t sym, int modifier, const TerminalSession &sessi
 
 constexpr size_t paste_limit = 1024 * 1024;
 
+// One POSIX sh word per path. Bound the expanded bytes even outside bracketed mode.
+bool append_path_argument(std::string &text, const std::string &path) {
+    if (path.size() > paste_limit) return false;
+    size_t bytes = path.size() + (text.empty() ? 2 : 3) + 3 * std::count(path.begin(), path.end(), '\'');
+    if (bytes > paste_limit - text.size()) return false;
+    if (!text.empty()) text += ' ';
+    text += '\'';
+    for (char ch : path) {
+        if (ch == '\'') text += "'\\''";
+        else text += ch;
+    }
+    text += '\'';
+    return true;
+}
+
 struct FileGuard {
     int fd;
     ~FileGuard() { close(fd); }
@@ -470,8 +485,13 @@ static bool paste_control(uint32_t cp) {
 }
 
 struct TerminalWidget::DocumentJob {
-    FilePicker::OpenFile source{};
-    std::string folder, text, alternate_text;
+    struct Selection {
+        FilePicker::OpenFile file;
+        std::string folder;
+    };
+    DocumentPaste kind;
+    std::vector<Selection> selected;
+    std::string text, alternate_text;
     const char *encoding{}, *alternate_encoding{}, *error{};
     size_t bytes{}, breaks{};
     bool controls{};
@@ -496,19 +516,36 @@ struct TerminalWidget::DocumentJob {
 
     bool current() const {
         file_version_t version{};
-        return !szpont_lversion(folder.c_str(), &version) && matches(source.parent, version) &&
-               !szpont_lversion(source.path.c_str(), &version) && matches(source.version, version);
+        for (const auto &[file, folder] : selected) {
+            if (cancelled || szpont_lversion(folder.c_str(), &version) || !matches(file.parent, version) ||
+                szpont_lversion(file.path.c_str(), &version) || !matches(file.version, version)) return false;
+        }
+        return !selected.empty();
     }
 
     static constexpr auto changed = "Paste cancelled: document or folder changed";
     static constexpr auto too_large = "Document exceeds the 1 MiB paste limit";
 
     const char *load() {
+        for (auto &[file, folder] : selected) {
+            const auto &path = file.path;
+            auto slash = path.rfind('/');
+            if (path.empty() || path.front() != '/' || slash + 1 == path.size() || path.find('\0') != path.npos)
+                return "Invalid local document path";
+            if (kind == DocumentPaste::Paths) {
+                // Quoting cannot stop the terminal line discipline from acting on control bytes.
+                if (!Utf8::valid(path)) return "Document path is not valid UTF-8";
+                for (size_t i = 0; i < path.size();)
+                    if (paste_control(StringUtils::decode_utf8(path, i))) return "Control character in document path";
+                if (!append_path_argument(text, path)) return "Paths exceed the 1 MiB paste limit";
+            }
+            folder = path.substr(0, slash ? slash : 1);
+        }
+        if (kind == DocumentPaste::Paths) return current() ? nullptr : changed;
+
+        const auto &[source, folder] = selected.front();
         const auto &path = source.path;
         auto slash = path.rfind('/');
-        if (path.empty() || path.front() != '/' || slash + 1 == path.size() || path.find('\0') != path.npos)
-            return "Invalid local document path";
-        folder = path.substr(0, slash ? slash : 1);
         int dir = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (dir < 0) return "Cannot open document folder";
         FileGuard directory{dir};
@@ -659,7 +696,8 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
 
     auto &tm = ThemeManager::instance();
     if (mode_ == Mode::Interactive) {
-        add_menu_action("Paste document…  Ctrl+Shift+I", [this] { pick_document(); });
+        add_menu_action("Paste document…  Ctrl+Shift+I", [this] { pick_document(DocumentPaste::Contents); });
+        add_menu_action("Insert paths…  Ctrl+Shift+B", [this] { pick_document(DocumentPaste::Paths); });
         add_menu_action("Browse history  Ctrl+Shift+M", [this] { toggle_history(); });
         add_menu_action("Export selection…  Ctrl+Shift+S", [this] { export_text(TerminalSession::ExportRange::Selection); });
         add_menu_action("Export history…  Ctrl+Shift+H", [this] { export_text(TerminalSession::ExportRange::History); });
@@ -1486,26 +1524,32 @@ void TerminalWidget::paste_clipboard() {
     request_paste(X11Backend::Channel::Clipboard);
 }
 
-void TerminalWidget::pick_document() try {
+void TerminalWidget::pick_document(DocumentPaste kind) try {
     if (!window() || !is_visible() || mode_ != Mode::Interactive || closing() || finished() || starting_ ||
         state_.review || state_.browse || document_picker_) return;
     cancel_paste();
     menu_open_ = false;
     if (search_open_) toggle_search();
     auto job = std::make_shared<DocumentJob>();
+    job->kind = kind;
     job->epoch = state_.session->paste_epoch_;
     job->foreground = state_.session->foreground_group();
     if (job->foreground <= 1) return show_toast("Paste cancelled: no foreground process");
-    auto picker = std::make_shared<FilePicker>("Paste one text document", false, "", window(),
-        std::vector<FilePicker::Filter>{{"Text", {".txt", ".md", ".log", ".csv"}}});
+    std::vector<FilePicker::Filter> filters;
+    if (kind == DocumentPaste::Contents) filters.push_back({"Text", {".txt", ".md", ".log", ".csv"}});
+    auto picker = std::make_shared<FilePicker>(kind == DocumentPaste::Paths ? "Insert document paths" :
+        "Paste one text document", false, "", window(), std::move(filters));
     // Only the collection signal supplies both approved revision tokens.
     picker->set_multiple(true);
     picker->on_paths.connect([weak = weak_from_this(), job](const std::vector<FilePicker::OpenFile> &files) {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
         if (!self || self->document_ != job) return;
-        if (files.size() != 1) return self->show_toast("Select exactly one document to paste");
+        if (files.empty() || files.size() > FilePicker::collection_limit) return self->show_toast("Invalid selection");
+        if (job->kind == DocumentPaste::Contents && files.size() != 1)
+            return self->show_toast("Select exactly one document to paste");
         try {
-            job->source = files.front();
+            job->selected.reserve(files.size());
+            for (const auto &file : files) job->selected.push_back({file, {}});
             self->read_document(job);
         } catch (const std::bad_alloc &) {
             self->cancel_paste();
@@ -1572,33 +1616,16 @@ bool TerminalWidget::paste_paths(const std::vector<std::string> &paths) {
     }
     auto epoch = session->paste_epoch_;
 
-    // Bound the complete quoted drop to the bracketed paste limit, even
-    // when the current shell has bracketed paste disabled.
-    constexpr size_t limit = paste_limit;
-    size_t size = 0;
+    std::string text;
     for (const auto &path : paths) {
         if (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos) {
             show_toast("Paste rejected: invalid local path");
             return false;
         }
-        // Each apostrophe expands from one byte to four: close, escape, reopen.
-        size += (size ? 3 : 2); // quotes and optional space
-        if (path.size() <= limit) size += path.size() + 3 * std::count(path.begin(), path.end(), '\'');
-        if (path.size() > limit || size > limit) {
+        if (!append_path_argument(text, path)) {
             if (session->on_input_error) session->on_input_error(EMSGSIZE);
             return false;
         }
-    }
-    std::string text;
-    text.reserve(size);
-    for (const auto &path : paths) {
-        if (!text.empty()) text += ' ';
-        text += '\'';
-        for (char ch : path) {
-            if (ch == '\'') text += "'\\''";
-            else text += ch;
-        }
-        text += '\'';
     }
     // A mode change or hangup may already be waiting behind the X event.
     session->read_pty();
@@ -1678,7 +1705,10 @@ bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group
     review.foreground = group;
     review.document = std::move(document);
     bool trailing = text.back() == '\r' || text.back() == '\n';
-    review.summary = "Lines: " + std::to_string(breaks + !trailing) +
+    if (review.document && review.document->kind == DocumentPaste::Paths)
+        review.summary = "Documents: " + std::to_string(review.document->selected.size()) +
+            "  ·  " + std::to_string(text.size()) + " B  ·  No final newline";
+    else review.summary = "Lines: " + std::to_string(breaks + !trailing) +
         "  ·  Final newline: " + (trailing ? "yes" : "no") + (controls ? "  ·  Control characters" : "");
     review.text = std::move(text);
     update();
@@ -1735,7 +1765,8 @@ void TerminalWidget::paint_paste(Painter &p) {
     const int cols = std::max(6, w / std::max(1, p.measure_text("M", font).width));
     p.fill_rect({0, 0, width(), height()}, theme.surface());
     const bool selectable = r.document && r.document->alternate_encoding;
-    const int header = selectable ? 4 : r.document ? 3 : 2;
+    const bool paths = r.document && r.document->kind == DocumentPaste::Paths;
+    const int header = selectable ? 4 : r.document && !paths ? 3 : 2;
     if (height() < (header + 3) * h + pad || w < ui_px(r.document ? 310 : 172)) {
         r.next = 0;
         r.cancel = {0, 0, width(), height()};
@@ -1743,11 +1774,12 @@ void TerminalWidget::paint_paste(Painter &p) {
                     TextAlignment::Center, VerticalAlignment::Center);
         return;
     }
-    p.draw_text({pad, 0, w, h}, "Review paste — commands may run", theme.caption_font(), theme.text_primary(),
+    p.draw_text({pad, 0, w, h}, paths ? "Insert paths as shell arguments" : "Review paste — commands may run",
+                theme.caption_font(), theme.text_primary(),
                 TextAlignment::Left, VerticalAlignment::Center);
     p.draw_text({pad, h, w, h}, r.summary, theme.caption_font(), theme.text_primary(),
                 TextAlignment::Left, VerticalAlignment::Center);
-    if (r.document) {
+    if (r.document && !paths) {
         auto details = std::string(r.document->encoding) + "  ·  " + std::to_string(r.document->bytes) +
             " B  →  UTF-8: " + std::to_string(r.text.size()) + " B";
         p.draw_text({pad, 2 * h, w, h}, details, theme.caption_font(), theme.text_primary(),
@@ -1775,7 +1807,7 @@ void TerminalWidget::paint_paste(Painter &p) {
             if (cp == '\r' && i < r.text.size() && r.text[i] == '\n') { ++i; token = "\\r\\n"; }
             else if (cp == '\r') token = "\\r";
             else if (cp == '\n') token = "\\n";
-            else if (cp == '\\') token = "\\\\";
+            else if (cp == '\\' && !paths) token = "\\\\";
             else if (paste_control(cp)) {
                 char escape[12];
                 std::snprintf(escape, sizeof escape, "\\u%04X", cp);
@@ -2866,7 +2898,8 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
     // Terminal UI shortcuts
     if (ctrl && shift) {
-        if (!alt && (sym == XK_I || sym == XK_i)) { event.accept(); pick_document(); return; }
+        if (!alt && (sym == XK_I || sym == XK_i)) { event.accept(); pick_document(DocumentPaste::Contents); return; }
+        if (!alt && (sym == XK_B || sym == XK_b)) { event.accept(); pick_document(DocumentPaste::Paths); return; }
         if (!alt && !sess.alt_screen() && (sym == XK_Up || sym == XK_Down)) {
             event.accept();
             auto status = sess.navigate_command(sym == XK_Up);

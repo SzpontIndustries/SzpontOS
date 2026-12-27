@@ -114,7 +114,8 @@ private:
     struct DocumentJob;
     std::shared_ptr<SzpontUI::FilePicker> document_picker_;
     std::shared_ptr<DocumentJob> document_;
-    void pick_document();
+    enum class DocumentPaste { Contents, Paths };
+    void pick_document(DocumentPaste kind);
     void read_document(std::shared_ptr<DocumentJob> job);
     bool prepare_paste(std::string text, uint64_t epoch, pid_t group,
                        std::shared_ptr<DocumentJob> document = {});
