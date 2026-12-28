@@ -7,6 +7,7 @@
 #include <X11/keysym.h>
 #include "szpontcalc_io.hpp"
 #include "szpontcalc_portable.hpp"
+#include "szpontcalc_export.hpp"
 #include "szpontcalc_draft_archive.hpp"
 #include "szpontcalc_relocation_journal.hpp"
 #include "szpontcalc_import.hpp"
@@ -443,6 +444,7 @@ public:
                 Msg::working_copy_prompt(), [this] { replace(true, true); }, Msg::text_prompt(), [this] { import_text(); });
         });
         tools_[6]->on_click.connect([this] {
+            if (pending_) return pending_export();
             if (review_->exporting_rows()) return export_worksheet();
             if (review_->is_visible()) return export_work();
             dialog_->present(Msg::export_label(), Msg::export_rows_as_a_worksheet(),
@@ -491,6 +493,11 @@ public:
             if (closed_) return true;
             if (modal()) return false;
             if (working_) { close_requested_ = true; return false; }
+            if (pending_ && !keeping_export_) {
+                pending_export(true);
+                return false;
+            }
+            keeping_export_ = false;
             if (sheet_.conflict != CalcDocument::BindingConflict::None) {
                 dialog_->present(Msg::unresolved_worksheet(), Msg::keep_calculations_and_unfinished_input(),
                     Msg::keep_draft(), [this] {
@@ -844,6 +851,7 @@ private:
         if (draft_failed_) name += Msg::draft_failed();
         if (recent_failed_) name += Msg::history_unavailable();
         if (sheet_.pending_sync) name += Msg::retry_save();
+        if (pending_) name += std::string(" · ") + Msg::pending_export();
         auto title = (unsaved() ? "* " : "") + name + Msg::calculator_detail();
         if (window()->title() != title) window()->set_title(title);
     }
@@ -1378,7 +1386,21 @@ private:
     }
 
     void drafts(bool startup) {
-        command([this, startup](CalcDocument::Draft &) { return scan_drafts(startup); });
+        command([this, startup, recover = !pending_](CalcDocument::Draft &) -> Action {
+            if (recover) {
+                auto image = std::make_shared<Publication>();
+                CalcDocument::Target sync{};
+                if (journal_.recover(*image, sync)) return [this, image, sync, startup] {
+                    pending_ = image;
+                    sync_export_ = sync;
+                    durable_export_ = true;
+                    startup_drafts_ = startup;
+                    refresh_title();
+                    pending_export();
+                };
+            }
+            return scan_drafts(startup);
+        });
     }
 
     Action scan_drafts(bool startup) {
@@ -2387,22 +2409,113 @@ private:
         }, true);
     }
 
-    enum class Output { Save, SaveCopy, Review, Version, Work, Rows, Text, Tsv, Csv, Template };
+    using Output = CalcDocument::Output;
     enum class Approval { Binding, Picker, SyncOnly };
-    struct Publication {
-        Output mode;
-        uint64_t generation;
-        std::string bytes;
-        size_t count{};
+    struct Publication : CalcDocument::ExportData {
+        uint64_t generation{};
         Action after{};
     };
     using Image = std::shared_ptr<const Publication>;
 
-    Image prepare(Output mode, std::string bytes, size_t count = 0, Action after = {}) const {
-        return std::make_shared<const Publication>(Publication{mode, generation_, std::move(bytes), count, std::move(after)});
+    Image prepare(Output mode, std::string bytes, Action after = {}) const {
+        auto image = std::make_shared<Publication>();
+        image->mode = mode;
+        image->generation = generation_;
+        image->bytes = std::move(bytes);
+        image->after = std::move(after);
+        return image;
+    }
+
+    void begin_export(Output mode, std::string bytes) {
+        if (pending_) return pending_export();
+        auto image = std::make_shared<Publication>();
+        image->mode = mode;
+        image->bytes = std::move(bytes);
+        image->source = sheet_.target;
+        if (getentropy(&image->id, sizeof(image->id))) return report(CalcDocument::failure(errno));
+        if (mode == Output::Work) {
+            image->marks = sheet_.marks;
+            if (image->marks.empty() && sheet_.selection < sheet_.records.size())
+                image->marks.push_back(sheet_.records.size() - 1 - sheet_.selection);
+        } else {
+            const auto &marks = review_->selected_indices();
+            image->marks.assign(marks.begin(), marks.end());
+            if (mode != Output::Rows) {
+                const auto &format = *review_->transfer;
+                image->encoding = format.encoding;
+                image->bom = format.utf8_bom;
+                if (format.csv) image->csv = *format.csv;
+            }
+            end_review();
+        }
+        pending_ = image;
+        refresh_title();
+        command([this, image](CalcDocument::Draft &) {
+            bool stored = journal_.store(*image);
+            return [this, image, stored] {
+                durable_export_ = stored;
+                if (!stored) return pending_export();
+                choose_output(image);
+            };
+        }, true);
+    }
+
+    void clear_export() {
+        pending_.reset();
+        sync_export_ = {};
+        durable_export_ = false;
+        refresh_title();
+    }
+
+    void remove_export(bool closing, bool memory_only = false) {
+        command([this, closing, memory_only](CalcDocument::Draft &) -> Action {
+            if (!journal_.discard()) return [this] {
+                durable_export_ = false;
+                report(Msg::export_cleanup());
+            };
+            return [this, closing, memory_only] {
+                if (memory_only) {
+                    durable_export_ = false;
+                    return choose_output(pending_);
+                }
+                clear_export();
+                if (closing) window()->close();
+            };
+        }, true);
+    }
+
+    void pending_export(bool closing = false) {
+        auto image = pending_;
+        auto detail = image->description() + "\n#" + std::to_string(image->id);
+        if (sync_export_.version) detail += "\n" + sync_export_.path;
+        if (!durable_export_) detail = Msg::volatile_export() + std::string("\n") + detail;
+        if (closing) detail = Msg::close_export() + std::string("\n") + detail;
+        dialog_->present(Msg::pending_export(), detail,
+            closing ? Msg::keep_export() : sync_export_.version ? Msg::retry_sync() : Msg::save_elsewhere_prompt(),
+            [this, image, closing] {
+                if (pending_ != image) return;
+                if (closing) {
+                    if (durable_export_) { keeping_export_ = true; return window()->close(); }
+                    return command([this, image, sync = sync_export_](CalcDocument::Draft &) -> Action {
+                        if (!journal_.store(*image, sync, {}, sync.version.has_value()))
+                            return [this] { pending_export(); };
+                        return [this] {
+                            durable_export_ = keeping_export_ = true;
+                            window()->close();
+                        };
+                    }, true);
+                }
+                if (sync_export_.version) return write_export(sync_export_, image, true);
+                choose_output(image);
+            }, Msg::discard(), [this, closing, image] {
+                dialog_->present(Msg::pending_export(), Msg::forget_export(), Msg::discard(), [this, closing, image] {
+                    if (pending_ == image) remove_export(closing);
+                });
+            });
     }
 
     bool valid_image(const Image &image) {
+        if (image->independent()) return image == pending_;
         if (generation_ == image->generation) return true;
         dialog_->present(Msg::worksheet_changed(), Msg::prepare_the_save_or_export(), "OK", {});
         return false;
@@ -2477,6 +2590,7 @@ private:
 
     void choose_output(Image image, CalcDocument::TemplateFolder location = {}) {
         if (!valid_image(image)) return;
+        if (image->independent() && sync_export_.version) return pending_export();
         auto mode = image->mode;
         std::string title = Msg::save_worksheet_as(), filter = Msg::szpontcalc_worksheet(), extension = "txt";
         std::string initial;
@@ -2489,7 +2603,7 @@ private:
             extension = "szwork";
         } else if (mode == Output::Rows) title = Msg::save_selected_calculations_as_worksheet();
         else if (mode == Output::Text || mode == Output::Tsv || mode == Output::Csv) {
-            title = std::string(Msg::export_label_detail()) + review_->transfer->format_name();
+            title = std::string(Msg::export_label_detail()) + image->charset();
             filter = mode == Output::Tsv ? Msg::tab_separated_values() : Msg::calculation_text();
             if (mode == Output::Tsv) extension = "tsv";
             if (mode == Output::Csv) { filter = "CSV"; extension = "csv"; }
@@ -2528,31 +2642,22 @@ private:
     void retry_output(Image image, const std::string &error) {
         dialog_->present(Msg::file_not_saved(), error, Msg::save_elsewhere_prompt(), [this, image] {
             if (!valid_image(image)) return;
-            // A failed approval is spent. Prepare a new attempt from the
-            // retained review, including its row marks and encoding choice.
-            switch (image->mode) {
-            case Output::Template: return pick_template(image);
-            case Output::Rows: return export_worksheet();
-            case Output::Csv: return choose_output(image);
-            case Output::Text: return transfer_action(0);
-            case Output::Tsv: return transfer_action(1);
-            case Output::Work: return export_work();
-            case Output::Review: case Output::Version: return choose_output(image);
-            case Output::Save: case Output::SaveCopy:
-                return choose_output(prepare(image->mode, sheet_.serialize(), 0, image->after));
-            }
+            if (image->mode == Output::Template) return pick_template(image);
+            choose_output(image);
         });
     }
 
     void export_work() {
         if (busy()) return;
+        if (pending_) return pending_export();
         auto bytes = CalcDocument::Portable::encode(sheet_);
         if (bytes.empty()) return dialog_->present(Msg::cannot_export(), Msg::working_copy_exceeds_the_format(), "OK", {});
-        choose_output(prepare(Output::Work, std::move(bytes)));
+        begin_export(Output::Work, std::move(bytes));
     }
 
     void select_export() {
         if (busy() || review_->is_visible()) return;
+        if (pending_) return pending_export();
         if (sheet_.records.empty()) return report(Msg::no_calculations_to_export());
         CalcDocument::TextTransfer data;
         data.encoding = Encoding::Utf8;
@@ -2589,10 +2694,15 @@ private:
     }
 
     void finish_export(CalcDocument::Target dest, Image image, const std::string &error, bool published, bool recorded) {
+        if (image->independent()) {
+            if (image != pending_) return;
+            if (error.empty()) clear_export();
+            else if (published) sync_export_ = dest;
+        }
         if (!error.empty()) {
             if (!published) return retry_output(image, error);
             // The rename already happened. Never repeat it to retry a directory sync.
-            return dialog_->present(Msg::export_not_confirmed(), Msg::file_published_but_durability_or() + dest.path,
+            return dialog_->present(Msg::export_not_confirmed(), error + "\n" + Msg::file_published_but_durability_or() + dest.path,
                 Msg::retry_sync(), [this, dest, image] { write_export(dest, image, true); });
         }
         if (image->mode == Output::Template)
@@ -2606,28 +2716,65 @@ private:
                 Msg::saved_version_copied_current_worksheet() :
                 Msg::local_calculation_rows_exported_unfinished(), "OK", {});
         }
-        end_review();
         if (image->mode != Output::Rows)
-            return dialog_->present(Msg::export_complete(), Msg::exported_count() + Msg::calculations(image->count), "OK", {});
-        dialog_->present(Msg::worksheet_saved(), Msg::calculations(image->count) + Msg::open_new_window() + dest.path,
+            return dialog_->present(Msg::export_complete(), Msg::exported_count() + Msg::calculations(image->marks.size()), "OK", {});
+        dialog_->present(Msg::worksheet_saved(), Msg::calculations(image->marks.size()) + Msg::open_new_window() + dest.path,
                          Msg::open(), [this, dest] { open_export(dest); }, Msg::stay_here(), {});
     }
 
     void write_export(CalcDocument::Target dest, Image image, bool sync_only = false) {
         if (!valid_image(image)) return;
-        command([this, dest, source = sheet_.target, image, sync_only](CalcDocument::Draft &) mutable {
+        if (image->independent() && (sync_only != sync_export_.version.has_value() ||
+            (sync_only && !CalcDocument::same_binding(dest, sync_export_)))) return;
+        command([this, dest, source = sheet_.target, image, sync_only, durable = durable_export_](CalcDocument::Draft &) mutable -> Action {
             bool published = sync_only;
-            auto error = sync_only ? CalcDocument::confirm_sync(dest) : CalcDocument::check_picked_target(dest);
+            std::string error;
+            if (sync_only) {
+                std::string bytes;
+                error = CalcDocument::read_sheet(dest, bytes, image->bytes.size());
+                if (error.empty() && bytes != image->bytes) error = CalcDocument::failure(EAGAIN);
+                if (error.empty()) error = CalcDocument::confirm_sync(dest);
+            } else error = CalcDocument::check_picked_target(dest);
             if (!sync_only && error.empty() && image->mode == Output::Template) {
                 CalcDocument::TemplateFolder location;
                 if (dest.version || !location.resolve() || !location.contains(dest))
                     error = Msg::templates_folder_changed_choose_the();
             }
             if (!sync_only && error.empty()) error = CalcDocument::check_export_target(dest, source);
-            if (!sync_only && error.empty()) error = CalcDocument::save_sheet(dest, image->bytes, published);
+            if (!sync_only && error.empty() && image->independent())
+                error = CalcDocument::check_export_target(dest, image->source);
+            if (!sync_only && error.empty()) {
+                bool intent = false, failed = false;
+                CalcDocument::BeforePublish preserve;
+                if (image->independent() && journal_.installed()) {
+                    preserve = [&](CalcDocument::Target next, const file_version_t &version) -> std::string {
+                        auto old = next.version.value_or(file_version_t{});
+                        next.version = version;
+                        intent = journal_.store(*image, next, old);
+                        failed = !intent;
+                        return failed ? Msg::journal_full() : std::string{};
+                    };
+                }
+                error = CalcDocument::save_sheet(dest, image->bytes, published, nullptr, nullptr, preserve);
+                if (failed) return [this, image] {
+                    durable_export_ = false;
+                    dialog_->present(Msg::pending_export(), Msg::journal_full(), Msg::memory_only(), [this, image] {
+                        if (image == pending_) remove_export(false, true);
+                    });
+                };
+                if (intent && !published) durable = journal_.store(*image);
+                if (intent && published && !error.empty()) durable = journal_.store(*image, dest, {}, true);
+            }
+            if (image->independent() && error.empty() && !journal_.discard()) {
+                durable = false;
+                error = Msg::export_cleanup();
+            }
             bool recorded = error.empty() && (image->mode == Output::Review || image->mode == Output::Version) &&
                             Recent::remember(dest);
-            return [this, dest, image, error, published, recorded] { finish_export(dest, image, error, published, recorded); };
+            return [this, dest, image, error, published, recorded, durable] {
+                if (pending_ == image) durable_export_ = durable;
+                finish_export(dest, image, error, published, recorded);
+            };
         }, true);
     }
 
@@ -2640,7 +2787,7 @@ private:
             if (!copy.append(row.expression, row.result))
                 return dialog_->present(Msg::worksheet_limit(), Msg::select_fewer_calculations(), "OK", {});
         }
-        choose_output(prepare(Output::Rows, copy.serialize(), copy.records.size()));
+        begin_export(Output::Rows, copy.serialize());
     }
 
     void export_selection(std::vector<CalcDocument::Record> rows, bool tsv) {
@@ -2648,7 +2795,7 @@ private:
         std::string bytes;
         auto error = CalcDocument::prepare_text(rows, tsv, format.encoding, format.utf8_bom, bytes, format.csv);
         if (!error.empty()) return dialog_->present(Msg::cannot_export(), error, "OK", {});
-        choose_output(prepare(format.csv ? Output::Csv : tsv ? Output::Tsv : Output::Text, std::move(bytes), rows.size()));
+        begin_export(format.csv ? Output::Csv : tsv ? Output::Tsv : Output::Text, std::move(bytes));
     }
 
     void confirm_csv(std::vector<CalcDocument::Record> rows, bool replace, size_t changes, size_t invalid) {
@@ -2832,7 +2979,7 @@ private:
             return choose_output(prepare(Output::Review, sheet_.serialize()));
         }
         auto commit = [this, as, after, copy] {
-            auto image = prepare(copy ? Output::SaveCopy : Output::Save, sheet_.serialize(), 0, after);
+            auto image = prepare(copy ? Output::SaveCopy : Output::Save, sheet_.serialize(), after);
             if (!as && sheet_.target.version) return write_sheet(sheet_.target, image);
             choose_output(image);
         };
@@ -3121,6 +3268,10 @@ private:
     Worksheet sheet_;
     std::vector<pid_t> copies_;
     std::string result_, error_;
+    Image pending_;
+    CalcDocument::Target sync_export_{};
+    bool durable_export_{}, keeping_export_{};
+    CalcDocument::ExportJournal journal_;
     CalcDocument::Executor io_;
 };
 

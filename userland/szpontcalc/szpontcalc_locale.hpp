@@ -676,6 +676,18 @@ inline constexpr Message file_published_but_durability_or{
     "File published, but durability or identity is uncertain.\n",
     "Plik opublikowano, ale nie potwierdzono trwałości lub tożsamości.\n"};
 inline constexpr Message retry_sync{"Retry sync", "Ponów synchronizację"};
+inline constexpr Message pending_export{"Pending export", "Oczekujący eksport"};
+inline constexpr Message keep_export{"Keep export", "Zachowaj eksport"};
+inline constexpr Message close_export{"Keep this export for the next launch?", "Zachować eksport do następnego uruchomienia?"};
+inline constexpr Message forget_export{"Discard this export? Any published file will remain in place.",
+    "Odrzucić eksport? Opublikowany plik pozostanie na miejscu."};
+inline constexpr Message volatile_export{"Recovery unconfirmed. Keep the app open until saved.",
+    "Nie potwierdzono kopii odzyskiwania. Nie zamykaj aplikacji przed zapisem."};
+inline constexpr Message journal_full{"Cannot update export recovery. Continue with the in-memory copy only?",
+    "Nie można utrwalić eksportu. Kontynuować tylko z kopią w pamięci?"};
+inline constexpr Message memory_only{"Use memory", "Tylko w pamięci"};
+inline constexpr Message export_cleanup{"Cannot confirm removal of the export checkpoint.",
+    "Nie można potwierdzić usunięcia kopii odzyskiwania eksportu."};
 inline constexpr Message template_saved{"Template saved", "Zapisano szablon"};
 inline constexpr Message use_templates_to_create_a{
     "Use Templates to create a new worksheet.\n",

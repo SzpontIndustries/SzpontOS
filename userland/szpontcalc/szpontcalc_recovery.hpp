@@ -266,6 +266,7 @@ inline bool same_binding(const Target &a, const Target &b) {
 
 class Draft {
     friend class DraftArchive;
+    friend class ExportJournal;
     Target file_{};
     Descriptor lease_{-1};
     Descriptor pending_removal_{-1};
@@ -290,7 +291,7 @@ class Draft {
     }
 
 public:
-    static bool scan(std::vector<Target> &files) {
+    static bool scan(std::vector<Target> &files, std::string_view prefix = "draft-") {
         std::string path;
         file_version_t parent{};
         if (!directory(path, parent)) return false;
@@ -301,8 +302,8 @@ public:
             auto entry = readdir(dir);
             if (!entry) break;
             std::string name = entry->d_name;
-            if (name.compare(0, 6, "draft-") || name.size() <= 6 ||
-                name.find_first_not_of("0123456789", 6) != std::string::npos) continue;
+            if (name.compare(0, prefix.size(), prefix) || name.size() <= prefix.size() ||
+                name.find_first_not_of("0123456789", prefix.size()) != std::string::npos) continue;
             Target file{path + "/" + name, parent, std::nullopt};
             file_version_t v{};
             if (szpont_lversion(file.path.c_str(), &v)) continue;
@@ -313,7 +314,8 @@ public:
         return !closedir(dir) && complete;
     }
 
-    bool acquire(const Target &file, Snapshot &snapshot, std::string *raw = nullptr) {
+    template<class Payload>
+    bool acquire(const Target &file, Payload &snapshot, std::string *raw = nullptr, size_t limit = max_snapshot_bytes) {
         if (!file.version) return false;
         Descriptor lock(open(file.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
         struct stat st{};
@@ -323,7 +325,7 @@ public:
         if (lock.fd < 0 || fstat(lock.fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
             st.st_uid != geteuid() || (st.st_mode & 07777) != 0600 || flock(lock.fd, LOCK_EX | LOCK_NB) ||
             fversion(lock.fd, &id) || !same(id, *file.version) || id.changes != file.version->changes ||
-            !read_sheet(checked, bytes, max_snapshot_bytes).empty() || !snapshot.decode(bytes)) return false;
+            !read_sheet(checked, bytes, limit).empty() || !snapshot.decode(bytes)) return false;
         file_ = file;
         std::swap(lock.fd, lease_.fd);
         if (raw) *raw = std::move(bytes);
