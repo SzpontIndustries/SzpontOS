@@ -1124,8 +1124,10 @@ struct DocumentPreview {
 
 #include "PickerCloseState.hpp"
 #include "PickerDirectoryTree.hpp"
+#include "PickerRenameJournal.hpp"
 
 struct PickerIO {
+    using Rename = PickerRenameJournal;
     enum class Action { Initial, Browse, Open, Save, Refresh, Create, Rename, Filter, Search, SortSearch, Recent,
                         Collect, VerifyCollection, Preview, Paste };
     enum class Publication { Unpublished, Uncertain, Published, SyncFailed };
@@ -1151,6 +1153,8 @@ struct PickerIO {
         Tree tree;
         Tree::Operation tree_operation{Tree::Operation::Review};
         Publication publication{Publication::Unpublished};
+        Rename::Request rename_request{Rename::Request::Start};
+        std::optional<Rename::Intent> pending_rename;
         int watch{-1};
         ~Job() { if (watch >= 0) ::close(watch); }
         PickerSnapshot snapshot;
@@ -1548,9 +1552,21 @@ struct PickerIO {
                 try {
                     draft->error = drafts.execute(profile, *draft);
                     if (draft->scan && draft->lease) {
+                        Rename journal(profile);
+                        Rename::Intent item;
+                        bool installed = journal.load(item) == ProfileRead::Loaded &&
+                                         item.inspect() == Rename::State::Installed;
                         for (size_t i = 0; i < draft->documents.size(); ++i) {
                             auto &doc = draft->documents[i];
                             DocumentVersion now;
+                            if (installed) {
+                                auto next = item.destination(doc);
+                                if (!next.empty() && !read_document(next, now) && doc.approved.same_parent(now) &&
+                                    doc.approved.file.same_revision(now.file) &&
+                                    std::none_of(draft->documents.begin(), draft->documents.end(),
+                                        [&](const auto &other) { return other.path == next; })) doc.path = std::move(next);
+                                now = {};
+                            }
                             int error = read_document(doc.path, now);
                             draft->notes.emplace_back(error ? document_error(error) :
                                 !doc.approved.same_parent(now) ? "Folder replaced" :
@@ -1765,61 +1781,94 @@ struct PickerIO {
     }
 
     int rename_entry(Job &job) {
-        if (int error = validate_name(job)) return error;
-        const auto &source = job.expected->identity;
-        if (!source.object.filesystem || !job.parent.object.filesystem || source.link.inode || job.parent.link.inode)
-            return ENOTSUP;
-        const auto from = join_path(job.target, job.expected->entry.title);
-        const auto to = join_path(job.target, job.folder_name);
-        if (from == to) return EEXIST;
-        int fd = open_folder(job.target);
-        if (fd < 0) return errno;
-        bool attempted = false;
-        auto publish = [&]() -> int {
-            auto epoch = szpont_tree_epoch();
-            PickerIdentity parent, entry;
-            if (int error = parent.read(job.target, fd, false)) return error;
-            if (!parent.same_revision(job.parent)) return EAGAIN;
-            if (int error = entry.read(from, -1, false)) return error;
-            if (!entry.same_revision(source)) return EAGAIN;
-            struct stat st{};
-            if (!lstat(to.c_str(), &st)) return EEXIST;
-            if (errno != ENOENT) return errno;
-            if (generation != job.generation) return ECANCELED;
-            attempted = true;
-            if (szpont_publish_tree(from.c_str(), to.c_str(), &source.object, &job.parent.object, epoch))
-                return errno;
-            return 0;
-        };
-        int error = publish();
-        // A late driver error may follow the directory edit. Observe both
-        // names in one stable epoch; never replay the publication syscall.
-        if (attempted && (!error || error == EIO || error == EINTR)) {
-            job.publication = Publication::Uncertain;
-            for (int pass = 0; pass < 4; ++pass) {
-                auto epoch = szpont_tree_epoch();
-                PickerIdentity old_entry, new_entry;
-                int before = old_entry.read(from, -1, false);
-                int after = new_entry.read(to, -1, false);
-                if (check_folder(job.target, job.parent) || epoch != szpont_tree_epoch()) continue;
-                if (before == ENOENT && !after && new_entry.same_revision(source)) {
-                    job.publication = Publication::Published;
-                    error = 0;
-                    break;
-                }
-                if (error && !before && old_entry.same_revision(source) && after == ENOENT) {
-                    job.publication = Publication::Unpublished;
-                    break;
-                }
+        using Request = Rename::Request;
+        using State = Rename::State;
+        const auto request = job.rename_request;
+        const bool start = request == Request::Start;
+        Rename journal(profile);
+        Rename::Intent item;
+        auto loaded = journal.load(item, start);
+        if (loaded == ProfileRead::Missing) {
+            job.pending_rename.reset();
+            if (!start) return ENOENT;
+            if (int error = validate_name(job)) return error;
+            item = {job.target, job.expected->entry.title, job.folder_name, job.parent, job.expected->identity};
+            if (!Rename::valid(item)) return ENOTSUP;
+            if (item.inspect() != State::Original) {
+                struct stat st{};
+                return !lstat(join_path(item.directory, item.to).c_str(), &st) ? EEXIST : EAGAIN;
             }
-            if (job.publication != Publication::Unpublished) {
-                int rc;
-                do { rc = fsync(fd); } while (rc && errno == EINTR);
-                if (rc && job.publication == Publication::Published) job.publication = Publication::SyncFailed;
+            if (!journal.store(item)) {
+                if (item.ticket.filesystem) job.pending_rename = item;
+                return EIO;
+            }
+        } else if (loaded == ProfileRead::Loaded) {
+            bool authorized = job.pending_rename && picker_revision(job.pending_rename->ticket, item.ticket);
+            item.state = item.inspect();
+            job.pending_rename = item;
+            if (!authorized || start || request == Request::Inspect) return EBUSY;
+            if (request == Request::Forget) {
+                if (!journal.retire()) return EIO;
+                job.pending_rename.reset();
+                return 0;
+            }
+            if (request == Request::Retry && (item.state != State::Original || !journal.flush())) return EAGAIN;
+            if (request == Request::Sync && item.state != State::Installed) return EAGAIN;
+            job.target = item.directory;
+            job.parent = item.parent;
+            job.folder_name = item.to;
+            job.expected = PickerSnapshot::Row{{item.from, {}, S_ISDIR(item.source.type) ? ":folder" : ":file"},
+                                                {}, item.source};
+        } else return EACCES;
+
+        job.pending_rename = item;
+        auto &pending = *job.pending_rename;
+        job.publication = Publication::Uncertain;
+        const auto from = join_path(item.directory, item.from), to = join_path(item.directory, item.to);
+        int fd = open_folder(item.directory);
+        if (fd < 0) return errno;
+        PickerCollectionJournal::Stage folder{fd};
+        file_version_t opened{};
+        if (fversion(fd, &opened) || !PickerIdentity::same(opened, item.parent.object)) return EAGAIN;
+        if (request != Request::Sync) {
+            auto epoch = szpont_tree_epoch();
+            pending.state = pending.inspect();
+            if (pending.state != State::Original || !journal.pinned() || generation != job.generation) return EAGAIN;
+            int rc = szpont_publish_tree(from.c_str(), to.c_str(), &item.source.object, &item.parent.object, epoch);
+            int error = rc ? errno : 0;
+            pending.sync_only = !rc;
+            pending.state = pending.inspect();
+            if (pending.state != State::Installed) {
+                if (!rc) journal.mark_installed(pending);
+                if (pending.state == State::Original && error != EIO && error != EINTR && journal.retire()) {
+                    job.pending_rename.reset();
+                    job.publication = Publication::Unpublished;
+                }
+                return error ? error : EAGAIN;
             }
         }
-        if (::close(fd) && job.publication == Publication::Published) job.publication = Publication::SyncFailed;
-        return error;
+        // Once installed, no path from this branch can invoke publish_tree.
+        pending.sync_only = true;
+        if (!journal.pinned() || (pending.state = pending.inspect()) != State::Installed) {
+            journal.mark_installed(pending);
+            return EAGAIN;
+        }
+        int rc;
+        do { rc = fsync(fd); } while (rc && errno == EINTR);
+        bool synced = folder.finish() && !rc;
+        if ((pending.state = pending.inspect()) != State::Installed) {
+            journal.mark_installed(pending);
+            return EAGAIN;
+        }
+        job.publication = Publication::Published;
+        if (!synced) {
+            job.publication = Publication::SyncFailed;
+            journal.mark_installed(pending);
+            return EIO;
+        }
+        if (!journal.retire()) return EIO;
+        job.pending_rename.reset();
+        return 0;
     }
 
     int create(Job &job) {
@@ -2477,6 +2526,14 @@ struct PickerIO {
     }
 
     int execute(Job &job) {
+        if (job.action == Action::Initial && !temporary) {
+            Rename journal(profile);
+            Rename::Intent item;
+            if (journal.load(item) == ProfileRead::Loaded) {
+                item.state = item.inspect();
+                job.pending_rename = std::move(item);
+            }
+        }
         if (job.action == Action::Paste) return read_clipboard(job);
         if (job.action == Action::Rename) return rename_entry(job);
         if (job.action == Action::Preview) return job.review_only ? validate(job) : read_preview(job);
@@ -2771,6 +2828,9 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<TextBox> new_name{std::make_shared<NavigationInput<TextBox>>()};
     PickerSnapshot::Choice renaming;
     PickerIdentity rename_parent;
+    using Rename = PickerRenameJournal;
+    std::optional<Rename::Intent> pending_rename;
+    std::shared_ptr<DialogPanel> rename_review{std::make_shared<DialogPanel>()};
     std::shared_ptr<Switch> hidden{std::make_shared<Switch>("Show hidden")};
     std::shared_ptr<Switch> recursive{std::make_shared<Switch>("Subfolders")};
     std::shared_ptr<Switch> content_search{std::make_shared<Switch>("Content")};
@@ -3142,7 +3202,7 @@ struct FilePicker::Content : Widget {
         add_child(rename_button);
         rename_button->on_click.connect([this] {
             if (renaming) commit_rename();
-            else if (can_undo_folder()) make_folder(true);
+            else if (!pending_rename && can_undo_folder()) make_folder(true);
             else picker.begin_rename();
         });
         new_name->on_return_pressed.connect([this](const std::string &) { commit_rename(); });
@@ -3413,6 +3473,8 @@ struct FilePicker::Content : Widget {
             else resolve_set(CollectionEdit::Delete);
         });
         add_child(bookmark_review);
+        add_child(rename_review);
+        rename_review->on_dismissed.connect([this] { files->set_focus(); });
         add_child(clipboard);
         clipboard->cancel->on_click.connect([this] { dismiss_paste(); });
         clipboard->use->on_click.connect([this] { use_paste(); });
@@ -4494,10 +4556,10 @@ struct FilePicker::Content : Widget {
             auto row = files->choice(job.selected);
             if (row && row->entry.title == job.restore->entry.title &&
                 row->identity.same_revision(job.restore->identity)) {
+                if (save && S_ISREG(row->identity.type)) draft = row->entry.title;
                 files->set_selected(job.selected, true);
             } else selection_conflict();
-            if (job.publication == PickerIO::Publication::SyncFailed)
-                status = "Renamed, but folder sync failed.";
+            if (pending_rename && !conflict) status = "Renamed · F2 to finish recovery.";
             return;
         }
         // A refresh may follow a rename, but must not silently approve
@@ -5003,7 +5065,7 @@ struct FilePicker::Content : Widget {
     void refresh() {
         if (!io || closing->phase != Phase::Browsing) return;
         if (clipboard->is_visible()) { current_paste(); return; }
-        if (draft_review->is_visible() || exporter->is_visible()) return;
+        if (draft_review->is_visible() || exporter->is_visible() || rename_review->is_visible()) return;
         if (bookmark_review->is_visible() || (locator && locator->is_visible() && locator->content_->locating_bookmark)) return;
         if (!bookmark_busy && ++bookmark_ticks >= 12) change_bookmarks(Operation::Load);
         if (showing_recent) {
@@ -5290,7 +5352,7 @@ struct FilePicker::Content : Widget {
 
     void update_create_label() {
         if (renaming) return;
-        rename_button->set_text(can_undo_folder() ? "Undo folders" : "Rename (F2)");
+        rename_button->set_text(pending_rename ? "Recover (F2)" : can_undo_folder() ? "Undo folders" : "Rename (F2)");
         create->set_text(!reviewed_folder() ? "Preview path" : folder_step == FolderStep::Retry ? "Retry" :
                          folder_plan->complete() ? "Open folder" : "Create path");
     }
@@ -5310,6 +5372,34 @@ struct FilePicker::Content : Widget {
         update_create_label();
         status.clear();
         update();
+    }
+
+    void resolve_rename(Rename::Request action) {
+        if (!pending_rename || !io || (busy && active != Action::Refresh) || closing->phase != Phase::Browsing) return;
+        auto job = std::make_unique<PickerIO::Job>();
+        job->pending_rename = pending_rename;
+        job->rename_request = action;
+        job->action = active = Action::Rename;
+        job->revision = ++revision;
+        cancel_replacement();
+        clear_preview();
+        retry.reset();
+        busy = true;
+        status = "Checking rename…";
+        io->request(std::move(job));
+        update();
+    }
+
+    void review_rename() {
+        const auto &item = *pending_rename;
+        bool installed = item.state == Rename::State::Installed;
+        bool original = item.state == Rename::State::Original;
+        auto action = installed ? Rename::Request::Sync : original ? Rename::Request::Retry : Rename::Request::Inspect;
+        rename_review->present(installed ? "Renamed · folder sync pending" : original ? "Rename not applied" :
+                               "Rename unresolved · folder or entries changed",
+            item.directory + "\n" + item.from + " → " + item.to,
+            installed ? "Sync only" : original ? "Retry rename" : "Check again",
+            [this, action] { resolve_rename(action); }, "Forget record", [this] { resolve_rename(Rename::Request::Forget); });
     }
 
     void commit_rename() {
@@ -5505,12 +5595,40 @@ struct FilePicker::Content : Widget {
         return scan;
     }
 
+    void retarget_collection(const PickerIO::Job &job) {
+        Rename::Intent item{job.target, job.expected->entry.title, job.folder_name, job.parent, job.expected->identity};
+        bool changed = false;
+        for (auto &entry : collection) {
+            auto &doc = entry.document;
+            auto next = item.destination(doc);
+            if (next.empty()) continue;
+            if (next.size() >= 256 || contains_document(next)) {
+                entry.issue = {"Review renamed path", {}};
+            } else {
+                doc.path = std::move(next);
+                // Preserve the approved file and parent revisions. Descendants
+                // still have to pass the normal per-document open checks.
+                entry.issue = S_ISDIR(job.expected->identity.type) ? CollectionIssue{"Recheck moved file", {}} : CollectionIssue{};
+            }
+            changed = true;
+        }
+        if (changed) {
+            relocation.reset();
+            refresh_collection(collected->selected());
+        }
+    }
+
     void receive_rename(PickerIO::Job &job) {
         using Publication = PickerIO::Publication;
         busy = false;
-        if (job.target != directory || !(job.parent == files->snapshot.folder)) return;
-        if (job.publication == Publication::Uncertain) {
-            status = "Rename uncertain. Check both names.";
+        pending_rename = std::move(job.pending_rename);
+        update_create_label();
+        if (pending_rename && (job.publication == Publication::Uncertain || job.publication == Publication::Unpublished)) {
+            status = pending_rename->state == Rename::State::Original ? "Rename not applied · F2 to retry." :
+                     pending_rename->state == Rename::State::Installed ? "Renamed · F2 to sync." : "Rename unresolved · F2 to review.";
+            if (job.rename_request == Rename::Request::Inspect) review_rename();
+        } else if (job.rename_request == Rename::Request::Forget && !job.error) {
+            status = "Rename record removed. Files unchanged.";
         } else if (job.publication == Publication::Unpublished) {
             switch (job.error) {
                 case EEXIST: status = "Name already in use."; break;
@@ -5524,7 +5642,8 @@ struct FilePicker::Content : Widget {
                 default: status = std::strerror(job.error); break;
             }
         } else {
-            status = job.publication == Publication::SyncFailed ? "Renamed, but folder sync failed." : "";
+            retarget_collection(job);
+            status = pending_rename ? "Renamed · F2 to finish recovery." : "";
             if (job.revision != revision) {
                 // A newer query or sort takes precedence over revealing the item.
                 filter_pending = false;
@@ -5535,11 +5654,12 @@ struct FilePicker::Content : Widget {
             // match changed. These temporary overrides do not edit preferences.
             auto key = picker_key(job.folder_name);
             if (key.front() == '.') hidden->set_checked(true);
+            if (tree_search() || (S_ISREG(job.expected->identity.type) && key.find(query) == key.npos)) {
+                query.clear();
+                search->set_text({});
+                files->snapshot.results.clear();
+            }
             if (S_ISREG(job.expected->identity.type)) {
-                if (key.find(query) == key.npos) {
-                    query.clear();
-                    search->set_text({});
-                }
                 auto type = static_cast<size_t>(types->selected());
                 if (type < filters.size() && !filters[type].matches_extension(key)) {
                     types->set_selected(int(filters.size()));
@@ -5549,6 +5669,23 @@ struct FilePicker::Content : Widget {
             // Only a read-only refresh is eligible for retry after this point.
             job.restore = std::move(job.expected);
             job.restore->entry.title = std::move(job.folder_name);
+            if (job.target != directory || !(job.parent == files->snapshot.folder)) {
+                auto browse = std::make_unique<PickerIO::Job>();
+                browse->action = active = Action::Browse;
+                browse->target = job.target;
+                browse->rescan = job.parent;
+                browse->parent = job.parent;
+                browse->restore = std::move(job.restore);
+                browse->publication = job.publication;
+                pending_cursor = -1;
+                busy = true;
+                io->request(std::move(browse));
+                return;
+            }
+            clear_choices();
+            selection.reset();
+            conflict = true;
+            files->set_selected(-1);
             pending_view.reset();
             files->snapshot.visible.clear();
             files->update();
@@ -5661,6 +5798,10 @@ struct FilePicker::Content : Widget {
             io->retire(std::move(job));
             update();
             return;
+        }
+        if (job->action == Action::Initial && job->pending_rename) {
+            pending_rename = std::move(job->pending_rename);
+            update_create_label();
         }
         if (job->action == Action::Preview) {
             if (preview_generation != job->generation || !preview_target) return;
@@ -5821,6 +5962,8 @@ struct FilePicker::Content : Widget {
             retry->parent = job->parent;
             retry->expected = std::move(job->expected);
             retry->checked = job->checked;
+            retry->publication = job->publication;
+            retry->restore = std::move(job->restore);
             io->retire(std::move(job));
             return;
         }
@@ -5985,7 +6128,14 @@ struct FilePicker::Content : Widget {
             if (!refreshing && job->action != Action::Initial && !io->profile.location_key.empty())
                 io->remember_position(active_filter, {directory, files->snapshot.folder, {}, {}});
             recent->set_enabled(on_directory.is_empty() && (repair_source ? replacement.has_value() : !io->temporary));
-            if (refreshing && tree_search() && !filter_pending) project_current(true);
+            if (!refreshing && job->publication != PickerIO::Publication::Unpublished) {
+                selection.reset();
+                conflict = true;
+                files->set_selected(-1);
+                files->snapshot.visible.clear();
+                filter_pending = false;
+                io->request(rename_refresh(*job));
+            } else if (refreshing && tree_search() && !filter_pending) project_current(true);
             else if (refreshing && !job->recursive && job->revision == revision) publish_filter(*job);
             else project_current();
         }
@@ -5996,6 +6146,7 @@ struct FilePicker::Content : Widget {
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
         bookmark_review->arrange({0, 0, width(), height()});
+        rename_review->arrange({0, 0, width(), height()});
         set_review->arrange({0, 0, width(), height()});
         exporter->arrange({0, 0, width(), height()});
         draft_review->arrange({0, 0, width(), height()});
@@ -6298,6 +6449,10 @@ bool FilePicker::begin_rename() {
     if (c.closing->phase != Content::Phase::Browsing) return false;
     if (!c.io || c.busy || c.filter_pending || c.searching || c.showing_recent || c.collected->is_visible())
         return false;
+    if (c.pending_rename) {
+        c.review_rename();
+        return true;
+    }
     int index = c.files->selected();
     auto row = c.files->choice(index);
     if (!row || row->location || c.files->marks_.size() > 1 ||
@@ -6326,6 +6481,11 @@ bool FilePicker::begin_rename() {
 void FilePicker::paste_files() { content_->begin_paste(); }
 
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (content_->rename_review->is_visible()) {
+        if (event.keysym() == XK_Escape) content_->rename_review->dismiss();
+        event.accept();
+        return;
+    }
     if (content_->clipboard->is_visible()) {
         if (event.keysym() == XK_Escape) content_->dismiss_paste();
         event.accept();
