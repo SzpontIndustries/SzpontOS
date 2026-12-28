@@ -13,6 +13,7 @@
 #include "szpontedit_file_list.hpp"
 #include "szpontedit_collection_export.hpp"
 #include "szpontedit_positions_export.hpp"
+#include "szpontedit_recent_export.hpp"
 #include "szpontedit_clipboard.hpp"
 #include "szpontedit_project_scan.hpp"
 #include "szpontedit_session_relocation.hpp"
@@ -771,11 +772,14 @@ public:
         add_child(list);
         add_child(workspaces);
         for (auto &button : {open, locate, forget, clear, back, restore, reset, history, switch_list, repair}) add_child(button);
+        add_child(export_recent);
+        add_child(export_panel);
         set_visible(false);
     }
 
     void present(FileJob &job) {
         bool refresh = job.op == Operation::RefreshRecent;
+        if (refresh && export_panel->is_visible()) return;
         if (refresh && job.recent_unchanged && job.error.empty() && readable) return;
         int selected = list->selected();
         auto selected_id = refresh && selected >= 0 && size_t(selected) < ids.size() ? ids[selected] : 0;
@@ -815,6 +819,7 @@ public:
             update();
         } else show_rows(std::move(rows), false);
         for (auto &button : {open, locate, forget, clear}) button->set_enabled(!items.empty());
+        export_recent->set_enabled(!items.empty() && readable && enabled);
     }
 
     void show_rows(std::vector<ListEntry> rows, bool skipped, bool comparing = false,
@@ -824,6 +829,7 @@ public:
         choosing = comparing;
         history->set_visible(!versions && !report && !choosing);
         workspaces->set_visible(history->is_visible());
+        export_recent->set_visible(history->is_visible() && !closed_mode);
         switch_list->set_visible(history->is_visible());
         repair->set_visible(history->is_visible() || (report && !collection));
         switch_list->set_text(closed_mode ? "Recent documents" : "Closed tabs");
@@ -855,6 +861,8 @@ public:
         int w = (width() - 5 * gap) / 4, x = gap;
         history->set_bounds({width() - gap - std::max(w, ui_px(170)), gap / 2, std::max(w, ui_px(170)), row});
         workspaces->set_bounds({history->bounds().x - gap - ui_px(155), gap / 2, ui_px(155), row});
+        export_recent->set_bounds({workspaces->bounds().x - gap - ui_px(125), gap / 2, ui_px(125), row});
+        export_panel->arrange({0, 0, width(), height()});
         int action = locate->is_visible() ? (width() - 6 * gap) / 5 : w;
         for (auto &button : {open, locate, forget, clear, back}) {
             if (button == locate && !locate->is_visible()) continue;
@@ -871,6 +879,8 @@ public:
     }
 
     std::optional<FileList> collection;
+    std::shared_ptr<Button> export_recent{std::make_shared<Button>("Export…")};
+    std::shared_ptr<RecentExportPanel> export_panel{std::make_shared<RecentExportPanel>()};
     bool report{};
     bool choosing{};
     bool readable{}, enabled{};
@@ -898,7 +908,8 @@ protected:
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
-        painter.draw_text({ui_px(10), 0, (history->is_visible() ? workspaces->bounds().x : width()) - ui_px(20), list->bounds().y},
+        int right = export_recent->is_visible() ? export_recent->bounds().x : history->is_visible() ? workspaces->bounds().x : width();
+        painter.draw_text({ui_px(10), 0, std::max(1, right - ui_px(20)), list->bounds().y},
             tr(versions ? (versions->damaged_archive ? "Cannot read version archive — reset affects all documents" :
                          versions->op == Operation::ListArchive ? "Account archive — grouped by path and generation · Enter: preview" :
                          "Previous versions — newest first · Enter: compare with current buffer") :
@@ -1585,6 +1596,7 @@ public:
     const EditorPreferences &preferences() const { return preferences_; }
     void save_preferences(EditorPreferences value, bool reset = false);
     void submit_profile(std::unique_ptr<FileJob> job);
+    void export_history(Editor &owner, std::optional<FilePicker::SaveTarget> target = {}, uint64_t bytes = 0);
     bool history_blocked() const { return !history_queue_.jobs.empty() && !history_queue_.jobs.front()->error.empty(); }
     void review_profile(bool closing = false);
     void drain_profile(Editor &editor);
@@ -1975,6 +1987,45 @@ public:
         });
         versions_->on_click.connect([this]() { show_versions(); });
         recents_->back->on_click.connect([this]() { hide_recent(); });
+        recents_->export_recent->on_click.connect([this]() {
+            auto &panel = *recents_->export_panel;
+            panel.state = {};
+            for (auto &item : recents_->items) {
+                auto &row = panel.state.rows.emplace_back();
+                row.item = item;
+                row.location = item.path;
+                row.selected = int(panel.state.rows.size() - 1) == recents_->list->selected();
+            }
+            panel.set_visible(true);
+            panel.focus();
+            tabs_.export_history(*this);
+        });
+        auto &export_panel = *recents_->export_panel;
+        export_panel.check->on_click.connect([this]() { tabs_.export_history(*this); });
+        export_panel.format->on_click.connect([this]() {
+            auto &state = recents_->export_panel->state;
+            state.positions = !state.positions;
+            tabs_.export_history(*this);
+        });
+        export_panel.absolute->on_click.connect([this]() {
+            recents_->export_panel->state.plan.folder.clear();
+            tabs_.export_history(*this);
+        });
+        export_panel.base->on_click.connect([this]() { pick_recent_export(false, true); });
+        export_panel.locate->on_click.connect([this]() { pick_recent_export(false, false); });
+        export_panel.write->on_click.connect([this]() { pick_recent_export(true, false); });
+        export_panel.back->on_click.connect([this]() {
+            auto &panel = *recents_->export_panel;
+            if (auto progress = panel.state.plan.progress) {
+                auto running = ExportProgress::Running;
+                progress->state.compare_exchange_strong(running, ExportProgress::Cancelled);
+                return;
+            }
+            panel.set_visible(false);
+            panel.state = {};
+            window_.set_focus_scope(recents_.get());
+            recents_->list->set_focus();
+        });
         recents_->open->on_click.connect([this]() {
             if (!recents_->collection) return recents_->list->activate_selection();
             auto selection = std::move(*recents_->collection);
@@ -2372,7 +2423,15 @@ public:
             return;
         }
         if (recents_->is_visible()) {
-            if (key == XK_Escape) hide_recent();
+            auto &panel = *recents_->export_panel;
+            if (panel.is_visible()) {
+                if (panel.confirm->is_visible()) {
+                    if (key == XK_Escape) panel.confirm->dismiss();
+                    else return;
+                } else if (key == XK_Escape) panel.back->on_click();
+                else if (key == XK_F4) pick_recent_export(false, false);
+                else return;
+            } else if (key == XK_Escape) hide_recent();
             else if (!recents_->versions && !recents_->report && !recents_->choosing && key == XK_F4) recents_->locate->on_click();
             else if (!recents_->versions && !recents_->report && !recents_->choosing && key == XK_Delete) (event.modifiers().shift ? recents_->clear : recents_->forget)->on_click();
             else return;
@@ -2840,6 +2899,60 @@ private:
         io_.submit(std::move(job));
     }
 
+    void pick_recent_export(bool save, bool directory) {
+        auto &panel = *recents_->export_panel;
+        auto &state = panel.state;
+        auto &plan = state.plan;
+        if (plan.progress || (panel.picker && panel.picker->is_visible())) return;
+        size_t index = panel.list->selected();
+        if (!save && !directory && index >= state.rows.size()) return;
+        std::string suffix = state.positions ? ".positions0" : ".files0";
+        panel.picker = std::make_shared<FilePicker>(save ? ui_text("Export recent documents") :
+            directory ? ui_text("Choose collection base folder") : ui_text("Locate recent document"), save,
+            save ? "recent" + suffix : directory ? plan.folder : state.rows[index].location, &window_);
+        if (directory) {
+            panel.picker->choose_directory().connect([this](const std::string &path, file_version_t parent) {
+                auto &plan = recents_->export_panel->state.plan;
+                plan.folder = path;
+                plan.parent = parent;
+                tabs_.export_history(*this);
+            });
+        } else if (!save) {
+            panel.picker->set_multiple(true);
+            panel.picker->on_paths.connect([this, index](const auto &files) {
+                auto &panel = *recents_->export_panel;
+                if (files.size() != 1) return panel.refresh("Select exactly one document.");
+                auto &row = panel.state.rows.at(index);
+                row.picked = files.front();
+                row.location = files.front().path;
+                row.approved = false;
+                row.selected = true;
+                tabs_.export_history(*this);
+            });
+        } else {
+            uint64_t bytes = 0;
+            PositionsSize size;
+            for (auto id : plan.order) {
+                auto &entry = plan.tabs.at(id - 1);
+                if (state.positions) {
+                    if (!size.add(entry)) return panel.refresh("Invalid or oversized position selection. Review again.");
+                    bytes = size.bytes;
+                } else bytes += entry.record.size() + 1;
+            }
+            panel.picker->set_save_requirements({bytes});
+            panel.picker->on_save().connect([this, suffix, bytes](const FilePicker::SaveTarget &target) {
+                auto &panel = *recents_->export_panel;
+                if (target.path.size() < suffix.size() || target.path.compare(target.path.size() - suffix.size(), suffix.size(), suffix))
+                    return panel.refresh(msg_id("Required extension: ") + suffix);
+                auto publish = [this, target, bytes]() { tabs_.export_history(*this, target, bytes); };
+                if (!target.version) return publish();
+                panel.confirm->present("Replace existing file?", display_path(target.path) +
+                    msg_id("\nThe collection will replace its contents."), "Replace", publish);
+            });
+        }
+        panel.picker->show();
+    }
+
     void hide_recent() {
         if (recent_timer_) Application::instance()->cancel_timer(std::exchange(recent_timer_, 0));
         window_.set_focus_scope(nullptr);
@@ -3242,7 +3355,7 @@ private:
             recents_->present(*job);
             recent_pending_ = false;
             recent_timer_ = Application::instance()->set_interval(1000, [this]() {
-                if (recent_pending_) return;
+                if (recent_pending_ || recents_->export_panel->is_visible()) return;
                 auto refresh = request(Operation::RefreshRecent);
                 refresh->closed_mode = recents_->closed_mode;
                 refresh->recent_version = recents_->version;
@@ -6078,6 +6191,10 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
                 }
                 continue;
             }
+            if (job->profile_job && (job->op == Operation::Collection || job->op == Operation::SearchTabs)) {
+                finish_profile(std::move(job));
+                continue;
+            }
             if (job->op == Operation::Collection) {
                 finish_collection(*job);
                 continue;
@@ -6203,11 +6320,73 @@ void EditorTabs::submit_profile(std::unique_ptr<FileJob> job) {
     advance_profile(queue);
 }
 
+void EditorTabs::export_history(Editor &owner, std::optional<FilePicker::SaveTarget> target, uint64_t bytes) {
+    auto &panel = *owner.recents_->export_panel;
+    auto &state = panel.state;
+    auto &plan = state.plan;
+    if (!panel.is_visible() || plan.progress) return;
+    if (!target) {
+        plan.tabs.clear();
+        plan.positions.clear();
+        state.error.clear();
+    }
+    // A blocked profile write must not leave the modal review waiting for F10.
+    if (history_blocked()) return panel.refresh("History change blocked. F10: review pending change.");
+    if (history_queue_.active || !history_queue_.jobs.empty()) return panel.refresh("History busy. Refresh again.");
+    auto job = owner.request(target ? Operation::Collection : Operation::SearchTabs);
+    if (target) {
+        if (plan.tabs.size() != state.rows.size() || !state.error.empty()) return panel.refresh("Refresh the preview before exporting.");
+        for (auto id : plan.order) {
+            auto &row = state.rows.at(id - 1);
+            if (!row.problem.empty() || (row.changed && !row.approved)) return panel.refresh("Refresh the preview before exporting.");
+        }
+        job->selection = std::move(target);
+        job->approved_bytes = bytes;
+        job->collection = std::make_unique<CollectionExport>(plan);
+        // Include live buffers in the publisher's destination alias checks,
+        // without making them sources or changing their recovery leases.
+        for (auto &tab : tabs_) {
+            if (tab->saving_) return panel.refresh("Tabs changed. Refresh the preview before exporting.");
+            job->collection->tabs.push_back({0, 0, 0, tab->document_, true});
+        }
+        job->collection->progress = plan.progress = std::make_shared<ExportProgress>();
+    } else {
+        plan.progress = std::make_shared<ExportProgress>();
+        job->search = std::make_shared<RecentExport>(state);
+    }
+    panel.refresh(job->selection ? "Verifying and exporting… · Esc to cancel" : "Checking documents…");
+    submit_profile(std::move(job));
+}
+
 void EditorTabs::finish_profile(std::unique_ptr<FileJob> job) {
     auto &queue = profile_queue(*job);
     queue.active = false;
     auto *editor = window_.editor;
-    if (job->op == Operation::RepairClosed) {
+    if (job->op == Operation::SearchTabs || job->op == Operation::Collection) {
+        if (auto *owner = source(job->owner)) {
+            auto &panel = *owner->recents_->export_panel;
+            auto scan = std::dynamic_pointer_cast<RecentExport>(job->search);
+            auto progress = scan ? scan->plan.progress : job->collection->progress;
+            if (panel.is_visible() && progress == panel.state.plan.progress) {
+                bool cancelled = progress->state == ExportProgress::Cancelled;
+                if (scan && !cancelled) panel.state = std::move(*scan);
+                panel.state.plan.progress.reset();
+                if (scan && cancelled) panel.back->on_click();
+                else if (!scan && job->result == StoreResult::Saved) {
+                    panel.back->on_click();
+                    owner->hide_recent();
+                    owner->status(msg_id("Exported ") + display_path(job->selection->path));
+                } else {
+                    if (!scan) for (size_t i = 0; i < panel.state.rows.size(); ++i) {
+                        auto &problem = job->collection->tabs[i].problem;
+                        if (!problem.empty()) panel.state.rows[i].problem = problem;
+                    }
+                    panel.refresh(cancelled ? "Export cancelled." : job->error);
+                    panel.focus();
+                }
+            }
+        }
+    } else if (job->op == Operation::RepairClosed) {
         repair_->publishing(false);
         if (!job->error.empty() && !job->profile.published.filesystem) {
             repair_->invalidate_preview();
@@ -8539,9 +8718,10 @@ bool EditorTabs::route_positions(const FileJob &job) {
             failed_opens_.push_back({msg_id("Document replaced. Local buffer kept."), display_path(file.path), ":file"});
             return true;
         }
-        if (job.verified_position && (tab.dirty() || file.version.changes != tab.document_->version.changes ||
-            tab.document_->baseline.encoding != job.document.baseline.encoding ||
-            job.document.inspect().change != DiskChange::Unchanged)) {
+        if (tab.dirty() || tab.saving_ || file.version.changes != tab.document_->version.changes ||
+            !ClipboardScan::current(file) || tab.document_->inspect().change != DiskChange::Unchanged ||
+            (job.verified_position && (tab.document_->baseline.encoding != job.document.baseline.encoding ||
+            job.document.inspect().change != DiskChange::Unchanged))) {
             failed_opens_.push_back({msg_id("Open buffer differs from reviewed matches. Review again."), display_path(file.path), ":file"});
             return true;
         }
