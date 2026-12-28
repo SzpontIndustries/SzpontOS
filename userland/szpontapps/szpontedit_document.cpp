@@ -3,6 +3,8 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include "szpontedit_document.hpp"
+#include "szpontedit_positions_export.hpp"
+#include "../szpontdesktop/src/OpenCollectionRoot.hpp"
 #include "szpontedit_locale.hpp"
 #include "szpontedit_batch_journal.hpp"
 #include "LegacyText.hpp"
@@ -4990,12 +4992,24 @@ StoreResult export_collection(FileJob &job) {
         job.error = message;
         return StoreResult::Conflict;
     };
-    auto base_valid = [&]() { return plan.folder.empty() || attached(plan.folder, plan.parent); };
+    auto base_valid = [&]() {
+        if (plan.folder.empty()) return true;
+        if (plan.positions.empty()) return attached(plan.folder, plan.parent);
+        // Apply the importer's no-symlink rule also to the base itself.
+        // Staging inside the project may advance its directory change counter.
+        SzpontDesktop::OpenCollectionRoot root;
+        return root.prepare(plan.folder.c_str(), true) && root.path() == plan.folder &&
+               same_generation(root.version(), plan.parent);
+    };
     if (!base_valid()) return reject("Base folder changed. Choose it again.");
     if (!job.selection) {
         for (auto &entry : plan.tabs) {
             if (progress.state == ExportProgress::Cancelled) return reject("Export cancelled.");
+            auto selected = plan.positions.find(entry.owner);
+            if (!plan.positions.empty() && selected == plan.positions.end()) continue;
             entry.problem = collection_problem(entry, plan);
+            if (selected != plan.positions.end() && entry.problem.empty())
+                entry.problem = resolve_positions(entry, selected->second, progress);
         }
         return StoreResult::NotPublished;
     }
@@ -5011,17 +5025,31 @@ StoreResult export_collection(FileJob &job) {
     }
     std::vector<CollectionEntry *> selected;
     std::string bytes;
+    PositionsSize size;
     for (auto owner : plan.order) {
         auto it = std::find_if(plan.tabs.begin(), plan.tabs.end(), [owner](auto &e) { return e.owner == owner; });
         if (it == plan.tabs.end() || it->unsaved || it->record.empty() || !it->problem.empty())
             return reject("Review unsaved or unavailable documents first.");
         for (auto *prior : selected)
             if (same_generation(it->document->version, prior->document->version)) return reject("Duplicate document.");
-        bytes += it->record;
-        bytes += '\0';
+        if (plan.positions.empty()) {
+            bytes += it->record;
+            bytes += '\0';
+        } else {
+            auto selection = plan.positions.find(owner);
+            if (selection == plan.positions.end() || selection->second.base != it->document ||
+                selection->second.revision != it->revision || !size.add(*it))
+                return reject("Invalid or oversized position selection. Review again.");
+            for (const auto &fields : it->coordinates) {
+                bytes += it->record;
+                bytes += '\0';
+                bytes += fields;
+            }
+        }
         selected.push_back(&*it);
     }
     if (progress.state == ExportProgress::Cancelled) return reject("Export cancelled.");
+    if (!plan.positions.empty() && job.approved_bytes != bytes.size()) return reject("Position list changed. Review again.");
     return export_bytes(job, progress, bytes, [&]() {
         if (!base_valid()) return false;
         for (auto *entry : selected) {

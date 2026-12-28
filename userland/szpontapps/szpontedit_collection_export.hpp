@@ -63,8 +63,8 @@ class CollectionPanel final : public SzpontUI::Widget {
             else std::fill(group.begin(), group.end(), std::find(group.begin(), group.end(), false) != group.end());
             return refresh();
         }
-        if (size_t(index) >= plan.tabs.size()) return;
-        auto id = plan.tabs[index].owner;
+        if (size_t(index) >= indices.size()) return;
+        auto id = plan.tabs[indices[index].first].owner;
         auto &order = plan.order;
         auto it = std::find(order.begin(), order.end(), id);
         if (it == order.end()) order.push_back(id);
@@ -103,10 +103,12 @@ public:
                 for (auto &group : marks) std::fill(group.begin(), group.end(), !complete);
                 return refresh();
             }
-            if (plan.order.size() == plan.tabs.size()) plan.order.clear();
-            else for (const auto &entry : plan.tabs)
-                if (std::find(plan.order.begin(), plan.order.end(), entry.owner) == plan.order.end())
-                    plan.order.push_back(entry.owner);
+            if (plan.order.size() == indices.size()) plan.order.clear();
+            else for (auto index : indices) {
+                auto owner = plan.tabs[index.first].owner;
+                if (std::find(plan.order.begin(), plan.order.end(), owner) == plan.order.end())
+                    plan.order.push_back(owner);
+            }
             refresh();
         });
         set_visible(false);
@@ -143,6 +145,9 @@ public:
 
     void refresh(std::string note = {}) {
         const bool busy = bool(plan.progress);
+        const bool positions = !plan.positions.empty();
+        load->set_visible(!positions);
+        save->set_text(positions ? "Save & recalculate" : "Save selected");
         load->set_enabled(!busy);
         save->set_visible(!source);
         base->set_text(source ? std::string(tr("Project folder…")) : "Relative to…");
@@ -157,10 +162,20 @@ public:
         }
         bool unsaved = false, invalid = plan.order.empty() || plan.order.size() > session_limit;
         std::vector<SzpontUI::ListEntry> rows;
-        for (const auto &entry : plan.tabs) {
+        indices.clear();
+        size_t count = 0;
+        for (size_t i = 0; i < plan.tabs.size(); ++i) {
+            const auto &entry = plan.tabs[i];
+            if (positions && !plan.positions.count(entry.owner)) continue;
+            indices.emplace_back(i, 0);
             auto it = std::find(plan.order.begin(), plan.order.end(), entry.owner);
             bool selected = it != plan.order.end();
             std::string title = selected ? "#" + std::to_string(it - plan.order.begin() + 1) + "  " : "—  ";
+            if (positions) {
+                auto n = plan.positions.at(entry.owner).offsets.size();
+                title += std::to_string(n) + " positions · ";
+                if (selected) count += n;
+            }
             if (entry.unsaved) title += "Unsaved · ";
             auto failure = reveal_problems.find(entry.owner);
             if (failure != reveal_problems.end()) title += std::string(failure->second) + " · ";
@@ -173,13 +188,14 @@ public:
         }
         int index = list->selected();
         list->set_entries(std::move(rows), true);
-        if (!plan.tabs.empty()) list->restore_selection(index >= 0 && size_t(index) < plan.tabs.size() ? index : 0);
+        if (!indices.empty()) list->restore_selection(index >= 0 && size_t(index) < indices.size() ? index : 0);
         for (auto button : {toggle, all, base, absolute, check}) button->set_enabled(!busy);
-        all->set_text(plan.order.size() == plan.tabs.size() ? "Clear all" : "Select all");
+        all->set_text(plan.order.size() == indices.size() ? "Clear all" : "Select all");
         save->set_enabled(!busy && unsaved);
         write->set_enabled(!busy && !invalid && !unsaved);
-        write->set_text("Export (" + std::to_string(plan.order.size()) + ")…");
-        message = note.empty() ? "Files0 collection · Enter adds in order or removes · Only saved, current files can be exported" : std::move(note);
+        write->set_text("Export (" + std::to_string(positions ? count : plan.order.size()) + ")…");
+        message = !note.empty() ? std::move(note) : positions ? "Positions0 · Enter skips or includes a document · Save to recalculate positions" :
+            "Files0 collection · Enter adds in order or removes · Only saved, current files can be exported";
         update();
     }
 

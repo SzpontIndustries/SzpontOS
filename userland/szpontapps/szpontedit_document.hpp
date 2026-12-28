@@ -5,6 +5,7 @@
 #include <string>
 #include <atomic>
 #include <memory>
+#include <map>
 #include <optional>
 #include <utility>
 #include <deque>
@@ -509,9 +510,16 @@ struct CollectionEntry {
     std::shared_ptr<const Document> document;
     bool unsaved;
     std::string record{}, problem{};
+    std::vector<std::string> coordinates{};
 };
 
 struct CollectionExport {
+    struct Positions {
+        unsigned long revision;
+        std::shared_ptr<const Document> base;
+        std::vector<size_t> offsets;
+    };
+    std::map<unsigned long, Positions> positions;
     std::vector<CollectionEntry> tabs;
     std::vector<unsigned long> order;
     std::string folder;

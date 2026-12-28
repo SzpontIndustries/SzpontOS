@@ -12,6 +12,7 @@
 #include "szpontedit_save_batch.hpp"
 #include "szpontedit_file_list.hpp"
 #include "szpontedit_collection_export.hpp"
+#include "szpontedit_positions_export.hpp"
 #include "szpontedit_clipboard.hpp"
 #include "szpontedit_session_relocation.hpp"
 #include "szpontedit_workspaces.hpp"
@@ -362,7 +363,7 @@ struct TabSearch final : SearchTask {
     std::vector<Row> rows;
     std::string query, replacement, error;
     unsigned long origin{};
-    bool regex{}, match_case{}, preview{}, applying{}, bookmarks{};
+    bool regex{}, match_case{}, preview{}, applying{}, bookmarks{}, mixed{};
     size_t count{};
 
     static std::string sample(std::string_view value) {
@@ -1559,7 +1560,8 @@ public:
     void reveal_active();
     void choose_source(Editor &target);
     void search_tabs(Editor &editor, bool preview);
-    void bookmarks(int direction);
+    void bookmarks(int direction, bool append = false);
+    void positions_saved(unsigned long owner, const FileJob &job, const std::shared_ptr<const Document> &document);
     void toggle_bookmark();
     Editor *source(unsigned long id) const;
     void invalidate_source(unsigned long id);
@@ -1640,7 +1642,7 @@ private:
     void hide_collection();
     void cancel_collection();
     void check_collection();
-    void submit_collection(std::optional<FilePicker::SaveTarget> target = {});
+    void submit_collection(std::optional<FilePicker::SaveTarget> target = {}, uint64_t approved = 0);
     void finish_collection(FileJob &job);
     void reveal_tabs(const std::vector<unsigned long> &ids, bool overview);
     void launch_reveal(FileJob &job);
@@ -1660,12 +1662,15 @@ private:
     void show_results(bool visible);
     void visit_result(int index);
     void toggle_result();
+    void export_positions();
     void refresh_results();
     std::shared_ptr<TabSearch> results_;
     bool searching_{};
     std::shared_ptr<ListBox> matches_{std::make_shared<ListBox>()};
     std::shared_ptr<Button> visit_{std::make_shared<Button>("Go to hit")};
     std::shared_ptr<Button> toggle_{std::make_shared<Button>("Toggle row")};
+    std::shared_ptr<Button> include_marks_{std::make_shared<Button>("+ Bookmarks")};
+    std::shared_ptr<Button> export_positions_{std::make_shared<Button>("Positions0…")};
     std::shared_ptr<Button> apply_{std::make_shared<Button>("Apply marked")};
     std::shared_ptr<Button> dismiss_{std::make_shared<Button>("Dismiss")};
     EditorPreferences preferences_;
@@ -4886,6 +4891,7 @@ private:
             cancel_recovery();
             if (dirty()) publish();
             if (job->result == StoreResult::Saved) {
+                if (job->revision == revision_ && !dirty()) tabs_.positions_saved(id_, *job, document_);
                 tabs_.checkpoint();
                 remember_position(job->base->path == document_->path ? Operation::UpdateVersion : Operation::Remember,
                                   job->revision == revision_ ? nullptr : &job->entry, job.get());
@@ -5431,19 +5437,21 @@ void EditorTabs::toggle_bookmark() {
     marks_active_ = tab.marks_managed_ = true;
     auto positions = tab.bookmarks_.positions();
     bool added = std::binary_search(positions.begin(), positions.end(), at);
-    if (results_ && results_->bookmarks) show_results(false);
+    if (results_ && (results_->bookmarks || results_->mixed)) show_results(false);
     checkpoint();
     tab.focus_editor();
     tab.status(std::string(added ? "Bookmark added" : "Bookmark removed") +
                " · F2: next · Shift+F2: previous · Ctrl+Shift+F2: list");
 }
 
-void EditorTabs::bookmarks(int direction) {
+void EditorTabs::bookmarks(int direction, bool append) {
     if (blocked()) return;
     auto &editor = *window_.editor;
     if (searching_) return editor.status("Wait for the current search to finish.");
-    auto plan = std::make_shared<TabSearch>();
-    plan->bookmarks = true;
+    if (append && (!results_ || results_->preview || results_->bookmarks || results_->mixed)) return;
+    auto plan = append ? results_ : std::make_shared<TabSearch>();
+    auto first = plan->rows.size();
+    plan->bookmarks = !append;
     auto here = std::make_pair(active_, editor.text_->view_state().cursor);
     size_t next = 0, previous = std::string::npos;
     for (size_t i = 0; i < tabs_.size(); ++i) {
@@ -5455,6 +5463,11 @@ void EditorTabs::bookmarks(int direction) {
         auto &group = plan->groups.back();
         const auto &text = tab.buffer_.text;
         auto name = tab.document_->path.empty() ? "Untitled " + std::to_string(tab.id_) : tab.document_->path;
+        if (!direction) {
+            group.header = plan->rows.size();
+            plan->rows.push_back({g, std::string::npos, true,
+                {display_path(name), std::to_string(positions.size()) + " bookmarks", ":file"}});
+        }
         size_t line = 1, last = 0;
         for (auto at : positions) {
             auto location = std::make_pair(i, at);
@@ -5468,11 +5481,12 @@ void EditorTabs::bookmarks(int direction) {
                 mark.context.insert(mark.left, "│");
                 title = std::to_string(line) + ": " + TabSearch::sample(mark.context);
             }
-            plan->rows.push_back({g, group.hits.size(), false, {title, name, ":file"}});
+            plan->rows.push_back({g, group.hits.size(), true, {title, name, ":file"}});
             group.hits.push_back({uint32_t(at), uint32_t(at)});
         }
     }
-    if (plan->rows.empty()) return editor.status("No bookmarks. Ctrl+F2: mark the current position.");
+    if (plan->rows.size() == first) return editor.status("No bookmarks. Ctrl+F2: mark the current position.");
+    plan->mixed = append;
     results_ = std::move(plan);
     if (direction) {
         auto count = results_->rows.size();
@@ -5482,7 +5496,7 @@ void EditorTabs::bookmarks(int direction) {
     }
     show_results(true);
     refresh_results();
-    matches_->set_selected(0);
+    matches_->set_selected(first + 1);
     matches_->set_focus();
     editor.status("Bookmarks · F2: next · Shift+F2: previous · Ctrl+F2: toggle");
 }
@@ -5523,7 +5537,9 @@ void EditorTabs::show_results(bool visible) {
     matches_->set_visible(visible);
     visit_->set_visible(visible);
     dismiss_->set_visible(visible);
-    toggle_->set_visible(visible && results_->preview);
+    toggle_->set_visible(visible);
+    include_marks_->set_visible(visible && !results_->preview && !results_->bookmarks && !results_->mixed);
+    export_positions_->set_visible(visible);
     apply_->set_visible(visible && results_->preview);
     if (!visible) {
         results_.reset();
@@ -5539,7 +5555,6 @@ void EditorTabs::refresh_results() {
     size_t marked = 0;
     for (const auto &row : results_->rows) {
         auto &entry = entries.emplace_back(row.entry);
-        if (!results_->preview) continue;
         const auto &doc = results_->groups[row.group];
         auto &header = entries[doc.header].title;
         if (row.hit == std::string::npos) header.insert(0, row.marked ? "[x] " : "[ ] ");
@@ -5551,12 +5566,14 @@ void EditorTabs::refresh_results() {
     }
     matches_->set_entries(std::move(entries), true);
     apply_->set_enabled(marked != 0);
+    export_positions_->set_enabled(marked != 0);
+    export_positions_->set_text("Export (" + std::to_string(marked) + ")…");
     apply_->set_text("Apply (" + std::to_string(marked) + ")");
 }
 
 void EditorTabs::toggle_result() {
     int index = matches_->selected();
-    if (!results_ || !results_->preview || index < 0) return;
+    if (!results_ || index < 0 || size_t(index) >= results_->rows.size()) return;
     auto &row = results_->rows[index];
     auto &doc = results_->groups[row.group];
     auto first = results_->rows.begin() + doc.header + 1, end = first + doc.hits.size();
@@ -5569,7 +5586,44 @@ void EditorTabs::toggle_result() {
         header.marked = std::any_of(first, end, [](const auto &item) { return item.marked; });
     }
     refresh_results();
+    matches_->restore_selection(index);
     matches_->set_focus();
+}
+
+void EditorTabs::export_positions() {
+    if (!results_ || !ready_for_file_list()) return;
+    CollectionExport plan;
+    for (const auto &row : results_->rows) {
+        if (!row.marked || row.hit == std::string::npos) continue;
+        const auto &group = results_->groups[row.group];
+        auto *tab = source(group.id);
+        if (!tab || tab->revision_ != group.revision || tab->document_ != group.base)
+            return window_.editor->status("Stale selection. Repeat search or reopen bookmarks.", true);
+        auto [it, added] = plan.positions.try_emplace(group.id, CollectionExport::Positions{group.revision, group.base, {}});
+        if (added) plan.order.push_back(group.id);
+        it->second.offsets.push_back(group.hits[row.hit].start);
+    }
+    if (plan.order.empty()) return;
+    for (auto &[id, selection] : plan.positions) {
+        auto &offsets = selection.offsets;
+        std::sort(offsets.begin(), offsets.end());
+        offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+    }
+    collection_->plan = std::move(plan);
+    show_collection();
+}
+
+// Only an acknowledged save of the exact selected buffer may advance the
+// binding. Reload, conflict resolution and intervening edits require review.
+void EditorTabs::positions_saved(unsigned long owner, const FileJob &job, const std::shared_ptr<const Document> &document) {
+    if (!collection_saves_) return;
+    auto &positions = collection_->plan.positions;
+    auto it = positions.find(owner);
+    if (it == positions.end() || it->second.base != job.base || it->second.revision != job.revision) return;
+    it->second.base = document;
+    if (results_ && !results_->preview)
+        for (auto &group : results_->groups)
+            if (group.id == owner && group.base == job.base && group.revision == job.revision) group.base = document;
 }
 
 void EditorTabs::visit_result(int index) {
@@ -5783,11 +5837,13 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
         else pick_collection(true);
     });
     add_child(matches_);
-    for (auto button : {visit_, toggle_, apply_, dismiss_}) add_child(button);
+    for (auto button : {visit_, toggle_, include_marks_, apply_, export_positions_, dismiss_}) add_child(button);
     show_results(false);
     matches_->on_activated.connect([this](int i) { visit_result(i); });
     visit_->on_click.connect([this]() { visit_result(matches_->selected()); });
     toggle_->on_click.connect([this]() { toggle_result(); });
+    include_marks_->on_click.connect([this]() { bookmarks(0, true); });
+    export_positions_->on_click.connect([this]() { export_positions(); });
     dismiss_->on_click.connect([this]() {
         show_results(false);
         if (window_.editor) window_.editor->focus_editor();
@@ -6621,6 +6677,11 @@ void EditorTabs::link_split(unsigned long id, const Destination &original) {
 }
 
 void EditorTabs::invalidate_source(unsigned long id) {
+    auto &collection = collection_->plan;
+    if (collection.progress && collection.positions.count(id)) {
+        auto running = ExportProgress::Running;
+        collection.progress->state.compare_exchange_strong(running, ExportProgress::Cancelled);
+    }
     for (auto &tab : tabs_) {
         if (tab->deferred_ && tab->deferred_->source_tab == id) {
             tab->deferred_.reset();
@@ -6703,9 +6764,9 @@ void EditorTabs::arrange(Rect bounds) {
     }
     int bottom = height();
     if (results_) {
-        int w = std::min(ui_px(140), (width() - 5 * gap) / 4);
+        int w = std::min(ui_px(140), (width() - 6 * gap) / 5);
         int left = gap;
-        for (auto button : {visit_, toggle_, apply_, dismiss_}) {
+        for (auto button : {visit_, toggle_, include_marks_, apply_, export_positions_, dismiss_}) {
             if (!button->is_visible()) continue;
             button->set_bounds({left, bottom - row - gap, w, row});
             left += w + gap;
@@ -7154,12 +7215,13 @@ void EditorTabs::check_collection() {
     submit_collection();
 }
 
-void EditorTabs::submit_collection(std::optional<FilePicker::SaveTarget> target) {
+void EditorTabs::submit_collection(std::optional<FilePicker::SaveTarget> target, uint64_t approved) {
     auto &plan = collection_->plan;
     if (plan.progress || !collecting()) return;
     // The panel owns focus and blocks edits, tab switches and autosave until
     // completion. Never let a stale preview authorize a different revision.
     if (target) {
+        if (plan.tabs.size() != tabs_.size()) return collection_->refresh("Tabs changed. Refresh the preview before exporting.");
         for (const auto &entry : plan.tabs) {
             auto *tab = source(entry.owner);
             if (!tab || tab->generation_ != entry.generation || tab->revision_ != entry.revision ||
@@ -7170,6 +7232,7 @@ void EditorTabs::submit_collection(std::optional<FilePicker::SaveTarget> target)
     plan.progress = std::make_shared<ExportProgress>();
     auto job = std::make_unique<FileJob>(Operation::Collection, 0, 0);
     job->collection = std::make_unique<CollectionExport>(plan);
+    if (target) job->approved_bytes = approved;
     job->selection = std::move(target);
     collection_->refresh(job->selection ? "Verifying and exporting… · Esc to cancel" : "Checking documents…");
     io_.submit(std::move(job));
@@ -7194,8 +7257,9 @@ void EditorTabs::finish_collection(FileJob &job) {
 void EditorTabs::pick_collection(bool save) {
     auto &panel = *collection_;
     if (panel.plan.progress || (panel.picker && panel.picker->is_visible())) return;
-    panel.picker = std::make_shared<FilePicker>(save ? "Export NUL-separated file list" :
-        std::string(tr("Choose collection base folder")), save, save ? "" : panel.plan.folder, &window_);
+    const bool positions = !panel.plan.positions.empty();
+    panel.picker = std::make_shared<FilePicker>(save ? (positions ? "Export .positions0 collection" : "Export NUL-separated file list") :
+        std::string(tr("Choose collection base folder")), save, save ? (positions ? "matches.positions0" : "") : panel.plan.folder, &window_);
     if (!save) {
         panel.picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
             collection_->plan.folder = path;
@@ -7204,17 +7268,23 @@ void EditorTabs::pick_collection(bool save) {
         });
     } else {
         uint64_t bytes = 0;
+        PositionsSize size;
         for (auto owner : panel.plan.order) {
             auto &tabs = panel.plan.tabs;
             auto it = std::find_if(tabs.begin(), tabs.end(), [owner](const auto &entry) { return entry.owner == owner; });
             if (it == tabs.end() || it->record.empty()) return panel.refresh("Refresh the preview before exporting.");
-            bytes += it->record.size() + 1; // Each files0 record includes its NUL terminator.
+            if (positions) {
+                if (!size.add(*it)) return panel.refresh("Select at most 4096 positions and 512 KiB. Remove documents or narrow the selection.");
+                bytes = size.bytes;
+            } else bytes += it->record.size() + 1;
         }
         panel.picker->set_save_requirements({bytes});
-        panel.picker->on_save().connect([this](const FilePicker::SaveTarget &target) {
-            if (!target.version) return submit_collection(target);
+        panel.picker->on_save().connect([this, bytes, positions](const FilePicker::SaveTarget &target) {
+            if (positions && (target.path.size() < 11 || target.path.compare(target.path.size() - 11, 11, ".positions0")))
+                return collection_->refresh("Use a .positions0 file name for this collection.");
+            if (!target.version) return submit_collection(target, bytes);
             collection_->confirm->present("Replace existing file?", display_path(target.path) +
-                "\nThe collection will replace its contents.", "Replace", [this, target]() { submit_collection(target); });
+                "\nThe collection will replace its contents.", "Replace", [this, target, bytes]() { submit_collection(target, bytes); });
         });
     }
     panel.picker->show();
