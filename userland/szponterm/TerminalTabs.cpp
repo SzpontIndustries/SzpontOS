@@ -1,4 +1,5 @@
 #include "TerminalTabs.hpp"
+#include "../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../szpontdesktop/include/NanoCompletion.hpp"
 #include <sys/wait.h>
 #include "SessionRestoreJournal.hpp"
@@ -1616,6 +1617,168 @@ private:
     std::function<void()> dismissed_;
 };
 
+void TerminalTabs::browse_folders(FolderScope scope, Tab origin) {
+    if (tabs_.empty() || closing_window_ || dialog_->is_visible()) return;
+    cancel_drag();
+    hide_sessions();
+    const bool choosing = scope == FolderScope::Selection;
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (!choosing && int(i) != active_tab_) continue;
+        const auto &panes = tabs_[i].panes;
+        for (size_t j = 0; j < panes.size(); ++j) {
+            const auto &view = panes[j].view;
+            if (scope == FolderScope::Pane && view != origin) continue;
+            if (choosing && (view->closing() || view->finished())) continue;
+            auto leader = view->activity().leader;
+            if (choosing && leader <= 1) continue;
+            SessionDirectory dir{view->working_directory()};
+            // A saved path is never a source. Only reuse its identity when
+            // procfs independently reports the same name for this pane.
+            auto saved = shell_dirs_.find(view.get());
+            if (saved != shell_dirs_.end() && saved->second.path == dir.path)
+                dir.identity = saved->second.identity;
+            if (clean_path(dir.path) && !dir.identity.filesystem) check_directory(dir);
+            auto label = "Tab " + std::to_string(i + 1) + " / Pane " + std::to_string(j + 1);
+            folder_sources_.push_back({view, leader, std::move(label), std::move(dir), !choosing});
+        }
+    }
+    if (folder_sources_.empty()) return session_notice("No running panes available.");
+    if (choosing) return show_folders(1);
+    open_folders(std::move(folder_sources_));
+}
+
+void TerminalTabs::show_folders(int index) {
+    std::vector<ListEntry> rows(1);
+    size_t count = 0;
+    for (const auto &source : folder_sources_) {
+        count += source.selected;
+        const auto &path = source.directory.path;
+        rows.push_back({(source.selected ? "[x] " : "[ ] ") + source.label + " — " +
+                        (clean_path(path) ? path : "Folder unavailable"), {}, {}});
+    }
+    rows.front() = {"Open selected folders in Szponter", std::to_string(count) + " selected", {}};
+    layout_tabs(false);
+    sessions_->set_entries(std::move(rows), sessions_->is_visible());
+    sessions_->set_selected(index);
+    sessions_->set_visible(true);
+    sessions_->set_focus();
+}
+
+void TerminalTabs::select_folder(int index) {
+    if (size_t(index) > folder_sources_.size()) return;
+    if (index) {
+        auto &source = folder_sources_[index - 1];
+        source.selected = !source.selected;
+        return show_folders(index);
+    }
+    if (std::none_of(folder_sources_.begin(), folder_sources_.end(), [](const auto &s) { return s.selected; }))
+        return show_folders(1);
+    open_folders(std::move(folder_sources_));
+}
+
+void TerminalTabs::open_folders(std::vector<FolderSource> sources) {
+    hide_sessions();
+    namespace Launch = SzpontDesktop::DocumentLaunch;
+    struct Batch {
+        std::map<pid_t, std::string> children;
+        std::deque<std::string> errors;
+        TimerId timer{};
+    };
+    auto batch = std::make_shared<Batch>();
+    std::vector<file_version_t> opened;
+    for (auto &source : sources) {
+        if (!source.selected) continue;
+        auto view = source.view.lock();
+        auto &dir = source.directory;
+        auto label = source.label;
+        if (clean_path(dir.path)) label += "\n" + dir.path;
+        auto fail = [&](const std::string &reason) { batch->errors.push_back(reason + "\n" + label); };
+        if (!view || view->parent() != this || view->closing() || view->finished() ||
+            source.leader <= 1 || view->activity().leader != source.leader) {
+            fail("Session ended, moved or restarted");
+            continue;
+        }
+        if (!clean_path(dir.path)) {
+            fail("Cannot read the live session folder");
+            continue;
+        }
+        if (!dir.identity.filesystem) {
+            fail(access(dir.path.c_str(), F_OK) && errno == ENOENT ? "Folder missing" : "Cannot verify folder access");
+            continue;
+        }
+        auto error = prepare_directory(dir);
+        if (!error.empty() || access(dir.path.c_str(), R_OK | X_OK)) {
+            fail(error.empty() ? "Folder inaccessible" : error);
+            continue;
+        }
+        std::vector<std::string> args{Launch::file_manager};
+        // DirectoryRequest excludes trailing slashes. The filesystem root
+        // has no replaceable final component; use its absolute CLI operand.
+        if (dir.path == "/") args.push_back(dir.path);
+        else {
+            auto slash = dir.path.rfind('/');
+            auto parent = dir.path.substr(0, slash ? slash : 1);
+            Launch::File file{dir.path, dir.identity, {}};
+            args.insert(args.end(), {Launch::directory, dir.path});
+            if (szpont_lversion(parent.c_str(), &file.parent) || !Launch::attach(args, {file})) {
+                fail("Cannot verify parent folder");
+                continue;
+            }
+        }
+        if (view->working_directory() != dir.path) {
+            fail("Session ended or folder changed; select again");
+            continue;
+        }
+        if (std::any_of(opened.begin(), opened.end(), [&](const auto &id) {
+                return Launch::same_object(id, dir.identity);
+            })) continue;
+        std::vector<char *> argv;
+        for (auto &arg : args) argv.push_back(arg.data());
+        argv.push_back(nullptr);
+        pid_t pid = fork();
+        if (!pid) {
+            if (setsid() < 0) _exit(126);
+            int null = open("/dev/null", O_RDWR);
+            if (null < 0) _exit(126);
+            for (int fd = 0; fd <= STDERR_FILENO; ++fd)
+                if (fd != null && dup2(null, fd) < 0) _exit(126);
+            if (null > STDERR_FILENO) close(null);
+            execv(Launch::file_manager, argv.data());
+            _exit(127);
+        }
+        if (pid < 0) {
+            fail("Cannot start Szponter");
+            continue;
+        }
+        opened.push_back(dir.identity);
+        batch->children.emplace(pid, std::move(label));
+    }
+    // Reap only our file managers, even if their originating window closes.
+    // Keep failures queued while another modal prompt owns the window.
+    batch->timer = Application::instance()->set_interval(250, [weak = weak_from_this(), batch] {
+        for (auto it = batch->children.begin(); it != batch->children.end();) {
+            int status{};
+            auto result = waitpid(it->first, &status, WNOHANG);
+            if (!result || (result < 0 && errno == EINTR)) { ++it; continue; }
+            int code = result > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            if (code) {
+                const char *reason = code == Launch::stale_result ? "Folder changed or inaccessible" :
+                                     code == 126 || code == 127 ? "Cannot start Szponter" : "Szponter failed";
+                batch->errors.push_back(reason + ("\n" + it->second));
+            }
+            it = batch->children.erase(it);
+        }
+        if (!batch->errors.empty()) {
+            auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+            if (self && (self->dialog_->is_visible() || self->closing_window_)) return;
+            if (self) self->session_notice(batch->errors.front());
+            else std::fprintf(stderr, "szponterm: %s\n", batch->errors.front().c_str());
+            batch->errors.pop_front();
+        }
+        if (batch->children.empty() && batch->errors.empty()) Application::instance()->cancel_timer(batch->timer);
+    });
+}
+
 struct TerminalTabs::Transcript {
     struct Source {
         std::weak_ptr<TerminalWidget> view;
@@ -1735,7 +1898,7 @@ void TerminalTabs::select_transcript(int index) try {
 TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
     : Widget("TerminalTabs"), workspace_(workspace), window_order_(workspace.next_order++), window_(window) {
     sessions_ = std::make_shared<SessionMenu>([this] {
-        menu_job_.reset(); closed_tabs_.reset(); transcript_.reset(); pane_targets_.clear();
+        menu_job_.reset(); closed_tabs_.reset(); transcript_.reset(); pane_targets_.clear(); folder_sources_.clear();
     });
     sessions_->on_activated.connect([this](int index) {
         if (sessions_->is_visible() && menu_job_ && !dialog_->is_visible() && !closing_window_)
@@ -1746,6 +1909,7 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
             if (size_t(index) < pane_targets_.size()) move_pane(pane_targets_[index]);
             return;
         }
+        if (!folder_sources_.empty()) return select_folder(index);
         if (transcript_) return select_transcript(index);
         if (closed_tabs_) return select_history(index);
         if (index < static_cast<int>(tabs_.size())) switch_tab(index);
@@ -3874,6 +4038,11 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
     action("Reopen Closed Tab  Ctrl+Shift+T", [](TerminalTabs &t) { t.reopen_tab(); });
     action("Closed Tab History…", [](TerminalTabs &t) { t.show_history(); });
     action("New Tab in Folder…  Ctrl+Shift+Y", [](TerminalTabs &t) { t.choose_directory(); });
+    action("Open Pane Folder in Szponter  Ctrl+Alt+O", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
+        t.browse_folders(FolderScope::Pane, weak.lock());
+    });
+    action("Open Folders of This Tab in Szponter", [](TerminalTabs &t) { t.browse_folders(FolderScope::ActiveTab); });
+    action("Choose Session Folders…", [](TerminalTabs &t) { t.browse_folders(FolderScope::Selection); });
     action("Retry Failed Tab…  Ctrl+Shift+R", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         if (auto target = weak.lock()) t.retry_tab(target);
     });
@@ -4359,6 +4528,7 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
         if (sym == XK_v || sym == XK_V) split_pane(true);
         else if (sym == XK_h || sym == XK_H) split_pane(false);
         else if (sym == XK_m || sym == XK_M) choose_pane_target();
+        else if (sym == XK_o || sym == XK_O) browse_folders(FolderScope::Pane, current());
         else if (sym == XK_Right || sym == XK_Left) cycle_pane(sym == XK_Right ? 1 : -1);
         else return;
     } else if (mods.ctrl && mods.shift) {
@@ -4403,7 +4573,7 @@ void TerminalTabs::toggle_sessions() {
 }
 
 void TerminalTabs::refresh_sessions() {
-    if (menu_job_ || closed_tabs_ || transcript_ || !pane_targets_.empty()) return;
+    if (menu_job_ || closed_tabs_ || transcript_ || !pane_targets_.empty() || !folder_sources_.empty()) return;
     std::vector<ListEntry> entries;
     for (size_t i = 0; i < tabs_.size(); ++i) {
         std::string label = std::to_string(i + 1) + ". " + tab_title(*tabs_[i].selected);
@@ -4417,6 +4587,7 @@ void TerminalTabs::refresh_sessions() {
 }
 
 void TerminalTabs::hide_sessions() {
+    folder_sources_.clear();
     pane_targets_.clear();
     transcript_.reset();
     closed_tabs_.reset();
@@ -4444,12 +4615,13 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
     const int count = static_cast<int>(tabs_.size());
     const int row = ThemeManager::instance().control_height() + ui_px(4);
     const int top = tab_bar_rect_.bottom();
-    const int items = !pane_targets_.empty() ? int(pane_targets_.size()) : transcript_ ? transcript_->rows() :
+    const int items = !folder_sources_.empty() ? int(folder_sources_.size()) + 1 :
+                      !pane_targets_.empty() ? int(pane_targets_.size()) : transcript_ ? transcript_->rows() :
                       closed_tabs_ ? int(closed_tabs_->entries.size()) + (closed_tabs_->entries.empty() ? 1 : 4) + int(closed_tabs_->enabled) :
                       !menu_job_ ? count + 2 :
                       menu_job_->key.empty() ? int(menu_job_->catalog.sets.size()) + 3 : 4;
     const int rows = std::min({items, 12, std::max(1, (height() - top) / row)});
-    const int menu_w = std::min(width(), ui_px(closed_tabs_ || transcript_ || !pane_targets_.empty() ? 620 : 340));
+    const int menu_w = std::min(width(), ui_px(closed_tabs_ || transcript_ || !pane_targets_.empty() || !folder_sources_.empty() ? 620 : 340));
     sessions_->arrange({width() - menu_w, top, menu_w, std::min(height() - top, rows * row)});
     if (!count || tab_bar_rect_.is_empty()) return;
 

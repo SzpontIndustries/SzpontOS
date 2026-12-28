@@ -238,6 +238,19 @@ private:
     Tab current() const { return tabs_[active_tab_].selected; }
     void sync_pane_focus();
     void split_pane(bool columns);
+    enum class FolderScope { Pane, ActiveTab, Selection };
+    struct FolderSource {
+        std::weak_ptr<SzpontTerminal::TerminalWidget> view;
+        pid_t leader;
+        std::string label;
+        SessionDirectory directory;
+        bool selected{};
+    };
+    std::vector<FolderSource> folder_sources_;
+    void browse_folders(FolderScope scope, Tab origin = {});
+    void show_folders(int index);
+    void select_folder(int index);
+    void open_folders(std::vector<FolderSource> sources);
     enum class PaneAction { NewTab, NewWindow, Columns, Rows };
     struct PaneTarget {
         PaneAction action;
