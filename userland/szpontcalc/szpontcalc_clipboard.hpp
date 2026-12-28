@@ -5,8 +5,6 @@
 
 #include "szpontcalc_watch.hpp"
 #include <SzpontUI/Widgets/FileSelection.hpp>
-#include <cstdlib>
-#include <limits.h>
 
 namespace CalcDocument {
 
@@ -25,17 +23,12 @@ inline std::string clipboard_sheets(const SzpontUI::X11Backend::SelectionData &d
     for (size_t i = 0; i < selection.files.size(); ++i) {
         auto &source = selection.files[i];
         auto &path = source.path;
-        char resolved[PATH_MAX];
-        if (path.size() >= sizeof(resolved) || !realpath(path.c_str(), resolved) || path != resolved)
-            return Msg::choose_an_accessible_local_file() + path;
-        // The shared importer handles both regular files and directory scans.
-        // Preserve the clipboard's identity checks before handing it either.
-        file_version_t parent{}, file{};
-        if (szpont_lversion(folder(path).c_str(), &parent) || szpont_lversion(path.c_str(), &file))
-            return Msg::cannot_read_worksheet() + path;
-        if ((source.version.filesystem && (!same(source.version, file) || source.version.changes != file.changes)) ||
-            (!selection.parents.empty() && !same(selection.parents[i], parent)))
-            return Msg::file_or_folder_changed_copy() + path;
+        // Keep original approvals even on mismatch. An unavailable URI gets
+        // an engaged, zero token so prepare cannot silently accept a new file.
+        file_version_t parent{}, file = source.version;
+        if (!selection.parents.empty()) parent = selection.parents[i];
+        else if (szpont_lversion(folder(path).c_str(), &parent)) parent = {};
+        if (!file.filesystem && szpont_lversion(path.c_str(), &file)) file = {};
         checked.push_back({std::move(path), file, parent});
     }
     files = std::move(checked);

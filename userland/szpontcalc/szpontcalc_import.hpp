@@ -20,6 +20,7 @@ struct ImportSource {
     std::string relative_base;
     std::vector<Record> rows;
     RowErrors errors;
+    size_t input_bytes{};
     bool included = true;
     std::optional<TextEncoding> encoding;
     std::optional<CsvFormat> csv;
@@ -55,7 +56,7 @@ struct ImportPreview {
 struct SheetImport {
     std::vector<ImportSource> sources;
     std::vector<Target> manifests;
-    struct Directory { std::string path; file_version_t version; };
+    struct Directory { std::string path; file_version_t version; bool scanned = true; };
     std::vector<Directory> directories;
     std::string suggested_base;
     size_t manifest_budget = 256 * 1024;
@@ -66,8 +67,10 @@ struct SheetImport {
     // Bound the working set separately from the final worksheet: several
     // overlapping sheets may fit only after duplicate removal.
     std::string check_limits() const {
-        size_t bytes = 0, count = 0;
+        size_t bytes = 0, count = 0, remaining = max_transfer_bytes;
         for (const auto &source : sources) {
+            if (source.input_bytes > remaining) return Msg::source_files_exceed_4_mib();
+            remaining -= source.input_bytes;
             for (const auto &row : source.rows) bytes += row.bytes();
             count += source.rows.size() + source.errors.count;
             if (bytes > 4 * max_bytes || count > 4 * max_rows)
@@ -76,17 +79,25 @@ struct SheetImport {
         return {};
     }
 
-    bool current_inputs() const {
+    bool current_project() const {
         for (const auto &dir : directories) {
             file_version_t now{};
             if (!local_import_path(dir.path) || szpont_lversion(dir.path.c_str(), &now) ||
-                !same(now, dir.version) || now.changes != dir.version.changes) return false;
+                !same(now, dir.version) || (dir.scanned && now.changes != dir.version.changes)) return false;
         }
         for (const auto &manifest : manifests)
             if (!local_import_path(manifest.path) || !current(manifest)) return false;
+        return true;
+    }
+
+    static bool available(const ImportSource &source) {
+        return local_import_path(source.target.path) && current(source.target);
+    }
+
+    bool current_inputs() const {
+        if (!current_project()) return false;
         for (const auto &source : sources)
-            if (source.included && source.target.version &&
-                (!local_import_path(source.target.path) || !current(source.target))) return false;
+            if (source.included && (source.errors.count || !available(source))) return false;
         return true;
     }
 
@@ -159,8 +170,13 @@ struct SheetImport {
                 continue;
             }
             file_version_t version{};
-            if (szpont_lversion(input.path.c_str(), &version) || (input.version && !current(input)))
-                return failure(EAGAIN) + "\n" + input.path;
+            if (szpont_lversion(input.path.c_str(), &version) || (input.version && !current(input))) {
+                if (sources.size() >= max_import_files) return Msg::select_at_most_256_sources();
+                auto &source = sources.emplace_back();
+                source.target.path = input.path;
+                source.errors = {1, failure(EAGAIN)};
+                continue;
+            }
             directories.push_back({input.path, version});
             auto dir = opendir(input.path.c_str());
             if (!dir) return failure(errno) + "\n" + input.path;
@@ -205,9 +221,12 @@ struct SheetImport {
             struct stat st{};
             if (!local_import_path(base->path) || lstat(base->path.c_str(), &st) || !S_ISDIR(st.st_mode))
                 return failure(EAGAIN);
+            // A lookup root is not a directory listing. Adding a repaired
+            // worksheet there must not invalidate unrelated pinned records.
+            base->scanned = false;
             directories.push_back(*base);
         }
-        if (!current_inputs()) return failure(EAGAIN);
+        if (!current_project()) return failure(EAGAIN);
         for (auto &source : sources) {
             if (source.relative_base.empty()) continue;
             const auto &root = base ? base->path : source.relative_base;
@@ -217,41 +236,59 @@ struct SheetImport {
         size_t remaining = max_transfer_bytes;
         for (auto &source : sources) {
             if (source.errors.count) continue;
-            auto &file = source.target;
-            std::string error;
-            struct stat st{};
-            if (lstat(file.path.c_str(), &st) || !current(file)) return failure(EAGAIN) + "\n" + file.path;
-            if (st.st_size < 0 || static_cast<size_t>(st.st_size) > remaining)
-                return Msg::source_files_exceed_4_mib();
-            remaining -= st.st_size;
-            auto &path = source.target.path;
-            bool text = import_suffix(path, ".txt") || import_suffix(path, ".tsv") || import_suffix(path, ".csv");
-            // Save As accepts arbitrary extensions. A native header takes
-            // precedence, so dropping a worksheet named .txt still offers Open.
-            std::string bytes;
-            if (!text || static_cast<size_t>(st.st_size) <= max_bytes) {
-                error = read_sheet(source.target, bytes);
-                if (!error.empty()) { source.errors = {1, error}; continue; }
-                size_t start = bytes.compare(0, 3, "\xef\xbb\xbf") == 0 ? 3 : 0;
-                if (!bytes.compare(start, bytes.find_first_of("\r\n", start) - start, header)) text = false;
-            }
-            if (text) {
-                source.encoding = TextEncoding::Auto;
-                if (import_suffix(path, ".csv")) {
-                    source.csv.emplace();
-                    error = polish() ? "Wybierz format CSV i kodowanie." : "Choose CSV format and encoding.";
-                } else error = source.read_text<Worksheet>(TextEncoding::Auto);
-                if (!error.empty()) source.errors = {1, error};
-            } else {
-                Worksheet sheet;
-                size_t corrected = 0;
-                error = sheet.parse(bytes, corrected, nullptr, &source.errors);
-                if (!error.empty()) { source.errors = {1, error}; continue; }
-                source.rows = std::move(sheet.records);
-            }
+            if (auto limit = load_one<Worksheet>(source, remaining); !limit.empty()) return limit;
+            remaining -= source.input_bytes;
             if (auto limit = check_limits(); !limit.empty()) return limit;
         }
-        return current_inputs() ? check_limits() : failure(EAGAIN);
+        return current_project() ? check_limits() : failure(EAGAIN);
+    }
+
+    // Only a batch budget violation aborts loading. Keep per-file failures
+    // in order, including files that disappeared after the base dialog.
+    template<class Worksheet>
+    static std::string load_one(ImportSource &source, size_t remaining) {
+        auto &file = source.target;
+        struct stat st{};
+        if (!available(source) || lstat(file.path.c_str(), &st)) {
+            source.errors = {1, failure(EAGAIN)};
+            return {};
+        }
+        if (st.st_size < 0 || static_cast<size_t>(st.st_size) > remaining)
+            return Msg::source_files_exceed_4_mib();
+        source.input_bytes = st.st_size;
+        bool text = import_suffix(file.path, ".txt") || import_suffix(file.path, ".tsv") || import_suffix(file.path, ".csv");
+        // A native header takes precedence over a Save As extension.
+        std::string bytes, error;
+        if (!text || source.input_bytes <= max_bytes) {
+            error = read_sheet(file, bytes);
+            if (!error.empty()) { source.errors = {1, error}; return {}; }
+            size_t start = bytes.compare(0, 3, "\xef\xbb\xbf") == 0 ? 3 : 0;
+            if (!bytes.compare(start, bytes.find_first_of("\r\n", start) - start, header)) text = false;
+        }
+        if (text) {
+            source.encoding = TextEncoding::Auto;
+            if (import_suffix(file.path, ".csv")) {
+                source.csv.emplace();
+                error = polish() ? "Wybierz format CSV i kodowanie." : "Choose CSV format and encoding.";
+            } else error = source.read_text<Worksheet>(TextEncoding::Auto);
+        } else {
+            Worksheet sheet;
+            size_t corrected = 0;
+            error = sheet.parse(bytes, corrected, nullptr, &source.errors);
+            if (error.empty()) source.rows = std::move(sheet.records);
+        }
+        if (!error.empty()) source.errors = {1, error};
+        return {};
+    }
+
+    template<class Worksheet>
+    std::string replacement(size_t index, ImportSource &candidate) const {
+        if (import_suffix(candidate.target.path, ".files0")) return Msg::nested_collections_are_not_supported();
+        if (auto error = pin(candidate.target); !error.empty()) return error;
+        size_t remaining = max_transfer_bytes;
+        for (size_t i = 0; i < sources.size(); ++i)
+            if (i != index) remaining -= sources[i].input_bytes;
+        return load_one<Worksheet>(candidate, remaining);
     }
 
     ImportPreview render(const Snapshot &local) const {

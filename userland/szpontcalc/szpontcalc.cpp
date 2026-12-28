@@ -2087,6 +2087,11 @@ private:
     void source_button(int row) {
         if (row < 0 || static_cast<size_t>(row) >= batch_->sources.size()) return;
         const auto &source = batch_->sources[row];
+        if (source.errors.count) {
+            actions_[2]->set_text(CalcDocument::polish() ? "Napraw…" : "Repair…");
+            actions_[2]->set_enabled(true);
+            return;
+        }
         bool single = batch_->sources.size() == 1;
         actions_[2]->set_text(source.csv ? "CSV…" : source.encoding ? Msg::encoding_prompt() : single ? Msg::open_prompt() : Msg::move_up());
         actions_[2]->set_enabled(source.encoding || (single ? source.included && !source.errors.count && batch_->directories.empty() : row > 0));
@@ -2126,9 +2131,23 @@ private:
 
     void preview_sheets() {
         command([this, batch = batch_, local = sheet_](CalcDocument::Draft &) -> Action {
-            if (!batch->current_inputs()) return [this] {
+            if (!batch->current_project()) return [this] {
                 end_review();
                 dialog_->present(Msg::import_cancelled(), Msg::source_or_worksheet_changed_check(), "OK", {});
+            };
+            std::vector<size_t> stale;
+            for (size_t i = 0; i < batch->sources.size(); ++i) {
+                const auto &source = batch->sources[i];
+                if (source.included && !source.errors.count && !batch->available(source)) stale.push_back(i);
+            }
+            if (!stale.empty()) return [this, stale] {
+                for (auto i : stale) {
+                    auto &source = batch_->sources[i];
+                    source.rows.clear();
+                    source.encoding.reset();
+                    source.errors = {1, Msg::file_unavailable_or_changed_select()};
+                }
+                show_sources(stale.front());
             };
             auto preview = batch->render(local);
             return [this, preview = std::move(preview)]() mutable {
@@ -2148,6 +2167,48 @@ private:
         }, true);
     }
 
+    void update_source(size_t row, CalcDocument::ImportSource source) {
+        std::swap(source, batch_->sources[row]);
+        auto limit = batch_->check_limits();
+        if (!limit.empty()) {
+            std::swap(source, batch_->sources[row]);
+            return dialog_->present(Msg::import_limit(), limit, "OK", {});
+        }
+        show_sources(row);
+    }
+
+    void replace_source(size_t row) {
+        const auto &path = batch_->sources[row].target.path;
+        picker_ = std::make_shared<FilePicker>(CalcDocument::polish() ? "Wybierz arkusz ponownie" : "Reselect worksheet",
+            false, !path.empty() && path.front() == '/' ? CalcDocument::folder(path) : "", window());
+        picker_->set_multiple(true);
+        picker_->on_paths.connect([this, row](const auto &files) {
+            if (files.size() != 1) return dialog_->present(Msg::cannot_preview(),
+                CalcDocument::polish() ? "Wybierz jeden arkusz." : "Choose one worksheet.", "OK", {});
+            const auto &file = files.front();
+            command([this, batch = batch_, row, target = CalcDocument::Target{file.path, file.parent, file.version}]
+                    (CalcDocument::Draft &) -> Action {
+                CalcDocument::ImportSource candidate;
+                candidate.target = target;
+                candidate.included = batch->sources[row].included;
+                auto error = batch->replacement<Worksheet>(row, candidate);
+                if (!error.empty()) return [this, error] { dialog_->present(Msg::cannot_preview(), error, "OK", {}); };
+                return [this, row, candidate = std::move(candidate)]() mutable { update_source(row, std::move(candidate)); };
+            }, true);
+        });
+        picker_->show();
+    }
+
+    void source_format(size_t row) {
+        const auto &source = batch_->sources[row];
+        batch_->choosing_encoding = row;
+        choose_encoding(source.target, *source.encoding, false, source.csv);
+        if (row) {
+            actions_[1]->set_text(Msg::move_up());
+            actions_[1]->set_enabled(true);
+        }
+    }
+
     void sheet_action(int action) {
         if (batch_->choosing_encoding) {
             size_t row = *batch_->choosing_encoding;
@@ -2164,13 +2225,7 @@ private:
                 auto error = source.read_text<Worksheet>(encoding);
                 return [this, row, error, source = std::move(source)]() mutable {
                     if (!error.empty()) return dialog_->present(Msg::cannot_preview(), error, "OK", {});
-                    std::swap(source, batch_->sources[row]);
-                    auto limit = batch_->check_limits();
-                    if (!limit.empty()) {
-                        std::swap(source, batch_->sources[row]);
-                        return dialog_->present(Msg::import_limit(), limit, "OK", {});
-                    }
-                    show_sources(row);
+                    update_source(row, std::move(source));
                 };
             }, true);
             return;
@@ -2190,15 +2245,13 @@ private:
         int row = review_->selected();
         if (row < 0 || static_cast<size_t>(row) >= sources.size()) return;
         if (action == 1) sources[row].included = !sources[row].included;
-        else if (sources[row].encoding) {
-            batch_->choosing_encoding = row;
-            choose_encoding(sources[row].target, *sources[row].encoding, false, sources[row].csv);
-            if (row) {
-                actions_[1]->set_text(Msg::move_up());
-                actions_[1]->set_enabled(true);
-            }
-            return;
-        } else if (sources.size() == 1) {
+        else if (sources[row].errors.count) {
+            if (!sources[row].encoding) return replace_source(row);
+            return dialog_->present(CalcDocument::polish() ? "Napraw źródło" : "Repair source", sources[row].errors.first,
+                sources[row].csv ? "CSV…" : Msg::encoding_prompt(), [this, row] { source_format(row); },
+                CalcDocument::polish() ? "Wybierz plik…" : "Choose file…", [this, row] { replace_source(row); });
+        } else if (sources[row].encoding) return source_format(row);
+        else if (sources.size() == 1) {
             if (!sources.front().included || sources.front().errors.count || !batch_->directories.empty()) return;
             auto target = sources.front().target;
             auto manifest = batch_->manifests.empty() ? CalcDocument::Target{} : batch_->manifests.front();
@@ -2316,7 +2369,7 @@ private:
                     end_review();
                     return compare();
                 }
-                if (batch_ && status == BindingResult::Stale) end_review();
+                if (batch_ && status == BindingResult::Stale) show_sources(0);
                 if (status == BindingResult::Stale || status == BindingResult::Failed)
                     return dialog_->present(restoring ? Msg::restore_cancelled() : Msg::import_cancelled(), status == BindingResult::Stale ?
                         Msg::source_or_worksheet_changed_check() : Msg::cannot_store_the_recovery_draft(), "OK", {});
