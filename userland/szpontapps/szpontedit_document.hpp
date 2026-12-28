@@ -483,6 +483,27 @@ struct SearchTask {
     virtual void run() = 0;
 };
 
+struct WorkspaceTask final : SearchTask {
+    enum class Action { List, Create, Update, Rename, Erase, Preview, Locate, Append, Replace };
+    struct Row {
+        SessionTab view;
+        std::optional<Buffer> draft;
+        std::optional<SessionBase> observed;
+        std::optional<Relocation> location;
+        std::string status;
+        bool selected{}, conflict{}, copy{}, disk_only{}, live{};
+        std::unique_ptr<Document> prepared;
+    };
+    Action action{Action::List};
+    std::string name, target, error;
+    std::vector<std::string> names;
+    std::vector<Row> rows;
+    file_version_t version{};
+    size_t slot{};
+    std::optional<SzpontUI::FilePicker::OpenFile> picked;
+    void run() override;
+};
+
 struct CollectionEntry {
     unsigned long owner, generation, revision;
     std::shared_ptr<const Document> document;
@@ -534,6 +555,7 @@ struct FileJob {
     FileJob(Operation op, unsigned long generation, unsigned long revision);
     Operation op;
     std::shared_ptr<SearchTask> search;
+    bool workspace_open{}; // Named drafts never claim a live session lease.
     unsigned long generation, revision;
     unsigned long watch_serial{};
     file_version_t destination_parent{};

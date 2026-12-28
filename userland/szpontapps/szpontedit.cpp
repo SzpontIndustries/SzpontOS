@@ -14,6 +14,7 @@
 #include "szpontedit_collection_export.hpp"
 #include "szpontedit_clipboard.hpp"
 #include "szpontedit_session_relocation.hpp"
+#include "szpontedit_workspaces.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../szpontdesktop/include/NanoCompletion.hpp"
 #include "../szpontdesktop/include/XdgApp.hpp"
@@ -750,6 +751,7 @@ class RecentPanel final : public Widget {
 public:
     RecentPanel() : Widget("RecentPanel") {
         add_child(list);
+        add_child(workspaces);
         for (auto &button : {open, locate, forget, clear, back, restore, reset, history, switch_list, repair}) add_child(button);
         set_visible(false);
     }
@@ -803,6 +805,7 @@ public:
         report = skipped;
         choosing = comparing;
         history->set_visible(!versions && !report && !choosing);
+        workspaces->set_visible(history->is_visible());
         switch_list->set_visible(history->is_visible());
         repair->set_visible(history->is_visible() || (report && !collection));
         switch_list->set_text(std::string(tr(closed_mode ? "Recent documents" : "Closed tabs")));
@@ -833,6 +836,7 @@ public:
         int gap = ui_px(10), row = ThemeManager::instance().control_height();
         int w = (width() - 5 * gap) / 4, x = gap;
         history->set_bounds({width() - gap - std::max(w, ui_px(170)), gap / 2, std::max(w, ui_px(170)), row});
+        workspaces->set_bounds({history->bounds().x - gap - ui_px(155), gap / 2, ui_px(155), row});
         int action = locate->is_visible() ? (width() - 6 * gap) / 5 : w;
         for (auto &button : {open, locate, forget, clear, back}) {
             if (button == locate && !locate->is_visible()) continue;
@@ -859,6 +863,7 @@ public:
     unsigned long observed_at{};
     file_version_t version{};
     std::shared_ptr<Button> history{std::make_shared<Button>("Enable history")};
+    std::shared_ptr<Button> workspaces{WorkspacePanel::button("Workspaces…")};
     std::shared_ptr<FileJob> versions;
     std::vector<unsigned long> sources;
     std::vector<RecentEntry> items;
@@ -875,7 +880,7 @@ protected:
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
-        painter.draw_text({ui_px(10), 0, (history->is_visible() ? history->bounds().x : width()) - ui_px(20), list->bounds().y},
+        painter.draw_text({ui_px(10), 0, (history->is_visible() ? workspaces->bounds().x : width()) - ui_px(20), list->bounds().y},
             versions ? (versions->damaged_archive ? "Cannot read version archive — reset affects all documents" :
                          versions->op == Operation::ListArchive ? "Account archive — grouped by path and generation · Enter: preview" :
                          "Previous versions — newest first · Enter: compare with current buffer") :
@@ -1578,6 +1583,8 @@ public:
     void repair_closed(const std::vector<ClosedTab> &tabs, int selected, unsigned long observed);
     void locate_folder(Editor &editor);
     bool repairing() const { return repair_->is_visible(); }
+    bool managing_workspaces() const { return spaces_->is_visible(); }
+    void show_workspaces();
     void restore_marks(Editor &editor, const RecentEntry *source = nullptr, const SessionTab *closed = nullptr);
     void clear_session();
     void checkpoint(unsigned long selected = 0);
@@ -1600,6 +1607,12 @@ public:
     void arrange(Rect bounds) override;
     DocumentIO io_;
 private:
+    using WorkspaceAction = WorkspaceTask::Action;
+    std::shared_ptr<WorkspacePanel> spaces_{std::make_shared<WorkspacePanel>()};
+    void workspace_action(WorkspaceAction action, bool confirmed = false);
+    void finish_workspace(WorkspaceTask &task);
+    void hide_workspaces();
+    bool can_replace_workspace() const;
     std::shared_ptr<Button> disk_button_{std::make_shared<Button>("Disk (Ctrl+F7)")};
     std::shared_ptr<DiskReview> disk_{std::make_shared<DiskReview>()};
     std::deque<DiskReview::Row> comparisons_;
@@ -1780,7 +1793,7 @@ public:
                  new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, recreate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_,
+                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, workspaces_,
                  space_folder_, space_check_, space_resume_, space_copy_, space_hide_, text_host_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
         for (auto &button : {space_folder_, space_check_, space_resume_, space_copy_, space_hide_}) {
             button->set_visible(false);
@@ -1910,6 +1923,11 @@ public:
         open_->on_click.connect([this]() { choose_file(PickerMode::Open); });
         insert_->on_click.connect([this]() { choose_file(PickerMode::Insert); });
         recent_->on_click.connect([this]() { show_recent(); });
+        workspaces_->on_click.connect([this]() { tabs_.show_workspaces(); });
+        recents_->workspaces->on_click.connect([this]() {
+            hide_recent();
+            tabs_.show_workspaces();
+        });
         versions_->on_click.connect([this]() { show_versions(); });
         recents_->back->on_click.connect([this]() { hide_recent(); });
         recents_->open->on_click.connect([this]() {
@@ -2385,9 +2403,9 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, insert_, recent_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
+        for (auto &button : {new_, open_, insert_, recent_, workspaces_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
             int w = button == move_ ? ui_px(166) : button == recent_ || button == pair_ || button == mark_button_ || button == marks_button_ || button == reveal_file_ ? ui_px(142) :
-                    button == defaults_ || button == versions_ || button == cleanup_ || button == insert_ || button == nano_ ? ui_px(114) :
+                    button == defaults_ || button == versions_ || button == cleanup_ || button == insert_ || button == nano_ || button == workspaces_ ? ui_px(114) :
                     button == save_as_ || button == wrap_ || button == numbers_ || button == indent_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
@@ -2721,6 +2739,7 @@ private:
     }
 
     bool modal() const {
+        if (tabs_.managing_workspaces()) return true;
         return tabs_.reviewing_disk() || tabs_.reviewing_clipboard() || tabs_.repairing() || tabs_.reviewing_batch() || tabs_.collecting() || cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
                dialog_->is_visible() || (picker_ && picker_->is_visible());
     }
@@ -5169,6 +5188,7 @@ private:
     std::shared_ptr<Button> open_{std::make_shared<Button>("Open")};
     std::shared_ptr<Button> insert_{std::make_shared<Button>("Insert (Ctrl+I)")};
     std::shared_ptr<Button> recent_{std::make_shared<Button>("Recent (Ctrl+Shift+O)")};
+    std::shared_ptr<Button> workspaces_{WorkspacePanel::button("Workspaces…")};
     std::shared_ptr<RecentPanel> recents_{std::make_shared<RecentPanel>()};
     std::shared_ptr<Button> reload_{std::make_shared<Button>("Reload")};
     std::shared_ptr<Button> keep_{std::make_shared<Button>("Keep buffer")};
@@ -5609,6 +5629,42 @@ void EditorTabs::finish_search(std::shared_ptr<TabSearch> plan) {
 EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budget)
     : Widget("EditorTabs"), window_(window), buffer_budget_(buffer_budget) {
     if (!ready()) return;
+    auto bind = [this](const auto &button, WorkspaceAction action) {
+        button->on_click.connect([this, action]() { workspace_action(action); });
+    };
+    bind(spaces_->create, WorkspaceAction::Create);
+    bind(spaces_->rename, WorkspaceAction::Rename);
+    bind(spaces_->overwrite, WorkspaceAction::Update);
+    bind(spaces_->erase, WorkspaceAction::Erase);
+    bind(spaces_->preview, WorkspaceAction::Preview);
+    bind(spaces_->refresh, WorkspaceAction::List);
+    bind(spaces_->append, WorkspaceAction::Append);
+    bind(spaces_->replace, WorkspaceAction::Replace);
+    spaces_->confirm->on_click.connect([this]() {
+        if (spaces_->pending) workspace_action(*spaces_->pending, true);
+    });
+    spaces_->back->on_click.connect([this]() {
+        if (spaces_->busy) return;
+        if (spaces_->pending) spaces_->cancel->on_click();
+        else if (spaces_->reviewing) workspace_action(WorkspaceAction::List);
+        else hide_workspaces();
+    });
+    spaces_->locate->on_click.connect([this]() {
+        auto &panel = *spaces_;
+        int i = panel.list->selected();
+        if (panel.busy || i < 0 || size_t(i) >= panel.model.rows.size() || (panel.picker && panel.picker->is_visible())) return;
+        auto path = panel.model.rows[i].view.path;
+        if (path.empty()) return;
+        panel.picker = std::make_shared<FilePicker>(std::string(tr("Locate moved document")), false, path, &window_);
+        panel.picker->set_multiple(true);
+        panel.picker->on_paths.connect([this, i](const auto &files) {
+            if (!managing_workspaces() || spaces_->busy || !spaces_->reviewing || files.size() != 1) return;
+            spaces_->model.picked = files.front();
+            spaces_->model.slot = i;
+            workspace_action(WorkspaceAction::Locate);
+        });
+        panel.picker->show();
+    });
     repair_->back->on_click.connect([this]() { finish_repair(false); });
     repair_->apply->on_click.connect([this]() { finish_repair(true); });
     repair_->use_folder->on_click.connect([this]() {
@@ -5919,7 +5975,8 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
                 continue;
             }
             if (job->op == Operation::SearchTabs) {
-                if (auto scan = std::dynamic_pointer_cast<CollectionScan>(job->search)) finish_import(*scan);
+                if (auto task = std::dynamic_pointer_cast<WorkspaceTask>(job->search)) finish_workspace(*task);
+                else if (auto scan = std::dynamic_pointer_cast<CollectionScan>(job->search)) finish_import(*scan);
                 else if (auto scan = std::dynamic_pointer_cast<ClipboardScan>(job->search)) finish_clipboard(*scan);
                 else finish_search(std::static_pointer_cast<TabSearch>(job->search));
                 continue;
@@ -6137,6 +6194,11 @@ void EditorTabs::review_profile(bool closing) {
 }
 
 bool EditorTabs::shortcut(XKeyEvent key) {
+    if (managing_workspaces()) {
+        if (XLookupKeysym(&key, 0) != XK_Escape) return false;
+        spaces_->back->on_click();
+        return true;
+    }
     if (reviewing_disk()) {
         if (XLookupKeysym(&key, 0) != XK_Escape) return false;
         finish_disk(false);
@@ -6636,6 +6698,7 @@ void EditorTabs::arrange(Rect bounds) {
     if (batch_review_->is_visible()) batch_review_->arrange({0, 0, width(), height()});
     if (reviewing_disk()) disk_->arrange({0, 0, width(), height()});
     if (repairing()) repair_->arrange({0, 0, width(), height()});
+    if (managing_workspaces()) spaces_->arrange({0, 0, width(), height()});
 }
 
 bool EditorTabs::ready_for_file_list() {
@@ -6648,6 +6711,186 @@ bool EditorTabs::ready_for_file_list() {
         }
     }
     return true;
+}
+
+void EditorTabs::show_workspaces() {
+    if (!ready_for_file_list() || searching_) return;
+    add_child(spaces_);
+    spaces_->set_visible(true);
+    spaces_->name->set_text("");
+    window_.set_focus_scope(spaces_.get());
+    arrange(bounds());
+    workspace_action(WorkspaceAction::List);
+}
+
+void EditorTabs::hide_workspaces() {
+    window_.set_focus_scope(nullptr);
+    spaces_->set_visible(false);
+    remove_child(spaces_);
+    spaces_->model = {};
+    spaces_->reviewing = false;
+    spaces_->list->set_entries({});
+    window_.editor->focus_editor();
+    update();
+}
+
+bool EditorTabs::can_replace_workspace() const {
+    return batch_ == Batch::Idle && !searching_ && !restoring_ && !reading_selection_ && queued_opens_.empty() &&
+        std::none_of(tabs_.begin(), tabs_.end(), [](const auto &tab) {
+            return tab->dirty() || tab->saving_ || tab->closing_ || tab->nano_watch_ || tab->exporting_ ||
+                   tab->page_cancel_ || tab->deferred_ || tab->interactive_ || tab->document_->publication_barrier;
+        });
+}
+
+void EditorTabs::workspace_action(WorkspaceAction action, bool confirmed) {
+    using A = WorkspaceAction;
+    auto &panel = *spaces_;
+    if (panel.busy || !managing_workspaces()) return;
+    auto &model = panel.model;
+    int i = panel.list->selected();
+    if (!panel.reviewing && action != A::List && action != A::Create) {
+        if (i < 0 || size_t(i) >= model.names.size()) return;
+        model.name = model.names[i];
+    }
+    panel.pending.reset();
+    if (action == A::Replace && !can_replace_workspace())
+        return panel.show(std::string(tr("Finish pending operations and Save All (Ctrl+Alt+S) before replacing.")));
+    if ((action == A::Append || action == A::Replace) &&
+        std::none_of(model.rows.begin(), model.rows.end(), [](const auto &r) { return r.selected; }))
+        return panel.show(std::string(tr("Select documents first.")));
+    if (!confirmed && (action == A::Replace || action == A::Erase || action == A::Update)) {
+        panel.pending = action;
+        panel.show(std::string(tr(action == A::Replace ? "Close current tabs and restore selection?" :
+                                  action == A::Erase ? "Delete workspace and its private drafts?" :
+                                  "Replace saved tabs and drafts with current tabs?")) + "  " + model.name);
+        panel.cancel->set_focus();
+        return;
+    }
+    if (action == A::List || action == A::Preview) model.rows.clear();
+    if (action == A::Create || action == A::Rename) model.target = panel.name->text();
+    if (action == A::Create || action == A::Update) {
+        model.rows.clear();
+        for (auto &tab : tabs_) {
+            const auto &doc = tab->document_;
+            if (doc->unresolved || doc->sync_pending || tab->saving_ || tab->closing_)
+                return panel.show(std::string(tr("Wait for pending document operations.")));
+            auto &row = model.rows.emplace_back();
+            auto &text = *tab->text_;
+            row.view = {doc->path, tab->global_line(), tab->global_column(), tab.get() == window_.editor,
+                        text.word_wrap(), text.line_numbers()};
+            if (!doc->path.empty()) row.view.pending = doc;
+            if (!doc->preview) {
+                row.view.selection = text.view_state();
+                tab->bookmarks_.save(row.view, tab->buffer_.text);
+                if (tab->dirty() || doc->path.empty()) row.draft = tab->buffer_;
+            }
+        }
+    }
+    panel.busy = true;
+    panel.show(std::string(tr("Checking workspace…")));
+    model.action = action;
+    auto job = std::make_unique<FileJob>(Operation::SearchTabs, 0, 0);
+    job->search = std::make_shared<WorkspaceTask>(std::move(model));
+    io_.submit(std::move(job));
+}
+
+void EditorTabs::finish_workspace(WorkspaceTask &task) {
+    using A = WorkspaceAction;
+    auto &panel = *spaces_;
+    panel.busy = false;
+    auto &model = panel.model;
+    model = std::move(task);
+    auto action = model.action;
+    if (action == A::List) panel.reviewing = false;
+    if (action == A::Preview && model.error.empty()) panel.reviewing = true;
+    if (!panel.reviewing) model.rows.clear();
+    if (!model.error.empty()) {
+        for (auto &row : model.rows) row.prepared.reset();
+        return panel.render(panel.list->selected(), model.error);
+    }
+    if (action == A::Preview || action == A::Locate) {
+        for (auto &row : model.rows) {
+            row.live = !row.view.path.empty() && std::any_of(tabs_.begin(), tabs_.end(), [&](const auto &tab) {
+                const auto &doc = *tab->document_;
+                return doc.path == row.view.path || (row.observed && doc.version.filesystem &&
+                       doc.version.filesystem == row.observed->version.filesystem && doc.version.inode == row.observed->version.inode &&
+                       doc.version.generation == row.observed->version.generation);
+            });
+        }
+        return panel.render(action == A::Locate ? int(model.slot) : 0);
+    }
+    if (action != A::Append && action != A::Replace) {
+        auto key = action == A::Create || action == A::Rename ? model.target : model.name;
+        auto found = std::find(model.names.begin(), model.names.end(), key);
+        return panel.render(found == model.names.end() ? 0 : int(found - model.names.begin()));
+    }
+    const bool replace = action == A::Replace;
+    if (replace && !can_replace_workspace()) return panel.show(std::string(tr("Wait for pending document operations.")));
+    size_t count = replace ? 0 : tabs_.size();
+    if (!replace && placeholder_ && !window_.editor->revision_ && !window_.editor->dirty() &&
+        window_.editor->document_->path.empty()) --count;
+    for (auto &row : model.rows) if (row.selected) {
+        auto &doc = *row.prepared;
+        if (!doc.path.empty() && (doc.inspect().change != DiskChange::Unchanged || (row.location && !row.location->current())))
+            return panel.show(std::string(tr("Source changed. Review again.")));
+        if (doc.path.empty() || replace || std::none_of(tabs_.begin(), tabs_.end(), [&](const auto &tab) {
+            return tab->document_->path == doc.path || tab->document_->same_identity(doc);
+        })) ++count;
+    }
+    if (count > session_limit) return panel.show(std::string(tr("Tab limit reached. Close a tab and retry.")));
+    auto rows = std::move(model.rows);
+    hide_workspaces();
+    restoring_ = true;
+    if (replace) {
+        show_results(false);
+        for (auto &tab : tabs_) {
+            tab->shutdown();
+            remove_child(tab->tab_);
+            remove_child(tab);
+        }
+        tabs_.clear();
+        window_.editor = nullptr;
+        skipped_views_.clear();
+        add();
+        placeholder_ = true;
+    }
+    unsigned long selected = 0;
+    for (auto &row : rows) if (row.selected) {
+        auto &doc = *row.prepared;
+        auto &view = row.view;
+        auto live = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto &tab) {
+            return !doc.path.empty() && (tab->document_->path == doc.path || tab->document_->same_identity(doc));
+        });
+        if (live != tabs_.end()) {
+            if (view.active || !selected) selected = (*live)->id_;
+            continue;
+        }
+        auto &tab = destination();
+        ++tab.generation_;
+        const bool draft = row.draft && !row.disk_only && (!row.conflict || row.copy);
+        if (draft) {
+            // As with ordinary recovery, require an explicit save before an
+            // older workspace can become eligible for idle autosave.
+            doc.recovered = true;
+            tab.install(std::move(doc), &*row.draft, std::make_shared<RecoveryStore>());
+            tab.cancel_recovery();
+            tab.publish();
+        } else tab.install(std::move(doc));
+        tab.apply_view(view.wrap, view.numbers);
+        tab.bookmarks_.restore(view, *tab.document_, tab.buffer_.text);
+        if (tab.document_->preview) {
+            tab.preview_status();
+            if (view.line || view.column) tab.jump({view.line + 1, view.column + 1});
+        } else {
+            if (row.disk_only || (row.conflict && !draft)) tab.text_->set_cursor(view.line, view.column);
+            else if (!view.selection || !tab.text_->restore_view(*view.selection)) tab.text_->set_cursor(view.line, view.column);
+            tab.status(tab.buffer_.format());
+        }
+        if (view.active || !selected) selected = tab.id_;
+    }
+    for (size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i]->id_ == selected) activate(i);
+    restoring_ = false;
+    checkpoint();
 }
 
 void EditorTabs::open_clipboard() {

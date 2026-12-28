@@ -1523,6 +1523,18 @@ bool decode_intent(std::string &payload, Document &doc, const file_version_t &di
     return true;
 }
 
+bool decode_draft(std::string_view payload, Buffer &buffer, char version) {
+    auto split = payload.find(':', 2);
+    if (split == payload.npos || split > SzpontUI::max_text_bytes + 2 ||
+        payload.size() - split - 1 > SzpontUI::max_text_bytes ||
+        payload[1] < '0' || payload[1] > (version == '3' ? '3' : version >= '6' ? '0' + 15 : '7')) return false;
+    buffer.restore_metadata(payload.substr(0, split));
+    buffer.text = payload.substr(split + 1);
+    return std::string_view("LWC").find(buffer.preferred) != std::string_view::npos &&
+           buffer.endings.find_first_not_of("LWC") == std::string::npos && buffer.text.find('\r') == std::string::npos &&
+           buffer.endings.size() == size_t(std::count(buffer.text.begin(), buffer.text.end(), '\n'));
+}
+
 bool read_record(int fd, Recovery &item, unsigned long &sequence, const RecordOwner &owner,
                  unsigned long &expected, bool staging, const file_version_t &directory, const file_version_t &lease) {
     RecoveryHeader h{};
@@ -1561,16 +1573,7 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence, const RecordOw
     if (!doc.baseline.decode(doc.saved, original)) return false;
     auto &buffer = item.buffer;
     if (h.magic[7] >= '3') {
-        auto split = payload.find(':', 2);
-        if (split == payload.npos || split > SzpontUI::max_text_bytes + 2 ||
-            payload.size() - split - 1 > SzpontUI::max_text_bytes ||
-            payload[1] < '0' || payload[1] > (h.magic[7] == '3' ? '3' : h.magic[7] >= '6' ? '0' + 15 : '7')) return false;
-        buffer.restore_metadata(std::string_view(payload).substr(0, split));
-        buffer.text = payload.substr(split + 1);
-        if (std::string_view("LWC").find(buffer.preferred) == std::string_view::npos ||
-            buffer.endings.find_first_not_of("LWC") != std::string::npos ||
-            buffer.text.find('\r') != std::string::npos ||
-            buffer.endings.size() != size_t(std::count(buffer.text.begin(), buffer.text.end(), '\n'))) return false;
+        if (!decode_draft(payload, buffer, h.magic[7])) return false;
     } else {
         if (!buffer.decode(payload)) return false;
         if (buffer.endings.empty()) buffer.preferred = doc.baseline.preferred;
@@ -2036,7 +2039,7 @@ bool recover_profile(const Directory &dir, const std::string &name, const file_v
     const std::string_view magic = name == "preferences" ? "SZEDPRF1" : name == "recent" ?
                                    (!bytes.compare(0, 8, legacy_recent_magic) ? legacy_recent_magic :
                                     !bytes.compare(0, 8, prior_recent_magic) ? prior_recent_magic : recent_magic) :
-                                   name == "versions" ? "SZEDVER1" : name == "save-batch" ?
+                                   name == "workspaces" ? "SZEDWKS1" : name == "versions" ? "SZEDVER1" : name == "save-batch" ?
                                    (bytes.compare(0, 8, "SZEDBAT2") ? "SZEDBAT1" : "SZEDBAT2") : "SZEDTAB3";
     unsigned long sum;
     std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
@@ -3069,11 +3072,8 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
     return decode_session(std::move(bytes), tabs);
 }
 
-bool SessionStore::save(const std::vector<SessionTab> &tabs, const std::vector<Relocation> *moves) {
-    if (tabs.size() > session_limit || !acquire()) return false;
-    // The queue keeps the original request at its head until it resolves.
-    if (pending_.folder.filesystem) return !moves && resolve();
-    std::string bytes(session_magic);
+static bool encode_session(const std::vector<SessionTab> &tabs, std::string &bytes) {
+    bytes.assign(session_magic);
     for (const auto &tab : tabs) {
         if (!valid_name(tab.path)) return false;
         auto base = tab.pending ? SessionBase::capture(*tab.pending) : tab.base;
@@ -3120,6 +3120,15 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs, const std::vector<R
             bytes.append(reinterpret_cast<const char *>(&check), sizeof(check));
         }
     }
+    return true;
+}
+
+bool SessionStore::save(const std::vector<SessionTab> &tabs, const std::vector<Relocation> *moves) {
+    if (tabs.size() > session_limit || !acquire()) return false;
+    // The queue keeps the original request at its head until it resolves.
+    if (pending_.folder.filesystem) return !moves && resolve();
+    std::string bytes;
+    if (!encode_session(tabs, bytes)) return false;
     if (!publish_profile(*directory_, name_, bytes, expected_, lease_, pending_, moves)) {
         if (moves && !pending_.published.filesystem) {
             int cause = errno;
@@ -3132,6 +3141,195 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs, const std::vector<R
     expected_ = pending_.published;
     pending_ = {};
     return true;
+}
+
+namespace {
+// One atomic account publication. Each row owns its draft bytes, never a
+// filename in the recovery scanner's namespace or another window's lease.
+constexpr std::string_view workspace_magic = "SZEDWKS1";
+constexpr size_t workspace_limit = 12 * 1024 * 1024;
+
+bool workspace_name(std::string_view s) {
+    return s.size() <= 96 && s.find_first_not_of(' ') != s.npos && SzpontUI::Utf8::valid(s) &&
+           std::none_of(s.begin(), s.end(), [](unsigned char c) { return c < 32 || c == 127; });
+}
+
+void append_field(std::string &out, std::string_view field) {
+    size_t length = field.size();
+    out.append(reinterpret_cast<const char *>(&length), sizeof(length));
+    out.append(field);
+}
+
+bool take_field(std::string_view &in, std::string_view &field) {
+    size_t length;
+    if (in.size() < sizeof(length)) return false;
+    std::memcpy(&length, in.data(), sizeof(length));
+    in.remove_prefix(sizeof(length));
+    if (in.size() < length) return false;
+    field = in.substr(0, length);
+    in.remove_prefix(length);
+    return true;
+}
+
+bool encode_workspace(const std::vector<WorkspaceTask::Row> &rows, std::string &out) {
+    if (rows.empty() || rows.size() > session_limit) return false;
+    for (const auto &row : rows) {
+        auto view = row.view;
+        // A directory cannot be a document. Reserve / for untitled views
+        // inside the envelope only, without weakening regular session paths.
+        if (view.path.empty()) view.path = "/";
+        std::string bytes;
+        if (!encode_session({view}, bytes)) return false;
+        auto sum = fingerprint(bytes);
+        bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
+        append_field(out, bytes);
+        append_field(out, row.draft ? row.draft->metadata() + ':' + row.draft->text : std::string{});
+        if (out.size() > workspace_limit) return false;
+    }
+    return true;
+}
+
+bool decode_workspace(std::string_view in, std::vector<WorkspaceTask::Row> &rows) {
+    while (!in.empty()) {
+        std::string_view record, payload;
+        std::vector<SessionTab> views;
+        if (rows.size() >= session_limit || !take_field(in, record) || !take_field(in, payload) ||
+            record.size() < session_magic.size() + sizeof(unsigned long) ||
+            !decode_session(std::string(record), views) || views.size() != 1) return false;
+        auto &row = rows.emplace_back();
+        row.view = std::move(views.front());
+        if (!payload.empty() && (!SzpontUI::Utf8::valid(payload) || !decode_draft(payload, row.draft.emplace(), '7'))) return false;
+        if (row.view.path == "/") {
+            if (!row.draft || row.view.base.version.filesystem) return false;
+            row.view.path.clear();
+        }
+    }
+    return !rows.empty();
+}
+
+void inspect_workspace(WorkspaceTask::Row &row) {
+    row.selected = true;
+    if (row.view.path.empty()) { row.status = "Untitled"; return; }
+    Document doc;
+    doc.path = row.view.path;
+    auto state = load_file(doc.path, doc.saved, doc.identity, doc.version, doc.parent, nullptr, &doc.parent_info);
+    if ((state != FileResult::Ok && state != FileResult::TooLarge) || doc.inspect().change != DiskChange::Unchanged) {
+        row.status = "Missing, inaccessible or changing";
+        row.conflict = true;
+    } else {
+        row.observed = SessionBase::capture(doc);
+        auto change = row.view.base.compare(doc);
+        row.conflict = change != DiskChange::Unchanged;
+        row.status = !row.conflict ? "Original" : change == DiskChange::Contents ? "Edited" :
+                     change == DiskChange::Folder ? "Different parent folder" :
+                     change == DiskChange::Metadata ? "Version or permissions changed" : "Replaced / different contents";
+    }
+    row.copy = row.conflict && bool(row.draft);
+    row.selected = !row.conflict;
+}
+} // namespace
+
+void WorkspaceTask::run() {
+    error.clear();
+    if (action == Action::Locate) {
+        auto &row = rows[slot];
+        Relocation move;
+        move.original = row.location ? row.location->original : row.view;
+        move.inspect_candidate(&*picked);
+        if (!move.preview) { error = tr(move.status); return; }
+        row.view = move.original.relocated(move.path, *move.preview, move.moved);
+        row.observed = move.preview;
+        row.status = move.status;
+        row.conflict = !move.moved;
+        row.copy = row.conflict && bool(row.draft);
+        row.disk_only = false;
+        row.selected = move.moved;
+        row.location = std::move(move);
+        return;
+    }
+    if (action == Action::Append || action == Action::Replace) {
+        // Stage every selected image before the GUI removes even one tab.
+        for (auto &row : rows) {
+            row.prepared.reset();
+            if (!row.selected) continue;
+            if (row.copy || row.view.path.empty()) {
+                row.prepared = std::make_unique<Document>();
+                row.prepared->recovered = true;
+                continue;
+            }
+            FileJob open(Operation::Open, 0, 0);
+            open.workspace_open = true;
+            open.view = row.view;
+            open.path = row.view.path;
+            open.run();
+            if (!open.error.empty() || open.preview_encoding || !row.observed ||
+                (row.location && !row.location->matches(open.document)) ||
+                !row.observed->matches_snapshot(open.document) || row.observed->compare(open.document) != DiskChange::Unchanged ||
+                (open.confirm && !row.conflict)) {
+                error = open.error.empty() ? std::string(tr("Source changed. Review again.")) : open.error;
+                return;
+            }
+            row.prepared = std::make_unique<Document>(std::move(open.document));
+        }
+        return;
+    }
+    const bool ok = with_profile_lock("workspaces", [&](const Directory &dir, const file_version_t &lease) {
+        std::string bytes;
+        file_version_t expected{};
+        std::map<std::string, std::string_view> catalog;
+        int fd = openat(dir.fd, "workspaces", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+            bool valid = read_checked(fd, expected, workspace_magic, workspace_limit, bytes);
+            close(fd);
+            if (!valid || !attached(dir.path + "/workspaces", expected)) return false;
+            std::string_view in(bytes);
+            in.remove_prefix(workspace_magic.size());
+            while (!in.empty()) {
+                std::string_view key, data;
+                if (catalog.size() >= 128 || !take_field(in, key) || !workspace_name(key) ||
+                    !take_field(in, data) || data.empty() || !catalog.emplace(std::string(key), data).second) return false;
+            }
+        } else if (errno != ENOENT) return false;
+        if (action != Action::List && (version.filesystem || expected.filesystem) && !same_version(version, expected)) {
+            error = tr("Workspace list changed. Refresh first.");
+            return false;
+        }
+        version = expected;
+        if (action == Action::Preview) {
+            auto found = catalog.find(name);
+            return found != catalog.end() && decode_workspace(found->second, rows);
+        }
+        if (action != Action::List) {
+            if ((action == Action::Create || action == Action::Rename) && (!workspace_name(target) || catalog.count(target))) {
+                error = tr("Enter a unique name (1–96 bytes).");
+                return false;
+            }
+            if (action != Action::Create && !catalog.count(name)) return false;
+            std::string data;
+            if (action == Action::Rename) {
+                catalog[target] = catalog.at(name);
+                catalog.erase(name);
+            } else if (action == Action::Erase) catalog.erase(name);
+            else {
+                if (!encode_workspace(rows, data)) return false;
+                catalog[action == Action::Create ? target : name] = data;
+            }
+            std::string out(workspace_magic);
+            for (auto &[key, value] : catalog) { append_field(out, key); append_field(out, value); }
+            if (out.size() > workspace_limit || catalog.size() > 128) {
+                error = tr("Workspace limit: 128 names, 12 MiB total.");
+                return false;
+            }
+            ProfileWrite write;
+            if (!publish_profile(dir, "workspaces", out, expected, lease, write)) return false;
+            version = write.published;
+        }
+        names.clear();
+        for (auto &[key, value] : catalog) names.push_back(key);
+        return true;
+    });
+    if (!ok && error.empty()) error = tr("Cannot read or publish workspaces. Refresh to retry.");
+    if (ok && action == Action::Preview) for (auto &row : rows) inspect_workspace(row);
 }
 
 bool RecentEntry::matches(const Document &doc) const {
@@ -7176,7 +7374,7 @@ void FileJob::run() {
             if (!error.empty()) document.version = {};
             // Compare the selected disk images. Leave unrelated recovery drafts
             // unclaimed for a normal open instead of replacing either image.
-            if (!snapshot && !large && !compare_source) {
+            if (!workspace_open && !snapshot && !large && !compare_source) {
                 snapshot = std::make_unique<Recovery>();
                 if (!store->claim(*snapshot, recovery_error, &document, picked || reopen,
                                   view ? &view->base : nullptr)) snapshot.reset();
