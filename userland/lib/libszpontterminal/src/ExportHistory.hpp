@@ -135,6 +135,11 @@ public:
         if (int rc = load(journal)) return rc;
         if (!enabled()) return 0;
         if (!valid_path(record.path)) return EINVAL;
+        // Check the independent document again after checkpoint I/O. Neither
+        // the original inode under another name nor a later replacement counts.
+        if (record.split()) {
+            if (int rc = verify_document(record.staged, record.path, record.parent, false)) return rc;
+        }
         for (size_t i = 0; i < size(); ++i) {
             const auto &e = data_.entries[i];
             if (id == data_.operations[i]) {
@@ -161,6 +166,12 @@ public:
 
     // A picker may approve a new name and directory, never a new file revision.
     int verify(size_t index, const std::string &path, const file_version_t &parent) const {
+        return verify_document((*this)[index].document, path, parent, true);
+    }
+
+private:
+    static int verify_document(const file_version_t &document, const std::string &path,
+                               const file_version_t &parent, bool require_read) {
         if (!valid_path(path)) return EINVAL;
         auto slash = path.rfind('/');
         auto folder = path.substr(0, slash ? slash : 1);
@@ -168,12 +179,13 @@ public:
         file_version_t current{}, directory{};
         struct stat st{};
         if (szpont_lversion(folder.c_str(), &directory) || szpont_lversion(path.c_str(), &current) ||
-            lstat(path.c_str(), &st) || access(path.c_str(), R_OK)) return errno;
-        if (!S_ISREG(st.st_mode) || !ExportJournal::version_equal((*this)[index].document, current) ||
+            lstat(path.c_str(), &st) || (require_read && access(path.c_str(), R_OK))) return errno;
+        if (!S_ISREG(st.st_mode) || !ExportJournal::version_equal(document, current) ||
             !ExportJournal::version_equal(parent, directory) || epoch != szpont_tree_epoch()) return EAGAIN;
         return 0;
     }
 
+public:
     // Other exports may have advanced the directory counter. Require the
     // same directory object and pin its current revision for the next action.
     int check(size_t index, Entry &verified) const {

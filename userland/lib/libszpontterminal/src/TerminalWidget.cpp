@@ -281,6 +281,11 @@ struct TerminalWidget::ExportJob {
     pthread_t thread{};
     std::atomic<bool> done{}, cancelled{};
     bool running{}, confirmed{}, sync_failed{}, synced{};
+    bool split_approved{};
+    bool split() const { return selected.st_nlink > 1; }
+    std::string split_detail() const {
+        return std::to_string(selected.st_nlink) + " hard links. Other names keep the original.\n" + target.path;
+    }
     int error{};
 
     ~ExportJob() { if (running) pthread_join(thread, nullptr); }
@@ -306,11 +311,11 @@ struct TerminalWidget::ExportJob {
         if (close(fd) && !result) result = errno;
         if (result) return result;
         if (!same_object(*target.version, current) || current.changes != target.version->changes) return EAGAIN;
-        if (confirmed && (st.st_uid != selected.st_uid || st.st_gid != selected.st_gid ||
+        if (selected.st_nlink && (st.st_uid != selected.st_uid || st.st_gid != selected.st_gid ||
                           st.st_mode != selected.st_mode || st.st_nlink != selected.st_nlink)) return EAGAIN;
-        if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() ||
+        if (!S_ISREG(st.st_mode) || !st.st_nlink || st.st_uid != geteuid() ||
             (st.st_mode & (S_ISUID | S_ISGID | S_ISVTX))) return EACCES;
-        if (!confirmed) selected = st;
+        if (!selected.st_nlink) selected = st;
         return 0;
     }
 
@@ -427,7 +432,6 @@ struct TerminalWidget::ExportJob {
 
     ExportJournal::Record record() const {
         ExportJournal::Record r{};
-        r.set_format(format, kind, append);
         r.parent = target.parent;
         r.staged = staged;
         r.outcome = outcome;
@@ -437,6 +441,7 @@ struct TerminalWidget::ExportJob {
             r.group = selected.st_gid;
             r.mode = selected.st_mode;
         }
+        r.set_format(format, kind, append, selected.st_nlink);
         std::memcpy(r.path, target.path.c_str(), target.path.size() + 1);
         return r;
     }
@@ -451,9 +456,8 @@ struct TerminalWidget::ExportJob {
             target.version = r.previous;
             selected.st_uid = r.owner;
             selected.st_gid = r.group;
-            selected.st_mode = r.mode;
-            selected.st_nlink = 1;
-            confirmed = true;
+            selected.st_mode = r.mode & 0xffffffffUL;
+            selected.st_nlink = r.links();
         }
         auto prefix = target.path.substr(0, target.path.rfind('/') + 1);
         temp = prefix + ".szponterm-" + id;
@@ -476,11 +480,11 @@ struct TerminalWidget::ExportJob {
             if (!temporary && errno != ENOENT) return errno;
             if (epoch != szpont_tree_epoch()) continue;
             if (exists && matches(staged, document) && !temporary) {
-                // An append's staged inode now at the destination is conclusive
+                // An append or split's staged inode at the destination is conclusive
                 // even if unrelated directory entries changed since the crash.
-                if (!append && (outcome == Outcome::SyncPending || outcome == Outcome::Published)) {
+                if (!append && !split() && (outcome == Outcome::SyncPending || outcome == Outcome::Published)) {
                     if (!matches(target.parent, pinned)) return EAGAIN;
-                } else if (!append) {
+                } else if (!append && !split()) {
                     // Same-directory rename advances the parent once. The
                     // initramfs replacement also counts unlinking the victim.
                     auto delta = pinned.changes - target.parent.changes;
@@ -491,10 +495,14 @@ struct TerminalWidget::ExportJob {
                 return 0;
             }
             bool original = target.version ? exists && matches(*target.version, document) : !exists;
-            if (append && original && temporary && matches(staged, source)) target.parent = pinned;
+            if (append && !split() && original && temporary && matches(staged, source)) target.parent = pinned;
             if (outcome == Outcome::SyncPending || outcome == Outcome::Published ||
                 !matches(target.parent, pinned) || !original || !temporary || !matches(staged, source))
                 return EAGAIN;
+            if (split()) {
+                if (int rc = check_destination(directory, target.path.c_str() + target.path.rfind('/') + 1)) return rc;
+                if (epoch != szpont_tree_epoch()) continue;
+            }
             outcome = Outcome::Unpublished;
             return 0;
         }
@@ -520,7 +528,8 @@ struct TerminalWidget::ExportJob {
         return journal.erase(id, manifest);
     }
 
-    int publish(int directory, ExportJournal &journal) {
+    int publish(int directory, ExportJournal &journal, bool allow_split) {
+        if (split() && !allow_split) return EAGAIN;
         if (fsync(directory)) return errno;
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
@@ -545,6 +554,7 @@ struct TerminalWidget::ExportJob {
     }
 
     int recover() {
+        const bool allow_split = std::exchange(split_approved, false);
         ExportJournal journal;
         if (int rc = journal.acquire(false)) return rc;
         ExportJournal::Record r{};
@@ -571,7 +581,7 @@ struct TerminalWidget::ExportJob {
         if (int cause = inspect(directory)) return cause;
         if (action == Action::Review) return 0;
         if (int rc = journal.sync()) return rc;
-        if (outcome == Outcome::Unpublished) return publish(directory, journal);
+        if (outcome == Outcome::Unpublished) return publish(directory, journal, allow_split);
         return synchronize(directory, journal);
     }
 
@@ -606,6 +616,7 @@ struct TerminalWidget::ExportJob {
     }
 
     int save() {
+        const bool allow_split = std::exchange(split_approved, false);
         if (cancelled) return ECANCELED;
         if (append && !target.version) return EINVAL;
         if (!encoded && !append) {
@@ -626,11 +637,19 @@ struct TerminalWidget::ExportJob {
         if (fversion(directory, &current)) return errno;
         if (!same_object(target.parent, current)) return EAGAIN;
         if (int cause = check_destination(directory, leaf)) return cause;
+        ExportJournal journal;
+        if (split() && !confirmed) {
+            // First use can create the journal in the destination directory.
+            // Pin the revision shown for approval after that change.
+            if (int rc = journal.acquire(true)) return rc;
+            if (journal.contains(directory)) return EACCES;
+            if (fversion(directory, &target.parent)) return errno;
+        }
         if (append && !encoded) return prepare_append(directory, leaf);
         // Return to the UI for consent before creating any staging file.
         if (target.version && !confirmed) return 0;
         if (cancelled) return ECANCELED;
-        ExportJournal journal;
+        if (split() && (!allow_split || !matches(target.parent, current))) return EAGAIN;
         if (int rc = journal.acquire(true)) return rc;
         if (journal.contains(directory)) return EACCES;
         int out = -1;
@@ -648,13 +667,21 @@ struct TerminalWidget::ExportJob {
         if (out < 0) return EEXIST;
         // Capture the directory revision immediately after our exclusive
         // create, before the potentially long write and read-back.
-        int result = fversion(directory, &target.parent) ? errno : stage(out, staged);
+        int result = fversion(directory, &current) ? errno : 0;
+        // Only our exclusive create may advance the approved directory.
+        if (!result && split() && (!same_object(target.parent, current) ||
+            current.changes != target.parent.changes + 1)) result = EAGAIN;
+        if (!result) {
+            target.parent = current;
+            result = stage(out, staged);
+        }
         if (result && !staged.filesystem) fversion(out, &staged);
         if (close(out) && !result) result = errno;
 
-        // A durable append checkpoint must refer to a durable staging name.
-        if (!result && append && fsync(directory)) result = errno;
-        if (!result && append) result = check_destination(directory, leaf);
+        // A durable checkpoint must refer to a durable staging name.
+        if (!result && (append || split()) && fsync(directory)) result = errno;
+        if (!result && (append || split())) result = check_destination(directory, leaf);
+        if (!result && cancelled) result = ECANCELED;
         if (!result) {
             id = temp.substr(temp.size() - 12);
             result = journal.store(id, record(), manifest);
@@ -663,7 +690,7 @@ struct TerminalWidget::ExportJob {
                 if (!append) std::string{}.swap(text);
                 result = inspect(directory);
                 if (!result && outcome == Outcome::SyncPending) return synchronize(directory, journal);
-                if (!result) result = publish(directory, journal);
+                if (!result) result = publish(directory, journal, allow_split);
                 // Retire only a provably uncommitted append, while still
                 // holding the journal lock. Never rebase a possible rename.
                 if (!append || result != EAGAIN || outcome != Outcome::Unpublished ||
@@ -940,7 +967,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
                 // The Replace callback runs after dismissal.
                 Application::instance()->set_timeout(0, [weak = weak_from_this(), job] {
                     auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
-                    if (self && !job->confirmed) self->notify_transcript_cancelled();
+                    if (self && !job->confirmed && !job->copy_only) self->notify_transcript_cancelled();
                 });
             }
         });
@@ -2314,6 +2341,10 @@ void TerminalWidget::review_append(std::shared_ptr<ExportJob> job) {
             "Append", [this, job] {
                 if (closing() || job->session.lock() != state_.session || exporting_) return;
                 job->confirmed = true;
+                if (job->split()) {
+                    exporting_ = job;
+                    return confirm_export();
+                }
                 start_export(job);
             }, job->format.encoding == ExportFormat::Windows1250 ? "ISO-8859-2" : "Windows-1250",
             job->document.ambiguous ? std::function<void()>(toggle) : nullptr);
@@ -2375,7 +2406,7 @@ void TerminalWidget::confirm_export() {
             "Open in editor", [this, link] { open_link(link, false, true); });
         return;
     }
-    if (job->append) return review_append(job);
+    if (job->append && (!job->confirmed || job->error)) return review_append(job);
     if (!job->encoded) {
         if (!job->error) return choose_export_format(job);
         if (job->error == EFBIG) {
@@ -2396,6 +2427,24 @@ void TerminalWidget::confirm_export() {
         return;
     }
     if (job->transcript) transcript_replace_ = job;
+    if (job->split()) {
+        replace_dialog_->present(job->append ? "Append to this name only?" : "Separate this hard link?",
+            job->split_detail(), "Replace this name", [this, job] {
+                if (closing() || !job->belongs_to(*this) || exporting_) return;
+                job->confirmed = job->split_approved = true;
+                start_export(job);
+            }, "Save copy…", [this, job] {
+                if (closing() || !job->belongs_to(*this) || exporting_) return;
+                // Keep the exact encoded bytes (including any prepared append),
+                // but require an absent name and discard the old selection.
+                job->target = {};
+                job->selected = {};
+                job->append = job->confirmed = job->split_approved = false;
+                job->copy_only = true;
+                pick_destination(job);
+            });
+        return;
+    }
     replace_dialog_->present("Replace existing document?", job->label() + " · Previous contents will be replaced.\n" + job->target.path,
         "Replace", [this, job] {
             if (closing() || !job->belongs_to(*this)) return;
@@ -2424,13 +2473,16 @@ void TerminalWidget::review_export() {
     // Cancel simply defers this record; no PTY or tab owns its lifetime.
     auto job = std::move(unresolved_export_);
     bool prepared = job->outcome == ExportJob::Outcome::Unpublished;
+    bool split = !job->error && prepared && job->split();
     std::string detail = job->error ? (job->error == EAGAIN ? "File or folder changed" : std::strerror(job->error)) :
         prepared ? (job->append ? "Resume the prepared append" : job->target.version ? "Resume replaces the approved document" : "Resume saves the prepared document") :
                    "Confirm the saved document without rewriting it";
-    replace_dialog_->present(job->error ? "Unfinished export" : prepared ? "Resume export?" : "Export saved; sync pending",
-        job->label() + " · " + detail + "\n" + job->target.path,
-        job->error ? "Recheck" : prepared ? "Resume" : "Retry sync", [this, job] {
+    replace_dialog_->present(split ? (job->append ? "Resume append to one name?" : "Resume and separate hard link?") :
+        job->error ? "Unfinished export" : prepared ? "Resume export?" : "Export saved; sync pending",
+        split ? job->split_detail() : job->label() + " · " + detail + "\n" + job->target.path,
+        split ? "Replace this name" : job->error ? "Recheck" : prepared ? "Resume" : "Retry sync", [this, job, split] {
             if (exporting_) return;
+            job->split_approved = split;
             job->action = job->error ? ExportJob::Action::Review : ExportJob::Action::Resume;
             start_export(job);
         }, "Forget record", [this, job] {

@@ -68,16 +68,26 @@ public:
         // Keep the original eight-byte header and checksum coverage. Version 1
         // had a zero reserved byte and always staged UTF-8 with LF.
         unsigned long header{0x535A544558500002UL};
-        bool append() const { return (header & 15) == 4; }
-        void set_format(ExportFormat f, Kind kind, bool append = false) {
-            header = (append ? 0x535A544558500004UL : 0x535A544558500003UL) | (unsigned(kind) << 4) |
+        bool append() const { return (header & 15) == 4 || (header & 15) == 6; }
+        bool split() const { return (header & 15) == 5 || (header & 15) == 6; }
+        // V5/6 store the original link count above the 32-bit mode, keeping
+        // older manifests readable with the same size and checksum boundary.
+        unsigned long links() const { return split() ? mode >> 32 : 1; }
+        void set_format(ExportFormat f, Kind kind, bool append = false, unsigned long links = 1) {
+            header = (0x535A544558500003UL + append + (links > 1 ? 2 : 0)) | (unsigned(kind) << 4) |
                      (unsigned(f.encoding) << 8) | (unsigned(f.ending) << 12);
+            mode = (mode & 0xffffffffUL) | (links > 1 ? links << 32 : 0);
         }
         Kind kind() const { return Kind((header >> 4) & 15); }
         ExportFormat format() const {
             return {ExportFormat::Encoding((header >> 8) & 15), ExportFormat::Ending((header >> 12) & 15)};
         }
         bool valid_header() const {
+            if (split())
+                return (header & ~0xfff0UL) == (append() ? 0x535A544558500006UL : 0x535A544558500005UL) &&
+                       previous.filesystem && previous.filesystem == staged.filesystem &&
+                       previous.inode != staged.inode && links() > 1 && S_ISREG(mode & 0xffffffffUL) &&
+                       !(mode & (S_ISUID | S_ISGID | S_ISVTX)) && kind() <= Kind::Command && format().valid();
             return header == 0x535A544558500001UL ||
                    ((header & ~0xff00UL) == 0x535A544558500002UL && format().valid()) ||
                    ((header & ~0xfff0UL) == (append() ? 0x535A544558500004UL : 0x535A544558500003UL) &&
