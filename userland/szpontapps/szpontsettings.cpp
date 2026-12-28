@@ -5752,6 +5752,10 @@ private:
     std::map<std::string, SettingsPresets::MimeHandler> reviewed_handlers_;
     SettingsPresets::MimeSelection preset_mime_;
     std::shared_ptr<ListBox> save_types_{std::make_shared<ListBox>()};
+    std::shared_ptr<ListBox> preset_apps_{std::make_shared<ListBox>()};
+    std::vector<SzpontDesktop::XdgApp> preset_candidates_;
+    XdgRegistry::Version preset_candidates_version_;
+    std::shared_ptr<Button> preview_types_{button("Preview all preset associations")};
     std::shared_ptr<Button> update_types_{button("Update preset associations")};
     using StartupImports = std::map<std::string, SettingsTransfer::Startup::Guard>;
     StartupImports imported_startup_;
@@ -6455,6 +6459,7 @@ private:
     }
 
     void preview_associations(std::vector<ListEntry> &changes) {
+        preview_types_->set_enabled(!portable_ && !mime_preview_.rows.empty());
         auto display = [](const std::string &id) { return id.empty() ? tr("Inherited") : id + ".desktop"; };
         std::vector<ListEntry> rows;
         int index = mime_comparison_->selected();
@@ -6852,6 +6857,39 @@ private:
         return target && target->current == captured.current && same_mode(*target, captured);
     }
 
+    void show_preset_apps(int index) {
+        const auto &types = XdgRegistry::document_types();
+        preset_candidates_.clear();
+        preset_candidates_version_ = {};
+        int error = 0, selected = -1;
+        std::vector<ListEntry> entries;
+        if (index >= 0 && size_t(index) < types.size()) {
+            const auto &type = types[index];
+            auto apps = XdgRegistry::scan_applications(type, preset_candidates_version_, error);
+            // Never pair a newly scanned version with stale Default apps rows.
+            auto cached = app_versions_.find(type);
+            if (cached != app_versions_.end() && (error || !preset_candidates_version_.same_association(cached->second))) {
+                app_versions_.clear();
+                displayed_mime_.clear();
+                issues_.clear();
+            }
+            auto saved = preset_mime_.values.find(type);
+            if (!error) for (auto &app : apps) {
+                if (!SettingsTransfer::Mime::portable_id(app.id)) continue;
+                if (saved != preset_mime_.values.end() && saved->second == app.id) selected = int(entries.size());
+                entries.push_back({app.name, app.id + ".desktop", app.icon});
+                preset_candidates_.push_back(std::move(app));
+            }
+        }
+        if (entries.empty()) {
+            auto message = error ? "Cannot read account associations." : "No compatible application installed";
+            entries.push_back({tr(message), {}, {}});
+        }
+        preset_apps_->set_entries(std::move(entries));
+        preset_apps_->set_enabled(!preset_candidates_.empty());
+        preset_apps_->set_selected(selected, false);
+    }
+
     void show_save_types(int index) {
         std::vector<ListEntry> rows;
         for (const auto &type : XdgRegistry::document_types()) {
@@ -6862,24 +6900,65 @@ private:
         }
         save_types_->set_entries(std::move(rows));
         save_types_->set_selected(index, false);
+        show_preset_apps(index);
     }
 
-    enum class TypeAction { Capture, Inherit, Exclude };
+    enum class TypeAction { Choose, Capture, Inherit, Exclude };
     void edit_save_type(TypeAction action) {
         int i = save_types_->selected();
         const auto &types = XdgRegistry::document_types();
         if (i < 0 || size_t(i) >= types.size()) return;
         const auto &type = types[i];
-        if (action == TypeAction::Capture) {
+        if (action == TypeAction::Choose) {
+            int candidate = preset_apps_->selected();
+            if (candidate < 0 || size_t(candidate) >= preset_candidates_.size())
+                return set_status(tr("Select an application for this preset."), true);
+            if (auto error = preset_mime_.choose(type, preset_candidates_[candidate], preset_candidates_version_)) {
+                show_preset_apps(i);
+                return set_status(type + ": " + tr(error), true);
+            }
+        } else if (action == TypeAction::Capture) {
             if (auto error = preset_mime_.capture(type, app_drafts_, app_base_))
                 return set_status(type + ": " + tr(error), true);
         } else {
-            preset_mime_.sampled.erase(type);
+            preset_mime_.forget(type);
             if (action == TypeAction::Inherit) preset_mime_.values[type].clear();
-            else preset_mime_.values.erase(type);
         }
         show_save_types(i);
         set_status({});
+    }
+
+    // Review the saved file, never unsaved edits in the preset editor. Do not
+    // leave a partial selection if any member of the switch is unavailable.
+    bool preview_preset_types() {
+        SettingsPresets::Draft saved;
+        SettingsTransfer::Mime::Preview next;
+        if (portable_) return false;
+        reviewed_handlers_.clear();
+        if (!preset_file_.matches(preset_file_.base) || saved.decode_associations(preset_file_.data) ||
+            !next.read(saved.mime)) {
+            for (auto &row : mime_preview_.rows) row.selected = false;
+            preview_preset();
+            set_status(tr(Trial::conflict), true);
+            return false;
+        }
+        mime_preview_ = std::move(next);
+        for (auto &row : mime_preview_.rows) {
+            const char *error = nullptr;
+            if (app_drafts_.count(row.mime)) error = "Apply or discard the pending edit first.";
+            else if (!row.valid) error = "Repair in Default apps first.";
+            else if (!row.available) error = "Unavailable or incompatible application";
+            else if (row.changed) error = reviewed_handlers_[row.mime].inspect(row, true);
+            if (error) {
+                reviewed_handlers_.clear();
+                preview_preset();
+                set_status(row.mime + ": " + tr(error), true);
+                return false;
+            }
+        }
+        for (auto &row : mime_preview_.rows) row.selected = row.changed;
+        set_status(selected_preset() + ": " + tr("MIME types: ") + std::to_string(reviewed_handlers_.size()));
+        return true;
     }
 
     void update_preset_types() {
@@ -7022,7 +7101,11 @@ private:
                 !mime_preview_.profile.matches(mime_preview_.profile.base))
                 return set_status(row.mime + ": " + tr(Trial::conflict), true);
             if (auto error = handler->second.inspect(row, false)) {
-                row.selected = false;
+                if (portable_) row.selected = false;
+                else {
+                    for (auto &other : mime_preview_.rows) other.selected = false;
+                    reviewed_handlers_.clear();
+                }
                 preview_preset();
                 return set_status(row.mime + ": " + tr(error), true);
             }
@@ -7731,7 +7814,12 @@ private:
         auto files = std::make_shared<SectionCard>("Session presets", "Save the current draft under a new name.");
         files->add_full_widget(preset_list_, 132);
         files->add_row("Preset name", {}, preset_name_);
+        save_types_->on_selected.connect([this](int index) { show_preset_apps(index); });
         files->add_full_widget(save_types_, 180);
+        files->add_full_widget(preset_apps_, 132);
+        auto choose_type = button("Use selected app in preset only");
+        choose_type->on_click.connect([this] { edit_save_type(TypeAction::Choose); });
+        files->add_full_widget(choose_type, 38);
         auto capture_account = button("Capture all account associations");
         capture_account->on_click.connect([this] {
             std::string type;
@@ -7812,6 +7900,9 @@ private:
         };
         regional_only->on_click.connect([narrow_selection] { narrow_selection(true); });
         types_only->on_click.connect([narrow_selection] { narrow_selection(false); });
+        preview_types_->on_click.connect([this, narrow_selection] {
+            if (preview_preset_types()) narrow_selection(false);
+        });
         compare->add_full_widget(regional_only, 38);
         for (size_t i = 0; i < sections_.size(); ++i) {
             sections_[i] = std::make_shared<Switch>("", true);
@@ -7917,6 +8008,13 @@ private:
         compare->add_full_widget(mime_comparison_, 180);
         compare->add_row("Include selected file type", "Choose each association separately", include_mime_);
         compare->add_full_widget(types_only, 38);
+        compare->add_full_widget(preview_types_, 38);
+        auto undo_types = button("Review association history to undo changes");
+        undo_types->on_click.connect([this] {
+            select_tab(apps_tab_);
+            scroll_->set_scroll_y(scroll_->max_scroll_y());
+        });
+        compare->add_full_widget(undo_types, 38);
         folder_comparison_->on_selected.connect([this](int) { sync_folder_switch(); });
         include_dir_->on_toggled.connect([this](bool checked) {
             int i = folder_comparison_->selected();
