@@ -124,6 +124,7 @@ public:
 
     FileList selected() const {
         FileList result;
+        result.project = preview.project;
         for (size_t i = 0; i < marks.size(); ++i) {
             if (std::find(marks[i].begin(), marks[i].end(), true) == marks[i].end()) continue;
             result.files.push_back(preview.files[i]);
@@ -143,10 +144,17 @@ public:
     void refresh(std::string note = {}) {
         const bool busy = bool(plan.progress);
         load->set_enabled(!busy);
-        for (auto button : {base, absolute, save, check}) button->set_visible(!source);
+        save->set_visible(!source);
+        base->set_text(source ? std::string(tr("Project folder…")) : "Relative to…");
+        absolute->set_text(source ? std::string(tr("Use working folder")) : "Absolute");
+        check->set_text(std::string(tr("Refresh")));
         reveal->set_visible(!source);
         reveal->set_enabled(!busy && !revealing && !plan.order.empty());
-        if (source) return refresh_import(std::move(note));
+        if (source) {
+            for (auto button : {base, check}) button->set_enabled(!busy);
+            absolute->set_enabled(!busy && !plan.folder.empty());
+            return refresh_import(std::move(note));
+        }
         bool unsaved = false, invalid = plan.order.empty() || plan.order.size() > session_limit;
         std::vector<SzpontUI::ListEntry> rows;
         for (const auto &entry : plan.tabs) {
@@ -181,7 +189,7 @@ public:
         int gap = ui_px(6), row = ThemeManager::instance().control_height();
         int w = (width() - 5 * gap) / 4, y = height() - 2 * (row + gap);
         load->set_bounds({width() - gap - w, 0, w, row});
-        int list_y = (source ? 2 : 3) * row;
+        int list_y = 3 * row;
         reveal->set_bounds({width() - gap - w, 2 * row, w, row});
         list->set_bounds({gap, list_y, width() - 2 * gap, std::max(1, y - gap - list_y)});
         int i = 0;
@@ -202,6 +210,9 @@ public:
             "Relative paths · Open the list from: " + display_path(plan.folder), theme.default_font(), theme.text_primary());
         if (!source) painter.draw_text({gap, 2 * row, width() - 3 * gap - reveal->width(), row},
             reveal_message, theme.default_font(), theme.text_primary());
+        else painter.draw_text({gap, 2 * row, width() - 2 * gap, row},
+            plan.folder.empty() ? std::string(tr("Relative paths use the working folder")) :
+                std::string(tr("Project folder: ")) + display_path(plan.folder), theme.default_font(), theme.text_primary());
     }
 };
 

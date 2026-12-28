@@ -46,6 +46,8 @@ using namespace SzpontEdit;
 
 struct CollectionScan final : SearchTask {
     FilePicker::OpenFile source;
+    std::string base;
+    file_version_t directory{};
     std::shared_ptr<ExportProgress> progress;
     FileList selection;
     bool accepting{};
@@ -61,14 +63,20 @@ struct CollectionScan final : SearchTask {
             constexpr std::string_view suffix = ".positions0";
             bool positioned = source.path.size() >= suffix.size() &&
                 source.path.compare(source.path.size() - suffix.size(), suffix.size(), suffix) == 0;
-            if (auto issue = selection.read_from(source.path, positioned, &source.version, progress.get())) error = issue;
+            if (auto issue = selection.read_from(source.path, positioned, &source.version, progress.get(), base, &directory))
+                error = issue;
         } else {
             // A position can route straight to a live buffer without an Open job.
             FileList valid;
+            valid.project = selection.project;
             for (size_t i = 0; i < selection.files.size(); ++i) {
                 if (progress->state == ExportProgress::Cancelled) return;
                 auto &file = selection.files[i];
-                if (!ClipboardScan::current(file)) {
+                if (!FileList::current(valid.project, file) || !ClipboardScan::current(file)) {
+                    if (valid.project) {
+                        error = "Project changed. Refresh or choose another folder.";
+                        return;
+                    }
                     valid.problems.push_back({"File or folder changed since preview", display_path(file.path), ":file"});
                     continue;
                 }
@@ -1549,7 +1557,7 @@ public:
     void reopen_last(unsigned long id = 0);
     const SessionTab *recent_view(const RecentEntry &item) const;
     void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {},
-                       std::vector<std::vector<Position>> positions = {});
+                       std::vector<std::vector<Position>> positions = {}, FileList::Project project = {});
     void open_comparison(const FilePicker::OpenFile &target, const FilePicker::OpenFile &source);
     void review_collection(FileList selection);
     bool collecting() const { return collection_->is_visible(); }
@@ -1719,10 +1727,12 @@ private:
         std::unique_ptr<FileJob> job;
         std::vector<Position> positions;
         bool clipboard{};
+        FileList::Project project{};
     };
     std::deque<QueuedOpen> queued_opens_;
     // Only one picked read is in flight, including any encoding retry.
     std::vector<Position> reading_positions_;
+    FileList::Project reading_project_;
     std::optional<FileList> pending_collection_;
     bool reading_selection_{};
     std::vector<ListEntry> failed_opens_;
@@ -1896,7 +1906,7 @@ public:
             if (!recents_->collection) return recents_->list->activate_selection();
             auto selection = std::move(*recents_->collection);
             hide_recent();
-            tabs_.open_selected(selection.files, {}, std::move(selection.positions));
+            tabs_.open_selected(selection.files, {}, std::move(selection.positions), selection.project);
         });
         recents_->switch_list->on_click.connect([this]() {
             hide_recent();
@@ -6856,6 +6866,7 @@ void EditorTabs::cancel_collection() {
 }
 
 void EditorTabs::check_collection() {
+    if (collection_->source) return scan_import(false);
     auto &plan = collection_->plan;
     plan.tabs.clear();
     plan.order.erase(std::remove_if(plan.order.begin(), plan.order.end(),
@@ -6906,8 +6917,8 @@ void EditorTabs::finish_collection(FileJob &job) {
 void EditorTabs::pick_collection(bool save) {
     auto &panel = *collection_;
     if (panel.plan.progress || (panel.picker && panel.picker->is_visible())) return;
-    panel.picker = std::make_shared<FilePicker>(save ? "Export NUL-separated file list" : "Choose collection base folder",
-                                                save, "", &window_);
+    panel.picker = std::make_shared<FilePicker>(save ? "Export NUL-separated file list" :
+        std::string(tr("Choose collection base folder")), save, save ? "" : panel.plan.folder, &window_);
     if (!save) {
         panel.picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
             collection_->plan.folder = path;
@@ -6957,8 +6968,8 @@ void EditorTabs::pick_import() {
     panel.picker->on_paths.connect([this](const auto &files) {
         if (!collecting() || collection_->plan.progress) return;
         if (files.size() != 1) return collection_->refresh("Choose exactly one collection.");
+        if (!collection_->source) collection_->plan.folder.clear();
         collection_->source = files.front();
-        collection_->set_preview({});
         scan_import(false);
     });
     panel.picker->show();
@@ -6973,6 +6984,10 @@ void EditorTabs::scan_import(bool accepting) {
     if (accepting) {
         scan->selection = panel.selected();
         if (scan->selection.files.empty()) return;
+    } else {
+        panel.set_preview({});
+        scan->base = panel.plan.folder;
+        scan->directory = panel.plan.parent;
     }
     panel.plan.progress = scan->progress = std::make_shared<ExportProgress>();
     panel.refresh(accepting ? "Verifying selection…" : "Reading collection…");
@@ -6988,13 +7003,13 @@ void EditorTabs::finish_import(CollectionScan &scan) {
     if (scan.progress->state == ExportProgress::Cancelled) return cancel_collection();
     if (!scan.error.empty()) {
         panel.set_preview({});
-        return panel.refresh(scan.error);
+        return panel.refresh(std::string(tr(scan.error)));
     }
     if (!scan.accepting) return review_collection(std::move(scan.selection));
     hide_collection();
     panel.plan = {};
     for (auto &problem : scan.selection.problems) failed_opens_.push_back(std::move(problem));
-    open_selected(scan.selection.files, {}, std::move(scan.selection.positions));
+    open_selected(scan.selection.files, {}, std::move(scan.selection.positions), scan.selection.project);
 }
 
 void EditorTabs::review_collection(FileList selection) {
@@ -7033,7 +7048,7 @@ void EditorTabs::open_comparison(const FilePicker::OpenFile &target, const FileP
 }
 
 void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, Position position,
-                               std::vector<std::vector<Position>> positions) {
+                               std::vector<std::vector<Position>> positions, FileList::Project project) {
     for (size_t i = 0; i < files.size(); ++i) {
         auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
         job->picked = files[i];
@@ -7042,7 +7057,7 @@ void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, P
         job->verified_position = position.encoding.has_value();
         job->start_line = position.line;
         job->start_column = position.column;
-        queued_opens_.push_back({std::move(job), {}});
+        queued_opens_.push_back({std::move(job), {}, false, project});
         if (!positions.empty()) queued_opens_.back().positions = std::move(positions[i]);
     }
     dispatch();
@@ -8062,11 +8077,16 @@ void EditorTabs::dispatch() {
                 failed_opens_.clear();
                 return;
             }
-            auto [job, positions, clipboard] = std::move(queued_opens_.front());
+            auto [job, positions, clipboard, project] = std::move(queued_opens_.front());
             queued_opens_.pop_front();
+            if (project && !FileList::current(project, *job->picked)) {
+                failed_opens_.push_back({std::string(tr("Project changed since preview")), display_path(job->picked->path), ":file"});
+                continue;
+            }
             reading_positions_ = std::move(positions);
             if (clipboard && activate_clipboard(*job->picked)) continue;
             if (route_positions(*job)) continue;
+            reading_project_ = std::move(project);
             job->store = std::make_shared<RecoveryStore>();
             reading_selection_ = true;
             io_.submit(std::move(job));
@@ -8084,6 +8104,17 @@ void EditorTabs::dispatch() {
             if (job->batch->entries.empty()) continue;
             return show_batch(std::move(job->batch), false);
         }
+        // The queue can wait behind a recovery or encoding dialog. Check the
+        // held tree again before publishing decoded text or visiting a live tab.
+        if (job->picked && reading_project_) {
+            if (!FileList::current(reading_project_, *job->picked)) {
+                reading_selection_ = false;
+                reading_project_.reset();
+                failed_opens_.push_back({std::string(tr("Project changed since preview")), display_path(job->picked->path), ":file"});
+                continue;
+            }
+            if (!job->preview_encoding || !job->error.empty()) reading_project_.reset();
+        }
         if (route_positions(*job)) {
             reading_selection_ = false;
             continue;
@@ -8091,7 +8122,13 @@ void EditorTabs::dispatch() {
         if (job->preview_encoding && job->error.empty()) {
             if (job->picked || job->reopen) reading_selection_ = false;
             if (job->view) advance_ = true; // Cancel skips this view, retaining its session record.
-            window_.editor->choose_encoding(std::move(job), [this](std::unique_ptr<FileJob> chosen) {
+            auto project = job->picked ? std::move(reading_project_) : FileList::Project{};
+            window_.editor->choose_encoding(std::move(job), [this, project](std::unique_ptr<FileJob> chosen) {
+                if (project && !FileList::current(project, *chosen->picked)) {
+                    failed_opens_.push_back({std::string(tr("Project changed since preview")), display_path(chosen->picked->path), ":file"});
+                    return retry_dispatch();
+                }
+                if (chosen->picked) reading_project_ = project;
                 if (chosen->picked || chosen->reopen) reading_selection_ = true;
                 if (chosen->view) advance_ = false;
                 io_.submit(std::move(chosen));
@@ -8443,7 +8480,7 @@ private:
         if (selection || path) tabs->restore(false, true);
         if (compare) tabs->open_comparison(selection->files[0], selection->files[1]);
         else if (selection && !selection->problems.empty()) tabs->review_collection(std::move(*selection));
-        else if (selection) tabs->open_selected(selection->files, position, std::move(selection->positions));
+        else if (selection) tabs->open_selected(selection->files, position, std::move(selection->positions), selection->project);
         else if (path) tabs->open(*path, position);
         else tabs->restore(true);
         window->show();
@@ -8471,16 +8508,28 @@ int main(int argc, char **argv) {
     if (!approved && argc > 1) {
         std::string_view arg(argv[1]);
         const auto option = arg.substr(0, arg.find('='));
-        if (option == "--files0-from" || option == "--positions0-from") {
-            if (argc != 2 || arg.size() <= option.size() + 1) {
-                std::fprintf(stderr, "Usage: szpontedit --files0-from=FILE or --positions0-from=FILE (- for stdin)\n");
+        if (option == "--files0-from" || option == "--positions0-from" || option == "--base-directory") {
+            std::string source, base;
+            bool positions = false;
+            for (; file < argc; ++file) {
+                std::string_view argument(argv[file]);
+                auto split = argument.find('=');
+                if (split == argument.npos || split + 1 == argument.size()) break;
+                auto key = argument.substr(0, split);
+                if (key == "--base-directory" && base.empty()) base = argument.substr(split + 1);
+                else if ((key == "--files0-from" || key == "--positions0-from") && source.empty()) {
+                    source = argument.substr(split + 1);
+                    positions = key == "--positions0-from";
+                } else break;
+            }
+            if (file != argc || source.empty()) {
+                std::fprintf(stderr, "Usage: szpontedit [--base-directory=DIR] (--files0-from=FILE | --positions0-from=FILE) (- for stdin)\n");
                 return 2;
             }
-            if (auto error = selection.read_from(argv[1] + option.size() + 1, option == "--positions0-from")) {
+            if (auto error = selection.read_from(source, positions, nullptr, nullptr, base)) {
                 std::fprintf(stderr, "SzpontEdit: %s\n", error);
                 return 2;
             }
-            file = argc;
         }
     }
     const bool compare = file < argc && std::string_view(argv[file]) == "--compare";

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "szpontedit_document.hpp"
+#include "szpontedit_locale.hpp"
+#include "../szpontdesktop/src/OpenCollectionRoot.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #include <cerrno>
 #include <charconv>
@@ -35,6 +37,16 @@ struct Position {
 };
 
 struct FileList {
+    using Project = std::shared_ptr<const SzpontDesktop::OpenCollectionRoot>;
+    Project project;
+
+    static bool current(const Project &root, const SzpontUI::FilePicker::OpenFile &file) {
+        if (!root) return true;
+        if (!root->contains(file.path)) return false;
+        auto offset = root->path().size() + (root->path() != "/");
+        return root->matches(file.path.substr(offset), file.path, file.parent, file.version);
+    }
+
     struct Record {
         std::string path;
         Position position;
@@ -46,7 +58,19 @@ struct FileList {
     std::vector<SzpontUI::ListEntry> problems;
 
     const char *read_from(const std::string &source, bool positioned = false,
-                          const file_version_t *picked = nullptr, const ExportProgress *progress = nullptr) {
+                          const file_version_t *picked = nullptr, const ExportProgress *progress = nullptr,
+                          const std::string &base = {}, const file_version_t *directory = nullptr) {
+        *this = {};
+        // Pin before reading even a blocking stdin stream. Never fall back to cwd
+        // when the directory selected in the picker has disappeared.
+        if (!base.empty()) {
+            auto root = std::make_shared<SzpontDesktop::OpenCollectionRoot>();
+            if (!root->prepare(base.c_str(), true) || (directory &&
+                (!SzpontDesktop::DocumentLaunch::same_object(*directory, root->version()) ||
+                 directory->changes != root->version().changes)))
+                return "Choose an accessible, unchanged project folder without symlinks.";
+            project = std::move(root);
+        }
         const bool input = source == "-";
         int fd = input ? STDIN_FILENO : open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
         if (fd < 0) return "Cannot open file list";
@@ -58,7 +82,7 @@ struct FileList {
         // Finish framing the entire stream before inspecting any document.
         char cwd[PATH_MAX];
         std::string prefix;
-        if (getcwd(cwd, sizeof(cwd))) {
+        if (!project && getcwd(cwd, sizeof(cwd))) {
             prefix = cwd;
             if (prefix.back() != '/') prefix += '/';
         }
@@ -73,9 +97,11 @@ struct FileList {
             const auto &[name, location, expected] = records[i];
             if (auto reason = location.encoding && !interpretations.at(key(expected)) ?
                     "Conflicting encodings. Select one interpretation." : verify(name, prefix, location, expected))
-                problems.push_back({"#" + std::to_string(i + 1) + " — " + reason, display_path(name), ":file"});
+                problems.push_back({"#" + std::to_string(i + 1) + " — " + std::string(tr(reason)),
+                    display_path(project && project->valid_record(name) ? project->join(name) : name), ":file"});
             if (files.size() > session_limit) return "File list exceeds the tab limit";
         }
+        if (project && !project->current()) return "Project folder changed. Choose it again.";
         return nullptr;
     }
 
@@ -174,15 +200,22 @@ private:
     const char *verify(const std::string &name, const std::string &prefix, Position location,
                        const file_version_t &expected) {
         Document doc;
-        if (name.front() != '/' && prefix.empty()) return "Current directory unavailable";
-        doc.path = name.front() == '/' ? name : prefix + name;
-        if (doc.path.size() >= PATH_MAX) return "Absolute path too long";
-        auto slash = doc.path.rfind('/');
-        auto parent = doc.path.substr(0, slash ? slash : 1);
+        if (project) {
+            if (!project->valid_record(name)) return "Expected a relative path inside the project";
+            if (!project->snapshot(name, doc.path, doc.parent, doc.version))
+                return errno == ELOOP ? "Symlinks are not allowed in project paths" : "Cannot verify file or folder";
+        } else {
+            if (name.front() != '/' && prefix.empty()) return "Current directory unavailable";
+            doc.path = name.front() == '/' ? name : prefix + name;
+            if (doc.path.size() >= PATH_MAX) return "Absolute path too long";
+            auto slash = doc.path.rfind('/');
+            auto parent = doc.path.substr(0, slash ? slash : 1);
+            if (szpont_lversion(parent.c_str(), &doc.parent) || szpont_lversion(doc.path.c_str(), &doc.version))
+                return "Missing or inaccessible document";
+        }
         if (lstat(doc.path.c_str(), &doc.identity)) return "Missing or inaccessible document";
         if (!S_ISREG(doc.identity.st_mode)) return "Not a regular file";
-        if (szpont_lversion(parent.c_str(), &doc.parent) || szpont_lversion(doc.path.c_str(), &doc.version) ||
-            doc.inspect().change != DiskChange::Unchanged) return "Cannot verify file or folder";
+        if (doc.inspect().change != DiskChange::Unchanged) return "Cannot verify file or folder";
         if (location.encoding && (!SzpontDesktop::DocumentLaunch::same_object(expected, doc.version) ||
                                   expected.changes != doc.version.changes))
             return "Document changed or replaced. Review matches again.";

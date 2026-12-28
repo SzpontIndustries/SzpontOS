@@ -18,6 +18,18 @@ inline std::string_view tr(std::string_view text) {
     if (!polish()) return text;
     // One shared catalog is used by both the editor widgets and document I/O.
     static constexpr LocaleEntry catalog[] = {
+        {"Project folder…", "Katalog projektu…"}, {"Refresh", "Odśwież"},
+        {"Use working folder", "Katalog roboczy"}, {"Project folder: ", "Katalog projektu: "},
+        {"Choose collection base folder", "Wybierz katalog bazowy kolekcji"},
+        {"Relative paths use the working folder", "Ścieżki względne liczone od katalogu roboczego"},
+        {"Choose an accessible, unchanged project folder without symlinks.", "Wybierz dostępny, niezmieniony katalog projektu bez dowiązań symbolicznych."},
+        {"Project folder changed. Choose it again.", "Katalog projektu zmienił się. Wybierz go ponownie."},
+        {"Project changed. Refresh or choose another folder.", "Projekt się zmienił. Odśwież lub wybierz inny katalog."},
+        {"Project changed since preview", "Projekt zmienił się od czasu podglądu"},
+        {"Expected a relative path inside the project", "Oczekiwano ścieżki względnej wewnątrz projektu"},
+        {"Symlinks are not allowed in project paths", "Ścieżka projektu nie może zawierać dowiązań symbolicznych"},
+        {"Cannot verify file or folder", "Nie można zweryfikować pliku lub katalogu"},
+        {"Document changed or replaced. Review matches again.", "Dokument zmieniono lub podmieniono. Sprawdź dopasowania ponownie."},
         {"Text Editor", "Edytor tekstu"}, {"Keep local", "Zachowaj lokalne"},
         {"Save copy", "Zapisz kopię"}, {"Open copy", "Otwórz kopię"},
         {"Reload", "Wczytaj ponownie"}, {"Overwrite", "Nadpisz"},
