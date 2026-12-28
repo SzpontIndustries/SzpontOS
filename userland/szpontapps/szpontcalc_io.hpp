@@ -4,6 +4,7 @@
 #pragma once
 
 #include "szpontcalc_relocation.hpp"
+#include "szpontcalc_versions.hpp"
 #include "szpontcalc_text_transfer.hpp"
 #include <deque>
 #include <functional>
@@ -11,6 +12,22 @@
 #include <sys/eventfd.h>
 
 namespace CalcDocument {
+
+template<class Sheet>
+std::string save_document(Target &target, const Sheet &sheet, bool &published, LinkReview *links) {
+    Versions archive;
+    return save_sheet(target, sheet.serialize(), published, nullptr, links,
+        [&](Target old, const file_version_t &next) {
+            std::string bytes;
+            auto error = read_sheet(old, bytes);
+            if (!error.empty()) return error;
+            Sheet verified;
+            size_t corrected = 0;
+            error = verified.parse(bytes, corrected);
+            if (!error.empty()) return error;
+            return archive.add(old, next, std::move(bytes));
+        });
+}
 
 // Export never adopts the published version as a worksheet or draft binding.
 inline std::string export_text(Target &dest, const Target &sheet, const std::vector<Record> &rows,

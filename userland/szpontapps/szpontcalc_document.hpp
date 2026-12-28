@@ -7,6 +7,7 @@
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <cerrno>
 #include <fcntl.h>
+#include <functional>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -153,8 +154,11 @@ struct LinkReview {
     }
 };
 
+using BeforeReplace = std::function<std::string(Target, const file_version_t &)>;
+
 inline std::string save_sheet(Target &target, const std::string &bytes, bool &published,
-                              Descriptor *draft_lock = nullptr, LinkReview *links = nullptr) {
+                              Descriptor *draft_lock = nullptr, LinkReview *links = nullptr,
+                              const BeforeReplace &preserve = {}) {
     published = false;
     const auto dir = folder(target.path);
     Descriptor parent(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -224,6 +228,15 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
         }
         return EAGAIN;
     };
+    // The staged identity is known, but the old file is still authoritative.
+    // Recheck both names during publication after the archive is durable.
+    if (!error && target.version && preserve) {
+        auto problem = preserve(target, staged);
+        if (!problem.empty()) {
+            publish(nullptr, nullptr);
+            return "Version history: " + problem;
+        }
+    }
     if (!error) error = publish(target.path.c_str(), target.version ? &*target.version : nullptr);
     if (error) {
         if (staged.filesystem) publish(nullptr, nullptr);
