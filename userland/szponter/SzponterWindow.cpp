@@ -385,6 +385,17 @@ public:
             add_child(decision[i]);
             decision[i]->set_visible(false);
             decision[i]->on_click.connect([this, i] {
+                if (pending.usage) {
+                    if (i == 2) return;
+                    if (!i) usage_files = !usage_files;
+                    else usage_logical = !usage_logical;
+                    rows->set_entries({});
+                    preview_usage();
+                    arrange(bounds());
+                    rows->set_selected(0);
+                    rows->set_focus();
+                    return update();
+                }
                 if (!groups.empty()) return choose_keeper(i);
                 apply_direction(i);
             });
@@ -397,10 +408,10 @@ public:
             if (pending.usage) {
                 auto line = line_numbers[row];
                 auto index = line - usage_first;
-                if (index >= pending.usage->largest.size()) return retry->on_click();
-                auto &branch = pending.usage->largest[index];
+                if (index >= usage_rows().size()) return retry->on_click();
+                auto &branch = usage_rows()[index];
                 branch.marked = !branch.marked;
-                lines[line][1] = branch.marked ? 'x' : ' ';
+                preview_usage();
                 arrange(bounds());
                 update();
                 return;
@@ -426,7 +437,8 @@ public:
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
         int pad = ui_px(16), row = ThemeManager::instance().control_height();
         int y = card.bottom() - pad - row;
-        int extra = redirect->is_visible() || pending.comparison || !groups.empty() ? row + ui_px(8) : 0;
+        bool analysis = pending.usage && pending.operation == Operation::Usage;
+        int extra = redirect->is_visible() || pending.comparison || !groups.empty() || analysis ? row + ui_px(8) : 0;
         int slot = (w - 2 * pad) / 9;
         for (int i = 0; i < 3; ++i)
             decision[i]->set_bounds({card.x + pad + i * slot, y - extra, slot - ui_px(4), row});
@@ -444,7 +456,7 @@ public:
         discard->set_bounds({card.x + pad + ui_px(128), y, ui_px(160), row});
         undo_confirmed->set_bounds({card.x + pad + ui_px(296), y, std::max(0, w - 2 * pad - ui_px(484)), row});
         retry->set_bounds({card.right() - pad - ui_px(180), y, ui_px(180), row});
-        if (!groups.empty()) {
+        if (!groups.empty() || analysis) {
             int third = (w - 2 * pad) / 3;
             for (int i = 0; i < 3; ++i)
                 decision[i]->set_bounds({card.x + pad + i * third, y - extra, third - ui_px(4), row});
@@ -465,6 +477,47 @@ public:
                 rows->set_selected(int(first - line_numbers.begin()));
             }
         } else rows->set_entries(wrapped_rows(lines, w - 4 * pad));
+    }
+
+    std::vector<FileOperations::DiskUsage::Branch> &usage_rows() {
+        auto &ranking = usage_files ? pending.usage->files : pending.usage->largest;
+        return ranking.rows;
+    }
+
+    void preview_usage() {
+        auto &usage = *pending.usage;
+        auto &entries = usage_rows();
+        lines.resize(usage_first);
+        if (pending.operation != Operation::Usage) return;
+        std::sort(entries.begin(), entries.end(), [this](const auto &a, const auto &b) {
+            return FileOperations::DiskUsage::Ranking::larger(a, b, usage_logical);
+        });
+        decision[0]->set_text(usage_files ? "Pokaż gałęzie" : "Pokaż pliki");
+        decision[1]->set_text(usage_logical ? "Sortuj wg bloków" : "Sortuj wg rozmiaru");
+        decision[2]->set_text("Przenieś do…");
+        decision[0]->set_visible(true);
+        decision[1]->set_visible(true);
+        decision[2]->set_visible(usage_files && !entries.empty());
+        discard->set_visible(!entries.empty());
+        retry->set_visible(!entries.empty() || !usage.trashes.empty());
+        size_t marked = 0, bytes = 0;
+        for (const auto &entry : entries) {
+            if (entry.marked) {
+                ++marked;
+                if (entry.links == 1 && entry.allocated <= SIZE_MAX - bytes) bytes += entry.allocated;
+            }
+            const auto &path = entry.source.path;
+            lines.push_back(std::string(entry.marked ? "[x] " : "[ ] ") + file_size(entry.allocated) + " / " +
+                file_size(entry.logical) + " · " + FileOperations::encode_path(usage_files ? path : path.substr(path.rfind('/') + 1)) +
+                (entry.folder ? "/" : "") + (entry.errors ? " · niepełne" : "") +
+                (entry.links > 1 ? " · nazw: " + std::to_string(entry.links) + " (odzysk 0 B)" : ""));
+        }
+        lines[usage_first - 1] = std::string(usage_files ? "Pliki (po jednej nazwie): " : "Gałęzie: ") +
+            std::to_string(entries.size()) + " / " + std::to_string(usage_files ? usage.files.count : usage.largest.count) +
+            " · top " + std::to_string(FileOperations::DiskUsage::Ranking::limit) + " obu rankingów" +
+            (usage_logical ? " · na dysku / logicznie ↓" : " · na dysku ↓ / logicznie") + " · Enter zaznacza";
+        summary = std::string(usage.errors ? "Skan częściowy" : "Zajętość") + " · zaznaczono: " + std::to_string(marked);
+        if (usage_files && marked) summary += " · po opróżnieniu Kosza: ~" + file_size(bytes);
     }
 
     void comparison_page(size_t number) {
@@ -705,6 +758,7 @@ public:
     unsigned long duplicate_recovery{};
     bool confirming_duplicates{};
     size_t usage_first{}, trash_first{};
+    bool usage_files{}, usage_logical{};
     bool reviewing{};
     std::vector<FileOperations::Comparison::Row *> changes;
     size_t page{};
@@ -2106,6 +2160,9 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             same_object(directory_, pending.directory)) begin_name_edit(NameEdit::SaveTemplate, pending.name);
         update();
     });
+    report_->decision[2]->on_click.connect([this] {
+        if (report_->pending.usage && report_->usage_files) usage_action(UsageAction::Move);
+    });
     report_->direction->on_click.connect([this] {
         auto &pending = report_->pending;
         if (!pending.comparison || !pending.comparison->checkpoint.filesystem || executor_.active() || waiting_ || closing_) return;
@@ -2143,7 +2200,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
         if (open_report_) return retry_open(false);
-        if (report_->pending.usage) return usage_action(false);
+        if (report_->pending.usage) return usage_action(UsageAction::Locate);
         if (report_->reviewing) {
             auto request = std::move(report_->pending);
             report_->reviewing = false; // Keep the X11 cut reservation across review.
@@ -2199,7 +2256,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     });
     report_->discard->on_click.connect([this] {
         if (open_report_) return retry_open(true);
-        if (report_->pending.usage) return usage_action(true);
+        if (report_->pending.usage) return usage_action(UsageAction::Trash);
         if (report_->reviewing) {
             auto &job = report_->pending;
             auto row = report_->rows->selected();
@@ -6664,20 +6721,21 @@ void SzponterWindow::scan_usage(bool selection) {
     });
 }
 
-void SzponterWindow::usage_action(bool move) {
+void SzponterWindow::usage_action(UsageAction action) {
     if (closing_ || request_ || waiting_ || executor_.active() || dialog_->is_visible()) return;
     auto &job = report_->pending;
     auto &usage = *job.usage;
     size_t row = report_->rows->selected();
     size_t line = row < report_->line_numbers.size() ? report_->line_numbers[row] : size_t(-1);
     size_t index = line - report_->usage_first;
-    if (!move) {
+    auto &entries = report_->usage_rows();
+    if (action == UsageAction::Locate) {
         size_t bin = line - report_->trash_first;
         bool trash = bin < usage.trashes.size();
-        if (!trash && index >= usage.largest.size()) return;
-        auto source = trash ? usage.trashes[bin] : usage.largest[index].source;
-        bool enter = trash || usage.largest[index].folder;
-        auto parent = job.directory;
+        if (!trash && index >= entries.size()) return;
+        auto source = trash ? usage.trashes[bin] : entries[index].source;
+        bool enter = trash || entries[index].folder;
+        auto parent = trash ? job.directory : entries[index].parent;
         if (!trash && protected_path(source.path)) return paste_status("Użyj wiersza Kosza dla tego woluminu.");
         report_->done->on_click();
         if (enter) {
@@ -6693,20 +6751,69 @@ void SzponterWindow::usage_action(bool move) {
         request_->opened = true;
         return;
     }
-    FileOperations::Request batch{Operation::Trash, job.source, trash_root_, {}, job.directory};
-    for (auto &branch : usage.largest) if (branch.marked) batch.items.push_back({branch.source});
-    if (batch.items.empty() && index < usage.largest.size()) batch.items.push_back({usage.largest[index].source});
-    if (batch.items.empty()) return;
-    for (auto &item : batch.items) if (protected_path(item.source.path)) return paste_status("Nie można przenieść Kosza.");
-    auto message = batch.items.size() == 1 ? FileOperations::encode_path(batch.items.front().source.path) :
-                   "Zaznaczone elementy: " + std::to_string(batch.items.size());
+    std::vector<FileOperations::DiskUsage::Branch> files;
+    for (auto &entry : entries) if (entry.marked) files.push_back(entry);
+    if (files.empty() && index < entries.size()) files.push_back(entries[index]);
+    if (files.empty()) return;
+    FileOperations::Source root{job.source, job.directory};
+    auto message = files.size() == 1 ? FileOperations::encode_path(files.front().source.path) :
+                   "Zaznaczone elementy: " + std::to_string(files.size());
+    if (usage.errors) message += " · skan częściowy";
     report_->done->on_click();
-    dialog_->present("Przenieść do Kosza?", message + "\nMiejsce zwolni się dopiero po usunięciu z Kosza.", "Przenieś",
-        [this, batch = std::move(batch), nav = navigation_]() mutable {
-            if (nav != navigation_ || request_ || current_path_ != batch.source || !same_version(batch.directory, directory_) ||
-                !current_directory()) return paste_status("Katalog zmienił się. Ponów analizę.");
-            run_trash_action(std::move(batch));
+    if (action == UsageAction::Move) {
+        manifest_picker_ = std::make_shared<FilePicker>("Przenieś do katalogu…", false, root.path, this);
+        manifest_picker_->choose_directory().connect([this, files = std::move(files), root, nav = navigation_]
+                                                     (const std::string &path, file_version_t version) {
+            if (path.empty() || protected_path(path)) return paste_status("Wybierz katalog poza Koszem.");
+            check_usage_files(files, root, nav, {path, version});
         });
+        return manifest_picker_->show();
+    }
+    dialog_->present("Przenieść do Kosza?", message + "\nMiejsce zwolni się dopiero po usunięciu z Kosza.", "Przenieś",
+        [this, files = std::move(files), root, nav = navigation_]() mutable {
+            check_usage_files(std::move(files), root, nav);
+        });
+}
+
+void SzponterWindow::check_usage_files(std::vector<FileOperations::DiskUsage::Branch> files, FileOperations::Source root,
+                                       unsigned long nav, FileOperations::Source destination) {
+    if (closing_ || waiting_ || executor_.active() || report_->is_visible()) return;
+    if (request_ || nav != navigation_ || current_path_ != root.path || !same_object(directory_, root.version) ||
+        !current_directory()) return paste_status("Katalog zmienił się. Ponów analizę.");
+    const bool moving = !destination.path.empty();
+    FileOperations::Request batch{Operation::Trash, root.path, trash_root_, {}, directory_};
+    if (moving) {
+        batch = {Operation::Move, {}, destination.path, {}, destination.version};
+        batch.trash_root = trash_root_;
+    }
+    // Restart validation after each approval. No item reaches either journal
+    // until the entire selection has passed in one uninterrupted pass.
+    for (auto &entry : files) {
+        auto &source = entry.source;
+        file_version_t now{};
+        if (protected_path(source.path) || !directory_matches(DocumentManifest::folder(source.path), entry.parent) ||
+            szpont_lversion(source.path.c_str(), &now) || now.filesystem != root.version.filesystem)
+            return paste_status("Niedostępna lokalizacja. Ponów analizę: " + FileOperations::encode_path(source.path));
+        if (!same_version(now, source.version)) {
+            struct stat st{};
+            if (entry.folder || lstat(source.path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_ino != now.inode)
+                return paste_status("Element zmienił się. Ponów analizę: " + FileOperations::encode_path(source.path));
+            auto message = FileOperations::encode_path(source.path) + "\n" + file_size(entry.logical) + " → " +
+                           file_size(st.st_size) + (moving ? " · przenieść nową wersję?" : " · do Kosza z nową wersją?");
+            source.version = now;
+            entry.logical = st.st_size;
+            return dialog_->present("Plik zmienił się po analizie", message, "Zatwierdź wersję",
+                [this, files = std::move(files), root, nav, destination]() mutable {
+                    check_usage_files(std::move(files), root, nav, destination);
+                });
+        }
+        if (moving) {
+            batch.sources.push_back(source);
+            batch.source_parents.push_back(entry.parent);
+        } else batch.items.push_back({source, {}, {}, {}, entry.parent});
+    }
+    if (moving) start_transfer_group(std::move(batch));
+    else run_trash_action(std::move(batch));
 }
 
 void SzponterWindow::prepare_purge() {
@@ -7035,21 +7142,14 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         report_->trash_first = lines.size();
         for (auto &trash : usage.trashes)
             lines.push_back("Kosz · " + FileOperations::encode_path(trash.path) + " · otwórz, aby usunąć wybrane trwale");
-        if (!usage.largest.empty()) {
-            lines.push_back("Największe: " + std::to_string(usage.largest.size()) + " / " + std::to_string(usage.branches) +
-                            " · na dysku / logicznie · Enter zaznacza do Kosza");
-        }
+        report_->usage_files = report_->usage_logical = false;
+        if (report_->pending.operation == Operation::Usage) lines.emplace_back();
         report_->usage_first = lines.size();
-        for (const auto &branch : usage.largest) {
-            const auto &path = branch.source.path;
-            lines.push_back("[ ] " + file_size(branch.allocated) + " / " + file_size(branch.logical) + " · " +
-                            FileOperations::encode_path(path.substr(path.rfind('/') + 1)) + (branch.folder ? "/" : "") +
-                            (branch.errors ? " · niepełne" : ""));
-        }
         report_->retry->set_text("Otwórz lokalizację");
-        report_->retry->set_visible(!usage.largest.empty() || !usage.trashes.empty());
+        report_->retry->set_visible(!usage.trashes.empty());
         report_->discard->set_text("Do Kosza…");
-        report_->discard->set_visible(!usage.largest.empty());
+        report_->discard->set_visible(false);
+        report_->preview_usage();
     }
     report_->arrange({0, 0, width(), height()});
     if (report_->reviewing) {

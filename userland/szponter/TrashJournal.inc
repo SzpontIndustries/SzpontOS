@@ -245,6 +245,20 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
     const bool inspect = op == Operation::History || op == Operation::OpenTrash;
     if (fresh) {
         if (req.items.empty()) return fail(EAGAIN, "Trash operation no longer pending");
+        if (op == Operation::Trash && !req.source.empty()) {
+            // Usage selections may span many parents. Reject stale approvals
+            // before writing an intent or publishing the first name.
+            for (const auto &item : req.items) {
+                if (p.stop) return cancelled();
+                Source parent;
+                auto r = pin_parent(item.source.path, parent, item.source_parent);
+                if (r.ok) r = check(item.source.path, item.source.version);
+                if (!r.ok) {
+                    r.detail = "Ponów analizę: " + encode_path(item.source.path) + " · " + r.detail;
+                    return r;
+                }
+            }
+        }
         if (op == Operation::Trash && std::any_of(req.items.begin(), req.items.end(),
                 [](const auto &item) { return bool(item.keepers); })) {
             std::set<DuplicateSearch::Identity> moving;
@@ -274,7 +288,7 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
             s.item = item;
             s.root = op == Operation::Undo ? parent_of(parent_of(item.source.path)) : req.destination;
             if (op == Operation::Undo) s.item.source_parent = item.files;
-            else if (!item.keepers) s.item.source_parent = req.directory;
+            else if (op != Operation::Trash || !item.source_parent.filesystem) s.item.source_parent = req.directory;
         }
     } else if (!inspect && ((op != Operation::ResumeTrash && !stop) || req.history_entry.id != log.id ||
                             req.history_entry.revision != log.revision)) {

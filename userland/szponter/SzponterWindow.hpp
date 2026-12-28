@@ -308,7 +308,10 @@ private:
     SzpontUI::Button usage_folder_{"Zajętość katalogu…"}, usage_selection_{"Zajętość zaznaczenia…"};
     SzpontUI::Button purge_selected_{"Usuń zaznaczone trwale…"};
     void scan_usage(bool selection);
-    void usage_action(bool move);
+    enum class UsageAction { Locate, Trash, Move };
+    void usage_action(UsageAction action);
+    void check_usage_files(std::vector<FileOperations::DiskUsage::Branch> files, FileOperations::Source root,
+                           unsigned long navigation, FileOperations::Source destination = {});
     void prepare_purge();
     SzpontUI::Button compare_{"Porównaj katalogi…"};
     void choose_directory();

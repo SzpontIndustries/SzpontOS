@@ -33,10 +33,23 @@ struct DiskUsage {
         Source source;
         size_t logical{}, allocated{}, errors{};
         bool folder{}, marked{};
+        file_version_t parent{};
+        size_t links{};
     };
-    std::vector<Branch> largest;
+    struct Ranking {
+        static constexpr size_t limit = 128;
+        std::vector<Branch> rows;
+        size_t count{};
+        static bool larger(const Branch &a, const Branch &b, bool logical) {
+            if (logical && a.logical != b.logical) return a.logical > b.logical;
+            if (a.allocated != b.allocated) return a.allocated > b.allocated;
+            if (a.logical != b.logical) return a.logical > b.logical;
+            return a.source.path < b.source.path;
+        }
+    };
+    Ranking largest, files;
     std::vector<Source> trashes;
-    size_t logical{}, allocated{}, branches{}, errors{}, mounts{}, aliases{};
+    size_t logical{}, allocated{}, errors{}, mounts{}, aliases{};
     size_t available{}, total{}, before{};
     bool known{}, measured_before{};
 };
@@ -134,7 +147,7 @@ struct TrashItem {
     RestoreTarget target{};
     // Undo receipts and permanent removal plans pin both private directories.
     file_version_t files{}, info{};
-    // Only for a pending duplicate cleanup, never part of an undo receipt.
+    // Per-item location for recursive selections, never part of an undo receipt.
     file_version_t source_parent{};
     DuplicateKeepers keepers{};
 };

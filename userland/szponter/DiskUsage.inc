@@ -46,32 +46,52 @@ struct UsageScan {
     // Only multiply linked inodes require persistent state. Once full, omit
     // unknown aliases from allocated bytes rather than risk counting twice.
     std::set<ino_t> links{};
-    static constexpr size_t link_limit = 65536, row_limit = 128;
+    static constexpr size_t link_limit = 65536;
+    std::vector<DiskUsage::Branch> logical_files{}, logical_branches{};
 
     void issue(const std::string &path, int code) {
         if (++data.errors <= 16) result.report.push_back(encode_path(path) + ": " + strerror(code));
     }
 
-    static bool larger(const DiskUsage::Branch &a, const DiskUsage::Branch &b) {
-        if (a.allocated != b.allocated) return a.allocated > b.allocated;
-        if (a.logical != b.logical) return a.logical > b.logical;
-        return a.source.path < b.source.path;
+    static void rank(DiskUsage::Ranking &ranking, std::vector<DiskUsage::Branch> &by_size,
+                     const DiskUsage::Branch &entry) {
+        ++ranking.count;
+        // Truncating before changing sort order would lose sparse files.
+        auto insert = [&](auto &rows, bool logical) {
+            auto larger = [logical](const auto &a, const auto &b) {
+                return DiskUsage::Ranking::larger(a, b, logical);
+            };
+            if (rows.size() == ranking.limit && !larger(entry, rows.back())) return;
+            rows.insert(std::lower_bound(rows.begin(), rows.end(), entry, larger), entry);
+            if (rows.size() > ranking.limit) rows.pop_back();
+        };
+        insert(ranking.rows, false);
+        insert(by_size, true);
     }
 
-    void visit(int parent, const char *leaf, const std::string &path, const file_version_t *expected = nullptr,
+    // Keep the union so changing sort order never drops a marked file.
+    static void combine(DiskUsage::Ranking &ranking, std::vector<DiskUsage::Branch> &by_size) {
+        std::set<std::string> paths;
+        for (auto &row : ranking.rows) paths.insert(row.source.path);
+        for (auto &row : by_size)
+            if (paths.insert(row.source.path).second) ranking.rows.push_back(std::move(row));
+    }
+
+    void visit(int parent, const char *leaf, const std::string &path, const file_version_t &location,
+               const file_version_t *expected = nullptr,
                bool top = false) {
         if (p.cancelled()) return;
         if (!fits(path)) return issue(path, ENAMETOOLONG);
+        // Capture the approval token before sampling sizes, so a concurrent
+        // write cannot pair an old size with an already updated version.
+        file_version_t version{};
+        if (retry([&] { return szpont_lversion(path.c_str(), &version); })) return issue(path, errno);
+        if (version.filesystem != req.directory.filesystem) { ++data.mounts; return; }
         struct stat st{};
         if (retry([&] { return fstatat(parent, leaf, &st, AT_SYMLINK_NOFOLLOW); })) return issue(path, errno);
         if (st.st_dev != device) { ++data.mounts; return; }
-        file_version_t version{};
         bool folder = S_ISDIR(st.st_mode);
-        if (top || folder) {
-            if (szpont_lversion(path.c_str(), &version)) return issue(path, errno);
-            if (version.filesystem != req.directory.filesystem) { ++data.mounts; return; }
-            if (version.inode != st.st_ino || (expected && !same(version, *expected))) return issue(path, EAGAIN);
-        }
+        if (version.inode != st.st_ino || (expected && !same(version, *expected))) return issue(path, EAGAIN);
         const size_t logical = data.logical, allocated = data.allocated, errors = data.errors;
         ++p.total_entries;
         if (st.st_size < 0 || size_t(st.st_size) > SIZE_MAX - logical) issue(path, EOVERFLOW);
@@ -87,6 +107,11 @@ struct UsageScan {
             else data.allocated += st.st_blocks * 512;
         }
         p.total_bytes = data.allocated;
+        // One representative per inode: a move cannot take two aliases, and
+        // removing this name alone cannot release a multiply linked file.
+        if (S_ISREG(st.st_mode) && count && st.st_size >= 0 && st.st_blocks <= SIZE_MAX / 512)
+            rank(data.files, logical_files, {{path, version}, size_t(st.st_size), size_t(st.st_blocks) * 512,
+                              0, false, false, location, size_t(st.st_nlink)});
         if (folder) {
             int fd = retry([&] { return openat(parent, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); });
             if (fd < 0) issue(path, errno);
@@ -94,15 +119,8 @@ struct UsageScan {
             else walk(fd, path, version, false);
         }
         if (!top || p.cancelled()) return;
-        ++data.branches;
-        DiskUsage::Branch branch{{path, version}, data.logical - logical, data.allocated - allocated,
-                                 data.errors - errors, folder};
-        auto &rows = data.largest;
-        auto pos = std::lower_bound(rows.begin(), rows.end(), branch, larger);
-        if (rows.size() < row_limit || pos != rows.end()) {
-            rows.insert(pos, std::move(branch));
-            if (rows.size() > row_limit) rows.pop_back();
-        }
+        rank(data.largest, logical_branches, {{path, version}, data.logical - logical, data.allocated - allocated,
+                            data.errors - errors, folder, false, location});
     }
 
     void walk(int fd, const std::string &path, const file_version_t &version, bool top) {
@@ -119,7 +137,7 @@ struct UsageScan {
             auto name = entry->d_name;
             if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
             if (!*name || strchr(name, '/')) { issue(path, EIO); break; }
-            visit(fd, name, (path == "/" ? "" : path) + "/" + name, nullptr, top);
+            visit(fd, name, (path == "/" ? "" : path) + "/" + name, version, nullptr, top);
         }
         if (!p.cancelled() && !check(path, version, fd).ok) issue(path, EAGAIN);
         if (closedir(dir)) issue(path, errno);
@@ -145,11 +163,13 @@ struct UsageScan {
                 if (p.cancelled()) return cancelled();
                 ++p.item;
                 if (parent_of(source.path) != req.source) return fail(EINVAL, "selection outside scan root");
-                visit(volume.fd, source.path.c_str() + source.path.rfind('/') + 1, source.path, &source.version, true);
+                visit(volume.fd, source.path.c_str() + source.path.rfind('/') + 1, source.path, req.directory, &source.version, true);
             }
             if (!check(req.source, req.directory, volume.fd).ok) issue(req.source, EAGAIN);
         }
         if (p.cancelled()) return cancelled();
+        combine(data.files, logical_files);
+        combine(data.largest, logical_branches);
         volume.sample(data);
         find_volume_trashes(data, req.source, req.directory.filesystem, req.trash_root);
         result.partial = data.errors != 0;
