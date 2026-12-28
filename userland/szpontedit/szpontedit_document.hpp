@@ -122,7 +122,8 @@ struct Buffer {
     bool decode(std::string_view bytes, Encoding interpretation = Encoding::Utf8);
     bool valid_edit(std::string &error) const;
     bool serialize(std::string &bytes, std::string &error, bool *unrepresentable = nullptr,
-                   bool continuation = false) const;
+                   bool continuation = false, bool report_all = false) const;
+    void convert_format(Encoding target, char ending);
     std::optional<uint64_t> serialized_size(std::string &error, bool *unrepresentable = nullptr,
                                             bool continuation = false) const;
     std::string format() const;

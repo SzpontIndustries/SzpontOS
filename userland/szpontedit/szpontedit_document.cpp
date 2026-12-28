@@ -981,7 +981,17 @@ bool Buffer::valid_edit(std::string &error) const {
     return true;
 }
 
-bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresentable, bool continuation) const {
+void Buffer::convert_format(Encoding target, char ending) {
+    encoding = target;
+    if (ending && (preferred != ending || endings.find_first_not_of(ending) != endings.npos)) {
+        converted = true;
+        preferred = ending;
+        endings.assign(endings.size(), ending);
+    }
+}
+
+bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresentable, bool continuation,
+                       bool report_all) const {
     if (unrepresentable) *unrepresentable = false;
     if (text.size() > SzpontUI::max_text_bytes || !SzpontUI::Utf8::valid(text) ||
         text.find('\r') != text.npos || endings.find_first_not_of("LWC") != endings.npos ||
@@ -1015,6 +1025,8 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
             bytes += char(le ? u >> 8 : u);
         };
         if (!page && !continuation && !raw_utf16(encoding)) unit(0xfeff);
+        unsigned examples[6]{};
+        size_t missing = 0, shown = 0;
         // UTF-8 was validated before expanding the ASCII separators.
         for (size_t i = 0; i < source.size();) {
             unsigned c = static_cast<unsigned char>(source[i++]);
@@ -1027,6 +1039,12 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
                 unsigned byte = page->encode(c);
                 if (!byte) {
                     if (unrepresentable) *unrepresentable = true;
+                    if (report_all) {
+                        ++missing;
+                        if (shown < 6 && std::find(examples, examples + shown, c) == examples + shown)
+                            examples[shown++] = c;
+                        continue;
+                    }
                     char code[16];
                     std::snprintf(code, sizeof(code), "%04X.", c);
                     error = encoding_name(encoding) + msg_id(" cannot encode U+") + code;
@@ -1047,6 +1065,16 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
                 unit(0xdc00 + (c & 1023));
             }
             if (bytes.size() > SzpontUI::max_text_bytes) break;
+        }
+        if (missing) {
+            bytes.clear();
+            error = msg_id("Unsupported characters: ") + std::to_string(missing);
+            for (size_t i = 0; i < shown; ++i) {
+                char code[20];
+                std::snprintf(code, sizeof(code), " U+%04X", examples[i]);
+                error += code;
+            }
+            return false;
         }
     }
     if (bytes.size() > SzpontUI::max_text_bytes) {

@@ -1615,6 +1615,122 @@ public:
     }
 };
 
+struct FormatScan final : SearchTask {
+    struct Row {
+        unsigned long owner{}, generation{}, revision{}, watch{};
+        std::shared_ptr<const Document> base;
+        std::string label, formats, problem;
+        bool included{true};
+    };
+    struct Input {
+        size_t index;
+        Row row;
+        Buffer snapshot;
+    };
+    std::vector<Input> inputs;
+    std::optional<Encoding> encoding;
+    char ending{};
+
+    static std::string describe(const Buffer &b) {
+        auto label = b.format();
+        if (b.encoding == Encoding::Utf16LE || b.encoding == Encoding::Utf16BE) label += " +BOM";
+        else if (b.encoding == Encoding::Utf8) label += " −BOM";
+        return label;
+    }
+    void run() override {
+        for (auto &[index, row, snapshot] : inputs) {
+            if (!row.problem.empty()) continue;
+            Buffer target = snapshot;
+            target.convert_format(encoding.value_or(snapshot.encoding), ending);
+            row.formats = describe(snapshot) + " → " + describe(target);
+            std::string bytes;
+            if (!target.serialize(bytes, row.problem, nullptr, false, true)) continue;
+            Buffer decoded;
+            if (!decoded.decode(bytes, target.encoding) || decoded.text != snapshot.text) {
+                row.problem = "Conversion would change the text.";
+                continue;
+            }
+            row.formats += " · " + std::to_string(bytes.size()) + " B";
+            if (row.base->inspect().change != DiskChange::Unchanged)
+                row.problem = "Disk changed. Review with Ctrl+F7.";
+        }
+    }
+};
+
+class FormatReview final : public Widget {
+public:
+    std::vector<FormatScan::Row> rows;
+    std::shared_ptr<FormatScan> pending;
+    std::optional<Encoding> encoding{Encoding::Utf8};
+    char ending{};
+    std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> charset{std::make_shared<Button>()}, lines{std::make_shared<Button>()},
+        check{std::make_shared<Button>("Recheck")}, all{std::make_shared<Button>("All / none")},
+        toggle{std::make_shared<Button>("Include / exclude")},
+        apply{std::make_shared<Button>("Apply to buffers")}, save{std::make_shared<Button>("Apply and save")},
+        cancel{std::make_shared<Button>("Cancel")};
+
+    FormatReview() : Widget("FormatReview") {
+        add_child(list);
+        for (auto b : {charset, lines, check, all, toggle, apply, save, cancel}) add_child(b);
+        all->on_click.connect([this]() {
+            bool select = std::none_of(rows.begin(), rows.end(), [](const auto &r) { return r.included; });
+            for (auto &row : rows) row.included = select;
+            refresh();
+        });
+        list->on_activated.connect([this](int i) { choose(i); });
+        toggle->on_click.connect([this]() { choose(list->selected()); });
+        set_visible(false);
+    }
+    void choose(size_t i) {
+        if (pending || i >= rows.size() || !rows[i].problem.empty()) return;
+        rows[i].included = !rows[i].included;
+        refresh();
+    }
+    void refresh() {
+        charset->set_text(encoding ? encoding_name(*encoding) : "Keep encoding");
+        lines->set_text(!ending ? "Keep endings" : ending == Buffer::lf ? "LF" : ending == Buffer::cr ? "CR" : "CRLF");
+        std::vector<ListEntry> entries;
+        size_t count = 0;
+        for (auto &r : rows) {
+            bool blocked = !r.problem.empty();
+            if (!blocked && r.included) ++count;
+            std::string title = blocked ? "[!] " : r.included ? "[x] " : "[ ] ";
+            title += blocked ? message_part(r.problem) + " · " + r.label : r.label;
+            entries.push_back({title, r.formats, ":file"});
+        }
+        for (auto b : {charset, lines, toggle, check, all}) b->set_enabled(!pending);
+        check->set_text(pending ? "Checking…" : "Recheck");
+        apply->set_enabled(!pending && count);
+        save->set_enabled(!pending && count);
+        int i = list->selected();
+        list->set_entries(std::move(entries), true);
+        if (!rows.empty()) list->restore_selection(size_t(i) < rows.size() ? i : 0);
+        list->set_focus();
+        update();
+    }
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int gap = ui_px(5), h = ThemeManager::instance().control_height();
+        int x = gap, y = height() - h - gap;
+        for (auto b : {charset, lines, check, all}) {
+            int w = (width() - gap * 5) / 4;
+            b->set_bounds({x, gap, w, h});
+            x += w + gap;
+        }
+        list->set_bounds({gap, h + 2 * gap, width() - 2 * gap, std::max(1, y - h - 3 * gap)});
+        x = gap;
+        for (auto b : {toggle, apply, save, cancel}) {
+            int w = (width() - gap * 5) / 4;
+            b->set_bounds({x, y, w, h});
+            x += w + gap;
+        }
+    }
+    void on_paint(Painter &p) override {
+        p.fill_rect({0, 0, width(), height()}, current_theme().surface());
+    }
+};
+
 class DiskReview final : public Widget {
 public:
     enum Action { Skip, Reload, Keep, Compare, Merge, Copy, Recreate };
@@ -1808,6 +1924,8 @@ public:
     void retry_manifest();
     bool reviewing_batch() const { return batch_review_->is_visible() || selection_->is_visible(); }
     bool reviewing_disk() const { return disk_->is_visible(); }
+    bool reviewing_formats() const { return formats_->is_visible(); }
+    void show_formats();
     void show_disk();
     void refresh_disk();
     void save_result(const FileJob &job);
@@ -1919,6 +2037,10 @@ private:
     };
     enum class Batch { Idle, Preparing, Ready, Running, Attention, Paused, Manifest, Ending };
     std::shared_ptr<SaveSelection> selection_{std::make_shared<SaveSelection>()};
+    std::shared_ptr<FormatReview> formats_{std::make_shared<FormatReview>()};
+    void scan_formats(size_t first = 0);
+    void scanned_formats(FormatScan &scan);
+    void finish_formats(bool apply, bool save = false);
     std::deque<SaveItem> waiting_;
     void propose_saves(bool first);
     void select_saves(bool stop);
@@ -2015,7 +2137,7 @@ public:
                  new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, undo_group_, redo_group_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, recreate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, workspaces_,
+                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, formats_, recent_, workspaces_,
                  space_folder_, space_check_, space_resume_, space_copy_, space_hide_, text_host_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
         for (auto &button : {space_folder_, space_check_, space_resume_, space_copy_, space_hide_}) {
             button->set_visible(false);
@@ -2072,10 +2194,11 @@ public:
             tabs_.save_preferences(value);
         });
         reset_defaults_->on_click.connect([this]() { tabs_.save_preferences({}, true); });
-        for (auto &button : {utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_}) button->set_visible(false);
+        formats_->on_click.connect([this]() { tabs_.show_formats(); });
+        for (auto &button : {utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, formats_}) button->set_visible(false);
         format_->on_click.connect([this]() {
             bool show = !bom_->is_visible();
-            for (auto &button : {utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_}) button->set_visible(show);
+            for (auto &button : {utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, formats_}) button->set_visible(show);
             arrange(bounds());
             update();
         });
@@ -2819,7 +2942,7 @@ public:
             int w = std::min(ui_px(162), (width() - 2 * pad - (columns - 1) * gap) / columns);
             int x = pad;
             int index = 0;
-            for (auto &button : {utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_}) {
+            for (auto &button : {utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, formats_}) {
                 if (index && index % columns == 0) { y += row + gap; x = pad; }
                 ++index;
                 button->set_bounds({x, y, w, row});
@@ -3075,34 +3198,30 @@ private:
             "To tabs", [apply, info]() { apply(true, info.to_tabs); });
     }
 
-    void set_encoding(Encoding encoding) {
-        if (buffer_.encoding != encoding) {
-            Buffer target;
-            target.preferred = buffer_.preferred;
-            target.converted = buffer_.converted;
-            target.endings = buffer_.endings;
-            target.encoding = encoding;
+    void commit_format(Encoding encoding, char ending) {
+        Buffer target;
+        target.preferred = buffer_.preferred;
+        target.converted = buffer_.converted;
+        target.endings = buffer_.endings;
+        target.convert_format(encoding, ending);
+        if (target.encoding != buffer_.encoding || target.preferred != buffer_.preferred || target.endings != buffer_.endings)
             text_->commit_metadata({buffer_.metadata(), target.metadata()});
-        }
+    }
+
+    void set_encoding(Encoding encoding) {
+        commit_format(encoding, 0);
         status(msg_id("Save format: ") + buffer_.format());
         focus_editor();
     }
 
     void convert(char ending) {
-        if (buffer_.preferred != ending || buffer_.endings.find_first_not_of(ending) != std::string::npos) {
-            Buffer target;
-            target.converted = true;
-            target.encoding = buffer_.encoding;
-            target.preferred = ending;
-            target.endings.assign(buffer_.endings.size(), ending);
-            text_->commit_metadata({buffer_.metadata(), target.metadata()});
-        }
+        commit_format(buffer_.encoding, ending);
         status(msg_id("All lines: ") + buffer_.format());
         focus_editor();
     }
 
     bool modal() const {
-        if (tabs_.managing_workspaces()) return true;
+        if (tabs_.managing_workspaces() || tabs_.reviewing_formats()) return true;
         return tabs_.reviewing_disk() || tabs_.reviewing_clipboard() || tabs_.repairing() || tabs_.reviewing_batch() || tabs_.collecting() || cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
                dialog_->is_visible() || (picker_ && picker_->is_visible());
     }
@@ -5817,6 +5936,7 @@ private:
     std::shared_ptr<Button> be_{std::make_shared<Button>("UTF-16BE")};
     std::shared_ptr<Button> windows_{std::make_shared<Button>("Windows-1250")};
     std::shared_ptr<Button> iso_{std::make_shared<Button>("ISO-8859-2")};
+    std::shared_ptr<Button> formats_{std::make_shared<Button>("Convert tabs…")};
     std::shared_ptr<Button> reopen_as_{std::make_shared<Button>("Reopen as…")};
     std::shared_ptr<Button> unicode_{std::make_shared<Button>("Read Unicode")};
     std::shared_ptr<Button> lf_{std::make_shared<Button>("All to LF")};
@@ -5959,6 +6079,120 @@ private:
     std::optional<std::pair<unsigned long, Operation>> interactive_;
     std::optional<unsigned long> clipboard_generation_;
 };
+
+void EditorTabs::show_formats() {
+    if (!ready_for_file_list() || !comparisons_.empty()) return;
+    if (watch_fd_ >= 0) drain_events();
+    for (auto &tab : tabs_) formats_->rows.emplace_back().owner = tab->id_;
+    add_child(formats_);
+    formats_->set_visible(true);
+    arrange(bounds());
+    window_.set_focus_scope(formats_.get());
+    scan_formats();
+}
+
+void EditorTabs::scan_formats(size_t first) {
+    auto scan = std::make_shared<FormatScan>();
+    scan->encoding = formats_->encoding;
+    scan->ending = formats_->ending;
+    // Bound outstanding snapshots even for windows with hundreds of tabs.
+    size_t bytes = 0;
+    for (size_t i = first; i < formats_->rows.size() && bytes < 8 * 1024 * 1024; ++i) {
+        auto &old = formats_->rows[i];
+        auto &input = scan->inputs.emplace_back();
+        input.index = i;
+        auto &row = input.row;
+        row.owner = old.owner;
+        row.included = old.included;
+        auto *tab = source(row.owner);
+        if (!tab) { row.problem = "Tab closed."; continue; }
+        row.generation = tab->generation_;
+        row.revision = tab->revision_;
+        row.watch = tab->watch_serial_;
+        row.base = tab->document_;
+        row.label = row.base->path.empty() ? msg_id("Untitled #") + std::to_string(row.owner) : display_path(row.base->path);
+        if (row.base->preview) row.problem = "Read-only preview.";
+        else if (row.base->unresolved || row.base->sync_pending || tab->nano_watch_ || tab->saving_ || tab->closing_)
+            row.problem = "Finish the pending save or nano session first.";
+        else if (tab->move_cookie_ || tab->conflict_) row.problem = "Disk changed. Review with Ctrl+F7.";
+        else {
+            input.snapshot = tab->buffer_;
+            bytes += input.snapshot.text.size() + input.snapshot.endings.size();
+        }
+    }
+    formats_->pending = scan;
+    if (!first) formats_->refresh();
+    auto job = std::make_unique<FileJob>(Operation::SearchTabs, 0, 0);
+    job->search = std::move(scan);
+    io_.submit(std::move(job));
+}
+
+void EditorTabs::scanned_formats(FormatScan &scan) {
+    if (formats_->pending.get() != &scan) return;
+    size_t next = 0;
+    for (auto &input : scan.inputs) {
+        formats_->rows[input.index] = std::move(input.row);
+        next = input.index + 1;
+    }
+    if (next < formats_->rows.size()) return scan_formats(next);
+    formats_->pending.reset();
+    formats_->refresh();
+}
+
+void EditorTabs::finish_formats(bool apply, bool save) {
+    if (!reviewing_formats() || (apply && formats_->pending)) return;
+    if (apply) {
+        bool stale = false;
+        for (auto &row : formats_->rows) {
+            if (!row.included || !row.problem.empty()) continue;
+            if (row.base->inspect().change != DiskChange::Unchanged) {
+                row.problem = "Disk changed. Review with Ctrl+F7.";
+                stale = true;
+            }
+        }
+        // Also catch notifications that arrived while inspecting later files.
+        const bool drained = watch_fd_ < 0 || drain_events();
+        for (auto &row : formats_->rows) {
+            if (!row.included || !row.problem.empty()) continue;
+            auto *tab = source(row.owner);
+            if (!drained || !tab || tab->generation_ != row.generation || tab->revision_ != row.revision ||
+                tab->watch_serial_ != row.watch || tab->document_ != row.base || tab->closing_ || tab->saving_ ||
+                tab->nano_watch_ || tab->move_cookie_ || tab->conflict_ || tab->deferred_ ||
+                (tab->interactive_ && tab->interactive_->first == tab->generation_)) {
+                row.problem = "Changed since preview. Recheck.";
+                stale = true;
+            }
+        }
+        if (stale) return formats_->refresh();
+    }
+    formats_->pending.reset();
+    auto rows = std::exchange(formats_->rows, {});
+    window_.set_focus_scope(nullptr);
+    formats_->set_visible(false);
+    remove_child(formats_);
+    window_.editor->focus_editor();
+    if (!apply) return retry_dispatch();
+    size_t changed = 0;
+    for (const auto &row : rows) {
+        if (!row.included || !row.problem.empty()) continue;
+        auto *tab = source(row.owner);
+        tab->commit_format(formats_->encoding.value_or(tab->buffer_.encoding), formats_->ending);
+        if (tab->revision_ != row.revision) {
+            ++changed;
+            tab->cancel_autosave();
+            tab->autosave_paused_ = true;
+            if (tab->dirty()) {
+                tab->cancel_recovery();
+                tab->schedule_recovery(0);
+            }
+        }
+        if (save && tab->dirty()) saves_.push_back({tab->id_, tab->generation_, tab->revision_, tab->document_});
+    }
+    checkpoint();
+    if (save && !saves_.empty()) return start_saves();
+    window_.editor->status(msg_id("Converted tabs: ") + std::to_string(changed));
+    retry_dispatch();
+}
 
 DiskReview::Row EditorTabs::disk_row(const Editor &tab) const {
     return {tab.id_, tab.generation_, tab.revision_, tab.watch_serial_, tab.document_, tab.observed_,
@@ -6652,6 +6886,22 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
     skip_->set_visible(false);
     stop_->set_visible(false);
     save_all_->on_click.connect([this]() { save_all(); });
+    formats_->charset->on_click.connect([this]() {
+        auto &kind = formats_->encoding;
+        if (!kind) kind = Encoding::Utf8;
+        else if (*kind == Encoding::Utf16RawBE) kind.reset();
+        else kind = Encoding(int(*kind) + 1);
+        scan_formats();
+    });
+    formats_->lines->on_click.connect([this]() {
+        auto &e = formats_->ending;
+        e = !e ? Buffer::lf : e == Buffer::lf ? Buffer::crlf : e == Buffer::crlf ? Buffer::cr : 0;
+        scan_formats();
+    });
+    formats_->check->on_click.connect([this]() { scan_formats(); });
+    formats_->cancel->on_click.connect([this]() { finish_formats(false); });
+    formats_->apply->on_click.connect([this]() { finish_formats(true); });
+    formats_->save->on_click.connect([this]() { finish_formats(true, true); });
     selection_->apply->on_click.connect([this]() { if (selection_->is_visible()) select_saves(false); });
     selection_->stop->on_click.connect([this]() { if (selection_->is_visible()) select_saves(true); });
     batch_review_->window = &window_;
@@ -6858,6 +7108,7 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
                 if (auto task = std::dynamic_pointer_cast<WorkspaceTask>(job->search)) finish_workspace(*task);
                 else if (auto scan = std::dynamic_pointer_cast<CollectionScan>(job->search)) finish_import(*scan);
                 else if (auto scan = std::dynamic_pointer_cast<ClipboardScan>(job->search)) finish_clipboard(*scan);
+                else if (auto scan = std::dynamic_pointer_cast<FormatScan>(job->search)) scanned_formats(*scan);
                 else finish_search(std::static_pointer_cast<TabSearch>(job->search));
                 continue;
             }
@@ -7147,6 +7398,11 @@ void EditorTabs::review_profile(bool closing) {
 }
 
 bool EditorTabs::shortcut(XKeyEvent key) {
+    if (reviewing_formats()) {
+        if (XLookupKeysym(&key, 0) != XK_Escape) return false;
+        finish_formats(false);
+        return true;
+    }
     if (managing_workspaces()) {
         if (XLookupKeysym(&key, 0) != XK_Escape) return false;
         spaces_->back->on_click();
@@ -7695,6 +7951,7 @@ void EditorTabs::arrange(Rect bounds) {
     if (selection_->is_visible()) selection_->arrange({0, 0, width(), height()});
     if (batch_review_->is_visible()) batch_review_->arrange({0, 0, width(), height()});
     if (reviewing_disk()) disk_->arrange({0, 0, width(), height()});
+    if (reviewing_formats()) formats_->arrange({0, 0, width(), height()});
     if (repairing()) repair_->arrange({0, 0, width(), height()});
     if (managing_workspaces()) spaces_->arrange({0, 0, width(), height()});
 }
