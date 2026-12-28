@@ -17,13 +17,14 @@ inline bool parse_fields(const std::string &bytes, std::vector<std::string> &lin
     if (bytes.size() > limit || bytes.empty() || bytes.back() != '\n') return false;
     for (size_t p = 0; p < bytes.size();) {
         auto end = bytes.find('\n', p);
-        if (lines.size() >= 30 || end - p > 1024) return false;
+        if (lines.size() >= 37 || end - p > 1024) return false;
         auto line = bytes.substr(p, end - p);
         for (unsigned char c : line) if (c < 32 || c == 127) return false;
         lines.push_back(std::move(line));
         p = end + 1;
     }
-    if (lines.size() != 30 || lines.front() != "SzpontPreset/1") return false;
+    if (!((lines.size() == 30 && lines.front() == "SzpontPreset/1") ||
+          (lines.size() == 37 && lines.front() == "SzpontPreset/2"))) return false;
     size_t payload = bytes.size() - lines.back().size() - 1;
     if (lines.back() != std::to_string(settings_hash(bytes.data(), payload))) return false;
     return true;

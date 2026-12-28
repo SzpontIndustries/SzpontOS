@@ -1,6 +1,7 @@
 #pragma once
 
 #include "settings_preset_journal.hpp"
+#include "settings_display_transfer.hpp"
 #include <SzpontTerminal/TerminalProfile.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <string_view>
@@ -18,10 +19,59 @@ struct Field {
     std::string value;
 };
 
+// Named presets are local to this account. Unlike a portable backup, require
+// the exact connector, monitor, routing and timing, never a similar mode.
+struct PresetDisplay {
+    SettingsTransfer::Screen::Mode mode;
+    std::string monitor, topology, key;
+
+    static PresetDisplay capture(const SzpontUI::DisplayMode &m) {
+        return {{m.name, m.width, m.height, m.millihertz}, m.monitor_id, m.topology_id, m.key};
+    }
+
+    const SzpontUI::DisplayMode *match(const std::vector<SzpontUI::DisplayMode> &modes) const {
+        auto active = mode.current(modes);
+        if (!active || active->name != mode.connector || active->monitor_id != monitor ||
+            active->topology_id != topology) return nullptr;
+        for (const auto &m : modes)
+            if (m.output == active->output && m.key == key && m.monitor_id == monitor && m.topology_id == topology &&
+                m.width == mode.width && m.height == mode.height && m.millihertz == mode.millihertz) return &m;
+        return nullptr;
+    }
+
+    bool decode(const std::vector<std::string> &lines) {
+        using SzpontUI::ProfileIO::integer;
+        mode.connector = lines[29];
+        monitor = lines[33];
+        topology = lines[34];
+        key = lines[35];
+        auto decimal = [](std::string_view n) {
+            return !n.empty() && n.size() <= 20 && n.find_first_not_of("0123456789") == n.npos;
+        };
+        if (mode.connector.empty() || mode.connector.size() > 96 ||
+            !integer(lines[30], 1, 65535, mode.width) || !integer(lines[31], 1, 65535, mode.height) ||
+            !integer(lines[32], 0, 10000000, mode.millihertz) || monitor.empty() ||
+            (monitor[0] != 'E' && monitor[0] != 'F') || !decimal(std::string_view(monitor).substr(1)) ||
+            !decimal(topology)) return false;
+        auto prefix = mode.connector + " " + lines[30] + " " + lines[31] + " ";
+        if (key.rfind(prefix, 0)) return false;
+        // Remaining RandR timing fields: dot clock through mode flags.
+        std::string_view rest(key);
+        rest.remove_prefix(prefix.size());
+        for (int i = 0; i < 8; ++i) {
+            auto end = rest.find(' ');
+            if (end == rest.npos || !decimal(rest.substr(0, end))) return false;
+            rest.remove_prefix(end + 1);
+        }
+        return decimal(rest);
+    }
+};
+
 struct Draft {
     session_settings_t session{};
     SzpontUI::Appearance look;
     SzpontTerminal::TerminalProfile term;
+    std::optional<PresetDisplay> display{};
 
     // The ordered v1 schema also drives the preview. No system settings,
     // environment blocks or application commands are copied from disk.
@@ -48,8 +98,14 @@ struct Draft {
     }
 
     std::string encode() const {
-        std::string bytes = "SzpontPreset/1\n";
+        // Keep the fixed v1 field indices for recovery and portable backups.
+        std::string bytes = display ? "SzpontPreset/2\n" : "SzpontPreset/1\n";
         for (const auto &f : fields()) bytes += f.value + '\n';
+        if (display) {
+            const auto &m = display->mode;
+            bytes += m.connector + '\n' + std::to_string(m.width) + '\n' + std::to_string(m.height) + '\n' +
+                     std::to_string(m.millihertz) + '\n' + display->monitor + '\n' + display->topology + '\n' + display->key + '\n';
+        }
         return bytes + std::to_string(settings_hash(bytes.data(), bytes.size())) + '\n';
     }
 
@@ -57,6 +113,8 @@ struct Draft {
         using SzpontUI::ProfileIO::integer;
         std::vector<std::string> lines;
         if (!parse_fields(bytes, lines)) return invalid;
+        display.reset();
+        if (lines.front() == "SzpontPreset/2" && !display.emplace().decode(lines)) return invalid;
         if (!session_setting(&session, "TZ", lines[3].c_str())) return "Time zone unavailable";
         std::string record = "LANG=" + lines[1] + "\nXKB_DEFAULT_LAYOUT=" + lines[2] + "\nTZ=" + lines[3] +
             "\nKEYBOARD_REPEAT=" + lines[4] + "\nKEYBOARD_DELAY_MS=" + lines[5] + "\nKEYBOARD_RATE_HZ=" + lines[6] +

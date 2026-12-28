@@ -5325,11 +5325,16 @@ private:
     std::shared_ptr<ListBox> folder_comparison_{std::make_shared<ListBox>()};
     std::shared_ptr<Button> map_folder_;
     std::optional<SettingsTransfer::Screen::Mode> backup_screen_;
+    std::optional<SettingsPresets::PresetDisplay> named_screen_;
+    std::optional<DisplayMode> preset_capture_;
+    std::shared_ptr<Switch> save_screen_{std::make_shared<Switch>("", false)};
     FileSnapshot screen_profile_;
     struct ScreenImport {
         ImportField field;
         DisplayMode current, target;
+        bool named{};
     };
+    std::optional<ScreenImport> reviewed_screen_;
     std::optional<ScreenImport> imported_screen_;
     std::optional<ScreenImport> interrupted_screen_;
 
@@ -5960,16 +5965,7 @@ private:
                 if (!target.probe(target.identity)) target.identity = {};
             }
         }
-        backup_screen_ = std::move(screen);
-        include_screen_->set_checked(false, false);
-        screen_profile_ = {};
-        if (backup_screen_) {
-            refresh_modes();
-            if (auto home = getenv("HOME"); home && *home == '/') {
-                screen_profile_.path = std::string(home) + "/.szpontos-display";
-                if (session_probe_name(screen_profile_.path.c_str(), &screen_profile_.base)) screen_profile_ = {};
-            }
-        }
+        set_screen_source(std::move(screen));
         mime_preview_ = std::move(preview);
         pin_preview_ = std::move(pins);
         local_pins_.reset();
@@ -6415,10 +6411,30 @@ private:
         sync_mime_switch();
     }
 
+    void set_screen_source(std::optional<SettingsTransfer::Screen::Mode> screen,
+                           std::optional<SettingsPresets::PresetDisplay> named = {}) {
+        named_screen_ = std::move(named);
+        backup_screen_ = named_screen_ ? named_screen_->mode : std::move(screen);
+        include_screen_->set_checked(false, false);
+        reviewed_screen_.reset();
+        screen_profile_ = {};
+        if (!backup_screen_) return;
+        refresh_modes();
+        if (auto home = getenv("HOME"); home && *home == '/') {
+            screen_profile_.path = std::string(home) + "/.szpontos-display";
+            if (session_probe_name(screen_profile_.path.c_str(), &screen_profile_.base)) screen_profile_ = {};
+        }
+    }
+
+    const DisplayMode *screen_target(const std::vector<DisplayMode> &modes) const {
+        return named_screen_ ? named_screen_->match(modes) : backup_screen_ ? backup_screen_->match(modes) : nullptr;
+    }
+
     void preview_screen(std::vector<ListEntry> &changes) {
         std::vector<ListEntry> rows;
+        reviewed_screen_.reset();
         auto current = backup_screen_ ? backup_screen_->current(modes_) : nullptr;
-        auto target = backup_screen_ ? backup_screen_->match(modes_) : nullptr;
+        auto target = screen_target(modes_);
         bool ready = target && mode_key_.empty() && !screen_profile_.path.empty();
         include_screen_->set_enabled(ready);
         if (!ready) include_screen_->set_checked(false, false);
@@ -6429,13 +6445,17 @@ private:
             saved.height = backup_screen_->height;
             saved.millihertz = backup_screen_->millihertz;
             rows.push_back({tr("Current display mode"), current ? mode_label(*current) : tr("Unavailable"), {}});
-            rows.push_back({tr("Mode in backup"), mode_label(saved), {}});
+            rows.push_back({tr(named_screen_ ? "Mode in preset" : "Mode in backup"), mode_label(saved), {}});
             auto status = tr("Available display mode");
-            if (!mode_key_.empty()) status = tr("Display draft already pending");
+            if (!target && named_screen_) status = tr("Monitor or mode unavailable. Display skipped.");
+            else if (!mode_key_.empty()) status = tr("Display draft already pending");
             else if (screen_profile_.path.empty()) status = tr("Cannot save display profile.");
             rows.push_back({status, target ? mode_label(*target) : tr("Unavailable"), {}});
-            if (ready && include_screen_->is_checked())
+            if (ready && include_screen_->is_checked()) {
+                reviewed_screen_ = ScreenImport{{target->key, preset_file_.path, preset_file_.base, screen_profile_},
+                                                *current, *target, bool(named_screen_)};
                 changes.push_back({tr("Resolution"), mode_label(*current) + " → " + mode_label(*target), {}});
+            }
         } else rows.push_back({tr("No display mode to import."), {}, {}});
         screen_comparison_->set_entries(std::move(rows));
     }
@@ -6684,7 +6704,6 @@ private:
         local_pins_.reset();
         backup_preview_->set_embedded({});
         include_wallpaper_->set_checked(false, false);
-        backup_screen_.reset();
         backup_dirs_.reset();
         mime_preview_ = {};
         backup_startup_.clear();
@@ -6695,6 +6714,10 @@ private:
         preset_file_ = {};
         bool ready = !name.empty() && store && store->current(preset_generation_) && store->read(name, preset_file_);
         if (!ready) preset_file_ = {};
+        SettingsPresets::Draft source;
+        if (ready && preset_file_.data.rfind("SzpontPreset/2\n", 0) == 0 && !source.decode(preset_file_.data))
+            set_screen_source({}, std::move(source.display));
+        else set_screen_source({});
         rename_preset_->set_enabled(ready);
         delete_preset_->set_enabled(ready);
         preview_preset();
@@ -6731,6 +6754,20 @@ private:
             set_status(tr("Preset change recorded. Refresh to finish recovery."), true);
     }
 
+    bool capture_current(const DisplayMode &captured) const {
+        // Never switch to a different output if the selection or monitor
+        // changed between checking the box and publishing the preset.
+        auto fresh = X11Backend::instance().display_modes();
+        if (!mode_key_.empty()) {
+            if (!imported_screen_ || !same_mode(captured, imported_screen_->target) ||
+                std::none_of(fresh.begin(), fresh.end(), [this](const auto &m) {
+                    return m.current && same_mode(m, imported_screen_->current);
+                })) return false;
+        } else if (!captured.current) return false;
+        auto target = SettingsPresets::PresetDisplay::capture(captured).match(fresh);
+        return target && target->current == captured.current && same_mode(*target, captured);
+    }
+
     void save_preset(bool rename) {
         auto name = trim(preset_name_->text());
         if (!SettingsPresets::valid_name(name)) return set_status(tr("Enter a valid preset name (1–64 bytes)."), true);
@@ -6745,7 +6782,13 @@ private:
                 result = store.move(preset_file_, name, false, preset_generation_);
             } else {
                 if (preset_names_.size() >= 256) return set_status(tr("Preset limit reached."), true);
-                auto bytes = current_preset().encode();
+                auto draft = current_preset();
+                if (save_screen_->is_checked()) {
+                    if (!preset_capture_ || !capture_current(*preset_capture_))
+                        return set_status(tr("Display changed. Select the mode again or exclude it."), true);
+                    draft.display = SettingsPresets::PresetDisplay::capture(*preset_capture_);
+                }
+                auto bytes = draft.encode();
                 SettingsPresets::Draft check;
                 if (auto error = decode_preset(bytes, check)) return set_status(tr(error), true);
                 if (wallpaper_edited_ && !wall_preview_->valid()) return set_status(tr("Invalid or changed image"), true);
@@ -6855,10 +6898,9 @@ private:
         // merges and let Apply perform validation, journal and activation.
         if (backup_screen_ && include_screen_->is_checked()) {
             auto fresh = X11Backend::instance().display_modes();
-            auto target = backup_screen_->match(fresh), current = backup_screen_->current(fresh);
-            auto shown = backup_screen_->match(modes_);
-            if (!target || !shown || !mode_key_.empty() || !same_mode(*target, *shown) ||
-                !same_mode(*current, *backup_screen_->current(modes_))) {
+            auto target = screen_target(fresh), current = backup_screen_->current(fresh);
+            if (!target || !current || !reviewed_screen_ || !mode_key_.empty() ||
+                !same_mode(*target, reviewed_screen_->target) || !same_mode(*current, reviewed_screen_->current)) {
                 include_screen_->set_checked(false, false);
                 refresh_modes();
                 preview_preset();
@@ -6866,8 +6908,7 @@ private:
             }
             if (!screen_profile_.matches(screen_profile_.base)) return set_status(tr(profile_changed), true);
             mode_key_ = target->key;
-            imported_screen_ = ScreenImport{{mode_key_, preset_file_.path, preset_file_.base, screen_profile_},
-                                            *current, *target};
+            imported_screen_ = reviewed_screen_;
             refresh_modes();
         }
         if (backup_dirs_) for (int i = 0; i < DirCount; ++i) {
@@ -7357,6 +7398,24 @@ private:
         auto files = std::make_shared<SectionCard>("Session presets", "Save the current draft under a new name.");
         files->add_full_widget(preset_list_, 132);
         files->add_row("Preset name", {}, preset_name_);
+        files->add_row("Save display mode", "Selected draft or current mode", save_screen_);
+        files->add_dynamic_row([this] {
+            return std::make_pair(tr("Mode in preset"), preset_capture_ ? mode_label(*preset_capture_) : "—");
+        });
+        save_screen_->on_toggled.connect([this](bool enabled) {
+            preset_capture_.reset();
+            if (enabled) {
+                int i = mode_list_->selected();
+                if (i >= 0 && size_t(i) < modes_.size() && capture_current(modes_[i]))
+                    preset_capture_ = modes_[i];
+                else {
+                    save_screen_->set_checked(false, false);
+                    refresh_modes();
+                    set_status(tr("Display changed. Select the mode again or exclude it."), true);
+                }
+            }
+            update();
+        });
         auto create = button("Save as new");
         rename_preset_ = button("Rename");
         delete_preset_ = button("Delete");
@@ -8633,9 +8692,9 @@ private:
         if (wallpaper_edited_ && wall_copy_->is_checked())
             add(Look, tr("Private wallpaper copy"), tr("Off"), tr("On"));
         if (!mode_key_.empty()) {
-            std::string current = tr("Unavailable"), next = mode_key_;
+            std::string current = tr("Unavailable"), next = imported_screen_ ? mode_label(imported_screen_->target) : mode_key_;
             for (const auto &target : modes_) {
-                if (target.key != mode_key_) continue;
+                if (target.key != mode_key_ || (imported_screen_ && !same_mode(target, imported_screen_->target))) continue;
                 next = mode_label(target);
                 for (const auto &mode : modes_)
                     if (mode.current && mode.output == target.output) current = mode_label(mode);
@@ -10619,6 +10678,20 @@ private:
         bool close_after = close_after_save_;
         saving_ = close_after_save_ = false;
         if (!restored) draft_store_.preserve();
+        // The WM reverted the trial (or track_display undid a late Keep).
+        // Do not retry a rejected preset mode on the next unrelated Apply.
+        if (!stale && imported_screen_ && imported_screen_->named && !tx.draft.mode.empty() &&
+            transaction_serial_ == serial_ && serial_ && tx.draft.mode == requested_.key) {
+            imported_screen_.reset();
+            mode_key_.clear();
+            // A versioned restore can replace the profile inode. Take a new
+            // baseline for the next explicit selection, never reuse its old token.
+            if (tx.display_restored && named_screen_) set_screen_source({}, named_screen_);
+            else refresh_modes();
+            refresh_review();
+            if (active_tab_ == presets_tab_) preview_preset();
+            if (restored) flush_draft();
+        }
         if (stale) {
             set_status(restored ? tr("Draft changed. Apply again.") : tr("Rollback incomplete. ") + save_error_, true);
             return;
