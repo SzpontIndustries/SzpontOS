@@ -11,6 +11,7 @@ SRCS := main.cpp TerminalTabs.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_TERM := $(filter-out -MMD,$(USER_CXXFLAGS)) \
+	-I$(ROOT_DIR)/userland/szpontdesktop/include \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \
 	-isystem $(SYSROOT_DIR)/usr/include/harfbuzz \
