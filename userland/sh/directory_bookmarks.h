@@ -143,9 +143,11 @@ bookmark_read(int dir, struct bookmark_list *list, file_version_t *version)
 	return NULL;
 }
 
+#include "bookmark_relocation.h"
+
 static const char *
 bookmark_write(int dir, const char *base, struct bookmark_list *list,
-    const file_version_t *old)
+    const file_version_t *old, const struct bookmark_plan *plan)
 {
 	char tmp[256], target[256];
 	file_version_t staged, parent;
@@ -176,12 +178,17 @@ bookmark_write(int dir, const char *base, struct bookmark_list *list,
 	/* Compare and publish atomically. A NULL expected version requires
 	 * absence, including when two shells create their first bookmark. */
 	unsigned long epoch = szpont_tree_epoch();
-	if (ok && known && epoch && !fversion(dir, &parent) &&
+	/* Staging changes the parent version. Bind publication to the new
+	 * version and cover the final directory checks with the tree epoch. */
+	int stale = plan && !bookmark_recheck(plan);
+	if (!stale && ok && known && epoch && !fversion(dir, &parent) &&
 	    !szpont_publish_sibling(tmp, target, &staged,
 	    old->filesystem ? old : NULL, &parent, epoch))
 		return fsync(dir) ? "saved, but directory sync failed" : NULL;
 	if (known)
 		szpont_publish_file(tmp, NULL, 0, &staged, NULL);
+	if (stale)
+		return "unresolved: directory changed; preview again";
 	return ok ? "publish failed or bookmarks changed; check cd -B list and retry" :
 	    "could not write bookmark file";
 }

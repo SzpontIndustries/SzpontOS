@@ -74,7 +74,8 @@ static char *getpwd2(void);
 
 static char *curdir = NULL;	/* current working directory */
 
-enum bookmark_action { BM_LIST, BM_GO, BM_SAVE, BM_REBIND, BM_RENAME, BM_REMOVE };
+enum bookmark_action { BM_LIST, BM_GO, BM_SAVE, BM_REBIND, BM_RENAME, BM_REMOVE,
+    BM_PREVIEW, BM_APPLY };
 
 static const char *
 bookmark_edit(struct bookmark_list *list, enum bookmark_action action,
@@ -111,8 +112,7 @@ static int
 bookmark_cmd(char **args, int phys, int getcwderr)
 {
 	const char *op = *args ? *args++ : "list";
-	const char *name = *args ? *args++ : NULL;
-	const char *newname = *args ? *args++ : NULL;
+	const char *name = NULL, *newname = NULL;
 	const char *config = bltinlookup("XDG_CONFIG_HOME", 1);
 	const char *cwd = NULL, *problem = NULL;
 	struct bookmark_list *list = stalloc(sizeof(*list));
@@ -120,7 +120,7 @@ bookmark_cmd(char **args, int phys, int getcwderr)
 	struct stat st;
 	char root[256], base[256];
 	enum bookmark_action action;
-	int dir = -1, rc;
+	int dir = -1, rc, copies = 0;
 
 	if (!strcmp(op, "list")) action = BM_LIST;
 	else if (!strcmp(op, "go")) action = BM_GO;
@@ -128,13 +128,31 @@ bookmark_cmd(char **args, int phys, int getcwderr)
 	else if (!strcmp(op, "rebind")) action = BM_REBIND;
 	else if (!strcmp(op, "rename")) action = BM_RENAME;
 	else if (!strcmp(op, "remove")) action = BM_REMOVE;
+	else if (!strcmp(op, "preview")) action = BM_PREVIEW;
+	else if (!strcmp(op, "apply")) action = BM_APPLY;
 	else goto usage;
-	if (*args || (name != NULL) != (action != BM_LIST) ||
-	    (newname != NULL) != (action == BM_RENAME))
-		goto usage;
-	if ((name && !bookmark_text(name, sizeof(list->entries[0].name))) ||
-	    (newname && !bookmark_text(newname, sizeof(list->entries[0].name))))
-		error("invalid bookmark name (1-127 bytes, no control characters)");
+	if (action == BM_APPLY) {
+		if (*args && !strcmp(*args, "--accept-copies")) {
+			copies = 1;
+			args++;
+		}
+		if (*args && !strcmp(*args, "--"))
+			args++;
+	} else {
+		name = *args ? *args++ : NULL;
+		newname = *args ? *args++ : NULL;
+		if (action == BM_PREVIEW)
+			pending_move.pid = 0;
+		if (*args || (name != NULL) != (action != BM_LIST) ||
+		    (newname != NULL) != (action == BM_RENAME || action == BM_PREVIEW))
+			goto usage;
+		if (action == BM_PREVIEW) {
+			if (!bookmark_path(name) || !bookmark_path(newname) || !strcmp(name, newname))
+				error("expected two distinct, normalized absolute directory paths");
+		} else if ((name && !bookmark_text(name, sizeof(list->entries[0].name))) ||
+		    (newname && !bookmark_text(newname, sizeof(list->entries[0].name))))
+			error("invalid bookmark name (1-127 bytes, no control characters)");
+	}
 	if (action == BM_SAVE || action == BM_REBIND) {
 		cwd = phys ? getpwd2() : getpwd();
 		if (!cwd || !bookmark_path(cwd))
@@ -169,10 +187,18 @@ bookmark_cmd(char **args, int phys, int getcwderr)
 		problem = "unsafe bookmark directory";
 	else {
 		problem = bookmark_read(dir, list, &old);
-		if (!problem && action != BM_LIST && action != BM_GO) {
-			problem = bookmark_edit(list, action, name, newname, cwd);
+		if (!problem && action == BM_PREVIEW)
+			problem = bookmark_preview(dir, base, list, &old, name, newname);
+		else if (!problem && action != BM_LIST && action != BM_GO) {
+			if (action == BM_APPLY)
+				problem = bookmark_apply(dir, base, list, &old, args, copies);
+			else
+				problem = bookmark_edit(list, action, name, newname, cwd);
 			if (!problem)
-				problem = bookmark_write(dir, base, list, &old);
+				problem = bookmark_write(dir, base, list, &old,
+				    action == BM_APPLY ? &pending_move : NULL);
+			if (!problem)
+				pending_move.pid = 0;
 		}
 	}
 	if (dir >= 0)
@@ -180,7 +206,9 @@ bookmark_cmd(char **args, int phys, int getcwderr)
 	INTON;
 	if (problem)
 		error("%s: %s", base, problem);
-	if (action == BM_LIST) {
+	if (action == BM_PREVIEW || action == BM_APPLY)
+		bookmark_report(action == BM_APPLY);
+	else if (action == BM_LIST) {
 		for (size_t i = 0; i < list->count; i++) {
 			struct bookmark *b = &list->entries[i];
 			INTOFF;
@@ -197,7 +225,7 @@ bookmark_cmd(char **args, int phys, int getcwderr)
 	}
 	return 0;
 usage:
-	error("usage: cd [-LP] -B [list | save NAME | go NAME | rename NAME NEW | remove NAME | rebind NAME]");
+	error("usage: cd [-LP] -B [list | save NAME | go NAME | rename NAME NEW | remove NAME | rebind NAME | preview OLD NEW | apply [--accept-copies] [--] [NAME ...]]");
 }
 
 int
