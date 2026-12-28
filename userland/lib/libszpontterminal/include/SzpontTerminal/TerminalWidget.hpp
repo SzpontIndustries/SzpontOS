@@ -96,6 +96,25 @@ protected:
     void on_focus_out(SzpontUI::Event &event) override;
 
 private:
+    // Only UI identifiers are translated. Dynamic fields are appended verbatim.
+    struct Message {
+        std::string en, pl;
+        Message() = default;
+        Message(const char *id);
+        static Message literal(std::string text);
+        const std::string &text() const;
+        bool empty() const { return en.empty(); }
+        void clear() { en.clear(); pl.clear(); }
+        Message &operator+=(const Message &part) { en += part.en; pl += part.pl; return *this; }
+        friend Message operator+(Message left, const Message &part) { left += part; return left; }
+        Message operator+(const std::string &data) const { return *this + literal(data); }
+        Message operator+(const char *id) const { return *this + Message(id); }
+    };
+    static Message export_error(int code);
+    void translate_controls();
+    void present_dialog(Message title, Message detail, Message action, std::function<void()> accept,
+                        Message alternative = {}, std::function<void()> other = {});
+    std::function<void()> refresh_dialog_;
     Palette profile_palette() const;
     void sync_profile_defaults();
     void publish_selection(SzpontUI::X11Backend::Channel channel);
@@ -124,7 +143,7 @@ private:
     void find_export(bool startup);
     std::string export_cursor_;
     void focus_input();
-    void show_notice(std::string message);
+    void show_notice(Message message);
     std::shared_ptr<SzpontUI::FilePicker> export_picker_;
     std::shared_ptr<SzpontUI::DialogPanel> replace_dialog_;
     std::shared_ptr<ExportJob> exporting_;
@@ -162,7 +181,8 @@ private:
     struct PasteReview {
         uint64_t epoch{};
         pid_t foreground{};
-        std::string text, summary;
+        std::string text;
+        Message summary;
         std::shared_ptr<DocumentJob> document;
         std::vector<size_t> pages{0};
         size_t next{};
@@ -187,7 +207,7 @@ private:
         bool search_pending{}, reveal_match{}, select_latest{};
         int search_steps{};
         std::string displayed_title;
-        std::string notice_message;
+        Message notice_message;
         SzpontUI::TimerId notice_timer{};
         std::optional<TerminalSession::SearchIndex> search;
         int active_match{-1};
@@ -240,7 +260,7 @@ private:
     void report_mouse(SzpontUI::MouseEvent &event, int code, bool release = false, size_t repeat = 1);
     bool send_special_key(uint32_t sym, SzpontUI::KeyModifiers mods, std::string_view text = {}, size_t repeat = 1);
     void reset_blink();
-    void show_toast(std::string text);
+    void show_toast(Message text);
     void paint_terminal(SzpontUI::Painter &painter, const Palette &pal);
     void paint_scrollbar(SzpontUI::Painter &painter, const Palette &pal);
     void paint_status_bar(SzpontUI::Painter &painter, const Palette &pal);
@@ -288,6 +308,7 @@ private:
     SzpontUI::Rect menu_rect_;
     int menu_hovered_{-1};
     std::vector<std::string> menu_items_{"Copy", "Paste", "Find", "Clear", "Zoom +", "Zoom -"};
+    size_t builtin_menu_count_{};
     std::vector<std::function<void()>> menu_actions_;
 
     // Interaction state
@@ -308,10 +329,11 @@ private:
     SzpontUI::Point last_click_pos_{};
     bool cursor_blink_on_{true};
     bool bell_flash_{false};
-    std::string toast_text_;
+    Message toast_text_;
     std::chrono::steady_clock::time_point toast_until_{};
 
     SzpontUI::ConnectionId theme_conn_{0};
+    SzpontUI::ConnectionId region_conn_{0};
     SzpontUI::ConnectionId term_conn_{0};
 };
 
