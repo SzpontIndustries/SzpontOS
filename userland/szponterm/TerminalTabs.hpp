@@ -28,6 +28,12 @@ struct WindowLayout {
 class TerminalTabs;
 struct ClosedTabQueue;
 struct HistoryOperation;
+struct ClosedProblem {
+    std::string reason;
+    size_t pane{};
+    bool empty() const { return reason.empty(); }
+    std::string text() const;
+};
 struct RestoreOperation;
 struct DocumentSetImport;
 enum class HistoryEdit;
@@ -76,6 +82,7 @@ public:
     void restore_session(const std::string &title = {}, const std::string &set = {}, bool startup = false,
                          const std::string &merge_payload = {});
     void finish_session_write();
+    void language_changed();
     void launch_error(const std::string &message);
     void close_window();
     void sync_attention();
@@ -94,7 +101,7 @@ private:
     void read_closed(HistoryEdit edit, std::function<void(TerminalTabs &, HistoryOperation &)> callback);
     void display_history(ClosedTabHistory history, int selected = 0);
     std::map<uint64_t, ClosedTab> marked_;
-    std::map<uint64_t, std::string> availability_;
+    std::map<uint64_t, ClosedProblem> availability_;
     std::vector<ClosedTab> reopening_;
     std::vector<std::pair<Tab, SessionDirectory>> staged_panes_;
     void reopen_pane(HistoryEntry entry);
@@ -214,6 +221,8 @@ private:
     void layout_tabs(bool reveal_active);
     void scroll_tabs(int delta);
     void toggle_sessions();
+    void show_actions(Tab tab);
+    std::vector<std::function<void(TerminalTabs &)>> actions_;
     struct Transcript;
     std::shared_ptr<Transcript> transcript_;
     void choose_transcript();
@@ -254,7 +263,9 @@ private:
     struct FolderSource {
         std::weak_ptr<SzpontTerminal::TerminalWidget> view;
         pid_t leader;
-        std::string label;
+        size_t tab, pane;
+        std::string title;
+        std::string label() const;
         SessionDirectory directory;
         bool selected{};
         std::string problem{};
@@ -328,6 +339,7 @@ private:
 
     // Standalone terminal preferences dialog
     std::shared_ptr<SzpontUI::Window> prefs_win_;
+    std::function<void()> refresh_preferences_;
     using ResumeClose = std::function<void()>;
     std::function<bool(ResumeClose)> defer_exit_;
     bool waiting_preferences_{};

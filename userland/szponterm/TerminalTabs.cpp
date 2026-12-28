@@ -1,4 +1,5 @@
 #include "TerminalTabs.hpp"
+#include "TerminalLocale.hpp"
 #include "DocumentSetImport.hpp"
 #include "../lib/libszpontterminal/src/ExportRecovery.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
@@ -236,7 +237,7 @@ bool clean_path(const std::string &path, bool literal = false) {
 
 // Escape for list rows only; the NUL records and PTY paths stay byte-for-byte intact.
 std::string folder_label(const std::string &path) {
-    if (!Utf8::valid(path)) return "[Invalid UTF-8]";
+    if (!Utf8::valid(path)) return tr("[Invalid UTF-8]");
     std::string text;
     for (unsigned char c : path) {
         if (c == '\\') text += "\\\\";
@@ -475,23 +476,47 @@ struct LayoutIndex {
     }
 };
 
+// Only IDs and unmodified values cross the worker boundary. In particular a
+// user can name a tab "Closed" or "(automatic)" without it being translated.
+struct SessionConflict {
+    const char *reason{};
+    std::optional<Id> slot{};
+    bool decision{};
+    std::string local{}, disk{};
+
+    bool empty() const { return !reason; }
+    std::string title() const {
+        std::string text = tr(reason);
+        if (slot) text += decision ? " #" + std::to_string(*slot) : " (#" + std::to_string(*slot) + ")";
+        return text;
+    }
+    std::string detail() const {
+        auto describe = [this](const std::string &value) -> std::string {
+            if (std::string_view(reason) == "Closed vs edited tab")
+                return value.empty() ? tr("Closed") : tr("Keep ") + value;
+            if (value.empty() && std::string_view(reason) == "Tab name") return tr("(automatic)");
+            return value;
+        };
+        return tr("Local: ") + describe(local) + "\n" + tr("Disk: ") + describe(disk);
+    }
+};
+
 struct LayoutMerge {
     LayoutIndex base, local, disk;
     const std::vector<bool> &choices;
     size_t choice{};
-    std::string conflict, detail;
+    SessionConflict conflict;
     LayoutMerge(const Layouts &b, const Layouts &l, const Layouts &d, const std::vector<bool> &answers)
         : base(b), local(l), disk(d), choices(answers) {}
 
-    bool choose_disk(Id id, const std::string &field, const std::string &mine, const std::string &theirs) {
+    bool choose_disk(Id id, const char *field, const std::string &mine, const std::string &theirs) {
         if (choice < choices.size()) return choices[choice++];
-        conflict = field + " #" + std::to_string(id);
-        detail = "Local: " + mine + "\nDisk: " + theirs;
+        conflict = {field, id, true, mine, theirs};
         return false;
     }
 
-    bool reject(const std::string &reason, Id id) {
-        conflict = reason + " (#" + std::to_string(id) + ")";
+    bool reject(const char *reason, Id id) {
+        conflict = {reason, id};
         return false;
     }
 
@@ -551,8 +576,8 @@ struct LayoutMerge {
                 }
                 if (!edited) continue;
                 auto &tab = *surviving->tab;
-                auto label = "Keep " + (tab.name.empty() ? tab.path : tab.name);
-                bool use_disk = choose_disk(id, "Closed vs edited tab", l ? label : "Closed", d ? label : "Closed");
+                const auto &label = tab.name.empty() ? tab.path : tab.name;
+                bool use_disk = choose_disk(id, "Closed vs edited tab", l ? label : "", d ? label : "");
                 if (!conflict.empty()) return false;
                 if (use_disk == bool(d)) {
                     tabs[id] = tab;
@@ -579,8 +604,7 @@ struct LayoutMerge {
                 }
                 if (l->tab->name != d->tab->name && d->tab->name != b->tab->name) {
                     if (l->tab->name == b->tab->name || choose_disk(id, "Tab name",
-                        l->tab->name.empty() ? "(automatic)" : l->tab->name,
-                        d->tab->name.empty() ? "(automatic)" : d->tab->name)) tab.name = d->tab->name;
+                        l->tab->name, d->tab->name)) tab.name = d->tab->name;
                     if (!conflict.empty()) return false;
                 }
             }
@@ -1007,14 +1031,18 @@ struct RestoreOperation {
 
 enum class HistoryEdit { Capture, Inspect, PlanRepair, Repair, Reopen, Check, Add, Claim, Failed, Remove, Clear, Disable, Enable };
 
-static std::string closed_problem(const ClosedTab &entry, size_t *selected = nullptr) {
-    if (entry.owner) return "Unconfirmed restore";
+std::string ClosedProblem::text() const {
+    return (pane ? tr("Pane ") + std::to_string(pane) + ": " : "") + reason_text(reason);
+}
+
+static ClosedProblem closed_problem(const ClosedTab &entry, size_t *selected = nullptr) {
+    if (entry.owner) return {"Unconfirmed restore"};
     for (size_t i = 0; i < entry.panes.size(); ++i) {
         const auto &pane = entry.panes[i];
         SessionDirectory dir{pane.path, pane.identity};
         auto problem = prepare_directory(dir);
         if (selected && (pane.slot.focused || !problem.empty())) *selected = i;
-        if (!problem.empty()) return "Pane " + std::to_string(i + 1) + ": " + problem;
+        if (!problem.empty()) return {problem, i + 1};
     }
     return {};
 }
@@ -1028,7 +1056,7 @@ struct HistoryOperation {
     SessionDirectory root;
     bool skipped{};
     std::map<uint64_t, ClosedTab> choices;
-    std::map<uint64_t, std::string> availability;
+    std::map<uint64_t, ClosedProblem> availability;
     file_version_t version{}, directory{}, base{}, staged{};
     uint64_t published_id{};
     std::function<void(HistoryOperation &)> complete;
@@ -1257,7 +1285,7 @@ struct TerminalTabs::SessionWrite {
     pthread_t thread{};
     Publication result{Publication::Failed};
     bool replace{}, needs_merge{}, unreadable{}, merged{}, recovery_failed{}, disk_only{};
-    std::string conflict, detail;
+    SessionConflict conflict;
     std::vector<bool> choices;
     std::atomic<bool> done{false};
 
@@ -1290,7 +1318,7 @@ struct TerminalTabs::SessionWrite {
         choices.clear();
         observed = current;
         task = Task::Sync;
-        conflict = "Another layout superseded this save.";
+        conflict = {"Another layout superseded this save."};
         result = Publication::Conflict;
     }
 
@@ -1298,7 +1326,7 @@ struct TerminalTabs::SessionWrite {
         Catalog disk;
         if (!disk.read(observed)) return false;
         result = Publication::Conflict;
-        conflict = "Session set changed. Reopen the list to review.";
+        conflict = {"Session set changed. Reopen the list to review."};
         if (disk.payload(key) != catalog.payload(key)) return false;
         // The history position and startup choice belong to the reviewed file.
         if (edit == Edit::Recover && (!same_version(version, observed) || disk.sets.count(key) ||
@@ -1317,7 +1345,7 @@ struct TerminalTabs::SessionWrite {
             if (disk.startup == key) disk.startup = destination;
         } else {
             if (!disk.sets.count(key) && disk.sets.size() >= max_sets) {
-                conflict = "32 sets already saved. Delete a set first.";
+                conflict = {"32 sets already saved. Delete a set first."};
                 return false;
             }
             // A cached identity may have disappeared since the last cwd
@@ -1357,7 +1385,6 @@ struct TerminalTabs::SessionWrite {
                 LayoutMerge merge(baseline, layouts, remote, choices);
                 if (!merge.merge(candidate)) {
                     conflict = merge.conflict;
-                    detail = merge.detail;
                     return false;
                 }
                 merged = true;
@@ -1381,7 +1408,7 @@ struct TerminalTabs::SessionWrite {
             if (!recover(profile)) return;
             file_version_t current{};
             candidate.clear();
-            detail.clear();
+            conflict = {};
             merged = false;
             std::string data;
             if (edit != Edit::Automatic) {
@@ -1390,7 +1417,7 @@ struct TerminalTabs::SessionWrite {
             else if (replace || layouts.empty()) {
                 if (!same_version(current, version)) {
                     observed = current;
-                    conflict = "Layout changed since review.";
+                    conflict = {"Layout changed since review."};
                     result = Publication::Conflict;
                     return;
                 }
@@ -1408,13 +1435,12 @@ struct TerminalTabs::SessionWrite {
                 observed = inspected;
                 result = Publication::Conflict;
                 if (unreadable || disk.empty()) {
-                    conflict = disk.empty() ? "Saved session was cleared." : "No shared session baseline.";
+                    conflict = {disk.empty() ? "Saved session was cleared." : "No shared session baseline."};
                     return;
                 }
                 LayoutMerge merge(baseline, layouts, disk, choices);
                 if (!merge.merge(candidate)) {
                     conflict = merge.conflict;
-                    detail = merge.detail;
                     return;
                 }
                 merged = true;
@@ -1433,7 +1459,7 @@ struct TerminalTabs::SessionWrite {
             }
             return;
         }
-        conflict = "Session keeps changing. Retry the merge.";
+        conflict = {"Session keeps changing. Retry the merge."};
         result = Publication::Conflict;
     }
 
@@ -1544,8 +1570,8 @@ void TerminalTabs::run_session_job(Job job) {
     if (!tabs_.empty()) {
         if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
         if (saving)
-            dialog_->present("Saving terminal session…", "The write will finish in the background.\nCancel keeps this window open.", "Stay Open", {});
-        else dialog_->present("Reading terminal session…", "Cancel returns to your tabs.", "Back", {});
+            dialog_->present(tr("Saving terminal session…"), tr("The write will finish in the background.\nCancel keeps this window open."), tr("Stay Open"), {});
+        else dialog_->present(tr("Reading terminal session…"), tr("Cancel returns to your tabs."), tr("Back"), {});
     }
     write_timer_ = Application::instance()->set_interval(25, [weak = weak_from_this()] {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
@@ -1574,8 +1600,8 @@ void TerminalTabs::session_result(Job job) {
             dialog_->arrange({0, 0, width(), height()});
         }
         bool reading = job->task == Task::Restore || job->edit == SessionWrite::Edit::List;
-        dialog_->present("Session recovery pending", "Check disk space and permissions.\nRetry verifies the interrupted save.",
-            "Retry", [this, job] { run_session_job(job); }, reading ? "Open Disk" : "Keep Disk", [this, job, reading] {
+        dialog_->present(tr("Session recovery pending"), tr("Check disk space and permissions.\nRetry verifies the interrupted save."),
+            tr("Retry"), [this, job] { run_session_job(job); }, reading ? tr("Open Disk") : tr("Keep Disk"), [this, job, reading] {
                 if (!reading) return;
                 job->disk_only = true;
                 run_session_job(job);
@@ -1589,9 +1615,9 @@ void TerminalTabs::session_result(Job job) {
     }
     if (job->task == Task::InspectClear) {
         if (stay_open_) return;
-        if (job->result != Publication::Saved) return session_notice("Cannot access the saved session.");
-        dialog_->present("Clear saved session?", "Tabs stay open. No windows will save on exit.",
-            "Clear", [this, job] {
+        if (job->result != Publication::Saved) return session_notice(tr("Cannot access the saved session."));
+        dialog_->present(tr("Clear saved session?"), tr("Tabs stay open. No windows will save on exit."),
+            tr("Clear"), [this, job] {
                 // Publish a tombstone even when the file was absent at startup.
                 job->layouts.clear();
                 job->task = Task::Publish;
@@ -1626,21 +1652,21 @@ void TerminalTabs::session_result(Job job) {
     case Publication::Saved:
         return proceed();
     case Publication::Conflict:
-        if (!job->detail.empty()) {
-            dialog_->present(job->conflict, job->detail,
-                "Use Local", [job, retry] { job->choices.push_back(false); retry(); },
-                "Use Disk", [job, retry] { job->choices.push_back(true); retry(); });
+        if (job->conflict.decision) {
+            dialog_->present(job->conflict.title(), job->conflict.detail(),
+                tr("Use Local"), [job, retry] { job->choices.push_back(false); retry(); },
+                tr("Use Disk"), [job, retry] { job->choices.push_back(true); retry(); });
             break;
         }
         if (job->task == Task::Sync) {
-            dialog_->present("Saved session changed", job->conflict + "\nCancel returns to your tabs.",
-                             "Keep Disk", proceed);
+            dialog_->present(tr("Saved session changed"), job->conflict.title() + tr("\nCancel returns to your tabs."),
+                             tr("Keep Disk"), proceed);
             break;
         }
-        dialog_->present("Session conflict", job->conflict + "\nKeep Disk discards local changes.",
-            "Keep Disk", proceed, "Review", [this, job, retry, clearing] {
-                dialog_->present("Replace saved session?", "Retry checks the latest layout.\nReplacement discards all disk-only edits.",
-                    "Retry", retry, clearing ? "Clear" : "Replace", [this, job] {
+        dialog_->present(tr("Session conflict"), job->conflict.title() + tr("\nKeep Disk discards local changes."),
+            tr("Keep Disk"), proceed, tr("Review"), [this, job, retry, clearing] {
+                dialog_->present(tr("Replace saved session?"), tr("Retry checks the latest layout.\nReplacement discards all disk-only edits."),
+                    tr("Retry"), retry, clearing ? tr("Clear") : tr("Replace"), [this, job] {
                         job->version = job->observed;
                         job->replace = true;
                         job->task = Task::Publish;
@@ -1649,18 +1675,18 @@ void TerminalTabs::session_result(Job job) {
             });
         break;
     case Publication::Unknown:
-        dialog_->present("Save outcome unknown", "Check the published version before retrying.\nCancel returns to your tabs.",
-                         "Check", retry);
+        dialog_->present(tr("Save outcome unknown"), tr("Check the published version before retrying.\nCancel returns to your tabs."),
+                         tr("Check"), retry);
         break;
     case Publication::Unsynced:
         job->task = Task::Sync;
-        dialog_->present("Directory sync failed", "Layout published, but may not survive a crash.\nRetry sync or accept the risk.",
-                         "Retry", retry, clearing ? "Accept" : "Close", proceed);
+        dialog_->present(tr("Directory sync failed"), tr("Layout published, but may not survive a crash.\nRetry sync or accept the risk."),
+                         tr("Retry"), retry, clearing ? tr("Accept") : tr("Close"), proceed);
         break;
     case Publication::Failed:
-        dialog_->present(clearing ? "Cannot clear session" : "Cannot save session",
-            "Check free space and permissions.\nCancel returns to your tabs.", "Retry", retry,
-            clearing ? "Keep Disk" : "Skip Save", proceed);
+        dialog_->present(clearing ? tr("Cannot clear session") : tr("Cannot save session"),
+            tr("Check free space and permissions.\nCancel returns to your tabs."), tr("Retry"), retry,
+            clearing ? tr("Keep Disk") : tr("Skip Save"), proceed);
         break;
     }
 }
@@ -1668,10 +1694,10 @@ void TerminalTabs::session_result(Job job) {
 std::string TerminalTabs::tab_title(const TerminalWidget &tab) const {
     auto it = names_.find(&tab);
     const auto &title = it == names_.end() ? tab.title() : it->second;
-    if (tab.closing()) return "[Closing] " + title;
+    if (tab.closing()) return tr("[Closing] ") + title;
     auto shell = shell_dirs_.find(&tab);
     if (shell != shell_dirs_.end() && shell->second.failed)
-        return "[Retry] " + (title.empty() ? shell->second.path : title);
+        return tr("[Retry] ") + (title.empty() ? shell->second.path : title);
     if (tab.finished()) return "[" + tab.exit_label() + "] " + title;
     return title;
 }
@@ -1705,6 +1731,10 @@ private:
     uint64_t activations_{};
 };
 
+std::string TerminalTabs::FolderSource::label() const {
+    return tr("Tab ") + std::to_string(tab) + tr(" / Pane ") + std::to_string(pane) + title;
+}
+
 void TerminalTabs::browse_folders(FolderScope scope, Tab origin) {
     if (tabs_.empty() || closing_window_ || dialog_->is_visible()) return;
     if (scope == FolderScope::Project && failed_project_) return recover_project();
@@ -1727,8 +1757,7 @@ void TerminalTabs::browse_folders(FolderScope scope, Tab origin) {
             auto saved = shell_dirs_.find(view.get());
             if (saved != shell_dirs_.end() && saved->second.path == dir.path)
                 dir.identity = saved->second.identity;
-            auto label = "Tab " + std::to_string(i + 1) + " / Pane " + std::to_string(j + 1);
-            std::string problem;
+            std::string label, problem;
             if (exporting_folders_) {
                 auto title = tab_title(*tabs_[i].selected);
                 if (!title.empty() && valid_name(title)) label += " · " + title;
@@ -1738,10 +1767,10 @@ void TerminalTabs::browse_folders(FolderScope scope, Tab origin) {
                     problem = "Unavailable or replaced";
             } else if (clean_path(dir.path) && !dir.identity.filesystem) check_directory(dir);
             bool selected = !choosing || (exporting_folders_ && problem.empty());
-            folder_sources_.push_back({view, leader, std::move(label), std::move(dir), selected, std::move(problem)});
+            folder_sources_.push_back({view, leader, i + 1, j + 1, std::move(label), std::move(dir), selected, std::move(problem)});
         }
     }
-    if (folder_sources_.empty()) return session_notice("No running panes available.");
+    if (folder_sources_.empty()) return session_notice(tr("No running panes available."));
     if (choosing) return show_folders(1);
     open_folders(std::move(folder_sources_));
 }
@@ -1754,20 +1783,20 @@ void TerminalTabs::show_folders(int index) {
         count += source.selected;
         const auto &path = source.directory.path;
         if (exporting_folders_) {
-            std::string status = source.problem;
-            if (status.empty()) status = !source.selected ? "Available" :
-                project.add(source.directory) ? "Ready" : "Duplicate · saved once";
-            rows.push_back({(source.selected ? "[x] " : "[ ] ") + source.label +
+            std::string status = reason_text(source.problem);
+            if (status.empty()) status = !source.selected ? tr("Available") :
+                project.add(source.directory) ? tr("Ready") : tr("Duplicate · saved once");
+            rows.push_back({(source.selected ? "[x] " : "[ ] ") + source.label() +
                             (clean_path(path, true) ? " — " + folder_label(path) : ""), status, {}});
             continue;
         }
-        rows.push_back({(source.selected ? "[x] " : "[ ] ") + source.label + " — " +
-                        (clean_path(path) ? path : "Folder unavailable"), {}, {}});
+        rows.push_back({(source.selected ? "[x] " : "[ ] ") + source.label() + " — " +
+                        (clean_path(path) ? path : tr("Folder unavailable")), {}, {}});
     }
     if (exporting_folders_)
-        rows.front() = {"Save project folders (.files0)…", std::to_string(count) + " selected · " +
-                        std::to_string(project.identities.size()) + " unique", {}};
-    else rows.front() = {"Open selected folders in Szponter", std::to_string(count) + " selected", {}};
+        rows.front() = {tr("Save project folders (.files0)…"), std::to_string(count) + tr(" selected · ") +
+                        std::to_string(project.identities.size()) + tr(" unique"), {}};
+    else rows.front() = {tr("Open selected folders in Szponter"), std::to_string(count) + tr(" selected"), {}};
     layout_tabs(false);
     sessions_->set_entries(std::move(rows), sessions_->is_visible());
     sessions_->set_selected(index);
@@ -1816,8 +1845,8 @@ void TerminalTabs::export_folders(std::vector<FolderSource> sources) {
 }
 
 void TerminalTabs::pick_project_target(std::shared_ptr<ProjectExport> job) {
-    project_picker_ = std::make_shared<FilePicker>("Save project folders", true, home_directory(), &window_,
-        std::vector<FilePicker::Filter>{{"Project folders", {"files0"}}});
+    project_picker_ = std::make_shared<FilePicker>(tr("Save project folders"), true, home_directory(), &window_,
+        std::vector<FilePicker::Filter>{{tr("Project folders"), {"files0"}}});
     project_picker_->set_save_extension(".files0");
     project_picker_->set_save_requirements({job->project.files0.size()});
     project_picker_->on_save().connect([weak = weak_from_this(), job](const FilePicker::SaveTarget &target) {
@@ -1848,10 +1877,10 @@ void TerminalTabs::save_project(std::shared_ptr<ProjectExport> job) {
         return true;
     });
     failed_project_.reset();
-    if (stale) return session_notice("A session or folder changed. Review project folders again.");
-    if (result == Publication::Unsynced) return session_notice("Project saved, but directory sync failed.");
+    if (stale) return session_notice(tr("A session or folder changed. Review project folders again."));
+    if (result == Publication::Unsynced) return session_notice(tr("Project saved, but directory sync failed."));
     if (result == Publication::Saved)
-        return session_notice("Saved " + std::to_string(job->project.identities.size()) + " unique folders to\n" + job->target.path);
+        return session_notice(tr("Saved ") + std::to_string(job->project.identities.size()) + tr(" unique folders to\n") + job->target.path);
     failed_project_ = job;
     recover_project();
 }
@@ -1859,13 +1888,13 @@ void TerminalTabs::save_project(std::shared_ptr<ProjectExport> job) {
 void TerminalTabs::recover_project() {
     auto job = failed_project_;
     if (!job || closing_window_ || retired_ || (project_picker_ && project_picker_->is_visible())) return;
-    auto detail = "files0 · " + std::to_string(job->project.files0.size()) + " bytes\n" + job->target.path;
-    dialog_->present(ExportRecovery::reason(job->error), detail,
-        "Save elsewhere…", [this, job] { pick_project_target(job); },
-        "Retry / discard…", [this, job, detail] {
-            dialog_->present("Unsaved project folders", detail,
-                "Retry", [this, job] { save_project(job); },
-                "Discard export", [this] { failed_project_.reset(); });
+    auto detail = tr("files0 · ") + std::to_string(job->project.files0.size()) + tr(" bytes\n") + job->target.path;
+    dialog_->present(project_error(job->error, ExportRecovery::reason(job->error)), detail,
+        tr("Save elsewhere…"), [this, job] { pick_project_target(job); },
+        tr("Retry / discard…"), [this, job, detail] {
+            dialog_->present(tr("Unsaved project folders"), detail,
+                tr("Retry"), [this, job] { save_project(job); },
+                tr("Discard export"), [this] { failed_project_.reset(); });
         });
 }
 
@@ -1883,25 +1912,25 @@ void TerminalTabs::open_folders(std::vector<FolderSource> sources) {
         if (!source.selected) continue;
         auto view = source.view.lock();
         auto &dir = source.directory;
-        auto label = source.label;
+        auto label = source.label();
         if (clean_path(dir.path)) label += "\n" + dir.path;
         auto fail = [&](const std::string &reason) { batch->errors.push_back(reason + "\n" + label); };
         if (!view || view->parent() != this || view->closing() || view->finished() ||
             source.leader <= 1 || view->activity().leader != source.leader) {
-            fail("Session ended, moved or restarted");
+            fail(tr("Session ended, moved or restarted"));
             continue;
         }
         if (!clean_path(dir.path)) {
-            fail("Cannot read the live session folder");
+            fail(tr("Cannot read the live session folder"));
             continue;
         }
         if (!dir.identity.filesystem) {
-            fail(access(dir.path.c_str(), F_OK) && errno == ENOENT ? "Folder missing" : "Cannot verify folder access");
+            fail(access(dir.path.c_str(), F_OK) && errno == ENOENT ? tr("Folder missing") : tr("Cannot verify folder access"));
             continue;
         }
         auto error = prepare_directory(dir);
         if (!error.empty() || access(dir.path.c_str(), R_OK | X_OK)) {
-            fail(error.empty() ? "Folder inaccessible" : error);
+            fail(error.empty() ? tr("Folder inaccessible") : reason_text(error));
             continue;
         }
         std::vector<std::string> args{Launch::file_manager};
@@ -1914,12 +1943,12 @@ void TerminalTabs::open_folders(std::vector<FolderSource> sources) {
             Launch::File file{dir.path, dir.identity, {}};
             args.insert(args.end(), {Launch::directory, dir.path});
             if (szpont_lversion(parent.c_str(), &file.parent) || !Launch::attach(args, {file})) {
-                fail("Cannot verify parent folder");
+                fail(tr("Cannot verify parent folder"));
                 continue;
             }
         }
         if (view->working_directory() != dir.path) {
-            fail("Session ended or folder changed; select again");
+            fail(tr("Session ended or folder changed; select again"));
             continue;
         }
         if (std::any_of(opened.begin(), opened.end(), [&](const auto &id) {
@@ -1940,7 +1969,7 @@ void TerminalTabs::open_folders(std::vector<FolderSource> sources) {
             _exit(127);
         }
         if (pid < 0) {
-            fail("Cannot start Szponter");
+            fail(tr("Cannot start Szponter"));
             continue;
         }
         opened.push_back(dir.identity);
@@ -1955,8 +1984,8 @@ void TerminalTabs::open_folders(std::vector<FolderSource> sources) {
             if (!result || (result < 0 && errno == EINTR)) { ++it; continue; }
             int code = result > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
             if (code) {
-                const char *reason = code == Launch::stale_result ? "Folder changed or inaccessible" :
-                                     code == 126 || code == 127 ? "Cannot start Szponter" : "Szponter failed";
+                const char *reason = code == Launch::stale_result ? tr("Folder changed or inaccessible") :
+                                     code == 126 || code == 127 ? tr("Cannot start Szponter") : tr("Szponter failed");
                 batch->errors.push_back(reason + ("\n" + it->second));
             }
             it = batch->children.erase(it);
@@ -1975,7 +2004,11 @@ void TerminalTabs::open_folders(std::vector<FolderSource> sources) {
 struct TerminalTabs::Transcript {
     struct Source {
         std::weak_ptr<TerminalWidget> view;
-        std::string header;
+        size_t tab, pane;
+        std::string title;
+        std::string header() const {
+            return tr("=== Tab ") + std::to_string(tab) + tr(" / Pane ") + std::to_string(pane) + title + " ===";
+        }
     };
     std::vector<Source> sources;
     std::vector<size_t> order;
@@ -1993,42 +2026,40 @@ void TerminalTabs::choose_transcript() try {
         for (size_t j = 0; j < panes.size(); ++j) {
             const auto &view = panes[j].view;
             if (!view->transcript_source()) continue;
-            auto header = "=== Tab " + std::to_string(i + 1) + " / Pane " + std::to_string(j + 1);
             auto title = tab_title(*view);
             bool safe = !title.empty() && valid_name(title);
             for (size_t pos = 0; safe && pos < title.size();) {
                 auto cp = StringUtils::decode_utf8(title, pos);
                 safe = !(cp >= 0x80 && cp <= 0x9f) && cp != 0x2028 && cp != 0x2029;
             }
-            if (safe) header += " — " + title;
-            draft->sources.push_back({view, header + " ==="});
+            draft->sources.push_back({view, i + 1, j + 1, safe ? " — " + title : ""});
         }
     }
-    if (draft->sources.empty()) return session_notice("No running terminals to export");
+    if (draft->sources.empty()) return session_notice(tr("No running terminals to export"));
     transcript_ = std::move(draft);
     show_transcript(3);
 } catch (const std::bad_alloc &) {
     hide_sessions();
-    session_notice("Not enough memory for transcript");
+    session_notice(tr("Not enough memory for transcript"));
 }
 
 void TerminalTabs::show_transcript(int selected) {
     const auto &draft = *transcript_;
     std::vector<ListEntry> rows;
-    std::string range = draft.history ? "Full history" : "Visible rows";
+    std::string range = draft.history ? tr("Full history") : tr("Visible rows");
     if (draft.preview) {
-        rows.push_back({"Save UTF-8 transcript…", range, {}});
-        rows.push_back({"Back to selection", "Click header to move up", {}});
-        for (auto index : draft.order) rows.push_back({draft.sources[index].header, {}, {}});
+        rows.push_back({tr("Save UTF-8 transcript…"), range, {}});
+        rows.push_back({tr("Back to selection"), tr("Click header to move up"), {}});
+        for (auto index : draft.order) rows.push_back({draft.sources[index].header(), {}, {}});
     } else {
-        rows.push_back({draft.order.empty() ? "Choose panes below in export order" : "Preview headers and order…",
-                        std::to_string(draft.order.size()) + " selected", {}});
-        rows.push_back({"Range: " + range, "Click to switch", {}});
-        rows.push_back({draft.order.empty() ? "Select all panes" : "Clear selection", "Select in export order", {}});
+        rows.push_back({draft.order.empty() ? tr("Choose panes below in export order") : tr("Preview headers and order…"),
+                        std::to_string(draft.order.size()) + tr(" selected"), {}});
+        rows.push_back({tr("Range: ") + range, tr("Click to switch"), {}});
+        rows.push_back({draft.order.empty() ? tr("Select all panes") : tr("Clear selection"), tr("Select in export order"), {}});
         for (size_t i = 0; i < draft.sources.size(); ++i) {
             auto it = std::find(draft.order.begin(), draft.order.end(), i);
             auto mark = it == draft.order.end() ? "[ ] " : "[" + std::to_string(it - draft.order.begin() + 1) + "] ";
-            rows.push_back({mark + draft.sources[i].header, {}, {}});
+            rows.push_back({mark + draft.sources[i].header(), {}, {}});
         }
     }
     layout_tabs(false);
@@ -2074,30 +2105,37 @@ void TerminalTabs::select_transcript(int index) try {
     for (auto i : order) {
         const auto &source = draft->sources[i];
         auto view = source.view.lock();
-        if (!view || view->parent() != this) return session_notice("Pane closed or moved; select again");
-        const auto extra = source.header.size() + (document.empty() ? 1 : 3);
-        if (extra > max_text_bytes - document.size()) return session_notice("Transcript exceeds 2 MiB");
+        if (!view || view->parent() != this) return session_notice(tr("Pane closed or moved; select again"));
+        const auto header = source.header();
+        const auto extra = header.size() + (document.empty() ? 1 : 3);
+        if (extra > max_text_bytes - document.size()) return session_notice(tr("Transcript exceeds 2 MiB"));
         if (!document.empty()) document += "\n\n";
-        document += source.header;
+        document += header;
         document += '\n';
-        if (auto error = view->append_transcript(document, draft->history)) return session_notice(error);
+        if (auto error = view->append_transcript(document, draft->history)) return session_notice(reason_text(error));
     }
     current()->export_transcript(std::move(document));
 } catch (const std::bad_alloc &) {
     hide_sessions();
-    session_notice("Not enough memory for transcript");
+    session_notice(tr("Not enough memory for transcript"));
 }
 
 TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
     : Widget("TerminalTabs"), workspace_(workspace), window_order_(workspace.next_order++), window_(window) {
     sessions_ = std::make_shared<SessionMenu>([this] {
-        menu_job_.reset(); closed_tabs_.reset(); transcript_.reset(); pane_targets_.clear(); folder_sources_.clear();
+        menu_job_.reset(); closed_tabs_.reset(); transcript_.reset(); pane_targets_.clear(); folder_sources_.clear(); actions_.clear();
     });
     sessions_->on_activated.connect([this](int index) {
         if (sessions_->is_visible() && menu_job_ && !dialog_->is_visible() && !closing_window_)
             return select_set(index);
         // Every mutation of tabs_ dismisses the menu via switch_tab.
         if (!sessions_->is_visible() || dialog_->is_visible() || closing_window_ || index < 0) return;
+        if (!actions_.empty()) {
+            if (size_t(index) >= actions_.size()) return;
+            auto invoke = std::move(actions_[index]);
+            hide_sessions();
+            return invoke(*this);
+        }
         if (!pane_targets_.empty()) {
             if (size_t(index) < pane_targets_.size()) move_pane(pane_targets_[index]);
             return;
@@ -2112,6 +2150,7 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
         else if (index == static_cast<int>(tabs_.size()) + 3) choose_documents(true);
         else if (index == static_cast<int>(tabs_.size()) + 4) choose_project(true);
         else if (index == static_cast<int>(tabs_.size()) + 5) choose_project(false);
+        else if (index == static_cast<int>(tabs_.size()) + 6) show_actions(current());
     });
     name_input_->set_visible(false);
     repairs_ = std::make_shared<ListBox>();
@@ -2123,7 +2162,7 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
         else select_repair(index);
     });
     dialog_->add_child(repairs_);
-    name_input_->set_placeholder("Automatic title");
+    name_input_->set_placeholder(tr("Automatic title"));
     dialog_->add_child(name_input_);
     name_input_->on_return_pressed.connect([this](const std::string &name) {
         auto submit = submit_input_;
@@ -2264,13 +2303,13 @@ void TerminalTabs::split_pane(bool columns) {
     auto &tab = tabs_[active_tab_];
     auto it = std::find_if(tab.panes.begin(), tab.panes.end(), [&](const Pane &p) { return p.view == source; });
     if (it->slot.path.size() >= 2 * max_depth || all_panes().size() >= max_tabs)
-        return session_notice("Pane limit reached.");
+        return session_notice(tr("Pane limit reached."));
     if ((columns ? source->width() : source->height()) < ui_px(columns ? 240 : 120))
-        return session_notice("Enlarge the terminal before splitting this pane.");
+        return session_notice(tr("Enlarge the terminal before splitting this pane."));
     SessionDirectory dir{source->working_directory()};
     if (dir.path.empty()) dir.path = home_directory();
     auto error = prepare_directory(dir);
-    if (!error.empty()) return launch_error(error);
+    if (!error.empty()) return launch_error(reason_text(error));
     auto view = std::make_shared<TerminalWidget>();
     dir.failed = true;
     dir.slot = split_slot(it->slot, columns);
@@ -2354,20 +2393,20 @@ void TerminalTabs::rename_tab(Tab tab) {
     hide_sessions();
     if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
     editing_ = tab;
-    name_input_->set_placeholder("Automatic title");
+    name_input_->set_placeholder(tr("Automatic title"));
     auto it = names_.find(tab.get());
     name_input_->set_text(it == names_.end() ? "" : it->second);
     name_input_->set_visible(true);
     // DialogPanel dismisses (and clears editing_) before invoking either action.
-    dialog_->present("Rename Tab", "", "Save", [this, weak = editing_] {
+    dialog_->present(tr("Rename Tab"), "", tr("Save"), [this, weak = editing_] {
         apply_name(weak.lock(), name_input_->text());
-    }, "Auto", [this, weak = editing_] { apply_name(weak.lock(), {}); });
+    }, tr("Auto"), [this, weak = editing_] { apply_name(weak.lock(), {}); });
     name_input_->set_focus();
 }
 
 void TerminalTabs::apply_name(Tab tab, std::string name) {
     if (!tab || tab->parent() != this || tab->closing() || closing_window_) return;
-    if (!valid_name(name)) return session_notice("Use a single-line UTF-8 name of at most 255 bytes.");
+    if (!valid_name(name)) return session_notice(tr("Use a single-line UTF-8 name of at most 255 bytes."));
     if (name.find_first_not_of(' ') == std::string::npos) names_.erase(tab.get());
     else names_[tab.get()] = std::move(name);
     sync_window_title();
@@ -2422,12 +2461,12 @@ void TerminalTabs::launch_error(const std::string &message) {
     else previous_focus_.reset();
     add_child(dialog_);
     dialog_->arrange({0, 0, width(), height()});
-    dialog_->present("Could not start terminal", message, tabs_.empty() ? "Close" : "OK", {});
+    dialog_->present(tr("Could not start terminal"), message, tabs_.empty() ? tr("Close") : tr("OK"), {});
 }
 
 void TerminalTabs::session_notice(const std::string &message) {
     if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
-    dialog_->present("Terminal session", message, "OK", {});
+    dialog_->present(tr("Terminal session"), message, tr("OK"), {});
 }
 
 bool TerminalTabs::session_busy() const {
@@ -2461,8 +2500,8 @@ void TerminalTabs::recover_restore(Job job) {
         if (!op->acquire()) {
             add_child(dialog_);
             dialog_->arrange({0, 0, width(), height()});
-            dialog_->present("Restore unavailable", "Another terminal owns recovery or its journal cannot be read.\nNo saved layout will be replaced.",
-                "Retry", [this, job] { recover_restore(job); }, tabs_.empty() ? "New shell" : "Back",
+            dialog_->present(tr("Restore unavailable"), tr("Another terminal owns recovery or its journal cannot be read.\nNo saved layout will be replaced."),
+                tr("Retry"), [this, job] { recover_restore(job); }, tabs_.empty() ? tr("New shell") : tr("Back"),
                 [this, job] { if (tabs_.empty()) add_tab({}, job->title); });
             return;
         }
@@ -2472,7 +2511,7 @@ void TerminalTabs::recover_restore(Job job) {
         // An interrupted manual open may differ from the startup choice.
         job->key = op->log.key;
         job->encoded.clear();
-    } else if (job->recovery_only) return session_notice("There is no interrupted restore.");
+    } else if (job->recovery_only) return session_notice(tr("There is no interrupted restore."));
     job->operation = op;
     run_session_job(job);
 }
@@ -2483,23 +2522,23 @@ void TerminalTabs::review_restore(Job job) {
     bool available = job->result == Publication::Saved && !job->layouts.empty();
     bool changed = !available || job->encoded != log.source;
     std::vector<ListEntry> entries{
-        {"Resume missing and ended panes", changed ? "Revision changed · restart required" : "Keep running PTYs", {}},
-        {"Repair locations…", changed ? "Review the new set first" : "Map missing folders before retry", {}},
-        {"Start over", available ? "Use current saved locations" : "Set unavailable", {}},
-        {"Abandon restore", "Keep open terminals and the saved layout", {}},
-        {"Set: " + (log.key.empty() ? std::string("Last session") : log.key), changed ? "Changed or unavailable" : "Interrupted", {}}
+        {tr("Resume missing and ended panes"), changed ? tr("Revision changed · restart required") : tr("Keep running PTYs"), {}},
+        {tr("Repair locations…"), changed ? tr("Review the new set first") : tr("Map missing folders before retry"), {}},
+        {tr("Start over"), available ? tr("Use current saved locations") : tr("Set unavailable"), {}},
+        {tr("Abandon restore"), tr("Keep open terminals and the saved layout"), {}},
+        {tr("Set: ") + (log.key.empty() ? std::string(tr("Last session")) : log.key), changed ? tr("Changed or unavailable") : tr("Interrupted"), {}}
     };
     Layouts original;
-    if (!decode_layout(log.source, original)) return launch_error("Cannot read the original restore layout.");
+    if (!decode_layout(log.source, original)) return launch_error(tr("Cannot read the original restore layout."));
     size_t done = 0, uncertain = 0, missing = 0;
     for (size_t i = 0; i < log.windows.size(); ++i) {
         auto &w = log.windows[i];
-        auto label = "Window " + std::to_string(i+1);
+        auto label = tr("Window ") + std::to_string(i+1);
         TerminalTabs *owner = nullptr;
         for (auto &[t, window] : workspace_.windows)
             if (t->restore_operation_.lock() == op && t->restore_window_ == w.id && !t->closing_window_) owner = t;
-        entries.push_back({label, owner ? "Open" : w.state == WindowState::Creating ? "Uncertain" :
-                           w.state == WindowState::Failed ? "Creation failed" : "Missing", {}});
+        entries.push_back({label, owner ? tr("Open window") : w.state == WindowState::Creating ? tr("Uncertain") :
+                           w.state == WindowState::Failed ? tr("Creation failed") : tr("Missing"), {}});
         size_t tab = 0, pane = 0;
         for (size_t j = 0; j < w.panes.size(); ++j) {
             auto &p = w.panes[j];
@@ -2509,30 +2548,30 @@ void TerminalTabs::review_restore(Job job) {
             if (owner) for (const auto &[view, dir] : owner->shell_dirs_)
                 if (dir.id == p.id && !dir.failed && view->transcript_source()) live = true;
             std::string state;
-            if (live) { ++done; state = "Complete · running"; }
-            else if (p.state == PaneState::Starting) { ++uncertain; state = "Uncertain · retry"; }
+            if (live) { ++done; state = tr("Complete · running"); }
+            else if (p.state == PaneState::Starting) { ++uncertain; state = tr("Uncertain · retry"); }
             else {
                 ++missing;
                 switch (p.state) {
-                case PaneState::Confirmed: state = "Confirmed · no longer running"; break;
-                case PaneState::Skipped: state = "Skipped"; break;
-                case PaneState::Rejected: state = "Directory rejected"; break;
-                case PaneState::Failed: state = "PTY failed"; break;
-                case PaneState::Ended: state = "Ended"; break;
-                default: state = "Missing"; break;
+                case PaneState::Confirmed: state = tr("Confirmed · no longer running"); break;
+                case PaneState::Skipped: state = tr("Skipped"); break;
+                case PaneState::Rejected: state = tr("Directory rejected"); break;
+                case PaneState::Failed: state = tr("PTY failed"); break;
+                case PaneState::Ended: state = tr("Ended"); break;
+                default: state = tr("Missing"); break;
                 }
             }
-            auto slot = "  Tab " + std::to_string(tab) + " · Pane " + std::to_string(++pane);
-            if (original[i].active == j) slot += " · Active";
+            auto slot = tr("  Tab ") + std::to_string(tab) + tr(" · Pane ") + std::to_string(++pane);
+            if (original[i].active == j) slot += tr(" · Active");
             if (!source.name.empty()) slot += " · " + source.name;
             entries.push_back({slot, state, {}});
-            if (!p.detail.empty()) entries.push_back({"    " + p.detail, {}, {}});
+            if (!p.detail.empty()) entries.push_back({"    " + reason_text(p.detail), {}, {}});
             const auto &folder = p.folder.empty() ? source.path : p.folder;
             if (valid_name(folder)) entries.push_back({"    " + folder, {}, {}});
         }
     }
-    entries.insert(entries.begin()+5, {std::to_string(done) + " running · " + std::to_string(uncertain) +
-                   " uncertain · " + std::to_string(missing) + " missing", {}, {}});
+    entries.insert(entries.begin()+5, {std::to_string(done) + tr(" running · ") + std::to_string(uncertain) +
+                   tr(" uncertain · ") + std::to_string(missing) + tr(" missing"), {}, {}});
     job->reviewing_restore = true;
     review_directories(job);
     repairs_->set_entries(std::move(entries));
@@ -2581,10 +2620,10 @@ void TerminalTabs::review_directories(Job job, int selected) {
     if (!dialog_->is_visible()) {
         add_child(dialog_);
         dialog_->arrange({0, 0, width(), height()});
-        dialog_->present(job->reviewing_restore ? "Interrupted restore" : job->closed_repair ? "Repair closed tabs" : joining ? "Merge into this window" :
-                         job->browsing_versions ? "Restore #" + std::to_string(job->catalog.history.size() - job->revision) +
+        dialog_->present(job->reviewing_restore ? tr("Interrupted restore") : job->closed_repair ? tr("Repair closed tabs") : joining ? tr("Merge into this window") :
+                         job->browsing_versions ? tr("Restore #") + std::to_string(job->catalog.history.size() - job->revision) +
                              " · " + job->catalog.history[job->revision].name :
-                         importing ? "Import session set" : "Unavailable directories", "", "Cancel", {});
+                         importing ? tr("Import session set") : tr("Unavailable directories"), "", tr("Cancel"), {});
     }
     repair_job_ = job;
     if (job->reviewing_restore) {
@@ -2597,36 +2636,36 @@ void TerminalTabs::review_directories(Job job, int selected) {
     size_t count = std::count_if(plan.repairs.begin(), plan.repairs.end(),
                                  [](const auto &row) { return row.selected; });
     std::vector<ListEntry> entries{
-        {"Map folder prefix…", std::to_string(plan.repairs.size()) + " panes to review", {}},
-        {"Open session", std::to_string(count) + " mapped, " +
-            std::to_string(plan.repairs.size() - count) + " Retry", {}},
-        {job->operation ? "Pause restore" : "Cancel restore", plan.base.empty() ? "Enter on a pane maps its folder" : "Enter on a pane toggles its mapping", {}}
+        {tr("Map folder prefix…"), std::to_string(plan.repairs.size()) + tr(" panes to review"), {}},
+        {tr("Open session"), std::to_string(count) + tr(" mapped, ") +
+            std::to_string(plan.repairs.size() - count) + tr(" Retry"), {}},
+        {job->operation ? tr("Pause restore") : tr("Cancel restore"), plan.base.empty() ? tr("Enter on a pane maps its folder") : tr("Enter on a pane toggles its mapping"), {}}
     };
     repair_rows_.clear();
     if (job->closed_repair) {
         entries = {
-            {"Map folder prefix…", std::to_string(plan.repairs.size()) + " unavailable panes", {}},
-            {"Save mappings and select ready tabs", std::to_string(count) + " mapped", {}},
-            {"Back to history", "Enter toggles a pane · Esc cancels", {}}
+            {tr("Map folder prefix…"), std::to_string(plan.repairs.size()) + tr(" unavailable panes"), {}},
+            {tr("Save mappings and select ready tabs"), std::to_string(count) + tr(" mapped"), {}},
+            {tr("Back to history"), tr("Enter toggles a pane · Esc cancels"), {}}
         };
     } else if (joining) {
         entries = {
-            {"Add selected to this window", std::to_string(count) + " selected · " + job->key, {}},
-            {"Skip open tabs", "Enter on an open tab adds a copy", {}},
-            {"Cancel merge", plan.profile.shell + " · single pane", {}}
+            {tr("Add selected to this window"), std::to_string(count) + tr(" selected · ") + job->key, {}},
+            {tr("Skip open tabs"), tr("Enter on an open tab adds a copy"), {}},
+            {tr("Cancel merge"), plan.profile.shell + tr(" · single pane"), {}}
         };
     } else if (job->browsing_versions) {
         entries = {
-            {"Restore as…  " + job->key, job->catalog.sets.count(job->key) ? "Name conflict" : "New set", {}},
-            {"Save restored set…", std::to_string(count) + " of " + std::to_string(plan.repairs.size()) + " panes ready", {}},
-            {"Map missing folder prefix…", "Enter on a pane maps its folder", {}}
+            {tr("Restore as…  ") + job->key, job->catalog.sets.count(job->key) ? tr("Name conflict") : tr("New set"), {}},
+            {tr("Save restored set…"), std::to_string(count) + tr(" of ") + std::to_string(plan.repairs.size()) + tr(" panes ready"), {}},
+            {tr("Map missing folder prefix…"), tr("Enter on a pane maps its folder"), {}}
         };
     } else if (importing) {
         entries = {
-            {"Rename…  " + job->key, job->catalog.sets.count(job->key) ? "Name conflict" : "", {}},
-            {"Import selected tabs", std::to_string(count) + " selected, " +
-                std::to_string(plan.repairs.size() - count) + " skipped", {}},
-            {"Merge into this window…", "Review without saving a set · Esc cancels", {}}
+            {tr("Rename…  ") + job->key, job->catalog.sets.count(job->key) ? tr("Name conflict") : "", {}},
+            {tr("Import selected tabs"), std::to_string(count) + tr(" selected, ") +
+                std::to_string(plan.repairs.size() - count) + tr(" skipped"), {}},
+            {tr("Merge into this window…"), tr("Review without saving a set · Esc cancels"), {}}
         };
     }
     // Keep the distinguishing tail of deep paths visible, and make every
@@ -2634,7 +2673,7 @@ void TerminalTabs::review_directories(Job job, int selected) {
     size_t columns = std::max(12, (width() - ui_px(72)) / ui_px(13));
     auto append_path = [&](std::string label, const std::string &path) {
         if (!valid_name(path) && !(importing && path.size() == max_directory + 1 && path.front() == '~')) {
-            entries.push_back({label + "Invalid path text", {}, {}});
+            entries.push_back({label + tr("Invalid path text"), {}, {}});
             return;
         }
         for (size_t start = 0; start < path.size();) {
@@ -2654,28 +2693,28 @@ void TerminalTabs::review_directories(Job job, int selected) {
             if (window.dirs[j].slot.first()) { ++tab; pane = 0; }
             ++pane;
         }
-        auto slot = "Window " + std::to_string(row.window + 1) + " · Tab " + std::to_string(tab);
+        auto slot = tr("Window ") + std::to_string(row.window + 1) + tr(" · Tab ") + std::to_string(tab);
         if (job->closed_repair) {
             const auto &entry = job->closed_repair->snapshot.entries[row.window];
-            slot = "Closed #" + std::to_string(entry.id) + " · Tab " + std::to_string(entry.position + 1);
+            slot = tr("Closed #") + std::to_string(entry.id) + tr(" · Tab ") + std::to_string(entry.position + 1);
         }
-        if (!dir.slot.path.empty()) slot += " · Pane " + std::to_string(pane);
-        if (importing && window.active == row.tab) slot += " · Active";
+        if (!dir.slot.path.empty()) slot += tr(" · Pane ") + std::to_string(pane);
+        if (importing && window.active == row.tab) slot += tr(" · Active");
         if (!dir.name.empty()) slot += " · " + dir.name;
         bool mapped = joining || importing || !plan.base.empty() || !row.target.path.empty();
-        if (mapped) slot.insert(0, row.selected ? "[x] " : importing || row.error.empty() ? "[ ] " : "Retry · ");
-        auto status = mapped && !row.error.empty() ? row.error : row.reason;
+        if (mapped) slot.insert(0, row.selected ? "[x] " : importing || row.error.empty() ? "[ ] " : tr("Retry · "));
+        auto status = reason_text(mapped && !row.error.empty() ? row.error : row.reason);
         if (job->closed_repair && mapped && row.error.empty()) {
             const auto &old = dir.identity;
             const auto &now = row.target.identity;
             status = old.filesystem == now.filesystem && old.inode == now.inode && old.generation == now.generation
-                ? "Ready · same directory" : "Ready · new identity";
+                ? tr("Ready · same directory") : tr("Ready · new identity");
         }
-        if (joining && row.error.empty()) status = row.equivalent ? (row.duplicate ? "Add copy" : "Already open") : "Missing";
+        if (joining && row.error.empty()) status = row.equivalent ? (row.duplicate ? tr("Add copy") : tr("Already open")) : tr("Missing");
         entries.push_back({slot, status, {}});
-        if (joining && !row.failure.empty()) entries.push_back({"Failed: " + row.failure, {}, {}});
-        append_path("From: ", dir.path);
-        if (mapped && (!joining || row.target.path != dir.path)) append_path("To: ", row.target.path);
+        if (joining && !row.failure.empty()) entries.push_back({tr("Failed: ") + reason_text(row.failure), {}, {}});
+        append_path(tr("From: "), dir.path);
+        if (mapped && (!joining || row.target.path != dir.path)) append_path(tr("To: "), row.target.path);
         repair_rows_.resize(entries.size() - 3, i);
     }
     repairs_->arrange({0, 0, width(), height()});
@@ -2699,14 +2738,14 @@ void TerminalTabs::select_repair(int index) {
         dialog_->dismiss();
         job->reviewing_restore = false;
         if (index == 3) {
-            dialog_->present("Abandon interrupted restore?", "Open terminals stay open. The saved layout is kept.", "Abandon",
+            dialog_->present(tr("Abandon interrupted restore?"), tr("Open terminals stay open. The saved layout is kept."), tr("Abandon"),
                 [this, job, op] {
                     if (session_busy() || (op->bound && workspace_.restore != op))
-                        return launch_error("Restore activity changed. Reopen recovery to review.");
-                    if (!op->erase()) return launch_error("Cannot remove the reviewed restore journal.");
+                        return launch_error(tr("Restore activity changed. Reopen recovery to review."));
+                    if (!op->erase()) return launch_error(tr("Cannot remove the reviewed restore journal."));
                     if (workspace_.restore == op) workspace_.restore.reset();
                     if (tabs_.empty()) add_tab({}, job->title);
-                }, "Back", [this, job] { review_restore(job); });
+                }, tr("Back"), [this, job] { review_restore(job); });
             return;
         }
         job->restart = index == 2;
@@ -2714,13 +2753,13 @@ void TerminalTabs::select_repair(int index) {
         if (job->restart) {
             if (changed && op->bound) {
                 for (auto &[owner, window] : workspace_.windows) if (owner->restore_operation_.lock() == op)
-                    return launch_error("Close the old restore windows or abandon that operation first.");
+                    return launch_error(tr("Close the old restore windows or abandon that operation first."));
                 workspace_.restore.reset();
                 op->bound = false;
                 op->group.reset();
             }
-            return dialog_->present("Start over?", "Use the current saved layout and discard folder mappings.\nRunning panes will be kept.",
-                "Start over", [this, job] { repair_restore(job); }, "Back", [this, job] { review_restore(job); });
+            return dialog_->present(tr("Start over?"), tr("Use the current saved layout and discard folder mappings.\nRunning panes will be kept."),
+                tr("Start over"), [this, job] { repair_restore(job); }, tr("Back"), [this, job] { review_restore(job); });
         }
         return repair_restore(job);
     }
@@ -2731,8 +2770,8 @@ void TerminalTabs::select_repair(int index) {
             if (!row.error.empty()) {
                 dialog_->dismiss();
                 if (job->edit != SessionWrite::Edit::Preview)
-                    return dialog_->present("Map unavailable folder", row.error, "This tab",
-                        [this, job, index] { edit_import(job, index); }, "Folder prefix",
+                    return dialog_->present(tr("Map unavailable folder"), reason_text(row.error), tr("This tab"),
+                        [this, job, index] { edit_import(job, index); }, tr("Folder prefix"),
                         [this, job] { prompt_prefix(job, false); });
                 return edit_import(job, index);
             }
@@ -2785,10 +2824,10 @@ void TerminalTabs::select_repair(int index) {
             if (!self || self->closing_window_ || self->dialog_->is_visible() || self->session_busy()) return;
             if (result.success) self->marked_ = std::move(result.choices);
             if (result.success && !result.skipped) return self->show_history();
-            self->dialog_->present("Closed tab repair", result.success ?
-                "Saved verified folders. Changed or incomplete tabs were not selected." :
-                "Could not confirm the mappings. Review the folders and history again.",
-                "Review", [weak] {
+            self->dialog_->present(tr("Closed tab repair"), result.success ?
+                tr("Saved verified folders. Changed or incomplete tabs were not selected.") :
+                tr("Could not confirm the mappings. Review the folders and history again."),
+                tr("Review"), [weak] {
                     if (auto owner = std::dynamic_pointer_cast<TerminalTabs>(weak.lock())) owner->show_history();
                 });
         };
@@ -2802,24 +2841,24 @@ void TerminalTabs::select_repair(int index) {
 
 void TerminalTabs::prompt_prefix(Job job, bool destination) {
     auto &plan = job->restore;
-    name_input_->set_placeholder(destination ? "New absolute base directory" : "Old absolute folder prefix");
+    name_input_->set_placeholder(destination ? tr("New absolute base directory") : tr("Old absolute folder prefix"));
     name_input_->set_text(destination ? plan.base : plan.prefix);
     name_input_->set_visible(true);
     submit_input_ = [this, job, destination](std::string path) {
         auto &plan = job->restore;
         while (path.size() > 1 && path.back() == '/') path.pop_back();
         auto invalid = [this, job, destination](std::string message) {
-            dialog_->present("Cannot map folders", std::move(message), "Edit",
-                [this, job, destination] { prompt_prefix(job, destination); }, "Review",
+            dialog_->present(tr("Cannot map folders"), std::move(message), tr("Edit"),
+                [this, job, destination] { prompt_prefix(job, destination); }, tr("Review"),
                 [this, job] { review_directories(job); });
         };
-        if (!clean_path(path)) return invalid("Use an absolute path without . or .. components.");
+        if (!clean_path(path)) return invalid(tr("Use an absolute path without . or .. components."));
         if (!destination) {
             if (std::none_of(plan.repairs.begin(), plan.repairs.end(), [&](const auto &row) {
                 if ((plan.joining || job->browsing_versions) && row.error.empty()) return false;
                 const auto &source = (job->closed_repair || job->operation ? plan.windows : job->layouts)[row.window].dirs[row.tab].path;
                 return clean_path(source) && under_prefix(source, path);
-            })) return invalid("No unavailable tabs match this folder prefix.");
+            })) return invalid(tr("No unavailable tabs match this folder prefix."));
             plan.prefix = path;
             plan.base.clear();
             if (!plan.joining && !job->browsing_versions) for (auto &row : plan.repairs) row.selected = false;
@@ -2827,30 +2866,30 @@ void TerminalTabs::prompt_prefix(Job job, bool destination) {
         }
         SessionDirectory root{path};
         auto error = prepare_directory(root);
-        if (!error.empty()) return invalid(error);
-        if (!clean_path(root.path)) return invalid("Invalid resolved folder name.");
+        if (!error.empty()) return invalid(reason_text(error));
+        if (!clean_path(root.path)) return invalid(tr("Invalid resolved folder name."));
         if (job->closed_repair) job->closed_repair->root = root;
         plan.preview(root, job->browsing_versions);
         if (plan.joining) return review_merge(job, false);
         review_directories(job);
     };
-    dialog_->present(destination ? "New base directory" : "Old folder prefix", "",
-        destination ? "Preview" : "Next", [this, submit = submit_input_] { submit(name_input_->text()); },
-        "Back", [this, job] { review_directories(job); });
+    dialog_->present(destination ? tr("New base directory") : tr("Old folder prefix"), "",
+        destination ? tr("Preview") : tr("Next"), [this, submit = submit_input_] { submit(name_input_->text()); },
+        tr("Back"), [this, job] { review_directories(job); });
     name_input_->set_focus();
 }
 
 void TerminalTabs::apply_restore(Job job) {
     if (job->restore.approved && job->result != Publication::Saved)
-        return launch_error("The saved session changed or could not be verified. Reopen it to review.");
+        return launch_error(tr("The saved session changed or could not be verified. Reopen it to review."));
     if (job->result == Publication::Conflict) {
-        dialog_->present("Session set conflict", "The reviewed set changed. Reopen the list to review.",
-                         "Reload", [this] { manage_sets(); });
+        dialog_->present(tr("Session set conflict"), tr("The reviewed set changed. Reopen the list to review."),
+                         tr("Reload"), [this] { manage_sets(); });
         return;
     }
     bool loaded = job->result == Publication::Saved;
     if (job->restore.joining) {
-        if (!loaded) return session_notice("Cannot read the saved set.");
+        if (!loaded) return session_notice(tr("Cannot read the saved set."));
         return review_merge(job, !job->restore.approved);
     }
     if (!job->restore.approved && job->interrupted)
@@ -2859,7 +2898,7 @@ void TerminalTabs::apply_restore(Job job) {
         auto op = job->operation;
         op->log = op->plan(job->key, job->encoded, job->restore);
         if (!op->matches_disk() || !op->checkpoint())
-            return launch_error("Cannot checkpoint the folder review. Reopen the saved layout.");
+            return launch_error(tr("Cannot checkpoint the folder review. Reopen the saved layout."));
         return review_directories(job);
     }
     if (job->operation && job->operation->bound) return start_restore(job);
@@ -2872,8 +2911,8 @@ void TerminalTabs::apply_restore(Job job) {
                 std::fprintf(stderr, "szponterm: session sets unavailable; starting a fresh shell\n");
                 return add_tab({}, job->title);
             }
-            if (tabs_.empty()) return launch_error("Cannot open the requested session set.");
-            return session_notice(loaded ? "No saved tabs." : "Cannot read the saved session.");
+            if (tabs_.empty()) return launch_error(tr("Cannot open the requested session set."));
+            return session_notice(loaded ? tr("No saved tabs.") : tr("Cannot read the saved session."));
         }
         group = std::make_shared<SessionSet>();
         group->name = job->key;
@@ -2896,14 +2935,14 @@ void TerminalTabs::apply_restore(Job job) {
 void TerminalTabs::start_restore(Job job) {
     auto op = job->operation;
     auto group = op->group;
-    if (session_busy() || closing_window_) return launch_error("Finish other terminal operations before resuming.");
-    if (!op->bound && workspace_.restore && workspace_.restore != op) return launch_error("Another restore is active.");
-    if (op->bound && workspace_.restore != op) return launch_error("Restore already finished. Reopen the session.");
+    if (session_busy() || closing_window_) return launch_error(tr("Finish other terminal operations before resuming."));
+    if (!op->bound && workspace_.restore && workspace_.restore != op) return launch_error(tr("Another restore is active."));
+    if (op->bound && workspace_.restore != op) return launch_error(tr("Restore already finished. Reopen the session."));
     std::map<uint64_t, TerminalTabs *> owners;
     for (auto &[owner, window] : workspace_.windows) if (owner->restore_operation_.lock() == op) {
-        if (owner->closing_window_ || !owner->checking_history_.empty()) return launch_error("Wait for closing panes before resuming.");
+        if (owner->closing_window_ || !owner->checking_history_.empty()) return launch_error(tr("Wait for closing panes before resuming."));
         for (auto &view : owner->all_panes()) if (view->closing() || view->export_pending())
-            return launch_error("Finish closing or exporting panes before resuming.");
+            return launch_error(tr("Finish closing or exporting panes before resuming."));
         owners[owner->restore_window_] = owner;
     }
     auto next = op->plan(job->key, job->encoded, job->restore);
@@ -2922,7 +2961,7 @@ void TerminalTabs::start_restore(Job job) {
     if (!op->matches_disk() || !op->checkpoint()) {
         op->log = std::move(previous);
         if (!group) workspace_.partial_restore = true;
-        return launch_error("Saved layout changed or restore journal could not be synced. Reopen to review.");
+        return launch_error(tr("Saved layout changed or restore journal could not be synced. Reopen to review."));
     }
     workspace_.restore = op;
     if (group) group->incomplete = true;
@@ -2961,7 +3000,7 @@ void TerminalTabs::start_restore(Job job) {
         dest->resume_layout(std::move(layout), dest == this ? job->title : std::string{});
     }
     op->dispatching = false;
-    if (!op->checkpoint() || failed) launch_error("Incomplete restore. Check disk space and use Resume interrupted restore.");
+    if (!op->checkpoint() || failed) launch_error(tr("Incomplete restore. Check disk space and use Resume interrupted restore."));
     settle_restore();
 }
 
@@ -2995,9 +3034,9 @@ void TerminalTabs::review_merge(Job job, bool initial) {
     plan.approved = false;
     if (!launch) return review_directories(job);
     auto layouts = selected_layouts(plan, &plan.launch_rows);
-    if (layouts.empty()) return dialog_->present("No tabs selected", "Select a tab or map a folder first.",
-        "Review", [this, job] { review_directories(job); });
-    if (session_busy() || closing_window_) return session_notice("Session busy. Reopen the merge review.");
+    if (layouts.empty()) return dialog_->present(tr("No tabs selected"), tr("Select a tab or map a folder first."),
+        tr("Review"), [this, job] { review_directories(job); });
+    if (session_busy() || closing_window_) return session_notice(tr("Session busy. Reopen the merge review."));
     merging_ = job;
     merge_new_tab_ = true;
     restore_index_ = 0;
@@ -3045,14 +3084,14 @@ void TerminalTabs::merge_next() {
         close_after_spawn_ = false;
         return close_window();
     }
-    if (merge_report_) dialog_->present("Merge incomplete", std::to_string(added) + " added, " +
-        std::to_string(plan.repairs.size()) + " failed.\nReview Failed Merge is available in the tab menu.",
-        "Review failures", [this] { retry_merge(); });
+    if (merge_report_) dialog_->present(tr("Merge incomplete"), std::to_string(added) + tr(" added, ") +
+        std::to_string(plan.repairs.size()) + tr(" failed.\nReview Failed Merge is available in the tab menu."),
+        tr("Review failures"), [this] { retry_merge(); });
 }
 
 void TerminalTabs::retry_merge() {
     if (closing_window_ || dialog_->is_visible() || session_busy()) return;
-    if (!merge_report_) return session_notice("No failed tabs from the last merge.");
+    if (!merge_report_) return session_notice(tr("No failed tabs from the last merge."));
     // Edit a copy: cancelling a repair keeps the previous failure report.
     auto job = std::make_shared<SessionWrite>();
     job->task = merge_report_->task;
@@ -3126,7 +3165,7 @@ void TerminalTabs::open_directories(const std::vector<std::string> &paths,
                                     const std::vector<std::string> &command, const std::string &title) {
     if (closing_window_ || dialog_->is_visible() || write_ || pending_ || !restore_dirs_.empty() || !reopening_.empty()) return;
     if (paths.empty() || paths.size() > max_tabs || (!command.empty() && paths.size() != 1))
-        return launch_error("Invalid number of working directories.");
+        return launch_error(tr("Invalid number of working directories."));
     // Pin the entire batch before the first child can change a later path.
     for (const auto &path : paths) {
         LaunchRequest request{{path}, {command, title}};
@@ -3149,7 +3188,7 @@ void TerminalTabs::restore_next() {
             if (!shell_dirs_.at(view.get()).failed) continue;
             if (request.options.error.empty()) return launch_saved(view);
             ++failed_spawns_;
-            view->set_start_notice("Ctrl+Shift+R: Retry  ·  " + request.options.error + ": " + request.directory.path);
+            view->set_start_notice(tr("Ctrl+Shift+R: Retry  ·  ") + reason_text(request.options.error) + ": " + request.directory.path);
             continue;
         }
         auto tab = std::make_shared<TerminalWidget>();
@@ -3168,7 +3207,7 @@ void TerminalTabs::restore_next() {
     if (restoring) {
         settle_restore();
         if (!close_after_spawn_ && failed_spawns_)
-            session_notice(std::to_string(failed_spawns_) + " panes need attention.\nUse Resume interrupted restore or Ctrl+Shift+R on a Retry pane.");
+            session_notice(std::to_string(failed_spawns_) + tr(" panes need attention.\nUse Resume interrupted restore or Ctrl+Shift+R on a Retry pane."));
         if (close_after_spawn_) {
             close_after_spawn_ = false;
             close_window();
@@ -3181,7 +3220,7 @@ void TerminalTabs::restore_next() {
     if (it != tabs_.end()) switch_tab(static_cast<int>(it - tabs_.begin()));
     if (failed_spawns_ == 1 && selected && retry_options_.count(selected.get())) retry_tab(selected);
     else if (failed_spawns_) session_notice(std::to_string(failed_spawns_) +
-        " launch failures. Select a [Retry] tab and press Ctrl+Shift+R.");
+        tr(" launch failures. Select a [Retry] tab and press Ctrl+Shift+R."));
     if (close_after_spawn_ && !dialog_->is_visible()) {
         close_after_spawn_ = false;
         close_window();
@@ -3206,7 +3245,7 @@ void TerminalTabs::settle_restore() {
         }
     }
     if ((op->dirty && !op->checkpoint()) || !op->erase()) {
-        launch_error("Restored terminals are running, but recovery could not be finalized. Retry from the restore review.");
+        launch_error(tr("Restored terminals are running, but recovery could not be finalized. Retry from the restore review."));
         return;
     }
     if (op->group) op->group->incomplete = false;
@@ -3229,9 +3268,9 @@ void TerminalTabs::retry_tab(Tab tab) {
     if (closing_window_ || dialog_->is_visible() || write_ || pending_ || !restore_dirs_.empty() || !reopening_.empty()) return;
     auto it = shell_dirs_.find(tab.get());
     if (it == shell_dirs_.end() || !it->second.failed) return;
-    dialog_->present("Could not start tab", retry_options_.at(tab.get()).error + "\n" + it->second.path,
-        "Retry", [this, tab] { launch_saved(tab); },
-        "Change folder", [this, tab] { choose_directory(tab); });
+    dialog_->present(tr("Could not start tab"), reason_text(retry_options_.at(tab.get()).error) + "\n" + it->second.path,
+        tr("Retry"), [this, tab] { launch_saved(tab); },
+        tr("Change folder"), [this, tab] { choose_directory(tab); });
 }
 
 void TerminalTabs::choose_directory(Tab retry) {
@@ -3240,11 +3279,11 @@ void TerminalTabs::choose_directory(Tab retry) {
     hide_sessions();
     if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
     std::string initial = retry ? shell_dirs_.at(retry.get()).path : current()->working_directory();
-    name_input_->set_placeholder("Working directory");
+    name_input_->set_placeholder(tr("Working directory"));
     name_input_->set_text(initial.empty() ? home_directory() : initial);
     name_input_->set_visible(true);
     submit_input_ = [this, retry](std::string path) {
-        if (path.empty()) return session_notice("Enter a working directory.");
+        if (path.empty()) return session_notice(tr("Enter a working directory."));
         if (!retry) return open_directories({path});
         auto it = shell_dirs_.find(retry.get());
         if (it == shell_dirs_.end() || !it->second.failed) return;
@@ -3253,7 +3292,7 @@ void TerminalTabs::choose_directory(Tab retry) {
         it->second.identity = {};
         launch_saved(retry);
     };
-    dialog_->present(retry ? "Change working directory" : "New tab in folder", "", "Start",
+    dialog_->present(retry ? tr("Change working directory") : tr("New tab in folder"), "", tr("Start"),
         [this, submit = submit_input_] { submit(name_input_->text()); });
     name_input_->set_focus();
 }
@@ -3268,7 +3307,7 @@ void TerminalTabs::launch_saved(Tab tab, std::string error) {
     bool rejected = !error.empty();
     if (pane && !rejected) {
         if (restore_dirs_.empty() && !op->matches_disk())
-            return launch_error("Saved layout changed. Review the interrupted restore before retrying.");
+            return launch_error(tr("Saved layout changed. Review the interrupted restore before retrying."));
         pane->state = PaneState::Starting;
         pane->folder = saved.path;
         pane->identity = saved.identity;
@@ -3301,7 +3340,7 @@ void TerminalTabs::launch_saved(Tab tab, std::string error) {
             if (!self->restore_dirs_.empty()) ++self->failed_spawns_;
             options.error = error.empty() ? view->start_error() : error;
             std::fprintf(stderr, "szponterm: %s: %s\n", options.error.c_str(), dir.path.c_str());
-            view->set_start_notice("Ctrl+Shift+R: Retry  ·  " + options.error + ": " + dir.path);
+            view->set_start_notice(tr("Ctrl+Shift+R: Retry  ·  ") + reason_text(options.error) + ": " + dir.path);
         }
         self->sync_window_title();
         if (pane && self->restore_dirs_.empty()) self->settle_restore();
@@ -3317,7 +3356,7 @@ void TerminalTabs::launch_saved(Tab tab, std::string error) {
         });
     };
     if (!error.empty()) return complete(false);
-    tab->set_start_notice("Starting terminal…");
+    tab->set_start_notice(tr("Starting terminal…"));
     const auto &options = retry_options_.at(tab.get());
     TerminalProfiles::instance().refresh();
     saved.launch_shell = TerminalProfiles::instance().current().shell;
@@ -3336,34 +3375,35 @@ void TerminalTabs::manage_sets() {
     if (workspace_.isolated || closing_window_ || dialog_->is_visible() || tabs_.empty()) return;
     cancel_drag();
     hide_sessions();
-    if (session_busy()) return session_notice("Finish the pending session operation first.");
+    if (session_busy()) return session_notice(tr("Finish the pending session operation first."));
     auto job = std::make_shared<SessionWrite>();
     job->edit = SessionWrite::Edit::List;
     run_session_job(job);
 }
 
 void TerminalTabs::show_sets(Job job) {
+    actions_.clear();
     menu_job_ = job;
     std::vector<ListEntry> entries;
     if (job->browsing_versions) {
-        entries.push_back({"Back to session sets", "Newest first · last 16 changes", {}});
+        entries.push_back({tr("Back to session sets"), tr("Newest first · last 16 changes"), {}});
         size_t number = 0;
         for (auto it = job->catalog.history.rbegin(); it != job->catalog.history.rend(); ++it) {
-            auto reason = it->reason == 'D' ? "Deleted" : it->reason == 'I' ? "Replaced by import" : "Updated";
+            auto reason = it->reason == 'D' ? tr("Deleted") : it->reason == 'I' ? tr("Replaced by import") : tr("Updated");
             entries.push_back({std::to_string(++number) + ". " + it->name, reason, {}});
         }
     } else if (!job->key.empty()) {
-        entries = {{"Use at startup", job->key, {}}, {"Rename…", job->key, {}}, {"Delete…", job->key, {}},
-                   {"Export set…", job->key, {}}, {"Merge into this window…", job->key, {}}};
+        entries = {{tr("Use at startup"), job->key, {}}, {tr("Rename…"), job->key, {}}, {tr("Delete…"), job->key, {}},
+                   {tr("Export set…"), job->key, {}}, {tr("Merge into this window…"), job->key, {}}};
     } else {
-        entries.push_back({"Save these windows as…", {}, {}});
-        entries.push_back({"Last session", job->catalog.startup.empty() ? "Startup" : "Automatic", {}});
-        entries.push_back({"Import set…", "Preview and map folders", {}});
-        entries.push_back({"Set history…", std::to_string(job->catalog.history.size()) + " versions", {}});
+        entries.push_back({tr("Save these windows as…"), {}, {}});
+        entries.push_back({tr("Last session"), job->catalog.startup.empty() ? tr("Startup") : tr("Automatic"), {}});
+        entries.push_back({tr("Import set…"), tr("Preview and map folders"), {}});
+        entries.push_back({tr("Set history…"), std::to_string(job->catalog.history.size()) + tr(" versions"), {}});
         for (auto &[name, payload] : job->catalog.sets) {
-            std::string label = name == job->catalog.startup ? "Startup" : "";
-            if (set_ && set_->name == name) label += " • Open";
-            entries.push_back({"Set: " + name, label, {}});
+            std::string label = name == job->catalog.startup ? tr("Startup") : "";
+            if (set_ && set_->name == name) label += tr(" • Open");
+            entries.push_back({tr("Set: ") + name, label, {}});
         }
     }
     layout_tabs(false);
@@ -3397,9 +3437,9 @@ void TerminalTabs::select_set(int index) {
         if (index == 1) return prompt_set(job, true);
         if (index == 3) return prompt_transfer(job, true);
         if (index == 4) return restore_session({}, job->key, false, job->encoded);
-        dialog_->present("Delete " + job->key + "?",
-            job->catalog.startup == job->key ? "Startup will revert to Last session." : "Open tabs stay live. The layout moves to set history.",
-            "Delete", [this, job] {
+        dialog_->present(tr("Delete ") + job->key + "?",
+            job->catalog.startup == job->key ? tr("Startup will revert to Last session.") : tr("Open tabs stay live. The layout moves to set history."),
+            tr("Delete"), [this, job] {
                 job->edit = SessionWrite::Edit::Delete;
                 run_session_job(job);
             });
@@ -3407,8 +3447,8 @@ void TerminalTabs::select_set(int index) {
     }
     if (!index) return prompt_set(job, false);
     if (index == 1) {
-        dialog_->present("Last session", "Automatically saved on closing the last window.",
-            "Open Copy", [this] { restore_session(); }, "Set Startup", startup);
+        dialog_->present(tr("Last session"), tr("Automatically saved on closing the last window."),
+            tr("Open Copy"), [this] { restore_session(); }, tr("Set Startup"), startup);
         return;
     }
     if (index == 2) return prompt_transfer(job, false);
@@ -3420,33 +3460,33 @@ void TerminalTabs::select_set(int index) {
     std::advance(it, index - 4);
     job->key = it->first;
     job->encoded = it->second;
-    if (!decode_layout(job->encoded, job->layouts)) return session_notice("Cannot read the saved layout.");
+    if (!decode_layout(job->encoded, job->layouts)) return session_notice(tr("Cannot read the saved layout."));
     size_t count = 0;
     for (auto &layout : job->layouts) count += layout.dirs.size();
-    dialog_->present(job->key, std::to_string(job->layouts.size()) + " new windows, " + std::to_string(count) +
-        " panes.\nChoose Manage to merge selected panes.", "Open", [this, job] {
+    dialog_->present(job->key, std::to_string(job->layouts.size()) + tr(" new windows, ") + std::to_string(count) +
+        tr(" panes.\nChoose Manage to merge selected panes."), tr("Open"), [this, job] {
             // Recovery may have completed a rename or deletion during review.
             // Recheck the reviewed bytes before creating any windows or PTYs.
             job->edit = SessionWrite::Edit::Automatic;
             job->task = SessionWrite::Task::Restore;
             job->layouts.clear();
             recover_restore(job);
-        }, "Manage", [this, job] { show_sets(job); });
+        }, tr("Manage"), [this, job] { show_sets(job); });
 }
 
 void TerminalTabs::prompt_transfer(Job job, bool exporting) {
     auto home = home_directory();
-    name_input_->set_placeholder("Absolute file path");
+    name_input_->set_placeholder(tr("Absolute file path"));
     name_input_->set_text(home + (home.back() == '/' ? "" : "/") + "tabs.szp");
     name_input_->set_visible(true);
     submit_input_ = [this, job, exporting](std::string path) {
-        if (!clean_path(path) || path == "/") return session_notice("Use an absolute file path without . or .. components.");
+        if (!clean_path(path) || path == "/") return session_notice(tr("Use an absolute file path without . or .. components."));
         job->transfer_path = std::move(path);
         job->edit = exporting ? SessionWrite::Edit::Export : SessionWrite::Edit::Preview;
         run_session_job(job);
     };
-    dialog_->present(exporting ? "Export to a new private file" : "Import session set", "",
-        exporting ? "Export" : "Preview", [this, submit = submit_input_] { submit(name_input_->text()); });
+    dialog_->present(exporting ? tr("Export to a new private file") : tr("Import session set"), "",
+        exporting ? tr("Export") : tr("Preview"), [this, submit = submit_input_] { submit(name_input_->text()); });
     name_input_->set_focus();
 }
 
@@ -3454,7 +3494,7 @@ void TerminalTabs::edit_import(Job job, int index) {
     // Row zero edits the destination name. Each other row maps one slot,
     // even when several source tabs shared the same directory.
     auto *row = index ? &job->restore.repairs[repair_rows_[index - 3]] : nullptr;
-    name_input_->set_placeholder(row ? "Absolute destination folder" : "New set name");
+    name_input_->set_placeholder(row ? tr("Absolute destination folder") : tr("New set name"));
     name_input_->set_text(!row ? job->key : row->error.empty() ? row->target.path : "");
     name_input_->set_visible(true);
     auto back = [this, job, index] {
@@ -3464,13 +3504,13 @@ void TerminalTabs::edit_import(Job job, int index) {
     submit_input_ = [this, job, row, back](std::string value) {
         std::string error;
         if (!row) {
-            if (!valid_set(value)) error = "Use 1–64 UTF-8 bytes without outer spaces or controls.";
+            if (!valid_set(value)) error = tr("Use 1–64 UTF-8 bytes without outer spaces or controls.");
             else job->key = value;
         } else {
             SessionDirectory target{value};
-            if (!clean_path(value)) error = "Use an absolute folder without . or .. components.";
+            if (!clean_path(value)) error = tr("Use an absolute folder without . or .. components.");
             else error = prepare_directory(target);
-            if (error.empty() && !clean_path(target.path)) error = "Invalid resolved folder name.";
+            if (error.empty() && !clean_path(target.path)) error = tr("Invalid resolved folder name.");
             if (error.empty()) {
                 row->target = std::move(target);
                 row->error.clear();
@@ -3478,13 +3518,13 @@ void TerminalTabs::edit_import(Job job, int index) {
                 row->selected = true;
             }
         }
-        if (!error.empty()) return dialog_->present("Cannot apply change", error, "Review", back);
+        if (!error.empty()) return dialog_->present(tr("Cannot apply change"), reason_text(error), tr("Review"), back);
         back();
     };
     bool can_skip = row && row->error.empty() && !job->browsing_versions;
-    dialog_->present(row ? "Assign destination folder" : job->browsing_versions ? "Restore under a new name" : "Import under a new name", "", row ? "Map" : "Rename",
+    dialog_->present(row ? tr("Assign destination folder") : job->browsing_versions ? tr("Restore under a new name") : tr("Import under a new name"), "", row ? tr("Map") : tr("Rename"),
         [this, submit = submit_input_] { submit(name_input_->text()); },
-        !can_skip ? "Back" : row->selected ? "Skip tab" : "Select tab",
+        !can_skip ? tr("Back") : row->selected ? tr("Skip tab") : tr("Select tab"),
         [row, back, can_skip] {
             if (can_skip) row->selected = !row->selected;
             back();
@@ -3497,33 +3537,33 @@ void TerminalTabs::import_set(Job job) {
     if (job->browsing_versions) {
         if (job->catalog.sets.count(job->key)) return edit_import(job, 0);
         if (std::any_of(rows.begin(), rows.end(), [](const auto &row) { return !row.selected; }))
-            return dialog_->present("Unavailable directories", "Assign a verified folder to every pane before saving.",
-                "Review", [this, job] { review_directories(job); });
+            return dialog_->present(tr("Unavailable directories"), tr("Assign a verified folder to every pane before saving."),
+                tr("Review"), [this, job] { review_directories(job); });
         auto save = [this, job](bool startup) {
             job->startup = startup;
             job->edit = SessionWrite::Edit::Recover;
             run_session_job(job);
         };
-        return dialog_->present("Restore as " + job->key + "?", "Save a copy without opening terminals.\nUse this set at the next startup?",
-            "Save only", [save] { save(false); }, "Set startup", [save] { save(true); });
+        return dialog_->present(tr("Restore as ") + job->key + "?", tr("Save a copy without opening terminals.\nUse this set at the next startup?"),
+            tr("Save only"), [save] { save(false); }, tr("Set startup"), [save] { save(true); });
     }
     if (std::none_of(rows.begin(), rows.end(), [](const auto &row) { return row.selected; }))
-        return dialog_->present("No tabs selected", "Select or map at least one tab.",
-            "Review", [this, job] { review_directories(job); });
+        return dialog_->present(tr("No tabs selected"), tr("Select or map at least one tab."),
+            tr("Review"), [this, job] { review_directories(job); });
     auto publish = [this, job] {
         job->edit = SessionWrite::Edit::Import;
         run_session_job(job);
     };
     if (!job->catalog.sets.count(job->key)) return publish();
-    dialog_->present("Replace saved set?", job->key + "\nCancel skips this import.", "Replace", publish,
-                     "New name", [this, job] { edit_import(job, 0); });
+    dialog_->present(tr("Replace saved set?"), job->key + tr("\nCancel skips this import."), tr("Replace"), publish,
+                     tr("New name"), [this, job] { edit_import(job, 0); });
 }
 
 void TerminalTabs::prompt_set(Job job, bool rename) {
     submit_input_ = [this, job, rename](std::string name) {
-        if (!valid_set(name)) return session_notice("Use 1–64 UTF-8 bytes without outer spaces or controls.");
+        if (!valid_set(name)) return session_notice(tr("Use 1–64 UTF-8 bytes without outer spaces or controls."));
         if (rename) {
-            if (job->catalog.sets.count(name)) return session_notice("That set name already exists.");
+            if (job->catalog.sets.count(name)) return session_notice(tr("That set name already exists."));
             job->destination = name;
             job->edit = SessionWrite::Edit::Rename;
             return run_session_job(job);
@@ -3533,25 +3573,25 @@ void TerminalTabs::prompt_set(Job job, bool rename) {
         if (!job->catalog.sets.count(name)) return save_set(job);
         bool related = set_ && set_->name == name && !set_->saved.empty();
         if (related && (set_->merged || set_->saved != job->catalog.payload(name))) {
-            dialog_->present("Saved set changed", "Merge changes or replace all disk-only tabs?",
-                "Merge", [this, job] {
+            dialog_->present(tr("Saved set changed"), tr("Merge changes or replace all disk-only tabs?"),
+                tr("Merge"), [this, job] {
                     job->needs_merge = true;
                     job->baseline = set_->baseline;
                     save_set(job);
-                }, "Replace", [this, job] { save_set(job); });
-        } else dialog_->present("Replace " + name + "?", "This replaces the saved windows and tabs.",
-                                "Replace", [this, job] { save_set(job); });
+                }, tr("Replace"), [this, job] { save_set(job); });
+        } else dialog_->present(tr("Replace ") + name + "?", tr("This replaces the saved windows and tabs."),
+                                tr("Replace"), [this, job] { save_set(job); });
     };
-    name_input_->set_placeholder("Session set name");
+    name_input_->set_placeholder(tr("Session set name"));
     name_input_->set_text(rename ? job->key : set_ ? set_->name : "");
     name_input_->set_visible(true);
-    dialog_->present(rename ? "Rename session set" : "Save windows as a session set", "", "Save",
+    dialog_->present(rename ? tr("Rename session set") : tr("Save windows as a session set"), "", tr("Save"),
         [this, submit = submit_input_] { submit(name_input_->text()); });
     name_input_->set_focus();
 }
 
 void TerminalTabs::save_set(Job job) {
-    if (session_busy()) return session_notice("Finish the pending session operation first.");
+    if (session_busy()) return session_notice(tr("Finish the pending session operation first."));
     bool incomplete = false;
     size_t total = 0;
     for (auto &[owner, window] : workspace_.windows) {
@@ -3561,14 +3601,14 @@ void TerminalTabs::save_set(Job job) {
         total += layout.dirs.size();
         job->layouts.push_back(std::move(layout));
     }
-    if (!total || total > max_tabs) return session_notice("A set requires 1–128 shell tabs.");
+    if (!total || total > max_tabs) return session_notice(tr("A set requires 1–128 shell tabs."));
     std::sort(job->layouts.begin(), job->layouts.end(), [](const auto &a, const auto &b) {
         return a.order < b.order;
     });
     if (incomplete || partial_restore()) {
         if (job->catalog.sets.count(job->key))
-            return session_notice("Incomplete restore. Save working tabs under a new name.");
-        dialog_->present("Incomplete restore", "Save only the working tabs in a new set?", "Save",
+            return session_notice(tr("Incomplete restore. Save working tabs under a new name."));
+        dialog_->present(tr("Incomplete restore"), tr("Save only the working tabs in a new set?"), tr("Save"),
                          [this, job] { run_session_job(job); });
     } else run_session_job(job);
 }
@@ -3578,16 +3618,16 @@ void TerminalTabs::set_result(Job job) {
     if (job->edit == Edit::Export || job->edit == Edit::Preview) {
         if (stay_open_) return;
         if (job->edit == Edit::Preview) {
-            if (job->result != Publication::Saved) return session_notice(job->browsing_versions ? "Cannot read this version." : "Cannot read a valid portable session set.");
+            if (job->result != Publication::Saved) return session_notice(job->browsing_versions ? tr("Cannot read this version.") : tr("Cannot read a valid portable session set."));
             return review_directories(job);
         }
-        if (job->result == Publication::Unsynced) return session_notice("Export created, but directory sync failed.");
-        if (job->result != Publication::Saved) return session_notice("Cannot export. Check HOME, permissions and use a new filename.");
-        return session_notice("Exported private file: " + job->transfer_path);
+        if (job->result == Publication::Unsynced) return session_notice(tr("Export created, but directory sync failed."));
+        if (job->result != Publication::Saved) return session_notice(tr("Cannot export. Check HOME, permissions and use a new filename."));
+        return session_notice(tr("Exported private file: ") + job->transfer_path);
     }
     if (job->edit == Edit::List) {
         if (stay_open_) return;
-        if (job->result != Publication::Saved) return session_notice("Cannot read session sets.");
+        if (job->result != Publication::Saved) return session_notice(tr("Cannot read session sets."));
         return show_sets(job);
     }
     if (job->result == Publication::Saved || job->result == Publication::Unsynced) {
@@ -3611,32 +3651,32 @@ void TerminalTabs::set_result(Job job) {
     auto retry = [this, job] { run_session_job(job); };
     switch (job->result) {
     case Publication::Saved:
-        if (job->edit == Edit::Recover) return session_notice("Restored set: " + job->key);
-        if (job->edit == Edit::Import) return session_notice("Imported set: " + job->key);
-        return session_notice(job->edit == Edit::Save ? "Saved set: " + job->key : "Session sets updated.");
+        if (job->edit == Edit::Recover) return session_notice(tr("Restored set: ") + job->key);
+        if (job->edit == Edit::Import) return session_notice(tr("Imported set: ") + job->key);
+        return session_notice(job->edit == Edit::Save ? tr("Saved set: ") + job->key : tr("Session sets updated."));
     case Publication::Conflict:
-        if (!job->detail.empty()) {
-            dialog_->present(job->conflict, job->detail,
-                "Use Local", [job, retry] { job->choices.push_back(false); retry(); },
-                "Use Disk", [job, retry] { job->choices.push_back(true); retry(); });
-        } else dialog_->present("Session set conflict", job->conflict, "Reload", [this] { manage_sets(); });
+        if (job->conflict.decision) {
+            dialog_->present(job->conflict.title(), job->conflict.detail(),
+                tr("Use Local"), [job, retry] { job->choices.push_back(false); retry(); },
+                tr("Use Disk"), [job, retry] { job->choices.push_back(true); retry(); });
+        } else dialog_->present(tr("Session set conflict"), job->conflict.title(), tr("Reload"), [this] { manage_sets(); });
         break;
     case Publication::Unknown:
-        dialog_->present("Save outcome unknown", "Check the published version before retrying.", "Check", retry);
+        dialog_->present(tr("Save outcome unknown"), tr("Check the published version before retrying."), tr("Check"), retry);
         break;
     case Publication::Unsynced:
         job->task = SessionWrite::Task::Sync;
-        dialog_->present("Directory sync failed", "Published changes may not survive a crash.", "Retry sync", retry);
+        dialog_->present(tr("Directory sync failed"), tr("Published changes may not survive a crash."), tr("Retry sync"), retry);
         break;
     case Publication::Failed:
         if (job->edit == Edit::Import || job->edit == Edit::Recover) {
-            dialog_->present(job->browsing_versions ? "Restore failed" : "Import failed", "Check folders, permissions and free space.", "Review", [this, job] {
+            dialog_->present(job->browsing_versions ? tr("Restore failed") : tr("Import failed"), tr("Check folders, permissions and free space."), tr("Review"), [this, job] {
                 job->edit = Edit::Preview;
                 review_directories(job);
             });
             break;
         }
-        dialog_->present("Cannot update session sets", "Check directories, permissions and free space.", "Retry", retry);
+        dialog_->present(tr("Cannot update session sets"), tr("Check directories, permissions and free space."), tr("Retry"), retry);
         break;
     }
 }
@@ -3737,8 +3777,8 @@ bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generati
     job->approved = std::move(approved);
     job->close_generation = close_generation;
     if (workspace_.partial_restore) {
-        dialog_->present("Incomplete session restore", "The saved layout will be kept. Cancel returns to the terminal.",
-            "Keep Disk", [this, job] { request_close(nullptr, job->approved, true, job->close_generation); });
+        dialog_->present(tr("Incomplete session restore"), tr("The saved layout will be kept. Cancel returns to the terminal."),
+            tr("Keep Disk"), [this, job] { request_close(nullptr, job->approved, true, job->close_generation); });
     } else run_session_job(job);
     return true;
 }
@@ -3807,7 +3847,7 @@ struct TerminalTabs::ProjectImport {
         if (!old.empty() && (!clean_path(old, true) || replacement.empty())) return "Invalid old folder prefix.";
         if (!replacement.empty()) {
             auto issue = prepare_directory(root);
-            if (!issue.empty()) return "New base: " + issue;
+            if (!issue.empty()) return tr("New base: ") + reason_text(issue);
             if (!clean_path(root.path, true)) return "Invalid new base.";
         }
         FileSelection selection;
@@ -3875,11 +3915,11 @@ void TerminalTabs::choose_project(bool clipboard) {
                 if (!self || request != self->project_request_ || self->closing_window_ ||
                     self->dialog_->is_visible() || self->session_busy()) return;
                 if (!data || !X11Backend::instance().selection_current(data->owner))
-                    return self->session_notice("Clipboard file selection unavailable or changed.");
+                    return self->session_notice(tr("Clipboard file selection unavailable or changed."));
                 FileSelection selection;
                 if (auto issue = FileSelection::decode(*data, DocumentSetImport::record_limit, selection))
                     return self->session_notice(*issue == FileSelection::Error::TooMany ?
-                        "Selection exceeds 1024 locations." : "Invalid local file selection.");
+                        tr("Selection exceeds 1024 locations.") : tr("Invalid local file selection."));
                 auto project = std::make_shared<ProjectImport>();
                 project->prepare(std::move(selection));
                 self->review_project(std::move(project));
@@ -3887,13 +3927,13 @@ void TerminalTabs::choose_project(bool clipboard) {
         return;
     }
     auto cwd = current()->working_directory();
-    project_picker_ = std::make_shared<FilePicker>("Open project folders", false,
-        cwd.empty() ? home_directory() : cwd, &window_, std::vector<FilePicker::Filter>{{"Project folders", {"files0"}}});
+    project_picker_ = std::make_shared<FilePicker>(tr("Open project folders"), false,
+        cwd.empty() ? home_directory() : cwd, &window_, std::vector<FilePicker::Filter>{{tr("Project folders"), {"files0"}}});
     project_picker_->set_multiple(true);
     project_picker_->on_paths.connect([weak = weak_from_this()](const auto &files) {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || self->closing_window_ || self->dialog_->is_visible() || self->session_busy()) return;
-        if (files.size() != 1) return self->session_notice("Select one project collection.");
+        if (files.size() != 1) return self->session_notice(tr("Select one project collection."));
         self->open_project(files.front().path, {}, {}, {}, files.front().version);
     });
     project_picker_->show();
@@ -3908,35 +3948,35 @@ void TerminalTabs::open_project(const std::string &path, std::string prefix, std
     std::string bytes;
     if (!read_snapshot(path, project->version, bytes, DocumentSetImport::byte_limit, false) ||
         (expected.filesystem && !same_version(expected, project->version)))
-        return session_notice("Collection unreadable, changed or larger than 512 KiB.");
-    if (bytes.empty() || bytes.back() != '\0') return session_notice("Empty or incomplete files0 collection.");
+        return session_notice(tr("Collection unreadable, changed or larger than 512 KiB."));
+    if (bytes.empty() || bytes.back() != '\0') return session_notice(tr("Empty or incomplete files0 collection."));
     for (size_t pos = 0; pos < bytes.size();) {
         if (project->originals.size() == DocumentSetImport::record_limit)
-            return session_notice("Collection exceeds 1024 locations.");
+            return session_notice(tr("Collection exceeds 1024 locations."));
         auto end = bytes.find('\0', pos);
         if (end == pos || end - pos >= PATH_MAX)
-            return session_notice("Empty or oversized folder record #" + std::to_string(project->originals.size() + 1));
+            return session_notice(tr("Empty or oversized folder record #") + std::to_string(project->originals.size() + 1));
         project->originals.emplace_back(bytes, pos, end - pos);
         pos = end + 1;
     }
     auto error = project->remap(std::move(prefix), std::move(base));
-    if (!error.empty()) return session_notice(error);
+    if (!error.empty()) return session_notice(reason_text(error));
     review_project(std::move(project));
 }
 
 void TerminalTabs::map_project(std::shared_ptr<ProjectImport> project, std::optional<std::string> prefix) {
-    name_input_->set_placeholder(prefix ? "New absolute directory" : "Old absolute prefix (blank for relative records)");
+    name_input_->set_placeholder(prefix ? tr("New absolute directory") : tr("Old absolute prefix (blank for relative records)"));
     name_input_->set_text(prefix ? project->base.path : project->prefix);
     name_input_->set_visible(true);
     submit_input_ = [this, project, prefix](const std::string &value) {
         if (!prefix) return map_project(project, value);
-        auto issue = value.empty() || value.front() != '/' ? "Enter an absolute destination." : project->remap(*prefix, value);
+        auto issue = value.empty() || value.front() != '/' ? tr("Enter an absolute destination.") : project->remap(*prefix, value);
         if (issue.empty()) return review_project(project);
-        dialog_->present("Cannot map folders", issue, "Edit", [this, project, prefix] { map_project(project, prefix); },
-                         "Back", [this, project] { review_project(project); });
+        dialog_->present(tr("Cannot map folders"), reason_text(issue), tr("Edit"), [this, project, prefix] { map_project(project, prefix); },
+                         tr("Back"), [this, project] { review_project(project); });
     };
-    dialog_->present(prefix ? "New project base" : "Old project base", "", prefix ? "Preview" : "Next",
-        [this, submit = submit_input_] { submit(name_input_->text()); }, "Back", [this, project] { review_project(project); });
+    dialog_->present(prefix ? tr("New project base") : tr("Old project base"), "", prefix ? tr("Preview") : tr("Next"),
+        [this, submit = submit_input_] { submit(name_input_->text()); }, tr("Back"), [this, project] { review_project(project); });
     name_input_->set_focus();
 }
 
@@ -3945,7 +3985,7 @@ void TerminalTabs::review_project(std::shared_ptr<ProjectImport> project, int in
         cancel_drag();
         hide_sessions();
         project_review_ = project;
-        dialog_->present("Project folders", "", "Cancel", {});
+        dialog_->present(tr("Project folders"), "", tr("Cancel"), {});
     }
     size_t selected = 0, failed = 0;
     std::vector<ListEntry> entries(project->controls());
@@ -3958,24 +3998,24 @@ void TerminalTabs::review_project(std::shared_ptr<ProjectImport> project, int in
         const auto &target = row.directory.path.empty() ? row.source.path : row.directory.path;
         label += folder_label(target.empty() ? original : target);
         if (!target.empty() && target != original) label += " ← " + folder_label(original);
-        std::string status = row.opened ? "Opened" : row.duplicate ? "Duplicate" :
-                             row.error.empty() ? "Ready" : row.error;
+        std::string status = row.opened ? tr("Opened") : row.duplicate ? tr("Duplicate") :
+                             row.error.empty() ? tr("Ready") : reason_text(row.error);
         entries.push_back({std::move(label), std::move(status), {}});
     }
     auto capacity = document_capacity();
     using Placement = ProjectImport::Placement;
-    const char *mode = project->placement == Placement::Tabs ? "New tabs" :
-                       project->placement == Placement::Columns ? "Paired columns" : "Paired rows";
-    entries[0] = {(project->report ? "Retry " : "Open ") + std::to_string(selected) + " · " + mode,
-                  (selected > capacity ? "Tab limit · " : "") + std::to_string(capacity) + " free", {}};
-    entries[1] = {"Clear selection", std::to_string(project->opened) + " opened · " + std::to_string(failed) + " failed", {}};
-    entries[2] = {project->report ? "Select failed up to limit" : "Select up to limit",
-                  std::to_string(project->duplicates) + " duplicates", {}};
-    entries[3] = {"Cancel", project->cut ? "Cut · no files will move" : "Toggle a row to recheck", {}};
-    entries[4] = {"Placement: " + std::string(mode), "Cycle tabs / columns / rows", {}};
+    const char *mode = project->placement == Placement::Tabs ? tr("New tabs") :
+                       project->placement == Placement::Columns ? tr("Paired columns") : tr("Paired rows");
+    entries[0] = {(project->report ? tr("Retry ") : tr("Open ")) + std::to_string(selected) + " · " + mode,
+                  (selected > capacity ? tr("Tab limit · ") : "") + std::to_string(capacity) + tr(" free"), {}};
+    entries[1] = {tr("Clear selection"), std::to_string(project->opened) + tr(" opened · ") + std::to_string(failed) + tr(" failed"), {}};
+    entries[2] = {project->report ? tr("Select failed up to limit") : tr("Select up to limit"),
+                  std::to_string(project->duplicates) + tr(" duplicates"), {}};
+    entries[3] = {tr("Cancel"), project->cut ? tr("Cut · no files will move") : tr("Toggle a row to recheck"), {}};
+    entries[4] = {tr("Placement: ") + std::string(mode), tr("Cycle tabs / columns / rows"), {}};
     if (project->controls() >= 6)
-        entries[5] = {"Map project base…", project->base.path.empty() ? "Preview moved folders" : folder_label(project->base.path), {}};
-    if (project->controls() == 7) entries[6] = {"Reset mapping", "Use original paths", {}};
+        entries[5] = {tr("Map project base…"), project->base.path.empty() ? tr("Preview moved folders") : folder_label(project->base.path), {}};
+    if (project->controls() == 7) entries[6] = {tr("Reset mapping"), tr("Use original paths"), {}};
     repairs_->arrange({0, 0, width(), height()});
     repairs_->set_entries(std::move(entries), index != 0);
     repairs_->set_selected(index);
@@ -4008,7 +4048,7 @@ void TerminalTabs::select_project(int index) {
         if (!count || count > capacity || session_busy()) return review_project(project);
         if (!project->unchanged()) {
             dialog_->dismiss();
-            return session_notice("Collection changed. Open it again to review the current folders.");
+            return session_notice(tr("Collection changed. Open it again to review the current folders."));
         }
         bool changed = false;
         for (auto &row : project->rows) if (row.selected) {
@@ -4056,8 +4096,8 @@ void TerminalTabs::next_project_folder() {
         if (!row.selected) continue;
         row.selected = false;
         row.failed = true;
-        if (!document_capacity()) row.error = "Tab limit reached";
-        else if (!batch.unchanged()) row.error = "Collection changed";
+        if (!document_capacity()) row.error = tr("Tab limit reached");
+        else if (!batch.unchanged()) row.error = tr("Collection changed");
         else row.error = batch.validate(row);
         if (row.error.empty()) return start_tab({}, batch.title, row.directory);
     }
@@ -4075,24 +4115,24 @@ void TerminalTabs::next_project_folder() {
 
 void TerminalTabs::choose_documents(bool positions) {
     hide_sessions();
-    if (session_busy()) return session_notice("Finish the pending session operation first.");
+    if (session_busy()) return session_notice(tr("Finish the pending session operation first."));
     auto cwd = current()->working_directory();
-    document_picker_ = std::make_shared<FilePicker>(positions ? "Open positions0 in nano" : "Open files0 in nano",
+    document_picker_ = std::make_shared<FilePicker>(positions ? tr("Open positions0 in nano") : tr("Open files0 in nano"),
         false, cwd.empty() ? home_directory() : cwd, &window_);
     document_picker_->set_multiple(true);
     document_picker_->on_paths.connect([weak = weak_from_this(), positions](const auto &files) {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || self->closing_window_ || self->dialog_->is_visible() || self->session_busy()) return;
-        if (files.size() != 1) return self->session_notice("Select one document list.");
+        if (files.size() != 1) return self->session_notice(tr("Select one document list."));
         auto file = files.front();
         auto parent = file.path.substr(0, std::max<size_t>(1, file.path.rfind('/')));
-        self->name_input_->set_placeholder("Blank for absolute paths or terminal directory");
+        self->name_input_->set_placeholder(tr("Blank for absolute paths or terminal directory"));
         self->name_input_->set_text(parent);
         self->name_input_->set_visible(true);
         self->submit_input_ = [owner = self.get(), file, positions](std::string base) {
             owner->open_documents(file.path, positions, base, {}, file.version);
         };
-        self->dialog_->present("Base folder for relative paths (blank for absolute)", "", "Review",
+        self->dialog_->present(tr("Base folder for relative paths (blank for absolute)"), "", tr("Review"),
             [owner = self.get(), submit = self->submit_input_] { submit(owner->name_input_->text()); });
         self->name_input_->set_focus();
     });
@@ -4115,13 +4155,13 @@ void TerminalTabs::open_documents(const std::string &path, bool positions, const
     draft->title = title;
     draft->base.path = base.empty() ? (tabs_.empty() ? "." : current()->working_directory()) : base;
     auto problem = prepare_directory(draft->base);
-    if (!problem.empty()) return launch_error("Base folder: " + problem);
+    if (!problem.empty()) return launch_error(tr("Base folder: ") + reason_text(problem));
     std::string bytes;
     if (!read_snapshot(path, draft->version, bytes, DocumentSetImport::byte_limit, false) ||
         (expected.filesystem && !same_version(expected, draft->version)))
-        return launch_error("Document list unreadable, changed or larger than 512 KiB.");
+        return launch_error(tr("Document list unreadable, changed or larger than 512 KiB."));
     problem = draft->parse(bytes, positions, !base.empty());
-    if (!problem.empty()) return launch_error(problem);
+    if (!problem.empty()) return launch_error(reason_text(problem));
     preview_ = std::move(draft);
     review_documents();
 }
@@ -4130,7 +4170,7 @@ void TerminalTabs::review_documents(int index) {
     if (!dialog_->is_visible()) {
         add_child(dialog_);
         dialog_->arrange({0, 0, width(), height()});
-        dialog_->present("Open documents in nano", "", "Cancel", {});
+        dialog_->present(tr("Open documents in nano"), "", tr("Cancel"), {});
     }
     auto &draft = *preview_;
     size_t selected = 0, unavailable = 0;
@@ -4140,17 +4180,17 @@ void TerminalTabs::review_documents(int index) {
     }
     auto capacity = document_capacity();
     std::vector<ListEntry> entries;
-    entries.push_back({"Open " + std::to_string(selected) + " in nano", (selected > capacity ? "Tab limit · " : "") +
-                       std::to_string(capacity) + " free", {}});
-    entries.push_back({"Clear selection", "Select a row to toggle", {}});
-    entries.push_back({"Select first position per file", std::to_string(unavailable) + " unavailable", {}});
-    entries.push_back({"Base: " + draft.base.path, {}, {}});
-    entries.push_back({"Cancel", {}, {}});
+    entries.push_back({tr("Open ") + std::to_string(selected) + tr(" in nano"), (selected > capacity ? tr("Tab limit · ") : "") +
+                       std::to_string(capacity) + tr(" free"), {}});
+    entries.push_back({tr("Clear selection"), tr("Select a row to toggle"), {}});
+    entries.push_back({tr("Select first position per file"), std::to_string(unavailable) + tr(" unavailable"), {}});
+    entries.push_back({tr("Base: ") + draft.base.path, {}, {}});
+    entries.push_back({tr("Cancel"), {}, {}});
     size_t n = 0;
     for (const auto &row : draft.rows) {
         auto label = std::to_string(++n) + (row.selected ? " [x] " : " [ ] ");
         if (!row.position.empty()) label += row.position + "  ";
-        entries.push_back({label + row.source, row.error.empty() && row.duplicate ? "Same file" : row.error, {}});
+        entries.push_back({label + row.source, row.error.empty() && row.duplicate ? tr("Same file") : reason_text(row.error), {}});
     }
     repairs_->arrange({0, 0, width(), height()});
     repairs_->set_entries(std::move(entries), index != 0);
@@ -4190,13 +4230,13 @@ void TerminalTabs::next_document() {
         if (!row.selected) continue;
         file_version_t token{};
         char resolved[PATH_MAX];
-        if (!document_capacity()) row.error = "Tab limit reached";
+        if (!document_capacity()) row.error = tr("Tab limit reached");
         else if (!DocumentSetImport::inspect(batch.list, token) || !same_version(token, batch.version))
-            row.error = "Document list changed";
-        else if (check_directory(batch.base) != Location::Ready) row.error = "Base folder changed";
+            row.error = tr("Document list changed");
+        else if (check_directory(batch.base) != Location::Ready) row.error = tr("Base folder changed");
         else if (!realpath(row.source.c_str(), resolved) || row.path != resolved ||
                  !DocumentSetImport::inspect(row.path, token) || !same_version(token, row.version))
-            row.error = "File changed or unavailable";
+            row.error = tr("File changed or unavailable");
         if (!row.error.empty()) {
             if (!batch.failed++) batch.failure = "#" + std::to_string(batch.cursor) + ": " + row.error;
             std::fprintf(stderr, "szponterm: record %zu: %s\n", batch.cursor, row.error.c_str());
@@ -4213,8 +4253,8 @@ void TerminalTabs::next_document() {
         close_after_spawn_ = false;
         return close_window();
     }
-    if (done->failed) launch_error("Opened " + std::to_string(done->opened) + ", failed " +
-        std::to_string(done->failed) + ". First failure: " + done->failure);
+    if (done->failed) launch_error(tr("Opened ") + std::to_string(done->opened) + tr(", failed ") +
+        std::to_string(done->failed) + tr(". First failure: ") + done->failure);
 }
 
 void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title, int completion) {
@@ -4309,10 +4349,10 @@ void TerminalTabs::pump_history(Workspace &workspace) {
             };
             owner->add_child(owner->dialog_);
             owner->dialog_->arrange({0, 0, owner->width(), owner->height()});
-            owner->dialog_->present("Closed tab history not saved",
-                failed->settled ? "Retry saves only the result. No shell will restart.\nSkipping leaves unconfirmed tabs for review." :
-                "Could not confirm the change on disk.\nRetry or skip this change. Closed processes stay closed.",
-                "Retry", [resolve] { resolve(false); }, "Skip change", [resolve] { resolve(true); });
+            owner->dialog_->present(tr("Closed tab history not saved"),
+                failed->settled ? tr("Retry saves only the result. No shell will restart.\nSkipping leaves unconfirmed tabs for review.") :
+                tr("Could not confirm the change on disk.\nRetry or skip this change. Closed processes stay closed."),
+                tr("Retry"), [resolve] { resolve(false); }, tr("Skip change"), [resolve] { resolve(true); });
             return;
         }
         return;
@@ -4349,7 +4389,7 @@ void TerminalTabs::show_history() {
     hide_sessions();
     read_closed(HistoryEdit::Inspect, [](TerminalTabs &self, HistoryOperation &job) {
         if (self.dialog_->is_visible() || self.session_busy() || self.tabs_.empty()) return;
-        if (!job.success) return self.session_notice("Cannot read private tab history.");
+        if (!job.success) return self.session_notice(tr("Cannot read private tab history."));
         self.history_version_ = job.version;
         self.availability_ = std::move(job.availability);
         self.reviewing_history_ = false;
@@ -4359,7 +4399,7 @@ void TerminalTabs::show_history() {
 
 void TerminalTabs::display_history(ClosedTabHistory history, int selected) {
     // An asynchronous history read can finish after the move picker opened.
-    if (!pane_targets_.empty()) return;
+    if (!pane_targets_.empty() || !actions_.empty()) return;
     std::vector<ListEntry> rows;
     for (auto it = marked_.begin(); it != marked_.end();) {
         if (std::none_of(history.entries.begin(), history.entries.end(), [&](const auto &e) {
@@ -4368,27 +4408,27 @@ void TerminalTabs::display_history(ClosedTabHistory history, int selected) {
         else ++it;
     }
     if (!history.entries.empty()) {
-        rows.push_back({"Restore selected / retry", std::to_string(marked_.size()), {}});
-        rows.push_back({reviewing_history_ ? "Back to selection" : "Change folder or forget a tab…", {}, {}});
-        rows.push_back({"Repair moved folders…", "Map a directory tree", {}});
+        rows.push_back({tr("Restore selected / retry"), std::to_string(marked_.size()), {}});
+        rows.push_back({reviewing_history_ ? tr("Back to selection") : tr("Change folder or forget a tab…"), {}, {}});
+        rows.push_back({tr("Repair moved folders…"), tr("Map a directory tree"), {}});
     }
     for (auto it = history.entries.rbegin(); it != history.entries.rend(); ++it) {
         auto mark = marked_.find(it->id);
         bool checked = mark != marked_.end();
         const auto &item = checked ? mark->second : *it;
         const auto &pane = *std::find_if(item.panes.begin(), item.panes.end(), [](const auto &p) { return p.slot.focused; });
-        std::string path = valid_name(pane.path) ? pane.path : "[Non-text folder name]";
+        std::string path = valid_name(pane.path) ? pane.path : tr("[Non-text folder name]");
         if (!pane.name.empty()) path = pane.name + " — " + path;
-        if (item.panes.size() > 1) path = std::to_string(item.panes.size()) + " panes: " + path;
-        auto status = availability_.at(item.id);
-        if (status.empty()) status = item.failure.empty() ? "Ready" :
-            valid_name(item.failure) ? "Retry: " + item.failure : "Launch failed";
+        if (item.panes.size() > 1) path = std::to_string(item.panes.size()) + tr(" panes: ") + path;
+        auto status = availability_.at(item.id).text();
+        if (status.empty()) status = item.failure.empty() ? tr("Ready") :
+            valid_name(item.failure) ? tr("Retry: ") + reason_text(item.failure) : tr("Launch failed");
         rows.push_back({(checked ? "[x] " : "[ ] ") + std::to_string(item.position + 1) + "  " + path, status, {}});
     }
     if (history.enabled) {
-        rows.push_back({"Clear closed tabs…", std::to_string(history.entries.size()), {}});
-        rows.push_back({"Disable history and clear…", {}, {}});
-    } else rows.push_back({"Enable closed tab history…", "Off", {}});
+        rows.push_back({tr("Clear closed tabs…"), std::to_string(history.entries.size()), {}});
+        rows.push_back({tr("Disable history and clear…"), {}, {}});
+    } else rows.push_back({tr("Enable closed tab history…"), tr("Off"), {}});
     menu_job_.reset();
     closed_tabs_ = std::move(history);
     layout_tabs(false);
@@ -4400,34 +4440,34 @@ void TerminalTabs::display_history(ClosedTabHistory history, int selected) {
 
 void TerminalTabs::review_closed(HistoryEntry entry, const std::string &problem, size_t index) {
     const auto &pane = entry->panes[index];
-    auto path = valid_name(pane.path) ? pane.path : "[Non-text folder name]";
+    auto path = valid_name(pane.path) ? pane.path : tr("[Non-text folder name]");
     auto forget = [this, entry] { forget_closed(entry); };
     if (entry->owner) {
         // A crash can leave the outcome unknowable. Never replay a claim on
         // startup or Ctrl+Shift+T, even if the claiming process disappeared.
         if (entry->owner != uint64_t(getpid()) && !kill(pid_t(entry->owner), 0))
-            return session_notice("Another terminal is restoring this tab.");
-        dialog_->present("Unconfirmed restore", path + "\nA shell may already have started. Start another?",
-            "Start again", [this, entry] {
+            return session_notice(tr("Another terminal is restoring this tab."));
+        dialog_->present(tr("Unconfirmed restore"), path + tr("\nA shell may already have started. Start another?"),
+            tr("Start again"), [this, entry] {
                 if (session_busy()) return;
                 reopening_ = {*entry};
                 reopen_failed_ = false;
                 reopen_next();
-            }, "Forget tab", forget);
+            }, tr("Forget tab"), forget);
         return;
     }
     bool reviewing = reviewing_history_;
-    auto detail = problem.empty() && valid_name(entry->failure) ? entry->failure : problem;
-    dialog_->present("Closed tab " + std::to_string(entry->position + 1) + ", pane " + std::to_string(index + 1), path + "\n" + detail,
-        "Change folder", [this, entry, index] {
-            history_picker_ = std::make_shared<FilePicker>("Choose working directory", false, home_directory(), &window_);
+    auto detail = problem.empty() && valid_name(entry->failure) ? reason_text(entry->failure) : problem;
+    dialog_->present(tr("Closed tab ") + std::to_string(entry->position + 1) + tr(", pane ") + std::to_string(index + 1), path + "\n" + detail,
+        tr("Change folder"), [this, entry, index] {
+            history_picker_ = std::make_shared<FilePicker>(tr("Choose working directory"), false, home_directory(), &window_);
             history_picker_->choose_directory().connect([weak = weak_from_this(), entry, index](const std::string &path, file_version_t token) {
                 auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
                 if (!self || self->closing_window_ || self->session_busy()) return;
                 SessionDirectory dir{path, token};
                 if (!token.filesystem || !token.generation || path.empty() || path.front() != '/' ||
                     !valid_name(path) || !prepare_directory(dir).empty())
-                    return self->session_notice("The chosen directory changed or is unavailable.");
+                    return self->session_notice(tr("The chosen directory changed or is unavailable."));
                 auto &choice = self->marked_[entry->id];
                 choice = *entry;
                 choice.panes[index].path = path;
@@ -4436,7 +4476,7 @@ void TerminalTabs::review_closed(HistoryEntry entry, const std::string &problem,
                 self->show_history();
             });
             history_picker_->show();
-        }, reviewing_history_ ? "Forget tab" : "Skip", [this, forget, entry, reviewing] {
+        }, reviewing_history_ ? tr("Forget tab") : tr("Skip"), [this, forget, entry, reviewing] {
             if (reviewing) return forget();
             marked_.erase(entry->id);
             show_history();
@@ -4452,8 +4492,8 @@ void TerminalTabs::select_history(int index) {
         hide_sessions();
         return read_closed(HistoryEdit::PlanRepair, [](TerminalTabs &self, HistoryOperation &result) {
             if (self.dialog_->is_visible() || self.session_busy() || self.tabs_.empty()) return;
-            if (!result.success) return self.session_notice("Cannot read private tab history.");
-            if (result.plan.repairs.empty()) return self.session_notice("No unavailable closed tab folders to map.");
+            if (!result.success) return self.session_notice(tr("Cannot read private tab history."));
+            if (result.plan.repairs.empty()) return self.session_notice(tr("No unavailable closed tab folders to map."));
             auto job = std::make_shared<SessionWrite>();
             job->closed_repair = std::make_shared<HistoryOperation>(HistoryEdit::Repair, result.snapshot.generation);
             job->closed_repair->snapshot = std::move(result.snapshot);
@@ -4467,7 +4507,7 @@ void TerminalTabs::select_history(int index) {
     }
     if (count && index == 0) {
         hide_sessions();
-        if (marked_.empty()) return session_notice("Select closed tabs first. Choose a missing folder to repair it.");
+        if (marked_.empty()) return session_notice(tr("Select closed tabs first. Choose a missing folder to repair it."));
         // Undo closes in reverse order. Equal strip positions then reproduce
         // the original order, including consecutive closes at the same slot.
         for (const auto &e : history.entries) {
@@ -4485,7 +4525,7 @@ void TerminalTabs::select_history(int index) {
         auto problem = closed_problem(*entry, &pane);
         if (reviewing_history_ || !problem.empty()) {
             hide_sessions();
-            return review_closed(entry, problem, pane);
+            return review_closed(entry, problem.text(), pane);
         }
         if (mark == marked_.end()) marked_[entry->id] = *entry;
         else {
@@ -4499,9 +4539,9 @@ void TerminalTabs::select_history(int index) {
     if (index > count + int(history.enabled)) return;
     bool enable = !history.enabled, disable = index > count;
     auto edit = enable ? HistoryEdit::Enable : disable ? HistoryEdit::Disable : HistoryEdit::Clear;
-    dialog_->present(enable ? "Enable closed tab history?" : disable ? "Disable closed tab history?" : "Clear closed tabs?",
-        enable ? "Remember folders and tab positions across sessions." : "Remove all closed tabs from history in every window.",
-        enable ? "Enable" : disable ? "Disable" : "Clear", [this, edit, generation = history.generation] {
+    dialog_->present(enable ? tr("Enable closed tab history?") : disable ? tr("Disable closed tab history?") : tr("Clear closed tabs?"),
+        enable ? tr("Remember folders and tab positions across sessions.") : tr("Remove all closed tabs from history in every window."),
+        enable ? tr("Enable") : disable ? tr("Disable") : tr("Clear"), [this, edit, generation = history.generation] {
             queue_history(std::make_shared<HistoryOperation>(edit, generation));
         });
 }
@@ -4518,13 +4558,13 @@ void TerminalTabs::reopen_tab() {
     hide_sessions();
     read_closed(HistoryEdit::Reopen, [](TerminalTabs &self, HistoryOperation &job) {
         if (self.dialog_->is_visible() || self.session_busy() || self.tabs_.empty()) return;
-        if (!job.success) return self.session_notice("Cannot read private tab history.");
-        if (!job.snapshot.enabled) return self.session_notice("Closed tab history is disabled.");
-        if (job.snapshot.entries.empty()) return self.session_notice("No recently closed tabs.");
+        if (!job.success) return self.session_notice(tr("Cannot read private tab history."));
+        if (!job.snapshot.enabled) return self.session_notice(tr("Closed tab history is disabled."));
+        if (job.snapshot.entries.empty()) return self.session_notice(tr("No recently closed tabs."));
         auto entry = std::make_shared<ClosedTab>(job.snapshot.entries.back());
         size_t pane = 0;
         auto problem = closed_problem(*entry, &pane);
-        if (!problem.empty()) return self.review_closed(entry, problem, pane);
+        if (!problem.empty()) return self.review_closed(entry, problem.text(), pane);
         self.reopening_ = {*entry};
         self.reopen_failed_ = false;
         self.reopen_next();
@@ -4549,7 +4589,7 @@ void TerminalTabs::reopen_next() {
         if (!result.success) {
             self->reopening_.clear();
             if (self->close_after_spawn_) return self->reopen_next();
-            return self->session_notice("Could not reserve the tab. Review closed tab history before retrying.");
+            return self->session_notice(tr("Could not reserve the tab. Review closed tab history before retrying."));
         }
         if (!result.claimed) {
             self->reopening_.pop_back();
@@ -4702,7 +4742,7 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
                 self->attach_tab(std::move(tab), false);
                 return self->next_document();
             }
-            auto error = tab->start_error().empty() ? "Nano launch failed" : tab->start_error();
+            auto error = tab->start_error().empty() ? tr("Nano launch failed") : tab->start_error();
             if (!batch->failed++) batch->failure = "#" + std::to_string(batch->cursor) + ": " + error;
             std::fprintf(stderr, "szponterm: record %zu: %s\n", batch->cursor, error.c_str());
             // Immediate PTY failures must not recurse through the entire list.
@@ -4801,61 +4841,78 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background, int split_in
             self->shortcut(event, application);
         }
     });
+    // TerminalWidget stores immutable labels. Build the management menu on
+    // demand so an existing PTY always uses the current account language.
+    tab->add_menu_action("SzponTerm …", [owner, weak = std::weak_ptr<TerminalWidget>(tab)] {
+        if (auto *self = owner()) {
+            self->sync_pane_focus();
+            self->show_actions(weak.lock());
+        }
+    });
+    adopt_tab(std::move(tab), shell, background, {}, split_index);
+}
+
+void TerminalTabs::show_actions(Tab tab) {
+    if (!tab || tabs_.empty() || closing_window_ || dialog_->is_visible()) return;
+    cancel_drag();
+    hide_sessions();
+    menu_job_.reset();
+    std::vector<ListEntry> entries;
     auto action = [&](const char *label, auto invoke) {
-        tab->add_menu_action(label, [owner, invoke] {
-            if (auto *self = owner()) {
-                self->sync_pane_focus();
-                invoke(*self);
-            }
-        });
+        entries.push_back({label, {}, {}});
+        actions_.emplace_back(std::move(invoke));
     };
-    action("New Tab", [](TerminalTabs &t) { t.add_tab(); });
-    action("Split Vertically  Ctrl+Alt+V", [](TerminalTabs &t) { t.split_pane(true); });
-    action("Split Horizontally  Ctrl+Alt+H", [](TerminalTabs &t) { t.split_pane(false); });
-    action("Next Pane  Ctrl+Alt+Right", [](TerminalTabs &t) { t.cycle_pane(1); });
-    action("Move Pane…  Ctrl+Alt+M", [](TerminalTabs &t) { t.choose_pane_target(); });
-    action("Close Pane  Ctrl+Shift+W", [](TerminalTabs &t) { t.request_close(t.current()); });
-    action("Reopen Closed Tab  Ctrl+Shift+T", [](TerminalTabs &t) { t.reopen_tab(); });
-    action("Closed Tab History…", [](TerminalTabs &t) { t.show_history(); });
-    action("New Tab in Folder…  Ctrl+Shift+Y", [](TerminalTabs &t) { t.choose_directory(); });
-    action("Open Pane Folder in Szponter  Ctrl+Alt+O", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
+    action(tr("New Tab"), [](TerminalTabs &t) { t.add_tab(); });
+    action(tr("Split Vertically  Ctrl+Alt+V"), [](TerminalTabs &t) { t.split_pane(true); });
+    action(tr("Split Horizontally  Ctrl+Alt+H"), [](TerminalTabs &t) { t.split_pane(false); });
+    action(tr("Next Pane  Ctrl+Alt+Right"), [](TerminalTabs &t) { t.cycle_pane(1); });
+    action(tr("Move Pane…  Ctrl+Alt+M"), [](TerminalTabs &t) { t.choose_pane_target(); });
+    action(tr("Close Pane  Ctrl+Shift+W"), [](TerminalTabs &t) { t.request_close(t.current()); });
+    action(tr("Reopen Closed Tab  Ctrl+Shift+T"), [](TerminalTabs &t) { t.reopen_tab(); });
+    action(tr("Closed Tab History…"), [](TerminalTabs &t) { t.show_history(); });
+    action(tr("New Tab in Folder…  Ctrl+Shift+Y"), [](TerminalTabs &t) { t.choose_directory(); });
+    action(tr("Open Pane Folder in Szponter  Ctrl+Alt+O"), [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         t.browse_folders(FolderScope::Pane, weak.lock());
     });
-    action("Open Folders of This Tab in Szponter", [](TerminalTabs &t) { t.browse_folders(FolderScope::ActiveTab); });
-    action("Choose Session Folders…", [](TerminalTabs &t) { t.browse_folders(FolderScope::Selection); });
-    action("Open Copied Locations in Tabs…", [](TerminalTabs &t) { t.choose_project(true); });
-    action("Open Project Folders (.files0)…", [](TerminalTabs &t) { t.choose_project(false); });
-    action("Retry Project Folders…", [](TerminalTabs &t) {
+    action(tr("Open Folders of This Tab in Szponter"), [](TerminalTabs &t) { t.browse_folders(FolderScope::ActiveTab); });
+    action(tr("Choose Session Folders…"), [](TerminalTabs &t) { t.browse_folders(FolderScope::Selection); });
+    action(tr("Open Copied Locations in Tabs…"), [](TerminalTabs &t) { t.choose_project(true); });
+    action(tr("Open Project Folders (.files0)…"), [](TerminalTabs &t) { t.choose_project(false); });
+    action(tr("Retry Project Folders…"), [](TerminalTabs &t) {
         if (t.closing_window_ || t.dialog_->is_visible() || t.session_busy()) return;
-        if (!t.project_retry_) return t.session_notice("No failed project folders to retry.");
+        if (!t.project_retry_) return t.session_notice(tr("No failed project folders to retry."));
         t.review_project(t.project_retry_);
     });
-    action("Export Project Folders (.files0)…", [](TerminalTabs &t) { t.browse_folders(FolderScope::Project); });
-    action("Retry Failed Tab…  Ctrl+Shift+R", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
+    action(tr("Export Project Folders (.files0)…"), [](TerminalTabs &t) { t.browse_folders(FolderScope::Project); });
+    action(tr("Retry Failed Tab…  Ctrl+Shift+R"), [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         if (auto target = weak.lock()) t.retry_tab(target);
     });
-    action("New Window  Ctrl+Shift+O", [](TerminalTabs &t) { t.new_window(WindowAction::NewShell); });
-    action("Detach Tab  Ctrl+Shift+D", [](TerminalTabs &t) { t.new_window(WindowAction::DetachTab); });
-    action("All Tabs  Ctrl+Shift+L", [](TerminalTabs &t) { t.toggle_sessions(); });
-    action("Export Tabs and Panes…  Ctrl+Shift+U", [](TerminalTabs &t) { t.choose_transcript(); });
-    action("Rename Tab  Ctrl+Shift+N", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
+    action(tr("New Window  Ctrl+Shift+O"), [](TerminalTabs &t) { t.new_window(WindowAction::NewShell); });
+    action(tr("Detach Tab  Ctrl+Shift+D"), [](TerminalTabs &t) { t.new_window(WindowAction::DetachTab); });
+    action(tr("All Tabs  Ctrl+Shift+L"), [](TerminalTabs &t) { t.toggle_sessions(); });
+    action(tr("Export Tabs and Panes…  Ctrl+Shift+U"), [](TerminalTabs &t) { t.choose_transcript(); });
+    action(tr("Rename Tab  Ctrl+Shift+N"), [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         if (auto target = weak.lock()) t.rename_tab(target);
     });
     if (!workspace_.isolated) {
-        action("Session Sets  Ctrl+Shift+J", [](TerminalTabs &t) { t.manage_sets(); });
-        action("Resume interrupted restore…", [](TerminalTabs &t) {
+        action(tr("Session Sets  Ctrl+Shift+J"), [](TerminalTabs &t) { t.manage_sets(); });
+        action(tr("Resume interrupted restore…"), [](TerminalTabs &t) {
             if (t.closing_window_ || t.dialog_->is_visible() || t.session_busy()) return;
             auto job = std::make_shared<SessionWrite>();
             job->task = SessionWrite::Task::Restore;
             job->recovery_only = true;
             t.recover_restore(job);
         });
-        action("Review Failed Merge…", [](TerminalTabs &t) { t.retry_merge(); });
-        action("Open Last Session", [](TerminalTabs &t) { t.restore_session(); });
-        action("Clear Last Session…", [](TerminalTabs &t) { t.clear_session(); });
+        action(tr("Review Failed Merge…"), [](TerminalTabs &t) { t.retry_merge(); });
+        action(tr("Open Last Session"), [](TerminalTabs &t) { t.restore_session(); });
+        action(tr("Clear Last Session…"), [](TerminalTabs &t) { t.clear_session(); });
     }
-    action("Preferences", [](TerminalTabs &t) { t.open_preferences(); });
-    adopt_tab(std::move(tab), shell, background, {}, split_index);
+    action(tr("Preferences"), [](TerminalTabs &t) { t.open_preferences(); });
+    layout_tabs(false);
+    sessions_->set_entries(std::move(entries));
+    sessions_->set_selected(0);
+    sessions_->set_visible(true);
+    sessions_->set_focus();
 }
 
 void TerminalTabs::choose_pane_target() {
@@ -4863,14 +4920,14 @@ void TerminalTabs::choose_pane_target() {
     cancel_drag();
     hide_sessions();
     if (session_busy() || waiting_preferences_ || !checking_history_.empty() || current()->export_pending())
-        return session_notice("Finish the pending terminal operation before moving a pane.");
+        return session_notice(tr("Finish the pending terminal operation before moving a pane."));
 
     std::vector<ListEntry> rows;
     if (tabs_[active_tab_].panes.size() > 1) {
-        rows.push_back({"Move to New Tab", {}, {}});
+        rows.push_back({tr("Move to New Tab"), {}, {}});
         pane_targets_.push_back({PaneAction::NewTab, {}});
     }
-    rows.push_back({"Move to New Window", {}, {}});
+    rows.push_back({tr("Move to New Window"), {}, {}});
     pane_targets_.push_back({PaneAction::NewWindow, {}});
     // Only windows sharing the same ID pool can exchange live session records.
     auto list = [&](TerminalTabs &owner) {
@@ -4878,11 +4935,11 @@ void TerminalTabs::choose_pane_target() {
         for (size_t i = 0; i < owner.tabs_.size(); ++i) {
             const auto &group = owner.tabs_[i];
             if (group.contains(current().get()) || group.selected->closing()) continue;
-            std::string label = &owner == this ? "Tab " : "Window " + std::to_string(owner.window_order_ + 1) + " · Tab ";
+            std::string label = &owner == this ? tr("Tab ") : tr("Window ") + std::to_string(owner.window_order_ + 1) + tr(" · Tab ");
             label += std::to_string(i + 1) + ": " + owner.tab_title(*group.selected);
-            rows.push_back({"Split Vertically · " + label, {}, {}});
+            rows.push_back({tr("Split Vertically · ") + label, {}, {}});
             pane_targets_.push_back({PaneAction::Columns, group.selected});
-            rows.push_back({"Split Horizontally · " + label, {}, {}});
+            rows.push_back({tr("Split Horizontally · ") + label, {}, {}});
             pane_targets_.push_back({PaneAction::Rows, group.selected});
         }
     };
@@ -4898,10 +4955,10 @@ void TerminalTabs::choose_pane_target() {
 void TerminalTabs::move_pane(PaneTarget target) {
     hide_sessions();
     if (tabs_.empty() || closing_window_ || dialog_->is_visible()) return;
-    if (partial_restore() && workspace_.restore) return session_notice("Finish or abandon the restore before moving panes.");
+    if (partial_restore() && workspace_.restore) return session_notice(tr("Finish or abandon the restore before moving panes."));
     auto view = current();
     if (view->closing() || view->export_pending() || session_busy() || waiting_preferences_ ||
-        merging_ || !checking_history_.empty()) return session_notice("The terminal is busy. Try again.");
+        merging_ || !checking_history_.empty()) return session_notice(tr("The terminal is busy. Try again."));
     if (target.action == PaneAction::NewWindow) return new_window(WindowAction::DetachPane);
 
     TerminalTabs *dest = this;
@@ -4916,18 +4973,18 @@ void TerminalTabs::move_pane(PaneTarget target) {
         dest = anchor ? dynamic_cast<TerminalTabs *>(anchor->parent()) : nullptr;
         if (!dest || dest->set_ != set_ || dest->closing_window_ || dest->waiting_preferences_ ||
             dest->merging_ || !dest->checking_history_.empty() || anchor->closing() ||
-            tabs_[active_tab_].contains(anchor.get())) return session_notice("The destination is no longer available.");
+            tabs_[active_tab_].contains(anchor.get())) return session_notice(tr("The destination is no longer available."));
         auto group = std::find_if(dest->tabs_.begin(), dest->tabs_.end(),
                                   [&](const auto &tab) { return tab.selected == anchor; });
-        if (group == dest->tabs_.end()) return session_notice("The destination pane changed. Choose it again.");
+        if (group == dest->tabs_.end()) return session_notice(tr("The destination pane changed. Choose it again."));
         index = int(group - dest->tabs_.begin());
         auto pane = std::find_if(group->panes.begin(), group->panes.end(), [&](const Pane &p) { return p.view == anchor; });
-        if (pane == group->panes.end()) return session_notice("The destination pane is no longer available.");
+        if (pane == group->panes.end()) return session_notice(tr("The destination pane is no longer available."));
         if (pane->slot.path.size() >= 2 * max_depth || (dest != this && dest->all_panes().size() >= max_tabs))
-            return session_notice("Pane limit reached.");
+            return session_notice(tr("Pane limit reached."));
         bool columns = target.action == PaneAction::Columns;
         if ((columns ? anchor->width() : anchor->height()) < ui_px(columns ? 240 : 120))
-            return session_notice("Enlarge the destination before splitting this pane.");
+            return session_notice(tr("Enlarge the destination before splitting this pane."));
         if (dest != this) dest->hide_sessions();
         slot = split_slot(pane->slot, columns);
     }
@@ -4970,7 +5027,7 @@ void TerminalTabs::new_window(WindowAction action) {
     if (closing_window_ || waiting_preferences_ || dialog_->is_visible() || write_ || pending_ ||
         !restore_dirs_.empty() || !reopening_.empty() || tabs_.empty()) return;
     if (action != WindowAction::NewShell && partial_restore() && workspace_.restore)
-        return session_notice("Finish or abandon the restore before detaching panes.");
+        return session_notice(tr("Finish or abandon the restore before detaching panes."));
     auto tab = current();
     auto group = action == WindowAction::DetachPane ? TerminalTab{{{tab, {}}}, tab} : tabs_[active_tab_];
     for (const auto &pane : group.panes)
@@ -4979,7 +5036,7 @@ void TerminalTabs::new_window(WindowAction action) {
     cancel_drag();
     hide_sessions();
     auto *dest = workspace_.create();
-    if (!dest) return launch_error("Cannot create a terminal window.");
+    if (!dest) return launch_error(tr("Cannot create a terminal window."));
     dest->set_ = set_;
     if (action == WindowAction::NewShell) return dest->start_tab({}, {}, {tab->working_directory()});
 
@@ -5143,9 +5200,9 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
         if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
         else previous_focus_.reset();
         bool single_pane = multiple && !entire_tab;
-        auto title = single_pane ? "Close this pane?" : target ? "Close this tab?" : "Close all terminal tabs?";
-        dialog_->present(title, "Commands may still be running.\nClosing can lose unsaved work.",
-            single_pane ? "Close Pane" : target ? "Close Tab" : "Close All",
+        auto title = single_pane ? tr("Close this pane?") : target ? tr("Close this tab?") : tr("Close all terminal tabs?");
+        dialog_->present(title, tr("Commands may still be running.\nClosing can lose unsaved work."),
+            single_pane ? tr("Close Pane") : target ? tr("Close Tab") : tr("Close All"),
             [this, single = bool(target), weak = reviewed_tab_, review = std::move(current), committed, close_generation, entire_tab] {
                 auto tab = weak.lock();
                 if (single && (!tab || tab->parent() != this)) return;
@@ -5163,10 +5220,10 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
             if (target->parent() != &self || target->closing() || self.dialog_->is_visible() || self.write_) return;
             if (job.success) return self.request_close(target, review, false,
                 job.snapshot.enabled ? job.snapshot.generation : 0, entire_tab);
-            self.dialog_->present("Cannot read closed tab history", "Retry or close this tab without saving its layout.",
-                "Retry", [&self, target, review, entire_tab] {
+            self.dialog_->present(tr("Cannot read closed tab history"), tr("Retry or close this tab without saving its layout."),
+                tr("Retry"), [&self, target, review, entire_tab] {
                     if (target->parent() == &self) self.request_close(target, review, false, {}, entire_tab);
-                }, "Skip history", [&self, target, review, entire_tab] {
+                }, tr("Skip history"), [&self, target, review, entire_tab] {
                     if (target->parent() == &self) self.request_close(target, review, false, 0, entire_tab);
                 });
         });
@@ -5284,6 +5341,7 @@ bool TerminalTabs::unlink_pane(int index, TerminalWidget *view) {
 
 void TerminalTabs::switch_tab(int index) {
     cancel_drag();
+    actions_.clear();
     pane_targets_.clear();
     transcript_.reset();
     closed_tabs_.reset();
@@ -5350,6 +5408,41 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
     event.accept();
 }
 
+void TerminalTabs::language_changed() {
+    if (retired_) return;
+    if (refresh_preferences_) refresh_preferences_();
+    if (!tabs_.empty()) sync_window_title();
+    for (auto &pane : all_panes()) {
+        auto options = retry_options_.find(pane.get());
+        auto dir = shell_dirs_.find(pane.get());
+        if (dir != shell_dirs_.end() && options != retry_options_.end() && !options->second.error.empty() && pane != pending_)
+            pane->set_start_notice(tr("Ctrl+Shift+R: Retry  ·  ") + reason_text(options->second.error) + ": " + dir->second.path);
+    }
+    if (sessions_->is_visible()) {
+        int selected = sessions_->selected();
+        if (!actions_.empty() && !tabs_.empty()) show_actions(current());
+        else if (menu_job_) show_sets(menu_job_);
+        else if (closed_tabs_) display_history(*closed_tabs_, selected);
+        else if (transcript_) show_transcript(selected);
+        else if (!folder_sources_.empty()) show_folders(selected);
+        else if (!pane_targets_.empty()) choose_pane_target();
+        else refresh_sessions();
+        sessions_->set_selected(selected);
+    }
+    if (repairs_->is_visible()) {
+        int selected = repairs_->selected();
+        if (project_review_) review_project(project_review_, selected);
+        else if (preview_) review_documents(selected);
+        else if (repair_job_ && repair_job_->reviewing_restore) {
+            review_restore(repair_job_);
+            repairs_->set_selected(selected);
+        }
+        else if (repair_job_) review_directories(repair_job_, selected);
+    }
+    layout_tabs(true);
+    update();
+}
+
 void TerminalTabs::toggle_sessions() {
     cancel_drag();
     if (sessions_->is_visible()) return hide_sessions();
@@ -5363,24 +5456,26 @@ void TerminalTabs::toggle_sessions() {
 }
 
 void TerminalTabs::refresh_sessions() {
-    if (menu_job_ || closed_tabs_ || transcript_ || !pane_targets_.empty() || !folder_sources_.empty()) return;
+    if (!actions_.empty() || menu_job_ || closed_tabs_ || transcript_ || !pane_targets_.empty() || !folder_sources_.empty()) return;
     std::vector<ListEntry> entries;
     for (size_t i = 0; i < tabs_.size(); ++i) {
         std::string label = std::to_string(i + 1) + ". " + tab_title(*tabs_[i].selected);
-        if (tabs_[i].panes.size() > 1) label += " · " + std::to_string(tabs_[i].panes.size()) + " panes";
+        if (tabs_[i].panes.size() > 1) label += " · " + std::to_string(tabs_[i].panes.size()) + tr(" panes");
         if (has_bell(tabs_[i].selected)) label.insert(0, "! ");
         entries.push_back({std::move(label), {}, {}});
     }
-    entries.push_back({"Reopen Closed Tab  Ctrl+Shift+T", {}, {}});
-    entries.push_back({"Closed Tab History…", {}, {}});
-    entries.push_back({"Open files0 in nano…", {}, {}});
-    entries.push_back({"Open positions0 in nano…", {}, {}});
-    entries.push_back({"Open copied locations in tabs…", {}, {}});
-    entries.push_back({"Open project folders (.files0)…", {}, {}});
+    entries.push_back({tr("Reopen Closed Tab  Ctrl+Shift+T"), {}, {}});
+    entries.push_back({tr("Closed Tab History…"), {}, {}});
+    entries.push_back({tr("Open files0 in nano…"), {}, {}});
+    entries.push_back({tr("Open positions0 in nano…"), {}, {}});
+    entries.push_back({tr("Open copied locations in tabs…"), {}, {}});
+    entries.push_back({tr("Open project folders (.files0)…"), {}, {}});
+    entries.push_back({tr("Window and tab actions…"), {}, {}});
     sessions_->set_entries(std::move(entries), sessions_->is_visible());
 }
 
 void TerminalTabs::hide_sessions() {
+    actions_.clear();
     folder_sources_.clear();
     pane_targets_.clear();
     transcript_.reset();
@@ -5409,13 +5504,13 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
     const int count = static_cast<int>(tabs_.size());
     const int row = ThemeManager::instance().control_height() + ui_px(4);
     const int top = tab_bar_rect_.bottom();
-    const int items = !folder_sources_.empty() ? int(folder_sources_.size()) + 1 :
+    const int items = !actions_.empty() ? int(actions_.size()) : !folder_sources_.empty() ? int(folder_sources_.size()) + 1 :
                       !pane_targets_.empty() ? int(pane_targets_.size()) : transcript_ ? transcript_->rows() :
                       closed_tabs_ ? int(closed_tabs_->entries.size()) + (closed_tabs_->entries.empty() ? 1 : 4) + int(closed_tabs_->enabled) :
-                      !menu_job_ ? count + 6 : menu_job_->menu_rows();
+                      !menu_job_ ? count + 7 : menu_job_->menu_rows();
     const int rows = std::min({items, 12, std::max(1, (height() - top) / row)});
     const int menu_w = std::min(width(), ui_px(closed_tabs_ || transcript_ || (menu_job_ && menu_job_->browsing_versions) ||
-                                               !pane_targets_.empty() || !folder_sources_.empty() ? 620 : 340));
+                                               !actions_.empty() || !pane_targets_.empty() || !folder_sources_.empty() ? 620 : 340));
     sessions_->arrange({width() - menu_w, top, menu_w, std::min(height() - top, rows * row)});
     if (!count || tab_bar_rect_.is_empty()) return;
 
@@ -5434,18 +5529,19 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
         rx -= gap;
         return r;
     };
-    sessions_btn_ = {std::max(0, rx - ui_px(38)), btn_y, std::min(width(), ui_px(38)), btn_h};
+    int picker_width = ui_px(polish ? 52 : 38);
+    sessions_btn_ = {std::max(0, rx - picker_width), btn_y, std::min(width(), picker_width), btn_h};
     rx = sessions_btn_.x - gap;
     // Keep room for either two tabs or a compact tab with both arrows.
     int reserve = min_tab;
     if (count == 2) reserve = std::min(rx - pad, 2 * min_tab + gap);
     if (count > 2) reserve = ui_px(64) + 2 * (btn_h + gap);
     new_tab_btn_ = place_right(ui_px(28), reserve);
-    prefs_btn_ = place_right(ui_px(46), reserve);
-    find_btn_ = place_right(ui_px(42), reserve);
+    prefs_btn_ = place_right(ui_px(polish ? 58 : 46), reserve);
+    find_btn_ = place_right(ui_px(polish ? 56 : 42), reserve);
     zoom_in_btn_ = place_right(ui_px(28), reserve + ui_px(28) + gap);
     zoom_out_btn_ = zoom_in_btn_.is_empty() ? Rect{} : place_right(ui_px(28), reserve);
-    clear_btn_ = place_right(ui_px(44), reserve);
+    clear_btn_ = place_right(ui_px(polish ? 66 : 44), reserve);
     prev_btn_ = next_btn_ = {};
     if (count > (rx - pad + gap) / (min_tab + gap) && rx - pad >= ui_px(64) + 2 * (btn_h + gap)) {
         next_btn_ = place_right(btn_h, ui_px(64) + btn_h + gap);
@@ -5595,13 +5691,13 @@ void TerminalTabs::on_paint(Painter &painter) {
     };
     draw_util(prev_btn_, "<", first_tab_ > 0);
     draw_util(next_btn_, ">", first_tab_ + tab_hits_.size() < tabs_.size());
-    draw_util(sessions_btn_, "Tabs", !unread_bells_.empty());
+    draw_util(sessions_btn_, tr("Tabs"), !unread_bells_.empty());
     draw_util(new_tab_btn_, "+");
-    draw_util(find_btn_, "Find", current()->search_open());
+    draw_util(find_btn_, tr("Find"), current()->search_open());
     draw_util(zoom_out_btn_, "A-");
     draw_util(zoom_in_btn_, "A+");
-    draw_util(clear_btn_, "Clear");
-    draw_util(prefs_btn_, "Prefs", prefs_win_ && prefs_win_->is_visible());
+    draw_util(clear_btn_, tr("Clear"));
+    draw_util(prefs_btn_, tr("Prefs"), prefs_win_ && prefs_win_->is_visible());
 
     for (const auto &[tab, box, close_box] : tab_hits_) {
         bool active = tab == current();
@@ -5726,6 +5822,7 @@ void TerminalTabs::open_preferences() {
     public:
         explicit PrefsRoot(std::function<void(ResumeClose)> hide)
             : Widget("TermPrefs"), hide_(std::move(hide)) {
+            controls_.set_translator(tr);
             reload();
             connection_ = TerminalProfiles::instance().changed.connect([this] {
                 if (!job_ && !dialog_->is_visible() && error_.empty() && controls_.draft() == saved_) reload();
@@ -5787,6 +5884,13 @@ void TerminalTabs::open_preferences() {
             if (!resume_) hide_panel();
         }
 
+        void language_changed() {
+            window()->set_title(tr("SzponTerm Preferences"));
+            controls_.set_translator(tr);
+            reload_btn_->set_text(tr("Reload"));
+            set_busy(timer_ != 0);
+        }
+
         void opened() {
             if (!job_) reload();
             if (!timer_ && job_ && job_->merge.conflicted() && !dialog_->is_visible()) resolve();
@@ -5813,12 +5917,12 @@ void TerminalTabs::open_preferences() {
         void decide() {
             if (dialog_->is_visible()) return;
             bool conflict = job_->merge.conflicted();
-            const char *title = conflict ? "Conflicting terminal preferences" :
-                job_->result == ProfileSave::PublishedUnsynced ? "Profile sync not confirmed" :
+            const char *title = conflict ? tr("Conflicting terminal preferences") :
+                job_->result == ProfileSave::PublishedUnsynced ? tr("Profile sync not confirmed") :
                 job_->merge.awaiting_confirmation() || job_->result == ProfileSave::Indeterminate ?
-                    "Profile publication not confirmed" : "Preferences not saved";
-            dialog_->present(title, error_ + "\nExiting now may lose changes. Cancel to stay.",
-                conflict ? "Review" : "Retry", [this] { retry(); }, "Exit anyway", [this] { complete(); });
+                    tr("Profile publication not confirmed") : tr("Preferences not saved");
+            dialog_->present(title, reason_text(error_) + tr("\nExiting now may lose changes. Cancel to stay."),
+                conflict ? tr("Review") : tr("Retry"), [this] { retry(); }, tr("Exit anyway"), [this] { complete(); });
         }
 
         void set_busy(bool busy) {
@@ -5826,8 +5930,8 @@ void TerminalTabs::open_preferences() {
             for (const auto &row : controls_.rows()) row.control->set_enabled(loaded_ && !busy && !pending);
             reload_btn_->set_enabled(!busy && !resume_);
             save_btn_->set_enabled(loaded_ && !busy);
-            save_btn_->set_text(pending ? (job_->merge.conflicted() ? "Review" : "Retry") : "Save");
-            cancel_btn_->set_text(resume_ ? "Stay open" : job_ ? "Hide" : "Cancel");
+            save_btn_->set_text(pending ? (job_->merge.conflicted() ? tr("Review") : tr("Retry")) : tr("Save"));
+            cancel_btn_->set_text(resume_ ? tr("Stay open") : job_ ? tr("Hide") : tr("Cancel"));
             if (busy) cancel_btn_->set_focus();
             update();
         }
@@ -5853,7 +5957,7 @@ void TerminalTabs::open_preferences() {
         }
 
         void resolve() {
-            job_->merge.resolve(*dialog_, [this] { save(); });
+            job_->merge.resolve(*dialog_, [this] { save(); }, tr);
         }
 
         void finish() {
@@ -5930,16 +6034,16 @@ void TerminalTabs::open_preferences() {
             painter.fill_rect({0, 0, width(), height()}, theme.background());
             int pad = ui_px(18);
             painter.draw_text({pad, ui_px(14), width() - 2 * pad, ui_px(26)},
-                              "SzponTerm Preferences", theme.title_font(), theme.text_primary());
+                              tr("SzponTerm Preferences"), theme.title_font(), theme.text_primary());
             painter.fill_rect({pad, ui_px(46), width() - 2 * pad, 1}, theme.surface_border());
 
             for (const auto &row : controls_.rows()) {
                 painter.draw_text({pad, row.control->pos().y, width() / 2, row.control->height()},
-                                  row.label, theme.default_font(), theme.text_primary(),
+                                  tr(row.label), theme.default_font(), theme.text_primary(),
                                   TextAlignment::Left, VerticalAlignment::Center);
             }
             painter.draw_text({pad, save_btn_->pos().y - ui_px(28), width() - 2 * pad, ui_px(24)},
-                              timer_ ? "Saving preferences…" : error_, theme.caption_font(),
+                              timer_ ? tr("Saving preferences…") : reason_text(error_), theme.caption_font(),
                               timer_ ? theme.text_primary() : theme.danger());
         }
 
@@ -5955,9 +6059,9 @@ void TerminalTabs::open_preferences() {
         ResumeClose resume_;
         std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
         std::string error_;
-        std::shared_ptr<Button> reload_btn_{std::make_shared<Button>("Reload")};
-        std::shared_ptr<Button> cancel_btn_{std::make_shared<Button>("Cancel")};
-        std::shared_ptr<Button> save_btn_{std::make_shared<Button>("Save")};
+        std::shared_ptr<Button> reload_btn_{std::make_shared<Button>(tr("Reload"))};
+        std::shared_ptr<Button> cancel_btn_{std::make_shared<Button>(tr("Cancel"))};
+        std::shared_ptr<Button> save_btn_{std::make_shared<Button>(tr("Save"))};
     };
 
     if (prefs_win_) {
@@ -5967,7 +6071,7 @@ void TerminalTabs::open_preferences() {
         if (reopening) root->opened();
         return;
     }
-    prefs_win_ = std::make_shared<Window>(Size{ui_px(540), ui_px(520)}, "SzponTerm Preferences");
+    prefs_win_ = std::make_shared<Window>(Size{ui_px(540), ui_px(520)}, tr("SzponTerm Preferences"));
     prefs_win_->set_app_id("szponterm");
     auto root = std::make_shared<PrefsRoot>([weak = weak_from_this()](ResumeClose resume) {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
@@ -5987,6 +6091,7 @@ void TerminalTabs::open_preferences() {
         }
     });
     prefs_win_->set_close_guard([root] { root->window_close(); return false; });
+    refresh_preferences_ = [root] { root->language_changed(); };
     defer_exit_ = [root](ResumeClose resume) { return root->defer_exit(std::move(resume)); };
     prefs_win_->set_root_widget(root);
     prefs_win_->show();

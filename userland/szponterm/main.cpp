@@ -3,6 +3,9 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include "TerminalTabs.hpp"
+#include "TerminalLocale.hpp"
+#include <SzpontSession/session_settings.h>
+#include <SzpontUI/Theme/ProfileIO.hpp>
 #include "../szpontdesktop/include/NanoCompletion.hpp"
 #include <SzpontUI/SzpontUI.hpp>
 #include <algorithm>
@@ -14,6 +17,25 @@
 #include <vector>
 
 using namespace SzpontUI;
+
+// Read the account snapshot without exporting LANG or changing any child PTY.
+static bool refresh_language() {
+    session_settings_t settings{};
+    if (session_system_only()) settings = session_system_settings();
+    else {
+        ProfileIO::CommittedRead read;
+        if (!read.begin()) return false;
+        if (session_read_profile(getenv("HOME"), &settings)) {
+            if (errno == EAGAIN || errno == EINTR) return false;
+            settings = session_system_settings();
+        }
+        if (!read.stable()) return false;
+    }
+    bool next = !strcmp(settings.lang, "LANG=pl_PL.UTF-8");
+    if (next == SzponTerm::polish) return false;
+    SzponTerm::polish = next;
+    return true;
+}
 
 // Backend focus events update the Window without changing its focused child.
 class TerminalWindow final : public Window {
@@ -181,6 +203,8 @@ int main(int argc, char *argv[]) {
     int init_h = std::min(ui_px(560), std::max(ui_px(280), screen.height - ui_px(120)));
 
     SzponTerm::Workspace workspace{};
+    SzponTerm::polish = !strcmp(session_settings(1).lang, "LANG=pl_PL.UTF-8");
+    refresh_language();
     workspace.size = {init_w, init_h};
     // Project shells can be saved as a named set. Automatic saving stays off.
     workspace.isolated = isolated && !folders;
@@ -193,7 +217,13 @@ int main(int argc, char *argv[]) {
         terminal->add_tab(exec_cmd, custom_title, completion);
     else terminal->restore_session(custom_title, session_set, true);
 
+    auto &changes = ThemeManager::instance().configuration_changed;
+    auto connection = changes.connect([&workspace](const std::string &) {
+        if (refresh_language())
+            for (auto &entry : workspace.windows) entry.first->language_changed();
+    });
     int status = app.exec();
+    changes.disconnect(connection);
     for (auto &entry : workspace.windows) entry.first->finish_session_write();
     return status;
 }
