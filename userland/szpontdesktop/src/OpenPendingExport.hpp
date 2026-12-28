@@ -22,8 +22,8 @@ struct PendingExport {
         if (dir >= 0) close(dir);
     }
 
-    bool stage() {
-        std::string target = options.export_pending;
+    bool prepare_destination() {
+        std::string target = options.export_target();
         auto slash = target.rfind('/');
         auto leaf = target.substr(slash + 1);
         if (leaf.empty() || leaf == "." || leaf == "..") { errno = EINVAL; return false; }
@@ -37,6 +37,11 @@ struct PendingExport {
         temp = parent;
         if (temp != "/") temp += '/';
         temp += leaf.front() == '.' ? "_xdg-export.XXXXXX" : ".xdg-export.XXXXXX";
+        return true;
+    }
+
+    bool stage() {
+        if (dir < 0 && !prepare_destination()) return false;
         if (options.export_base && !options.export_root.current()) { errno = EAGAIN; return false; }
         fd = mkstemp(temp.data());
         if (fd < 0 || !options.export_base) return fd >= 0;
@@ -87,16 +92,16 @@ struct PendingExport {
         return word + "'";
     }
 
-    int publish(const char *name, const file_version_t &source) {
+    int publish(const char *name = nullptr, const file_version_t &source = {}) {
         if (documents.empty()) {
-            fputs("xdg-open: no pending records selected; no list published\n", stderr);
+            fputs("xdg-open: no records selected; no list published\n", stderr);
             return Conflict;
         }
         std::string bytes;
         std::vector<std::string> relative;
         for (const auto &doc : documents) {
             if (!doc.valid_position_type() || doc.operand.empty() || doc.operand.front() != '/' ||
-                doc.operand.size() >= PATH_MAX || DocumentLaunch::same_object(source, doc.version) ||
+                doc.operand.size() >= PATH_MAX || (name && DocumentLaunch::same_object(source, doc.version)) ||
                 !doc.current()) return stale(doc.input_index);
             if (options.export_base) {
                 if (!project.contains(doc.operand) || !project.contains(doc.path)) {
@@ -121,6 +126,7 @@ struct PendingExport {
         for (size_t at = 0; at < bytes.size();) {
             ssize_t n = write(fd, bytes.data() + at, bytes.size() - at);
             if (n < 0 && errno == EINTR) continue;
+            if (!n) errno = EIO;
             if (n <= 0) { perror("xdg-open: writing export"); return DocumentError; }
             at += n;
         }
@@ -132,19 +138,21 @@ struct PendingExport {
             if (!doc.recheck_type() || !doc.current() ||
                 (options.export_base && !verify_relative(doc, relative[i]))) return stale(doc.input_index);
         }
-        if (szpont_lversion(name, &named) || !DocumentLaunch::same_object(source, named) ||
-            source.changes != named.changes) {
+        if (name && (szpont_lversion(name, &named) || !DocumentLaunch::same_object(source, named) ||
+                     source.changes != named.changes)) {
             fputs("xdg-open: source changed; no list published\n", stderr);
             return Conflict;
         }
+        if (!options.manifest_current() || (options.clipboard && !options.clipboard->confirm())) return Conflict;
         // A null destination version requires an absent name at rename time.
-        if (fversion(dir, &parent) || szpont_publish_sibling(temp.c_str(), options.export_pending, &staged,
+        const char *target = options.export_target();
+        if (fversion(dir, &parent) || szpont_publish_sibling(temp.c_str(), target, &staged,
                                                            nullptr, &parent, epoch)) {
             perror("xdg-open: cannot publish export");
             return DocumentError;
         }
         temp.clear();
-        if (!sync(dir) || szpont_lversion(options.export_pending, &named) ||
+        if (!sync(dir) || szpont_lversion(target, &named) ||
             !DocumentLaunch::same_object(staged, named) || staged.changes != named.changes) {
             fputs("xdg-open: export published but synchronization or verification failed\n", stderr);
             return DocumentError;
@@ -153,9 +161,21 @@ struct PendingExport {
         if (options.folder) command += " --show-in-folder";
         if (options.export_base) command += " --base-directory=" + quoted(project.path());
         command += documents.front().position.line ? " --positions0-from=" : " --files0-from=";
-        command += quoted(options.export_pending);
+        command += quoted(target);
         fprintf(stderr, "xdg-open: exported %zu records; retry with:\n%s\n", documents.size(), command.c_str());
         return 0;
+    }
+
+    int from_review(std::vector<OpenDocument> &reviewed, const std::map<std::string, Handler> &handlers) {
+        // MIME prompts can interleave records from the same input. Traverse
+        // the original sequence and keep each approved hit's own guards.
+        for (auto &doc : reviewed) {
+            if (!doc.selected && !handlers.at(doc.mime).selected) continue;
+            doc.check_access = true;
+            documents.push_back(std::move(doc));
+        }
+        if (!documents.empty() && !stage()) { perror("xdg-open: export destination"); return DocumentError; }
+        return publish();
     }
 
     int from_report() {

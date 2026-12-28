@@ -35,7 +35,7 @@ namespace SzpontDesktop::Collection {
 constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
     "       xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] (--files0-from=FILE | --clipboard-files)\n"
-    "       xdg-open --review [--print0 | --choose | --app ID] ([--] PATH... | --files0-from=FILE | --positions0-from=FILE)\n"
+    "       xdg-open --review [--print0 | --export-selected0=FILE | --choose | --app ID] ([--] PATH... | --files0-from=FILE | --positions0-from=FILE)\n"
     "       xdg-open (--filter-mime TYPE | --filter-app ID) ([--] PATH... | --files0-from=FILE | --positions0-from=FILE)\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
     "       xdg-open [--choose | --app ID] [--state=FILE | --report=FILE | --remaining0=FILE] --positions0-from=FILE\n"
@@ -97,6 +97,9 @@ constexpr const char *usage =
     "               Append a space and text to l or i to match part of a path or +LINE:COLUMN.\n"
     "  --print0     With --review, export selected paths or original NUL triples in input order\n"
     "               instead of opening; no default application required\n"
+    "  --export-selected0=FILE With --review, save selected records to a new manifest without launching.\n"
+    "                         Paths and clipboard files produce files0; positions and grep hits produce\n"
+    "                         positions0 without grep context. Paths are absolute unless --export-base is set.\n"
     "  --app ID     Open once with a compatible desktop ID\n"
     "  --remember   Save --choose or --app selections for this account\n"
     "               Review or undo saved choices and resets with xdg-mime history / undo\n"
@@ -116,7 +119,7 @@ constexpr const char *usage =
     "                         and corrections; supports --index and --relocate-base. Stale entries\n"
     "                         block export. Retry with --files0-from or --positions0-from as indicated.\n"
     "                         Folder match reports export verified positions, without grep context.\n"
-    "  --export-base=DIR      Write --export-pending0 paths relative to DIR after any relocation.\n"
+    "  --export-base=DIR      Write --export-selected0 or --export-pending0 paths relative to DIR.\n"
     "                         All selected paths must be beneath DIR without symlinks. After moving\n"
     "                         the project, retry with --base-directory pointing to its new location.\n"
     "  --retry-unknown Include unknown deliveries in retries or exports (may open duplicates)\n";
@@ -144,6 +147,9 @@ struct Options {
     OpenCollectionRoot root;
     const char *remaining0{};
     const char *export_pending{};
+    const char *export_selected{};
+    const char *export_target() const { return export_selected ? export_selected : export_pending; }
+    std::optional<file_version_t> manifest_version;
     const char *export_base{};
     OpenCollectionRoot export_root;
     OpenRemainder report;
@@ -204,10 +210,16 @@ struct Options {
                 } else base_directory = argv[i] + base_prefix.size();
                 if (!*base_directory) return false;
             }
-            else if (arg == "--export-pending0" || arg.find("--export-pending0=") == 0) {
-                if (export_pending || (arg == "--export-pending0" && ++i == argc)) return false;
-                export_pending = arg == "--export-pending0" ? argv[i] : argv[i] + sizeof("--export-pending0=") - 1;
-                if (!*export_pending || !strcmp(export_pending, "-")) return false;
+            else if (auto key = arg.substr(0, arg.find('=')); key == "--export-pending0" || key == "--export-selected0") {
+                if (export_target() || (key == arg && ++i == argc)) return false;
+                const char *target = key == arg ? argv[i] : argv[i] + key.size() + 1;
+                if (!*target || !strcmp(target, "-")) return false;
+                if (key == "--export-pending0") export_pending = target;
+                else {
+                    if (mode != Mode::Open) return false;
+                    mode = Mode::Print0;
+                    export_selected = target;
+                }
             }
             else if (arg == "--export-base" || arg.find("--export-base=") == 0) {
                 if (export_base || (arg == "--export-base" && ++i == argc)) return false;
@@ -334,7 +346,7 @@ struct Options {
         if (preview && (!reveal_positions() || review || remaining0 || state || failures.name)) return false;
         if (positioned_list && (position.line || position.column ||
                                 mode == Mode::List || mode == Mode::Query || mode == Mode::Reset)) return false;
-        if (export_base && !export_pending) return false;
+        if (export_base && !export_target()) return false;
         if (export_pending && ((!review_state && !failures.inspect) || apply || replacement || failures.accept)) return false;
         if (!failures.expected_revision.empty() && !failures.retry) return false;
         if (retry_unknown && !resume && !failures.retry && !export_pending) return false;
@@ -392,7 +404,26 @@ struct Options {
         return (files0_from || !operands.empty()) && (!remember || mode == Mode::Choose || mode == Mode::App);
     }
 
+    bool manifest_current() const {
+        if (!manifest_version) return true; // Streams have no persistent source to reopen.
+        file_version_t now{};
+        char resolved[PATH_MAX];
+        bool ok = !strcmp(files0_from, "-") ? !fversion(STDIN_FILENO, &now) :
+                  realpath(files0_from, resolved) && !szpont_lversion(resolved, &now);
+        if (ok && DocumentLaunch::same_object(*manifest_version, now) && manifest_version->changes == now.changes)
+            return true;
+        fputs("xdg-open: input manifest changed; no list published\n", stderr);
+        return false;
+    }
+
     bool read_paths(int fd) {
+        if (export_selected) {
+            struct stat st{};
+            if (fstat(fd, &st) || (S_ISREG(st.st_mode) && fversion(fd, &manifest_version.emplace()))) {
+                perror("xdg-open: cannot check input manifest");
+                return false;
+            }
+        }
         if (remaining0) {
             struct stat st{};
             file_version_t input{};
@@ -426,7 +457,8 @@ struct Options {
             return true;
         }
         size_t total = 0;
-        const bool preserve = positioned_list && (mode == Mode::Print0 || filtering() || remaining0);
+        const bool preserve = positioned_list && ((mode == Mode::Print0 && !export_selected) || filtering() || remaining0);
+        const bool save_fields = export_selected || (reveal_positions() && (state || failures.name));
         char buffer[8192];
         std::string path, field;
         Position location;
@@ -457,13 +489,13 @@ struct Options {
                     if (positioned_list) continue;
                 } else if (!location.line) {
                     if (!Position::number(field, location.line)) return fail("invalid or out-of-range line");
-                    if (reveal_positions() && (state || failures.name)) location.line_field = field;
+                    if (save_fields) location.line_field = field;
                     if (preserve) position_records.push_back(path + '\0' + field);
                     field.clear();
                     continue;
                 } else {
                     if (!Position::number(field, location.column)) return fail("invalid or out-of-range column");
-                    if (reveal_positions() && (state || failures.name)) location.column_field = field;
+                    if (save_fields) location.column_field = field;
                     if (preserve) position_records.back().append(1, '\0').append(field);
                     field.clear();
                     if (failures.name) failures.items.emplace_back().position = location;
@@ -642,6 +674,14 @@ struct OpenDocument : Document {
         else if (options.files0_from && arg.find(':') < arg.find('/')) {
             if (!prepare(("./" + arg).c_str())) return false;
         } else if (!prepare(arg.c_str())) return false;
+        // Freeze relative spellings before prompting. Keep symlink components
+        // visible to the strict export-root walk, rather than using realpath.
+        if (options.export_selected && !operand.empty() && operand.front() != '/') {
+            char cwd[PATH_MAX];
+            if (!getcwd(cwd, sizeof(cwd))) return fail(strerror(errno));
+            operand = std::string(cwd) + (strcmp(cwd, "/") ? "/" : "") + (options.files0_from ? arg : operand);
+            if (!current()) return false;
+        }
         if (options.failures.name) source_mime = mime;
         if (!options.folder || options.positioned_list) return true;
         if (mime == "inode/directory") return fail("--show-in-folder requires a regular document");
@@ -1086,6 +1126,13 @@ int main(int argc, char **argv) {
         perror("xdg-open: --export-base");
         return DocumentError;
     }
+    // Pin the destination directory before blocking on stdin or the terminal.
+    // Create the temporary sibling only after a non-empty approval.
+    std::optional<PendingExport> reviewed_export;
+    if (options.export_selected && !reviewed_export.emplace(options).prepare_destination()) {
+        perror("xdg-open: export destination");
+        return DocumentError;
+    }
     Dispatch dispatch;
     Review review;
     std::vector<Batch> batches;
@@ -1112,8 +1159,8 @@ int main(int argc, char **argv) {
         }
     }
     if (options.files0_from) {
-        if (!options.load_paths()) return DocumentError;
-        if (options.grep && options.operands.empty() && !options.state) return finish(options, {}, 0, 0);
+        if (!options.load_paths() || !options.manifest_current()) return DocumentError;
+        if (options.grep && options.operands.empty() && !options.state && !reviewed_export) return finish(options, {}, 0, 0);
         if (!report.name && !options.root.current()) {
             fputs("xdg-open: collection base changed while reading manifest\n", stderr);
             return DocumentError;
@@ -1253,11 +1300,19 @@ int main(int argc, char **argv) {
 
     // Export never consults or updates application associations.
     if (mode == Mode::Print0) {
+        if (reviewed_export && dprintf(review.tty, "Save %s to %s%s%s\n",
+                options.positioned_list ? "positions0" : "files0", printable(options.export_selected).c_str(),
+                options.export_base ? " relative to " : " (absolute paths)",
+                options.export_base ? printable(options.export_root.path()).c_str() : "") < 0) return AssociationError;
         int error = review.confirm(types, handlers, documents, true);
         if (error == Cancelled) dprintf(review.tty, "xdg-open: cancelled\n");
         if (error) return error;
         close(review.tty);
         review.tty = -1;
+        if (reviewed_export) {
+            if (int result = reviewed_export->from_review(documents, handlers)) return result;
+            return review.failure;
+        }
         if (options.clipboard && !options.clipboard->confirm()) return Conflict;
         if (int result = emit_paths(options, documents, handlers, {})) return result;
         return review.failure;
