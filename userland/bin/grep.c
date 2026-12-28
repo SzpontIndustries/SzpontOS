@@ -165,7 +165,7 @@ static struct {
     Encoding encoding;
     enum { BINARY_REPORT, BINARY_TEXT, BINARY_SKIP } binary;
     bool recursive, follow, color, multiple, only, context, column;
-    bool match_report, report_context, positions0;
+    bool match_report, report_context, positions0, versioned;
     size_t before, after, limit;
     char syntax, prefix;
 } opt = {.limit = (size_t)-1};
@@ -188,7 +188,8 @@ static size_t npatterns, capacity;
 static void usage(void) {
     fprintf(stderr, "Usage: grep [-ivnclLZqxwHhoaI] [-rR] [-EF] [-A N] [-B N] [-C N] [-m N]\n"
                     "            [--column] [--encoding=NAME] [--files0-from=FILE] [-e pattern] [-f file]\n"
-                    "            [--base-directory=DIR] [--positions0 [--export-base=DIR] | --match-report [--report-context]]\n"
+                    "            [--base-directory=DIR] [--positions0 | --positions0-versioned] [--export-base=DIR]\n"
+                    "            [--match-report [--report-context]]\n"
                     "            [pattern] [file ...]\n"
                     "  --base-directory=DIR  Resolve relative --files0-from entries beneath DIR (no ..).\n"
                     "                        Filters and normal output keep the original names.\n"
@@ -196,7 +197,9 @@ static void usage(void) {
                     "                First hit per line, or each nonempty hit with -o; same units as --column.\n"
                     "                Named text files only; no -vclLqI or context. Auto without BOM: UTF-8.\n"
                     "                Up to 4096 positions / 512 KiB per stream.\n"
-                    "  --export-base=DIR  With --positions0, emit paths relative to DIR for xdg-open\n"
+                    "  --positions0-versioned  Same hits in SZPOS1 with encoding and file version.\n"
+                    "                Verify all sources (up to 4096 files) before writing any output.\n"
+                    "  --export-base=DIR  With either positions mode, emit paths relative to DIR for xdg-open\n"
                     "                     --base-directory=DIR. Search only within DIR; no .. or empty components.\n"
                     "  --match-report  NUL-terminated fields on stdout; named regular text files only.\n"
                     "    Auto without BOM requires UTF-8. No embedded NUL or -vclLqI.\n"
@@ -260,7 +263,7 @@ static void report(const char *name) {
 }
 
 static bool stopped(void) {
-    return output_failed || (opt.quiet && found);
+    return output_failed || (opt.versioned && failed) || (opt.quiet && found);
 }
 
 typedef struct {
@@ -269,6 +272,7 @@ typedef struct {
     bool tracked;
     size_t bytes, expected;
     unsigned long fingerprint;
+    file_version_t version;
     bool binary, has_nul, skip_lf;
     Encoding encoding;
     char data[32768];
@@ -280,8 +284,7 @@ static struct {
     struct stat destination;
 } results;
 
-/* Both xdg-open formats have the same stream limits. Only one document
- * is pending; rejected documents spend none of the published budget. */
+/* Stage one document at a time, or the entire stream for SZPOS1. */
 enum { REPORT_BYTES = 512 * 1024, REPORT_RECORDS = 4096 };
 static struct {
     char *data;
@@ -297,6 +300,8 @@ static bool is_report_output(const struct stat *st) {
 /* Keep the spelling of symlinks and '..' as supplied to openat. Verify the
  * exported absolute name separately in case an ancestor was renamed. */
 static bool report_path(const char *name) {
+    /* The final SZPOS1 name check uses a no-follow version lookup. */
+    if (opt.versioned) return realpath(name, results.path) != NULL;
     size_t used = 0;
     if (*name != '/') {
         if (!getcwd(results.path, sizeof(results.path))) return false;
@@ -316,6 +321,11 @@ static bool same_source(const struct stat *a, const struct stat *b) {
            a->st_mode == b->st_mode && a->st_size == b->st_size &&
            a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
            a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+static bool same_version(const file_version_t *a, const file_version_t *b) {
+    return a->filesystem && a->filesystem == b->filesystem && a->inode == b->inode &&
+           a->generation == b->generation && a->changes == b->changes;
 }
 
 /* A replacement directory can contain a hard link to the same file. */
@@ -348,6 +358,9 @@ static bool verify_source(Input *in, const struct stat *original, bool limited) 
         hash = fingerprint(hash, in->data, n);
         pos += n;
     }
+    file_version_t version;
+    if (opt.versioned && (fversion(in->fd, &version) || !same_version(&in->version, &version)))
+        return false;
     struct stat current;
     return hash == in->fingerprint && fstat(in->fd, &current) == 0 &&
            same_source(original, &current) && stat(results.path, &current) == 0 &&
@@ -914,8 +927,20 @@ static bool emit_context(Encoding encoding, const char *prefix, size_t number, c
                             : emit(prefix, number, 0, '-', line, len);
 }
 
-static bool stage_position(size_t line, size_t column) {
+static bool stage_position(const Input *file, size_t line, size_t column) {
+    /* DocumentLaunch::position_header includes both NULs. A header alone
+     * is invalid, so defer it until the first actual match. */
+    if (opt.versioned && !pending.matches && !report_field("\0SZPOS1", sizeof("\0SZPOS1") - 1))
+        return false;
     if (!report_string(position_path) || !report_number(line) || !report_number(column)) return false;
+    if (opt.versioned) {
+        const file_version_t *v = &file->version;
+        char metadata[sizeof("Windows-1250:") + 64];
+        int n = snprintf(metadata, sizeof(metadata), "%s:%016lx%016lx%016lx%016lx",
+                         encoding_name(file->encoding), v->filesystem, v->inode, v->generation, v->changes);
+        if (n < 0 || (size_t)n >= sizeof(metadata)) return report_limit();
+        if (!report_field(metadata, n)) return false;
+    }
     ++pending.matches;
     return true;
 }
@@ -930,7 +955,7 @@ static bool grep_file(Input *file, const char *name, bool nested, const struct s
     size_t trailing = 0, last = 0;
     char *line = NULL;
     size_t size = 0, number = 0, count = 0, len;
-    pending.used = pending.matches = pending.contexts = 0;
+    if (!opt.versioned) pending.used = pending.matches = pending.contexts = 0;
     while (count < opt.limit || trailing) {
         int status = read_line(file, true, &line, &size, &len);
         if (status < 0) {
@@ -984,7 +1009,7 @@ static bool grep_file(Input *file, const char *name, bool nested, const struct s
             while (match) {
                 size_t start = hit.rm_so, end = hit.rm_eo;
                 if (opt.positions0) {
-                    if (!stage_position(number, match_column(&cursor, line, len, start))) goto done;
+                    if (!stage_position(file, number, match_column(&cursor, line, len, start))) goto done;
                     if (!opt.only) break;
                 } else if (opt.match_report) {
                     size_t column = match_column(&cursor, line, len, start);
@@ -1326,7 +1351,8 @@ static bool verify_export(const struct stat *original) {
         if (!current_directory(&collection) || !collection_path(original, resolved) ||
             strcmp(resolved, results.path) || fstatat(collection.fd, path, &named, 0) < 0 ||
             !same_source(original, &named)) return false;
-    } else if (project.len && (!realpath(path, resolved) || strcmp(resolved, results.path))) return false;
+    } else if ((project.len || opt.versioned) &&
+               (!realpath(path, resolved) || strcmp(resolved, results.path))) return false;
     if (!project.len) return true;
     return current_directory(&project) &&
            fstatat(project.fd, position_path, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
@@ -1356,6 +1382,65 @@ static bool prepare_export(const struct stat *expected, bool directory) {
         return false;
     }
     return true;
+}
+
+/* Keep both names, including for files with no hits. Reuse the traversal
+ * path buffers only after the walk, without pinning one fd per source. */
+typedef struct Source {
+    struct Source *next;
+    file_version_t version;
+    struct stat original;
+    dev_t parent_dev;
+    ino_t parent_ino;
+    char names[];
+} Source;
+static Source *sources;
+static size_t source_count;
+
+static void remember_source(const file_version_t *version, const struct stat *original,
+                            const struct stat *parent) {
+    if (source_count == REPORT_RECORDS) {
+        fprintf(stderr, "grep: %s: SZPOS1 source limit exceeded\n", path);
+        failed = true;
+        return;
+    }
+    size_t operand = strlen(path) + 1, absolute = strlen(results.path) + 1;
+    Source *s = malloc(sizeof(*s) + operand + absolute);
+    if (!s) {
+        report(path);
+        return;
+    }
+    s->original = *original;
+    s->version = *version;
+    s->parent_dev = parent->st_dev;
+    s->parent_ino = parent->st_ino;
+    memcpy(s->names, path, operand);
+    memcpy(s->names + operand, results.path, absolute);
+    s->next = sources;
+    sources = s;
+    ++source_count;
+}
+
+static void verify_positions(void) {
+    while (sources) {
+        Source *s = sources;
+        sources = s->next;
+        if (!failed) {
+            strcpy(path, s->names);
+            strcpy(results.path, s->names + strlen(path) + 1);
+            position_path = results.path + project.len + (project.len > 1);
+            struct stat parent, named;
+            file_version_t version;
+            if (!verify_export(&s->original) || !report_parent(&parent) ||
+                parent.st_dev != s->parent_dev || parent.st_ino != s->parent_ino ||
+                lstat(results.path, &named) || !same_source(&s->original, &named) ||
+                szpont_lversion(results.path, &version) || !same_version(&s->version, &version)) {
+                fprintf(stderr, "grep: %s: source changed or could not be verified before export\n", path);
+                failed = true;
+            }
+        }
+        free(s);
+    }
 }
 
 static void search(int parent, const char *name, size_t depth) {
@@ -1431,7 +1516,10 @@ static void search(int parent, const char *name, size_t depth) {
         if (!project.len) position_path = results.path;
         if (document_output() && ((!collection.len && !project.len && !report_path(path)) ||
                                   !report_parent(&before))) report(path);
-        else {
+        else if (opt.versioned && (fversion(fd, &file.version) || !file.version.filesystem)) {
+            fprintf(stderr, "grep: %s: cannot obtain source file version\n", path);
+            failed = true;
+        } else {
             file.tracked = document_output();
             if (file.tracked) {
                 file.expected = actual.st_size;
@@ -1447,6 +1535,8 @@ static void search(int parent, const char *name, size_t depth) {
                 !same_source(&actual, &named) || !verify_export(&actual)) {
                 fprintf(stderr, "grep: %s: source or project directory changed during search\n", path);
                 failed = true;
+            } else if (opt.versioned) {
+                remember_source(&file.version, &actual, &before);
             } else if (write_document(pending.data, pending.used)) {
                 results.bytes += pending.used;
                 results.matches += pending.matches;
@@ -1587,7 +1677,13 @@ int main(int argc, char **argv) {
             opt.column = true;
             continue;
         }
-        if (!strcmp(arg, "--positions0")) {
+        if (!strcmp(arg, "--positions0") || !strcmp(arg, "--positions0-versioned")) {
+            bool versioned = !strcmp(arg, "--positions0-versioned");
+            if (opt.positions0 && opt.versioned != versioned) {
+                fprintf(stderr, "grep: --positions0 and --positions0-versioned are mutually exclusive\n");
+                return 2;
+            }
+            opt.versioned = versioned;
             opt.positions0 = true;
             opt.column = true;
             continue;
@@ -1727,7 +1823,7 @@ int main(int argc, char **argv) {
         add_patterns(argv[i++]);
     }
     if (export_base && !opt.positions0) {
-        fprintf(stderr, "grep: --export-base requires --positions0\n");
+        fprintf(stderr, "grep: --export-base requires --positions0 or --positions0-versioned\n");
         return 2;
     }
     if (base && !files_from) {
@@ -1751,7 +1847,8 @@ int main(int argc, char **argv) {
     }
     if (opt.positions0 && (stdin_data || opt.match_report || opt.context || opt.invert ||
                            opt.count || opt.list || opt.quiet || opt.binary == BINARY_SKIP)) {
-        fprintf(stderr, "grep: --positions0 requires named files and excludes --match-report, context and -vclLqI\n");
+        fprintf(stderr, "grep: %s requires named files and excludes --match-report, context and -vclLqI\n",
+                opt.versioned ? "--positions0-versioned" : "--positions0");
         return 2;
     }
     if (opt.report_context && !opt.match_report) {
@@ -1811,8 +1908,10 @@ int main(int argc, char **argv) {
         }
     } while (++i < argc && !stopped());
 
+    if (opt.versioned) verify_positions();
     if (base && close(collection.fd) < 0) report(base);
     if (export_base && close(project.fd) < 0) report(export_base);
+    if (opt.versioned && !failed && pending.matches) found = write_document(pending.data, pending.used);
     for (size_t j = 0; j < npatterns; ++j) {
         if (!literal_search()) regfree(&patterns[j].regex);
         free(patterns[j].text);
