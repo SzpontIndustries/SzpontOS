@@ -4,6 +4,7 @@
 #include <memory>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -19,6 +20,20 @@ struct CollectionInput {
     };
     std::vector<Record> records;
     std::shared_ptr<PortableCollection> base;
+
+    // Native sessions store an absolute, length-prefixed path followed by
+    // version metadata. Never scan past the checksummed core into edit data.
+    static bool read_saved_path(const std::string &bytes, size_t &pos, size_t end, std::string &path) {
+        uint32_t length;
+        if (end > bytes.size() || pos > end || end - pos < sizeof length) return false;
+        memcpy(&length, bytes.data() + pos, sizeof length);
+        pos += sizeof length;
+        if (!length || length > max_path || length > end - pos || bytes[pos] != '/' ||
+            memchr(bytes.data() + pos, 0, length)) return false;
+        path.assign(bytes, pos, length);
+        pos += length;
+        return true;
+    }
 
     // Bound even rejected records. Drain a long name up to its delimiter,
     // never interpreting its suffix as an independent path.

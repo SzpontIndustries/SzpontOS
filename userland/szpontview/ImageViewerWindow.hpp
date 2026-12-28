@@ -122,7 +122,7 @@ private:
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
-    enum class OpenMode { Exact, Slide, Reapprove, Rebase, Paths, Selection, Next, Previous, Inspect, Resume, Recover };
+    enum class OpenMode { Exact, Slide, Reapprove, Rebase, Paths, Selection, Next, Previous, Inspect, Resume, Recover, Merge };
     struct Presentation {
         bool fit{true};
         float zoom{1};
@@ -222,6 +222,22 @@ private:
     uint64_t worker_ticket() const;
     uint64_t worker_revision() const;
     struct LibraryWindow;
+    struct MergePlan;
+    struct MergeWindow;
+    struct MergeLayout {
+        std::shared_ptr<const Files> files;
+        std::shared_ptr<MergeLayout> undo;
+        size_t active{}, cursor{};
+        std::set<size_t> pending, exported, problems;
+        bool dirty{};
+    };
+    std::shared_ptr<MergeLayout> merge_undo_;
+    std::weak_ptr<const Files> merged_files_;
+    bool can_undo_merge() const;
+    void preview_merge(const NamedList &row);
+    void run_merge(std::shared_ptr<MergePlan> plan, bool apply);
+    void apply_layout(std::shared_ptr<MergeLayout> layout);
+    void finish_layout(MergeLayout &layout);
     NamedList opened_list_;
     std::shared_ptr<SzpontUI::Window> library_window_;
     void browse_collections();
@@ -289,6 +305,7 @@ private:
     void choose_presets();
     struct View;
     struct Document {
+        std::shared_ptr<MergeLayout> layout;
         Draft resumed_draft;
         std::string path;
         NamedList resumed_list;

@@ -1073,6 +1073,8 @@ bool ImageViewerWindow::worker_available() const {
 uint64_t ImageViewerWindow::worker_ticket() const { return worker_->generation.load(); }
 uint64_t ImageViewerWindow::worker_revision() const { return worker_->revision.load(); }
 
+#include "CollectionMerge.hpp"
+
 ImageViewerWindow::ImageViewerWindow(int width, int height)
     : Window(Size{ui_px(width), ui_px(height)}, "Image Viewer") {
     set_app_id("szpontview");
@@ -5893,7 +5895,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
         return;
     }
     if (!job.document->original.rgba &&
-        !((job.document->mode == OpenMode::Exact || job.document->mode == OpenMode::Slide ||
+        !((job.document->mode == OpenMode::Exact || job.document->mode == OpenMode::Slide || job.document->mode == OpenMode::Merge ||
            job.document->mode == OpenMode::Reapprove || job.document->mode == OpenMode::Rebase)
           ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
@@ -6116,6 +6118,7 @@ bool ImageViewerWindow::open_selection(std::shared_ptr<const Files> files, OpenM
 
 void ImageViewerWindow::cancel_open() {
     if (!loading_) return;
+    const bool merging = bool(loading_->layout);
     ++worker_->generation;
     notice_ = loading_->clipboard_owner ? "Paste cancelled" : "Open cancelled";
     loading_.reset();
@@ -6123,7 +6126,7 @@ void ImageViewerWindow::cancel_open() {
     navigation_cursor_.clear();
     view_ = painted_;
     if (current_) {
-        collection_cursor_ = current_->position;
+        if (!merging) collection_cursor_ = current_->position;
         request_render();
     }
     update();
@@ -6526,12 +6529,13 @@ void ImageViewerWindow::receive_render() try {
         job->conflict = true;
         job->error = "File changed before display";
     }
+    if (job->invalid_edit && doc.layout) job->error = "Cannot restore merged image edits";
     if (job->invalid_edit && doc.resumed_draft.record)
         job->error = "Image geometry incompatible; recovery kept for later";
     if (job->error) {
         worker.preview.reset();
         if (loading_) navigation_pending_ = false;
-        if (current_ && !doc.require_version) collection_cursor_ = current_->position;
+        if (current_ && !doc.require_version && !doc.layout) collection_cursor_ = current_->position;
         loading_.reset();
         view_ = painted_;
         is_dragging_ = false;
@@ -6549,7 +6553,7 @@ void ImageViewerWindow::receive_render() try {
             }
             stop_slides();
             status_ = "No more readable images · " + skipped_slides_;
-        } else if (job->conflict) resolve_conflict(doc);
+        } else if (job->conflict && !doc.layout) resolve_conflict(doc);
     } else {
         bool changed_dir = false;
         const bool opened = bool(loading_);
@@ -6567,7 +6571,7 @@ void ImageViewerWindow::receive_render() try {
             // A conflict reload copies the selection to approve just one slot.
             // Keep the other thumbnails and their watch bindings intact.
             const bool reapproved = doc.mode == OpenMode::Reapprove || (rebased && doc.collection);
-            changed_dir = !current_ || (doc.collection != current_->collection && !reapproved) ||
+            changed_dir = !current_ || (doc.collection != current_->collection && !reapproved && !doc.layout) ||
                           (!doc.collection && directory != directory_);
             if (!doc.report.empty()) notice_ = doc.report;
             if (job->invalid_edit) {
@@ -6582,6 +6586,7 @@ void ImageViewerWindow::receive_render() try {
             }
             if (changed_dir || (current_ && !current_->collection)) checkpoint(true);
             if (changed_dir) {
+                merge_undo_.reset();
                 draft_ = std::move(loading_->resumed_draft);
                 collection_dirty_ = !draft_.pending.empty();
             }
@@ -6625,6 +6630,7 @@ void ImageViewerWindow::receive_render() try {
             missing_ = false;
             navigation_cursor_.clear();
             status_.clear();
+            if (auto layout = std::move(current_->layout)) finish_layout(*layout);
             update_title();
         } else if (edited) {
             if (current_->collection) {

@@ -1,5 +1,5 @@
 #include "ImageViewerWindow.hpp"
-#include "PortableCollection.hpp"
+#include "CollectionInput.hpp"
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <cerrno>
@@ -13,7 +13,8 @@
 namespace SzpontView {
 using namespace SzpontUI;
 namespace {
-constexpr size_t max_bytes = 512 * 1024, max_files = 4096, max_path = 4095;
+constexpr size_t max_bytes = CollectionInput::max_bytes, max_files = CollectionInput::max_records,
+                 max_path = CollectionInput::max_path;
 constexpr uint32_t format = 0x31575653; // SVW1, little-endian LP64
 constexpr uint32_t edited_format = 0x32575653; // SVW2
 constexpr uint32_t history_format = 0x33575653; // SVW3
@@ -191,11 +192,7 @@ bool ImageViewerWindow::Session::decode(const std::string &data, bool full) {
     files.clear();
     files.resize(count);
     for (auto &entry : files) {
-        uint32_t length;
-        if (!get(length) || !length || length > max_path || length > end - pos || data[pos] != '/' ||
-            memchr(data.data() + pos, 0, length)) return false;
-        entry.path.assign(data, pos, length);
-        pos += length;
+        if (!CollectionInput::read_saved_path(data, pos, end, entry.path)) return false;
         auto &st = entry.pinned.info;
         if (!token(entry.version) || !token(entry.parent) || !get(st.st_mode) || !get(st.st_size) ||
             !get(st.st_mtime) || !get(st.st_mtim.tv_nsec) || !get(st.st_ctime) || !get(st.st_ctim.tv_nsec) ||
@@ -1172,6 +1169,25 @@ struct ImageViewerWindow::LibraryWindow : Window {
         auto organize = std::make_shared<Button>("Organize…");
         organize->on_click.connect([this] { choose(Library::Open, true); });
         place(organize, 12, 354, 132);
+        auto merge = std::make_shared<Button>("Merge…");
+        merge->on_click.connect([this] {
+            int i = list->selected();
+            if (!viewer.current_ || !viewer.current_->collection)
+                return hint->set_text("Open a collection first, then select another to merge.");
+            if (i < 0 || size_t(i) >= rows.size() || !rows[i].count)
+                return hint->set_text("Select a readable collection to append.");
+            close();
+            viewer.preview_merge(rows[i]);
+        });
+        place(merge, 152, 354, 112);
+        auto undo = std::make_shared<Button>("Undo merge");
+        undo->set_enabled(viewer.can_undo_merge());
+        undo->on_click.connect([this] {
+            if (!viewer.can_undo_merge()) return;
+            close();
+            viewer.apply_layout(viewer.merge_undo_);
+        });
+        place(undo, 272, 354, 140);
         auto cancel = std::make_shared<Button>("Close");
         cancel->on_click.connect([this] { close(); });
         place(cancel, 420, 354, 108);
@@ -1275,6 +1291,11 @@ std::shared_ptr<const ImageViewerWindow::SessionEdit> ImageViewerWindow::collect
 }
 
 void ImageViewerWindow::collection_saved() {
+    if (can_undo_merge()) {
+        merge_undo_->dirty = true;
+        merge_undo_->pending.clear();
+        merge_undo_->exported.clear();
+    }
     collection_dirty_ = unsaved_ = false;
     current_->saved_frame = painted_.frame();
     if (current_->collection || !pending_sync_) checkpoint(true);
