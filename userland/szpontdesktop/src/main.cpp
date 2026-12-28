@@ -631,7 +631,7 @@ public:
                 panel_.set_session_active(false);
                 restore_focus();
             } else {
-                publication_session_current();
+                if (publication_session_current() && retry_recovery_) recover_export();
                 session_.open(workarea_, panel_.panel_right_x());
                 panel_.set_session_active(true);
                 if (autostarted_ && !startup_failures_.empty())
@@ -904,6 +904,7 @@ public:
         if (!session_system_only()) {
             pins_pending_ = true;
             poll_pins(); // Resume the account journal even without a new click.
+            recover_export();
         }
         refresh_pending_ = true;
         // The observer never writes. Hangup cancels a timed-out handshake.
@@ -2067,7 +2068,22 @@ private:
         return false;
     }
 
+    void recover_export() {
+        if (export_job_ || !publication_session_current()) return;
+        export_job_ = ClipboardDocumentExport::recover(retry_recovery_);
+        if (retry_recovery_) return panel_.report("Cannot read clipboard save journal", "Nie można odczytać dziennika zapisu schowka");
+        if (!export_job_) return;
+        export_serial_ = export_job_->id;
+        export_status();
+        panel_.report("Recovered clipboard save — review in Session", "Odzyskano zapis schowka — sprawdź w menu Sesja");
+    }
+
     void discard_export() {
+        if (!publication_session_current() || !export_job_) return;
+        if (!export_job_->discard()) {
+            if (logout_ != Logout::Idle) cancel_logout();
+            return panel_.report("Cannot remove recovery copy", "Nie można usunąć kopii odzyskiwania");
+        }
         export_job_.reset();
         session_.document_status({}, {});
     }
@@ -2101,6 +2117,7 @@ private:
                     return panel_.report("Already published — retry sync", "Już zapisano — ponów synchronizację");
                 export_job_->target = target;
                 export_job_->committed = false;
+                export_job_->journal.durable = false;
                 export_job_->result = ClipboardDocumentExport::Result::Failed;
                 return start_export();
             }
@@ -2128,6 +2145,11 @@ private:
                              " B · " + job.target.path;
         if (!job.running) {
             using Result = ClipboardDocumentExport::Result;
+            if (job.recovered) detail.insert(0, shell_text("Recovered · ", "Odzyskano · "));
+            if (!job.journal.durable)
+                detail.insert(0, shell_text("In memory only · ", "Tylko w pamięci · "));
+            else if (job.result == Result::JournalFailed)
+                detail.insert(0, shell_text("Journal error · ", "Błąd dziennika · "));
             if (job.result == Result::NoSpace) detail.insert(0, shell_text("Disk full · ", "Brak miejsca · "));
             if (job.result == Result::Denied) detail.insert(0, shell_text("Access denied · ", "Odmowa dostępu · "));
             if (job.result == Result::Conflict) detail.insert(0, shell_text("Changed · ", "Cel zmieniony · "));
@@ -2189,6 +2211,10 @@ private:
         case Result::Cancelled: return panel_.report("Save stopped — copy kept in Session", "Zapis przerwany — kopia w menu Sesja");
         case Result::Conflict: return panel_.report("Destination changed; save again", "Cel zmieniony — zapisz ponownie");
         case Result::NoSpace: return panel_.report("Document not saved: disk full", "Nie zapisano dokumentu: brak miejsca");
+        case Result::JournalFailed:
+            if (job->committed) return panel_.report("Published — retry journal cleanup", "Zapisano — ponów usuwanie dziennika");
+            return panel_.report("Save journal unavailable — check HOME and disk space",
+                                 "Dziennik niedostępny — sprawdź HOME i miejsce na dysku");
         case Result::Denied: return panel_.report("Document not saved: access denied", "Nie zapisano dokumentu: odmowa dostępu");
         case Result::CleanupFailed: return panel_.report("Check temporary file in destination", "Sprawdź plik tymczasowy w katalogu docelowym");
         case Result::Failed: return panel_.report("Document save failed", "Błąd zapisu dokumentu");
@@ -2815,6 +2841,7 @@ private:
             const auto id = export_job_->id;
             const bool conflict = export_job_->result == ClipboardDocumentExport::Result::Conflict;
             const bool sync = export_job_->committed;
+            const bool keep = export_job_->journal.durable;
             auto finish = [this, id, conflict] {
                 if (logout_ != Logout::ExportCancel || !export_job_ || export_job_->id != id) return;
                 if (conflict) {
@@ -2824,18 +2851,30 @@ private:
                 logout_ = Logout::Saving;
                 start_export();
             };
-            auto discard = [this, id] {
+            auto leave = [this, id, keep] {
                 if (logout_ != Logout::ExportCancel || !export_job_ || export_job_->id != id) return;
-                discard_export();
+                if (keep) {
+                    if (!publication_session_current() || !export_job_->journal.check()) {
+                        cancel_logout();
+                        return panel_.report("Cannot verify recovery copy", "Nie można sprawdzić kopii odzyskiwania");
+                    }
+                    retry_recovery_ = true;
+                    export_job_.reset();
+                    session_.document_status({}, {});
+                }
+                else discard_export();
+                if (export_job_ || logout_ == Logout::Idle) return;
                 wait_for_clients();
                 schedule_review();
             };
             std::string message = export_job_->png ? "PNG · " : "UTF-8 · ";
             message += std::to_string(export_job_->bytes.size()) + " B\n";
-            message += sync ? shell_text("Published, but sync is unconfirmed.", "Zapisano bez potwierdzenia synchronizacji.") :
+            message += keep ? shell_text("Recover this save next time you sign in.", "Odzyskaj zapis przy następnym logowaniu.") :
+                sync ? shell_text("Published, but sync is unconfirmed.", "Zapisano bez potwierdzenia synchronizacji.") :
                 conflict ? shell_text("Destination changed. Choose again in the desktop.", "Cel zmieniony. Wybierz ponownie na pulpicie.") :
-                shell_text("Leaving will discard the unsaved copy.", "Wyjście usunie niezapisaną kopię.");
-            pin_dialog_->present(title, message, shell_text("Discard and leave", "Odrzuć i wyjdź"), discard,
+                shell_text("No confirmed journal. Leaving discards this copy.", "Brak potwierdzenia zapisu dziennika. Wyjście usunie kopię.");
+            pin_dialog_->present(title, message, keep ? shell_text("Keep and leave", "Zachowaj i wyjdź") :
+                shell_text("Discard and leave", "Odrzuć i wyjdź"), leave,
                 sync ? shell_text("Sync", "Synchronizuj") : conflict ? shell_text("Choose…", "Wybierz…") :
                 shell_text("Retry", "Ponów"), finish);
             if (!pin_prompt_->is_visible()) pin_prompt_->show();
@@ -3117,6 +3156,7 @@ private:
         remaining_.hide();
         restore_focus();
         panel_.report("Logout cancelled", "Anulowano wylogowanie");
+        if (retry_recovery_) recover_export();
         show_startup_review();
     }
 
@@ -3230,7 +3270,7 @@ private:
     LauncherWindow launcher_;
     std::shared_ptr<FilePicker> picker_;
     size_t export_bytes_{}, export_serial_{};
-    bool export_image_{}, publication_invalid_{};
+    bool export_image_{}, publication_invalid_{}, retry_recovery_{};
     std::unique_ptr<ClipboardDocumentExport> export_job_;
     TimerId export_timer_{};
     const uid_t publication_uid_{geteuid()};
