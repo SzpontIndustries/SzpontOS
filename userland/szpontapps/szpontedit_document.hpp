@@ -19,13 +19,19 @@ inline constexpr size_t session_limit = 512;
 enum class FileResult { Ok, Missing, Unavailable, TooLarge, Changed };
 enum class StoreResult { Rejected, Unrepresentable, NotPublished, Conflict, MultipleLinks, InspectPending, SyncPending, SyncedEarlier, Saved };
 enum class SavePhase { Stage, FileSync, Recovery, Archive, Batch, PrepareSync, Publish, FolderSync };
+// Independent of the failing I/O: the queue journal may fail after a durable save.
+enum class PublicationState { Unpublished, Prepared, Uncertain, SyncPending, Durable };
 struct SaveIssue {
     int cause{};
     SavePhase phase{SavePhase::Stage};
     std::string directory;
     file_version_t volume{}; // Directory token includes the filesystem and mount generation.
     size_t needed{};
+    PublicationState publication{PublicationState::Unpublished};
     bool exhausted() const;
+    bool protected_destination() const;
+    bool recoverable() const { return exhausted() || protected_destination() || publication == PublicationState::SyncPending; }
+    bool attached_folder() const;
     void account(SavePhase step, int code, size_t bytes);
     std::string capacity() const;
 };
@@ -57,6 +63,7 @@ struct Destination {
     file_version_t parent {};
     file_version_t version {};
     FileResult state{FileResult::Unavailable};
+    int read_error{};
 
     Destination() = default;
     explicit Destination(const std::string &name);

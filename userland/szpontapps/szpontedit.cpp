@@ -1159,6 +1159,10 @@ public:
         add_child(browse);
         browse->on_click.connect([this]() {
             if (picking() || !plan || size_t(selected()) >= plan->entries.size()) return;
+            if (plan->rescue_only && plan->issue.volume.filesystem) {
+                if (plan->issue.attached_folder()) open_save_folder(plan->issue.directory);
+                return;
+            }
             auto &e = plan->entries[selected()];
             auto path = e.selection ? e.selection->path : e.base && e.base->unresolved ? e.base->unresolved->target.path :
                         e.destination.empty() ? e.path : e.destination;
@@ -1466,6 +1470,7 @@ public:
     void closing_tab(unsigned long owner);
     bool bind_save(FileJob &job);
     bool resume_space(FileJob &job);
+    void retry_manifest();
     bool reviewing_batch() const { return batch_review_->is_visible() || selection_->is_visible(); }
     bool reviewing_disk() const { return disk_->is_visible(); }
     void show_disk();
@@ -1653,11 +1658,14 @@ public:
             button->set_visible(false);
         }
         space_folder_->on_click.connect([this]() {
-            if (paused_save_ && !open_save_folder(save_folder(paused_save_->path))) status("Cannot open destination folder.", true);
+            if (!space_issue() || window_.editor != this || modal() || closing_ || saving_) return;
+            auto &issue = *space_issue();
+            if (!issue.attached_folder() || !open_save_folder(issue.directory))
+                status(polish() ? "Katalog zmieniony lub niedostępny." : "Folder changed or unavailable.", true);
         });
         space_check_->on_click.connect([this]() { check_space(); });
         space_resume_->on_click.connect([this]() { retry_save(); });
-        space_copy_->on_click.connect([this]() { choose_file(PickerMode::SpaceCopy); });
+        space_copy_->on_click.connect([this]() { if (paused_save_ && window_.editor == this) choose_file(PickerMode::SpaceCopy); });
         space_hide_->on_click.connect([this]() { clear_space(); });
         text_host_->add_child(text_);
         const auto &prefs = tabs_.preferences();
@@ -2257,11 +2265,12 @@ public:
             left += w + gap;
         }
         int y = top + row + gap;
-        if (paused_save_) {
+        if (space_issue()) {
             space_rect_ = {pad, y, width() - 2 * pad, row};
             y += row;
             int x = pad;
             for (auto &button : {space_folder_, space_check_, space_resume_, space_copy_, space_hide_}) {
+                if (!button->is_visible()) continue;
                 int w = ui_px(button == space_copy_ ? 160 : button == space_hide_ ? 66 : 116);
                 if (x + w > width() - pad && x > pad) { x = pad; y += row + gap; }
                 button->set_bounds({x, y, w, row});
@@ -2369,7 +2378,7 @@ protected:
                               invalid ? theme.danger() : theme.text_secondary(), TextAlignment::Right);
         }
         if (!notice_.empty()) painter.draw_text(notice_rect_, notice_, theme.caption_font(), theme.danger());
-        if (paused_save_) painter.draw_text(space_rect_, space_message_, theme.caption_font(), theme.danger());
+        if (space_issue()) painter.draw_text(space_rect_, space_message_, theme.caption_font(), theme.danger());
         const bool automatic = tabs_.preferences().idle_seconds() != 0;
         const int hint_width = positions_.empty() ? 0 : ui_px(152);
         painter.draw_text({status_rect_.x, status_rect_.y, std::max(0, status_rect_.width - hint_width - ui_px(automatic ? 230 : 110)), status_rect_.height},
@@ -2377,7 +2386,7 @@ protected:
                           error_ || invalid || !go_error_.empty() ? theme.danger() : theme.text_secondary());
         std::string position = "Ln " + std::to_string(global_line() + 1) + ", Col " + std::to_string(global_column() + 1);
         if (automatic) {
-            const char *state = document_->unresolved ? "uncertain" : document_->sync_pending ? "sync pending" :
+            const char *state = document_->sync_pending ? "sync pending" : document_->unresolved ? "uncertain" :
                                 observed_.change != DiskChange::Unchanged ? "conflict" : autosave_paused_ || nano_watch_ ? "paused" :
                                 !document_->can_autosave() ? "manual" : autosave_state_;
             position = std::string("Auto: ") + state + "  ·  " + position;
@@ -3171,7 +3180,7 @@ private:
             break;
         }
         case Operation::CheckSpace:
-            if (paused_save_ && current(*job) && job->watch_serial == space_serial_) {
+            if (space_issue() && (manifest_issue_ || current(*job)) && job->watch_serial == space_serial_) {
                 space_message_ = space_title() + job->error + " · " + display_path(job->issue.directory);
                 update();
             }
@@ -3477,6 +3486,7 @@ private:
     }
 
     void install(Document document, Buffer *restored = nullptr, std::shared_ptr<RecoveryStore> store = {}) {
+        if (space_issue()) clear_space();
         conflict_.reset();
         remember_position();
         mark_.reset();
@@ -4086,7 +4096,7 @@ private:
                               mode == PickerMode::Locate ? "Locate moved document" :
                               mode == PickerMode::Patch ? "Review unified diff" :
                               mode == PickerMode::Compare ? "Compare with one document" :
-                              mode == PickerMode::SpaceCopy ? "Independent copy — new name on another volume" :
+                              mode == PickerMode::SpaceCopy ? (polish() ? "Zapisz kopię pod nową nazwą" : "Save independent copy under a new name") :
                               copy && after == Transition::Nano ? "New UTF-8 copy for nano" :
                               copy && document_->preview ? "Export text range" :
                               copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
@@ -4132,14 +4142,21 @@ private:
                 compare_document(0, &files.front());
             });
         } else {
-            picker_->on_save().connect([this, mode, after, copy, range, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
+            picker_->on_save().connect([this, mode, after, copy, range, revision = revision_, generation = generation_, serial = space_serial_](const FilePicker::SaveTarget &selected) {
                 if (revision != revision_ || generation != generation_)
                     return status("Document changed. Choose the file again.", true);
                 if (mode == PickerMode::SpaceCopy) {
-                    if (!paused_save_ || paused_save_->base != document_ || selected.version || !selected.parent.filesystem ||
-                        selected.parent.filesystem == paused_save_->issue.volume.filesystem ||
-                        selected.parent.filesystem == paused_save_->target->parent.filesystem)
-                        return status("Choose an unused name on another volume.", true);
+                    if (!paused_save_ || serial != space_serial_ || window_.editor != this || saving_ || closing_ ||
+                        paused_save_->base != document_ || paused_save_->revision != revision_ || paused_save_->store != recovery_) return;
+                    if (selected.version || !selected.parent.filesystem || selected.path == paused_save_->path ||
+                        selected.path == document_->path || (paused_save_->issue.cause == EROFS &&
+                        selected.parent.filesystem == paused_save_->issue.volume.filesystem))
+                        return status(polish() ? "Wybierz wolną nazwę w zapisywalnym katalogu." : "Choose an unused name in a writable folder.", true);
+                    // A staged original still owns its journal. A separate rescue must not consume it.
+                    if (space_after_.action == Transition::Batch && !document_->unresolved && !document_->sync_pending &&
+                        !paused_save_->copy_intent && paused_save_->issue.phase != SavePhase::Batch &&
+                        paused_save_->issue.phase != SavePhase::Recovery)
+                        return save_to(selected.path, Transition::Batch, true, &selected);
                     return save_to(selected.path, Transition::Idle, true, &selected);
                 }
                 if (mode == PickerMode::Move) {
@@ -4266,22 +4283,56 @@ private:
         std::printf("[SzpontEdit] Document opened\n");
     }
 
+    const SaveIssue *space_issue() const {
+        return paused_save_ ? &paused_save_->issue : manifest_issue_ ? &*manifest_issue_ : nullptr;
+    }
+
     std::string space_title() const {
-        auto &issue = paused_save_->issue;
-        std::string title = issue.cause == ENOSPC ? "Disk full" : "Quota exceeded";
+        auto &issue = *space_issue();
+        const bool pl = polish();
+        std::string title = issue.cause == EROFS ? (pl ? "Tylko odczyt" : "Read-only") :
+            issue.protected_destination() ? (pl ? "Brak uprawnień" : "Access denied") :
+            issue.cause == ENOSPC ? (pl ? "Brak miejsca" : "Disk full") :
+            issue.exhausted() ? (pl ? "Limit miejsca" : "Quota exceeded") : (pl ? "Błąd zapisu" : "Write error");
+        if (issue.publication == PublicationState::Durable)
+            return title + (pl ? " · zapisano, pozostał dziennik · " : " · saved, queue pending · ");
+        if (issue.publication == PublicationState::SyncPending)
+            return title + (pl ? " · opublikowano, pozostała synchronizacja · " : " · published, sync only · ");
         switch (issue.phase) {
-        case SavePhase::Recovery: title += " · recovery"; break;
-        case SavePhase::Archive: title += " · version history"; break;
-        case SavePhase::Batch: title += " · save queue"; break;
-        case SavePhase::FolderSync: title += " · published, sync only"; break;
-        case SavePhase::PrepareSync: case SavePhase::Publish: title += " · prepared"; break;
-        default: title += " · staging"; break;
+        case SavePhase::Recovery: title += pl ? " · szkic" : " · recovery"; break;
+        case SavePhase::Archive: title += pl ? " · historia wersji" : " · version history"; break;
+        case SavePhase::Batch: title += pl ? " · kolejka" : " · save queue"; break;
+        default: break;
         }
-        return title + " · ";
+        if (issue.publication == PublicationState::Uncertain)
+            return title + (pl ? " · sprawdź publikację · " : " · publication uncertain · ");
+        return title + (pl ? " · nie opublikowano · " : " · unpublished · ");
+    }
+
+    void show_space() {
+        auto &issue = *space_issue();
+        bool sync = issue.publication == PublicationState::SyncPending;
+        space_folder_->set_visible(issue.volume.filesystem != 0);
+        space_check_->set_visible(issue.volume.filesystem != 0);
+        space_copy_->set_visible(bool(paused_save_));
+        space_resume_->set_visible(manifest_issue_ || sync || !issue.protected_destination());
+        space_resume_->set_text(manifest_issue_ ? (polish() ? "Ponów kolejkę" : "Retry queue") :
+                                sync ? (polish() ? "Synchronizuj" : "Retry sync") : (polish() ? "Wznów zapis" : "Resume save"));
+        space_hide_->set_visible(true);
+        arrange(bounds());
+        check_space();
+    }
+
+    void show_manifest(const SaveIssue &issue) {
+        if (paused_save_) return;
+        manifest_issue_ = issue;
+        show_space();
     }
 
     void clear_space() {
+        ++space_serial_;
         paused_save_.reset();
+        manifest_issue_.reset();
         space_after_ = {};
         for (auto &button : {space_folder_, space_check_, space_resume_, space_copy_, space_hide_}) button->set_visible(false);
         arrange(bounds());
@@ -4289,11 +4340,11 @@ private:
     }
 
     void check_space() {
-        if (!paused_save_ || saving_ || closing_) return;
+        if (!space_issue() || saving_ || closing_) return;
         auto check = request(Operation::CheckSpace);
-        check->issue = paused_save_->issue;
+        check->issue = *space_issue();
         check->watch_serial = ++space_serial_;
-        space_message_ = space_title() + "Checking…";
+        space_message_ = space_title() + (polish() ? "Sprawdzanie…" : "Checking…");
         update();
         io_.submit(std::move(check));
     }
@@ -4307,30 +4358,35 @@ private:
             auto live = std::make_shared<Document>(*document_);
             live->unresolved = job->document.unresolved;
             live->sync_pending = job->document.sync_pending;
+            live->publication_barrier = job->document.publication_barrier;
             document_ = std::move(live);
             title();
         }
         if (dirty()) schedule_recovery();
-        if (job->revision != revision_ || (job->rescue && paused_save_))
+        if (job->revision != revision_ || (job->rescue && paused_save_ && !job->copy_intent))
             return status(job->error + " · Local changes kept.", true);
         job->base = document_;
         job->document = {};
         job->batch.reset(); // Only the live queue can grant a new batch token.
+        manifest_issue_.reset();
         paused_save_ = std::move(job);
-        space_after_ = pending;
-        for (auto &button : {space_folder_, space_check_, space_resume_, space_copy_, space_hide_}) button->set_visible(true);
-        arrange(bounds());
-        status("Save paused · " + display_path(paused_save_->path), true);
-        check_space();
+        // A later retry must never reopen a cancelled close or nano handoff.
+        space_after_ = pending.action == Transition::Batch ? pending : PendingTransition{};
+        status((polish() ? "Wstrzymano zapis · " : "Save paused · ") + display_path(paused_save_->path), true);
+        show_space();
     }
 
     void retry_save() {
-        if (!paused_save_ || saving_ || closing_ || modal() || window_.editor != this) return;
+        if (saving_ || closing_ || modal() || window_.editor != this) return;
+        if (manifest_issue_) return tabs_.retry_manifest();
+        if (!paused_save_) return;
         auto &job = *paused_save_;
         if (job.base != document_ || job.revision != revision_ || job.store != recovery_) {
             clear_space();
             return status("Document changed. Save again to review the current revision.", true);
         }
+        if (job.issue.protected_destination() && job.issue.publication != PublicationState::SyncPending)
+            return choose_file(PickerMode::SpaceCopy);
         job.generation = ++generation_;
         if (space_after_.action == Transition::Batch && !tabs_.resume_space(job))
             return status("Queue changed. Resume from Save All.", true);
@@ -4390,12 +4446,15 @@ private:
                  std::optional<Inspection> external = {}) {
         ++generation_;
         auto job = request(Operation::Save);
-        if (after == Transition::Batch && !tabs_.bind_save(*job))
-            return status("Save request expired. Buffer kept.", true);
-        job->path = destination;
-        if (selection) job->selection = *selection;
-        job->buffer = prepared ? document_->unresolved->submitted : buffer_;
         job->copy = copy;
+        if (selection) job->selection = *selection;
+        const bool alternate = after == Transition::Batch && copy && selection && space_after_.action == Transition::Batch;
+        if (alternate) job->batch_index = paused_save_->batch_index;
+        if (after == Transition::Batch && !(alternate ? tabs_.resume_space(*job) : tabs_.bind_save(*job)))
+            return status("Save request expired. Buffer kept.", true);
+        if (alternate) clear_space();
+        job->path = destination;
+        job->buffer = prepared ? document_->unresolved->submitted : buffer_;
         job->external = external;
         job->recreate = external && external->change == DiskChange::Deleted && !copy;
         if (external && copy) job->rescue = true;
@@ -4419,7 +4478,8 @@ private:
         auto again = std::move(repeat_save_);
         if (job->generation != generation_ || job->base != document_) return;
         if (!job->rescue && paused_save_) clear_space();
-        if (job->target && job->issue.exhausted() && job->result != StoreResult::Saved)
+        if (job->target && job->issue.recoverable() && job->result != StoreResult::Saved &&
+            (job->issue.cause || job->result == StoreResult::SyncPending))
             return pause_save(std::move(job), pending);
         if (job->detached_intent) {
             document_ = std::make_shared<Document>(std::move(job->document));
@@ -4902,15 +4962,16 @@ private:
     unsigned long recovery_review_{};
     std::unique_ptr<FileJob> repeat_save_;
     std::shared_ptr<FileJob> paused_save_;
+    std::optional<SaveIssue> manifest_issue_;
     PendingTransition space_after_;
     unsigned long space_serial_{};
     Rect space_rect_{};
     std::string space_message_;
-    std::shared_ptr<Button> space_folder_{std::make_shared<Button>("Open folder")};
-    std::shared_ptr<Button> space_check_{std::make_shared<Button>("Check space")};
+    std::shared_ptr<Button> space_folder_{std::make_shared<Button>(polish() ? "Otwórz folder" : "Open folder")};
+    std::shared_ptr<Button> space_check_{std::make_shared<Button>(polish() ? "Sprawdź miejsce" : "Check space")};
     std::shared_ptr<Button> space_resume_{std::make_shared<Button>("Resume save")};
-    std::shared_ptr<Button> space_copy_{std::make_shared<Button>("Copy to other disk…")};
-    std::shared_ptr<Button> space_hide_{std::make_shared<Button>("Hide")};
+    std::shared_ptr<Button> space_copy_{std::make_shared<Button>(polish() ? "Zapisz kopię…" : "Save copy elsewhere…")};
+    std::shared_ptr<Button> space_hide_{std::make_shared<Button>(polish() ? "Anuluj" : "Cancel")};
     PendingTransition pending_;
     unsigned long selected_check_{};
     TimerId position_timer_{};
@@ -5438,13 +5499,14 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
                 if (job->batch != plan_) continue;
                 progress_error_ = job->batch_error;
                 batch_ = progress_error_.empty() || stopping_ ? Batch::Ready : Batch::Manifest;
+                if (batch_ == Batch::Manifest) window_.editor->show_manifest(job->issue);
                 if (!progress_error_.empty()) window_.editor->status(progress_error_ + " · Retry queue", true);
                 save_controls();
                 continue;
             }
             if (job->op == Operation::PrepareBatch || job->op == Operation::SelectBatch) {
                 if (job->batch != plan_) continue;
-                if (!job->error.empty() && plan_->issue.exhausted() && !stopping_) {
+                if (!job->error.empty() && plan_->issue.recoverable() && !stopping_) {
                     for (auto &entry : plan_->entries) entry.problem = job->error;
                     plan_->needs_review = true;
                     batch_ = Batch::Ready;
@@ -7095,12 +7157,16 @@ void EditorTabs::save_controls() {
     update();
 }
 
+void EditorTabs::retry_manifest() {
+    if (batch_ != Batch::Manifest || blocked() || !plan_) return;
+    for (auto &tab : tabs_) if (tab->manifest_issue_) tab->clear_space();
+    batch_ = Batch::Preparing;
+    save_controls();
+    batch_job(Operation::RetryManifest);
+}
+
 void EditorTabs::save_all() {
-    if (batch_ == Batch::Manifest && !blocked()) {
-        batch_ = Batch::Preparing;
-        save_controls();
-        return batch_job(Operation::RetryManifest);
-    }
+    if (batch_ == Batch::Manifest) return retry_manifest();
     if (batch_ == Batch::Paused) return resume_saves(false);
     if (batch_ != Batch::Idle || blocked()) return;
     for (auto &tab : tabs_) if (tab->dirty())
@@ -7362,6 +7428,10 @@ bool EditorTabs::resume_space(FileJob &job) {
     if (batch_ != Batch::Paused || stopping_ || saves_.empty() || blocked()) return false;
     auto &item = saves_.front();
     if (item.owner != job.owner || item.revision != job.revision || item.index != job.batch_index) return false;
+    if (job.copy && job.selection) {
+        item.copy = true;
+        if (plan_) plan_->entries.at(item.index).selection = job.selection;
+    }
     item = {job.owner, job.generation, job.revision, job.base, 0, false, item.index, item.copy};
     batch_ = Batch::Running;
     save_controls();
@@ -7407,11 +7477,14 @@ void EditorTabs::save_result(const FileJob &job) {
     save_results_.published(job.rescue);
     if (!job.batch_error.empty()) {
         progress_error_ = job.batch_error;
-        if (!job.issue.exhausted()) stopping_ = true;
+        if (!job.issue.recoverable()) stopping_ = true;
     }
     saves_.pop_front();
     batch_ = !progress_error_.empty() && !stopping_ ? Batch::Manifest : Batch::Ready;
-    if (batch_ == Batch::Manifest) save_controls();
+    if (batch_ == Batch::Manifest) {
+        window_.editor->show_manifest(job.issue);
+        save_controls();
+    }
 }
 
 void EditorTabs::closing_tab(unsigned long owner) {
@@ -7434,6 +7507,7 @@ void EditorTabs::stop_saves(bool closing) {
 }
 
 void EditorTabs::finish_saves(bool closing) {
+    for (auto &tab : tabs_) if (tab->manifest_issue_) tab->clear_space();
     if (!closing && !stopping_ && saves_.empty() && !waiting_.empty() && progress_error_.empty()) {
         if (!plan_) return propose_saves(false);
         // Wait for queued skips and the retirement barrier before offering a
