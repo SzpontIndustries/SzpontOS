@@ -5,6 +5,24 @@
 struct PickerCollectionImport {
     std::string source, base, from, to;
     file_version_t version{};
+    bool report{};
+    size_t hit_count{}, unique_count{};
+    struct Alias { size_t document; DocumentVersion approved; };
+    std::map<std::string, Alias> aliases{};
+
+    using Key = std::tuple<uint64_t, uint64_t, uint64_t>;
+    using Index = std::map<Key, size_t>;
+    static Key identity(const PickerIdentity &file) {
+        const auto &v = file.object;
+        return {v.filesystem, v.inode, v.generation};
+    }
+
+    // Imported paths never follow links. A saved target may be a symlink;
+    // its own link token is checked independently by the collection worker.
+    static bool same_alias_revision(PickerIdentity target, const PickerIdentity &imported) {
+        target.link = {};
+        return target.same_revision(imported);
+    }
 
     bool current() const {
         return version.filesystem && !CollectionRelocation::directories(parent_dir(source)) &&
@@ -20,6 +38,9 @@ struct PickerCollectionImport {
 
     struct Record {
         std::string original, resolved;
+        DocumentVersion approved{};
+        int issue{};
+        size_t alias_count{};
         size_t hits{};
         std::string first{};
     };
@@ -52,7 +73,6 @@ struct PickerCollectionImport {
         if (!picker_revision(named.object, held) || (version.filesystem && !picker_revision(version, held))) return false;
         version = held;
 
-        const bool report = positions(source);
         const size_t limit = report ? max_report_bytes : FilePicker::collection_limit * 256;
         error = picker_text("Empty or oversized list. Limit: ") + std::to_string(FilePicker::collection_limit) + picker_text(" paths.");
         if (report) error = picker_text("Empty or oversized positions0 report (512 KiB maximum).");
@@ -87,11 +107,6 @@ struct PickerCollectionImport {
                         line.swap(record);
                         field = 2;
                     } else {
-                        auto &group = paths[document];
-                        if (++group.hits <= 3) {
-                            if (!group.first.empty()) group.first += ", ";
-                            group.first += line.substr(line.find_first_not_of('0')) + ":" + record.substr(record.find_first_not_of('0'));
-                        }
                         hits.push_back({document, std::move(line), std::move(record)});
                         field = 0;
                     }
@@ -138,5 +153,58 @@ struct PickerCollectionImport {
         if (int rc = CollectionRelocation::directories(parent_dir(path))) return rc;
         if (int rc = read_version(path, now, false)) return rc;
         return epoch == szpont_tree_epoch() ? 0 : EAGAIN;
+    }
+
+    // Resolve each distinct spelling once. Replay the preview's grouping on
+    // commit so a replaced alias can never become a newly selected document.
+    template<class Reader>
+    bool group(std::vector<Record> &paths, std::vector<Hit> &hits, bool preview, Reader reader,
+               std::string &error) {
+        if (!report) {
+            if (preview) for (auto &path : paths) path.issue = inspect(path.resolved, path.approved, reader);
+            return true;
+        }
+        Index identities;
+        std::vector<Record> rows;
+        std::vector<size_t> remap;
+        for (auto &path : paths) {
+            size_t index = rows.size();
+            if (preview) {
+                path.issue = inspect(path.resolved, path.approved, reader);
+                if (!path.issue) {
+                    auto [it, fresh] = identities.emplace(identity(path.approved.file), index);
+                    if (!fresh) {
+                        index = it->second;
+                        if (!rows[index].approved.file.same_revision(path.approved.file)) {
+                            error = picker_text("Imported document changed. Go back and preview again.");
+                            return false;
+                        }
+                        aliases.emplace(path.resolved, Alias{index, path.approved});
+                        ++rows[index].alias_count;
+                    }
+                }
+            } else if (auto it = aliases.find(path.resolved); it != aliases.end()) {
+                index = it->second.document;
+                if (index >= rows.size()) return false;
+            }
+            remap.push_back(index);
+            if (index == rows.size()) rows.push_back(std::move(path));
+        }
+        if (preview) {
+            unique_count = identities.size();
+            hit_count = hits.size();
+        }
+        // Keep encounter order even when hits from several aliases interleave.
+        for (auto &hit : hits) {
+            hit.document = remap[hit.document];
+            auto &row = rows[hit.document];
+            if (preview && ++row.hits <= 3) {
+                if (!row.first.empty()) row.first += ", ";
+                row.first += hit.line.substr(hit.line.find_first_not_of('0')) + ":" +
+                             hit.column.substr(hit.column.find_first_not_of('0'));
+            }
+        }
+        paths.swap(rows);
+        return true;
     }
 };

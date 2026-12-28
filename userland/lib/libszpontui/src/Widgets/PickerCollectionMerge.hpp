@@ -11,6 +11,8 @@ struct PickerCollectionMerge : Widget {
     };
     CollectionEdit edit;
     bool organizing{}, previewed{};
+    bool report{}, format_chosen{};
+    std::shared_ptr<Button> format{std::make_shared<Button>()};
     std::vector<std::string> names;
     std::vector<Row> rows;
     std::string summary, message;
@@ -30,6 +32,15 @@ struct PickerCollectionMerge : Widget {
 
     PickerCollectionMerge() : Widget("PickerCollectionMerge") {
         add_child(list);
+        add_child(format);
+        format->set_visible(false);
+        format->on_click.connect([this] {
+            format_chosen = true;
+            set_format(!report);
+        });
+        source_file->on_text_changed.connect([this](const std::string &file) {
+            if (!format_chosen) set_format(PickerCollectionImport::positions(file));
+        });
         add_child(name);
         add_child(output);
         output->set_visible(false);
@@ -59,7 +70,12 @@ struct PickerCollectionMerge : Widget {
 
     bool importing() const { return organizing && edit.operation == CollectionEdit::Import; }
 
-    bool positions() const { return importing() && PickerCollectionImport::positions(edit.import.source); }
+    bool positions() const { return importing() && edit.import.report; }
+
+    void set_format(bool positions) {
+        report = positions;
+        format->set_text(positions ? picker_text("Format: positions0") : picker_text("Format: files0"));
+    }
 
     void organize(const PickerCollections &sets, const std::string &source, const std::string &file = {}) {
         organizing = true;
@@ -70,6 +86,8 @@ struct PickerCollectionMerge : Widget {
         if (file.empty()) edit.sources.push_back(source);
         else {
             edit.operation = CollectionEdit::Import;
+            format_chosen = false;
+            set_format(PickerCollectionImport::positions(file));
             source_file->set_text(file);
             output->set_text(join_path(parent_dir(file), "selected.positions0"));
             for (auto &field : {relative_to, old_folder, new_folder}) field->set_text({});
@@ -144,6 +162,7 @@ struct PickerCollectionMerge : Widget {
             job->operation = CollectionEdit::Import;
             job->import = previewed ? edit.import : PickerCollectionImport{source_file->text(), relative_to->text(),
                                                                           old_folder->text(), new_folder->text()};
+            if (!previewed) job->import.report = report;
         }
         if (previewed) {
             if (op == CollectionEdit::Import && positions()) {
@@ -215,6 +234,11 @@ struct PickerCollectionMerge : Widget {
             if (edit.working()) merge->set_text(picker_text("Add to list"));
             if (edit.error.empty()) message = picker_text("Unavailable imports are skipped. Select a file to remap its folder.");
             if (positions()) {
+                summary = picker_text("Hits: ") + std::to_string(edit.import.hit_count) + " · " +
+                    picker_text("Unique documents: ") + std::to_string(edit.import.unique_count) + " · " +
+                    std::to_string(edit.selected) + picker_text(" selected · ") +
+                    std::to_string(edit.duplicates) + picker_text(" duplicates · ") +
+                    std::to_string(edit.unavailable) + picker_text(" unavailable");
                 copy->set_visible(true);
                 copy->set_enabled(edit.selected != 0);
                 copy->set_text(picker_text("Export positions"));
@@ -320,7 +344,7 @@ struct PickerCollectionMerge : Widget {
     }
 
     void set_waiting(bool waiting) {
-        for (auto &button : {toggle, up, down, cancel, accept}) button->set_enabled(!waiting);
+        for (auto &button : {toggle, up, down, cancel, accept, format}) button->set_enabled(!waiting);
         output->set_enabled(!waiting);
         name->set_enabled(!waiting);
         for (auto &field : {source_file, relative_to, old_folder, new_folder}) field->set_enabled(!waiting);
@@ -359,13 +383,16 @@ struct PickerCollectionMerge : Widget {
         up->set_bounds({3 * gap + 2 * w, y, w, h});
         down->set_bounds({4 * gap + 3 * w, y, w, h});
         int top = ui_px(124);
+        format->set_visible(importing() && !previewed);
         for (auto &field : {source_file, relative_to, old_folder, new_folder}) field->set_visible(importing() && !previewed);
         if (importing() && !previewed) {
             y += h + gap;
-            for (auto &field : {source_file, relative_to}) {
-                field->set_bounds({gap, top, width() - gap * 2, h});
-                top += h + gap;
-            }
+            int fw = std::max(w, ui_px(160));
+            source_file->set_bounds({gap, top, width() - gap * 3 - fw, h});
+            format->set_bounds({width() - gap - fw, top, fw, h});
+            top += h + gap;
+            relative_to->set_bounds({gap, top, width() - gap * 2, h});
+            top += h + gap;
             int half = (width() - gap * 3) / 2;
             old_folder->set_bounds({gap, top, half, h});
             new_folder->set_bounds({2 * gap + half, top, half, h});

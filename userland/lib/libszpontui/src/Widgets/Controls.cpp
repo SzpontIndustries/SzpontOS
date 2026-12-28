@@ -21,6 +21,7 @@
 #include <utility>
 #include <list>
 #include <map>
+#include <tuple>
 #include <cerrno>
 #include <cstring>
 #include <cstdio>
@@ -397,7 +398,7 @@ struct PickerIdentity {
 
     bool same_revision(const PickerIdentity &other) const {
         return *this == other && object.changes == other.object.changes && link.changes == other.link.changes &&
-               (object.filesystem || (size == other.size && modified.tv_sec == other.modified.tv_sec &&
+                (object.filesystem || (size == other.size && modified.tv_sec == other.modified.tv_sec &&
                 modified.tv_nsec == other.modified.tv_nsec && changed.tv_sec == other.changed.tv_sec &&
                 changed.tv_nsec == other.changed.tv_nsec));
     }
@@ -3600,8 +3601,7 @@ struct FilePicker::Content : Widget {
             if (!io || !sets_loaded || sets_busy || relocation || checking_collection()) return;
             reset_confirmation();
             auto source = path->text();
-            if (source.size() < 8 || source.front() != '/' ||
-                (!PickerCollectionImport::positions(source) && source.compare(source.size() - 7, 7, ".files0")))
+            if (source.empty() || source.front() != '/' || source == directory)
                 source = join_path(directory, "documents.files0");
             set_review->organize(saved_sets, {}, source);
         });

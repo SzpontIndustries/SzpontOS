@@ -174,6 +174,7 @@ struct CollectionEdit {
         base.clear(); // remainder of the single move source
         selected = duplicates = unavailable = conflicts = 0;
         std::map<std::string, size_t> positions;
+        PickerCollectionImport::Index target;
         for (auto &row : inputs) {
             row.duplicate = row.conflict = false;
             unavailable += row.issue != 0;
@@ -187,9 +188,20 @@ struct CollectionEdit {
             }
             selected += working() || row.set != name;
             auto [it, added] = positions.emplace(row.doc.path, documents.size());
+            bool alias = false;
+            if (added && import.report && !row.issue) {
+                auto key = PickerCollectionImport::identity(row.doc.approved.file);
+                if (!row.set.empty()) target.emplace(key, documents.size());
+                else if (auto found = target.find(key); found != target.end()) {
+                    // Keep the existing target spelling and its own link approval.
+                    it->second = found->second;
+                    alias = true;
+                }
+            }
             row.position = it->second + 1;
-            if (added) documents.push_back(row.doc);
-            else if (same(documents[it->second], row.doc)) {
+            if (added && !alias) documents.push_back(row.doc);
+            else if (alias ? PickerCollectionImport::same_alias_revision(documents[it->second].approved.file, row.doc.approved.file)
+                           : same(documents[it->second], row.doc)) {
                 row.duplicate = true;
                 ++duplicates;
             } else {
@@ -207,11 +219,23 @@ struct CollectionEdit {
     }
 
     bool current_import(Reader read_version) {
+        auto current = [&](const std::string &path, const DocumentVersion &approved) {
+            DocumentVersion now;
+            return !import.inspect(path, now, read_version) && approved.same_parent(now) &&
+                   approved.file.same_revision(now.file);
+        };
+        const size_t prefix = name.empty() ? 0 : std::count_if(inputs.begin(), inputs.end(),
+            [](const Input &row) { return !row.set.empty(); });
+        for (const auto &[path, alias] : import.aliases) {
+            size_t index = prefix + alias.document;
+            if (index >= inputs.size() || (inputs[index].included && !current(path, alias.approved))) {
+                error = picker_text("Imported document changed. Go back and preview again.");
+                return false;
+            }
+        }
         for (const auto &row : inputs) {
             if (!row.set.empty() || !row.included) continue;
-            DocumentVersion now;
-            if (import.inspect(row.doc.path, now, read_version) || !row.doc.approved.same_parent(now) ||
-                !row.doc.approved.file.same_revision(now.file)) {
+            if (!current(row.doc.path, row.doc.approved)) {
                 error = picker_text("Imported document changed. Go back and preview again.");
                 return false;
             }
@@ -252,18 +276,19 @@ struct CollectionEdit {
         if (operation == Import) {
             std::vector<PickerCollectionImport::Record> paths;
             std::vector<PickerCollectionImport::Hit> hits;
-            if (!import.load(paths, error, hits)) return false;
+            if (!import.load(paths, error, hits) || !import.group(paths, hits, preview, read_version, error)) return false;
             const size_t prefix = index;
-            for (auto &[original, path, count, first] : paths) {
+            for (auto &record : paths) {
                 if (preview) {
-                    inputs.push_back({{}, {path, {}}});
+                    inputs.push_back({{}, {std::move(record.resolved), record.approved}});
                     auto &row = inputs.back();
-                    if (count) row.locations = picker_text("Hits: ") + std::to_string(count) + " · " + first;
-                    row.original = std::move(original);
-                    row.issue = import.inspect(path, row.doc.approved, read_version);
+                    if (record.hits) row.locations = picker_text("Hits: ") + std::to_string(record.hits) + " · " + record.first;
+                    if (record.alias_count) row.locations += picker_text(" · Aliases: ") + std::to_string(record.alias_count);
+                    row.original = std::move(record.original);
+                    row.issue = record.issue;
                     row.included = !row.issue;
                 } else if (index >= inputs.size() || !inputs[index].set.empty() ||
-                           inputs[index].doc.path != path || (inputs[index].included && inputs[index].issue)) return false;
+                           inputs[index].doc.path != record.resolved || (inputs[index].included && inputs[index].issue)) return false;
                 ++index;
             }
             if (exporting()) {
