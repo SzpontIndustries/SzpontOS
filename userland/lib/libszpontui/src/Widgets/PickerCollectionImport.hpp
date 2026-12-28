@@ -16,8 +16,20 @@ struct PickerCollectionImport {
     bool expand{}, limited{};
     std::optional<FilePicker::Filter> filter{};
     std::shared_ptr<std::atomic<bool>> stop{};
-    bool cancelled() const { return stop && stop->load(); }
-    std::map<std::string, PickerIdentity> folders{};
+    // A transient project has no manifest. Bind its explicit operands to the
+    // transfer tokens before enqueueing any directory, including cut parents.
+    struct Transfer {
+        const std::atomic<uint64_t> &generation;
+        uint64_t expected;
+        struct Source { file_version_t file, parent; };
+        std::map<std::string, Source> sources{};
+    };
+    const Transfer *transfer{}; // borrowed only for the worker's scan_files call
+    bool cancelled() const {
+        return (stop && stop->load()) || (transfer && transfer->generation != transfer->expected);
+    }
+    using Folders = std::map<std::string, PickerIdentity>;
+    Folders folders{};
     std::vector<std::string> reviewed{};
     struct Skip { std::string path; const char *reason; };
     std::vector<Skip> skipped{};
@@ -37,13 +49,20 @@ struct PickerCollectionImport {
         return target.same_revision(imported);
     }
 
-    bool current() const {
-        auto epoch = szpont_tree_epoch();
+    template<class Cancelled>
+    static bool check_folders(const Folders &folders, Cancelled cancelled) {
         for (const auto &[path, expected] : folders) {
             PickerIdentity now;
             if (cancelled() || CollectionRelocation::directories(parent_dir(path)) ||
-                now.read(path, -1, false) || !expected.same_revision(now)) return false;
+                now.read(path, -1, false) || !expected.same_revision(now) || access(path.c_str(), R_OK | X_OK)) return false;
         }
+        return true;
+    }
+
+    bool current() const {
+        auto epoch = szpont_tree_epoch();
+        if (!check_folders(folders, [this] { return cancelled(); })) return false;
+        if (transfer) return epoch == szpont_tree_epoch();
         PickerIdentity parent;
         auto directory = parent_dir(source);
         return version.filesystem && !CollectionRelocation::directories(directory) &&
@@ -195,17 +214,42 @@ struct PickerCollectionImport {
         return true;
     }
 
+    // Settings restore and collection verification inspect standalone documents
+    // without an active walker or any clipboard provenance.
     template<class Reader>
-    static int inspect(const std::string &path, DocumentVersion &now, Reader read_version,
-                       PickerIdentity *entry = nullptr) {
+    static int inspect(const std::string &path, DocumentVersion &now, Reader read_version) {
+        return inspect_entry(path, now, read_version, nullptr, nullptr);
+    }
+
+    template<class Reader>
+    int inspect(const std::string &path, DocumentVersion &now, Reader read_version, PickerIdentity *entry) const {
+        return inspect_entry(path, now, read_version, entry, transfer);
+    }
+
+    template<class Reader>
+    static int inspect_entry(const std::string &path, DocumentVersion &now, Reader read_version,
+                             PickerIdentity *entry, const Transfer *transfer) {
         auto epoch = szpont_tree_epoch();
         if (int rc = CollectionRelocation::directories(parent_dir(path))) return rc;
         if (entry) {
             if (int rc = entry->read(path, -1, false)) return rc;
+            if (transfer) {
+                auto it = transfer->sources.find(path);
+                if (it != transfer->sources.end()) {
+                    const auto &source = it->second;
+                    if (source.file.filesystem && !picker_revision(source.file, entry->object)) return EAGAIN;
+                    if (source.parent.filesystem) {
+                        PickerIdentity parent;
+                        if (int rc = parent.read(parent_dir(path), -1, false)) return rc;
+                        if (!PickerIdentity::same(source.parent, parent.object)) return EAGAIN;
+                    }
+                }
+            }
             if (epoch != szpont_tree_epoch()) return EAGAIN;
             if (S_ISDIR(entry->type)) return EISDIR;
         }
         if (int rc = read_version(path, now, false)) return rc;
+        if (entry && !entry->same_revision(now.file)) return EAGAIN;
         return epoch == szpont_tree_epoch() ? 0 : EAGAIN;
     }
 

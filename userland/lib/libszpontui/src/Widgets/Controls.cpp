@@ -986,6 +986,7 @@ struct CollectionIssue {
 #include "PickerClipboardExport.hpp"
 #include "PickerDraftRecovery.hpp"
 #include "PickerCollectionExport.hpp"
+#include "PickerProjectScan.hpp"
 #include "PickerPositions.hpp"
 #include "PickerCollectionMerge.hpp"
 #include "PickerSetAppend.hpp"
@@ -1210,6 +1211,7 @@ struct PickerIO {
         std::vector<std::string> dropped;
         DropMode drop_mode{DropMode::Open};
         bool pasted_open{};
+        std::optional<PickerProjectScan> project;
         std::vector<ListEntry> skipped_files;
         bool cut{};
         size_t duplicates{};
@@ -2429,6 +2431,8 @@ struct PickerIO {
         }
         job.cut = selection.cut;
         job.duplicates = selection.duplicates;
+        if (job.drop_mode == DropMode::Open && (selection.files.size() > 1 || job.clipboard))
+            return job.project.emplace().scan(job, selection, generation, read_document, document_error);
         auto existing = std::move(job.documents);
         job.documents.clear();
         for (size_t i = 0; i < selection.files.size(); ++i) {
@@ -2481,6 +2485,7 @@ struct PickerIO {
     }
 
     int verify_collection(Job &job) {
+        auto epoch = szpont_tree_epoch();
         job.issues.resize(job.documents.size());
         job.paths.reserve(job.documents.size());
         const bool follow_links = !job.export_plan || !job.export_plan->source.report;
@@ -2491,7 +2496,8 @@ struct PickerIO {
             if (job.filter && (!job.filter_from || i >= *job.filter_from) &&
                 !job.filter->matches_extension(picker_key(doc.path.substr(doc.path.rfind('/') + 1))))
                 job.issues[i].reason = picker_text("Outside file type filter");
-            else if (int error = read_document(doc.path, current, follow_links)) {
+            else if (int error = job.project ? PickerCollectionImport::inspect(doc.path, current, read_document)
+                                             : read_document(doc.path, current, follow_links)) {
                 // Only per-document failures may be explicitly skipped.
                 if (job.clipboard_export && error != ENOENT && error != ENOTDIR && error != EAGAIN &&
                     error != EACCES && error != EPERM && error != EINVAL && error != ELOOP && error != ENAMETOOLONG)
@@ -2505,6 +2511,9 @@ struct PickerIO {
                 job.issues[i] = {picker_text("File changed"), current};
             else job.paths.push_back({doc.path, current.file.object, current.parent.object});
         }
+        if (job.project && (!PickerCollectionImport::check_folders(job.project->folders, [&] {
+                return generation != job.generation;
+            }) || epoch != szpont_tree_epoch())) return EAGAIN;
         if (job.relocation) {
             return job.relocation->scan(job.documents, job.issues, job.filter, read_document,
                                          [&] { return generation != job.generation; });
@@ -2671,6 +2680,10 @@ struct PickerIO {
             }
         }
         if (job.action == Action::Paste) return read_paste(job);
+        if (job.action == Action::Open && job.project) {
+            if (int error = verify_collection(job)) return error;
+            if (!job.accepted) return EAGAIN;
+        }
         if (job.action == Action::CheckDirectory) {
             if (access(job.target.c_str(), R_OK | X_OK)) return errno;
             return check_folder(job.target, job.parent);
@@ -2982,7 +2995,8 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<TextBox> path{std::make_shared<NavigationInput<TextBox>>()};
     std::shared_ptr<FileList> files{std::make_shared<FileList>()};
     std::shared_ptr<Button> paste{std::make_shared<Button>(picker_text("Paste files"))};
-    std::shared_ptr<PickerClipboard> clipboard{std::make_shared<PickerClipboard>()};
+    std::shared_ptr<PickerProjectReview> clipboard{std::make_shared<PickerProjectReview>()};
+    std::optional<PickerProjectScan> paste_project;
     std::shared_ptr<Button> show_files{std::make_shared<Button>(picker_text("Show in Szponter"))};
     std::shared_ptr<PickerReveal> reveal{std::make_shared<PickerReveal>()};
     PickerIdentity reveal_parent;
@@ -3752,6 +3766,7 @@ struct FilePicker::Content : Widget {
         reveal->back->on_click.connect([this] { back_from_reveal(); });
         reveal->retry->on_click.connect([this] { retry_reveal(); });
         clipboard->cancel->on_click.connect([this] { dismiss_paste(); });
+        clipboard->list->on_selected.connect([this](int) { update_paste_choice(); });
         clipboard->use->on_click.connect([this] {
             if (clipboard->copying) check_copy(true);
             else use_paste();
@@ -4810,7 +4825,11 @@ struct FilePicker::Content : Widget {
         if (!clipboard->is_visible()) return;
         clipboard->set_visible(false);
         if (!clipboard->dropped) X11Backend::instance().cancel_pastes(clipboard.get());
-        if (busy && (clipboard->copying || active == Action::Paste || active == Action::Open)) invalidate_request();
+        if (busy && (clipboard->copying || active == Action::Paste || active == Action::Open ||
+                     active == Action::VerifyCollection)) invalidate_request();
+        paste_project.reset();
+        clipboard->list->mark_end_ = -1;
+        clipboard->list->set_multiple(false);
         clipboard->copying = false;
         clipboard->owner = 0;
         clipboard->dropped = false;
@@ -4831,6 +4850,7 @@ struct FilePicker::Content : Widget {
     }
 
     void check_paste(std::unique_ptr<PickerIO::Job> job) {
+        clipboard->display(picker_text("Checking files and folders…"));
         job->action = Action::Paste;
         auto type = size_t(types->selected());
         if (type < filters.size()) job->filter = filters[type];
@@ -4891,6 +4911,21 @@ struct FilePicker::Content : Widget {
     void receive_paste(PickerIO::Job &job) {
         busy = false;
         if (!current_paste()) return;
+        if (job.action == Action::VerifyCollection) {
+            update_collection_buttons();
+            if (!job.error && job.accepted) {
+                dismiss_paste();
+                if (append_documents(job.documents)) show_collection(true);
+            } else {
+                std::vector<ListEntry> conflicts;
+                for (size_t i = 0; i < job.issues.size(); ++i)
+                    if (auto reason = job.issues[i].reason)
+                        conflicts.push_back({reason, PickerCollectionExport::display(job.documents[i].path), ":file"});
+                clipboard->display(picker_text("Selection changed on disk. Nothing added. Review the list again."),
+                                   std::move(conflicts));
+            }
+            return;
+        }
         if (job.action == Action::Open) {
             if (!job.error && job.accepted && !PickerIO::validate(job)) {
                 dismiss_paste();
@@ -4908,16 +4943,46 @@ struct FilePicker::Content : Widget {
             return;
         }
         clipboard->documents = std::move(job.documents);
+        paste_project = std::move(job.project);
         std::string message = clipboard->dropped ? picker_text("Reviewed · ") + std::to_string(job.dropped.size()) :
                               job.cut ? picker_text("Cut · sources will not be moved") : picker_text("Copy");
         message += picker_text(" · Ready: ") + std::to_string(clipboard->documents.size());
+        if (paste_project && !paste_project->folders.empty())
+            message += " · " + std::to_string(paste_project->folders.size()) + picker_text(" folders scanned");
         if (job.duplicates) message += picker_text(" · Duplicates: ") + std::to_string(job.duplicates);
         if (!job.skipped_files.empty()) message += picker_text(" · Skipped: ") + std::to_string(job.skipped_files.size());
         clipboard->display(std::move(message), std::move(job.skipped_files));
+        if (paste_project && clipboard->multiple) {
+            auto &list = *clipboard->list;
+            list.mark_end_ = int(clipboard->documents.size());
+            list.set_multiple(true);
+            for (int i = 0; i < list.mark_end_; ++i) list.marks_.insert(i);
+            update_paste_choice();
+        }
+    }
+
+    void update_paste_choice() {
+        if (!paste_project || !clipboard->multiple || busy) return;
+        auto count = clipboard->list->selected_indices().size();
+        auto room = collection_limit - collection.size();
+        clipboard->use->set_enabled(count && count <= room);
+        clipboard->use->set_text(count > room ? picker_text("Limit: ") + std::to_string(room) :
+                                 picker_text("Add ") + std::to_string(count) + picker_text(" to list"));
     }
 
     void use_paste() {
         if (busy || !clipboard->use->is_enabled() || !current_paste()) return;
+        if (paste_project && clipboard->multiple) {
+            auto job = std::make_unique<PickerIO::Job>();
+            for (int i : clipboard->list->selected_indices())
+                if (size_t(i) < clipboard->documents.size()) job->documents.push_back(clipboard->documents[i]);
+            if (job->documents.empty() || job->documents.size() + collection.size() > collection_limit) return;
+            job->project.swap(paste_project);
+            clipboard->documents.clear();
+            clipboard->display(picker_text("Checking files and folders…"));
+            submit_verification(std::move(job));
+            return;
+        }
         if (clipboard->multiple) {
             auto docs = std::move(clipboard->documents);
             dismiss_paste();
@@ -4930,6 +4995,8 @@ struct FilePicker::Content : Widget {
         auto job = std::make_unique<PickerIO::Job>();
         job->action = active = Action::Open;
         job->pasted_open = true;
+        job->project.swap(paste_project);
+        if (job->project) job->documents.push_back(doc);
         job->target = doc.path;
         job->parent = doc.approved.parent;
         job->expected.emplace();
@@ -5454,6 +5521,7 @@ struct FilePicker::Content : Widget {
             if (skipped) rows[i].title = picker_message(rows[i].title);
         }
         translate_review_rows();
+        update_paste_choice();
         update();
         closing->update();
     }
@@ -6344,6 +6412,7 @@ struct FilePicker::Content : Widget {
         if (multiple || job.pasted_open) {
             final_check = std::make_unique<PickerIO::Job>();
             final_check->action = Action::VerifyCollection;
+            final_check->project = job.project;
             if (multiple) final_check->documents = job.documents;
             else final_check->documents.push_back({job.target, {*job.checked, job.parent}});
         }
@@ -6690,7 +6759,8 @@ struct FilePicker::Content : Widget {
             clear_preview();
             pending_cursor = -1;
             job->action = active = Action::Browse;
-        } else if (clipboard->is_visible() && (job->action == Action::Paste || job->action == Action::Open)) {
+        } else if (clipboard->is_visible() && (job->action == Action::Paste || job->action == Action::Open ||
+                                             (job->action == Action::VerifyCollection && job->project))) {
             receive_paste(*job);
             if (io) io->retire(std::move(job));
             return;

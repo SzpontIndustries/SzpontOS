@@ -55,7 +55,9 @@ private:
     // A picker can project a snapshot without copying filenames on every edit.
     virtual int item_count() const { return static_cast<int>(entries_.size()); }
     virtual const ListEntry &item_at(int index) const { return entries_[index]; }
-    virtual bool can_mark(int) const { return true; }
+    // A review may append read-only diagnostics after its selectable rows.
+    int mark_end_{-1};
+    virtual bool can_mark(int index) const { return mark_end_ < 0 || index < mark_end_; }
     void choose(int index, bool toggle, bool extend);
     void focus_row(int index);
     bool multiple_{};
