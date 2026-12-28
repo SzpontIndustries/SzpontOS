@@ -26,6 +26,7 @@ struct Dispatch {
     std::string base, canonical;
     file_version_t identity{};
     size_t sequence{};
+    bool directory_selection{};
     bool awaiting_receipt{};
     std::vector<size_t> intent;
 
@@ -87,9 +88,11 @@ struct Dispatch {
 
     bool matches(const Batch &batch, const std::string &terminal) const {
         if (items.empty()) return true;
-        const auto &group = groups[items[batch.documents.front().input_index].group - 1];
         unsigned long key;
-        return signature(batch.handler->app, terminal, key) && key == group.fingerprint;
+        if (!signature(batch.handler->app, terminal, key)) return false;
+        for (const auto &doc : batch.documents)
+            if (groups[items[doc.input_index].group - 1].fingerprint != key) return false;
+        return true;
     }
 
     bool create(const Options &options, const std::vector<Batch> &batches, const std::string &terminal) {
@@ -100,7 +103,7 @@ struct Dispatch {
             // so they can never acquire an intent or be resumed.
             if (options.positions.size() != items.size()) return false;
             for (size_t i = 0; i < items.size(); ++i) items[i].position = options.positions[i];
-            plan.word(options.grep ? OpenDispatchJournal::reveal_matches : OpenDispatchJournal::reveal_positions);
+            plan.word(options.grep ? OpenDispatchJournal::reveal_matches_v2 : OpenDispatchJournal::reveal_positions_v2);
         } else if (options.positioned_list) {
             size_t next = 0;
             for (const auto &batch : batches) for (const auto &doc : batch.documents) {
@@ -126,12 +129,18 @@ struct Dispatch {
             if (options.root.join(".") != canonical + (canonical == "/" ? "." : "/.")) return false;
             plan.text(base); plan.text(canonical); plan.version(identity);
         }
-        plan.word(options.operands.size());
-        for (size_t i = 0; i < options.operands.size(); ++i) {
+        const bool snapshot = options.reveal_positions() && options.grep;
+        if (snapshot) plan.text(options.grep->bytes);
+        else plan.word(options.operands.size());
+        for (size_t i = 0; !snapshot && i < options.operands.size(); ++i) {
             plan.text(options.operands[i]);
             if (options.positioned_list) {
                 const auto &location = items[i].position;
                 if (!Position::valid(location.line) || !Position::valid(location.column)) return false;
+                if (options.reveal_positions()) {
+                    location.write_fields(plan);
+                    continue;
+                }
                 plan.word(location.line);
                 plan.word(location.column);
                 if (options.grep) plan.text(location.encoding);
@@ -160,7 +169,11 @@ struct Dispatch {
         size_t defaults, folder = 0, rooted, count, total;
         auto &pos = options.position;
         if (!in.word(defaults)) return false;
-        const bool reveal = defaults == OpenDispatchJournal::reveal_positions || defaults == OpenDispatchJournal::reveal_matches;
+        const bool snapshot = defaults == OpenDispatchJournal::reveal_matches_v2;
+        const bool literal = defaults == OpenDispatchJournal::reveal_positions_v2;
+        const bool reveal = literal || snapshot || defaults == OpenDispatchJournal::reveal_positions ||
+                            defaults == OpenDispatchJournal::reveal_matches;
+        directory_selection = reveal;
         const bool encoded = defaults == OpenDispatchJournal::encoded_positions || defaults == OpenDispatchJournal::reveal_matches;
         const bool grouped = !reveal && (encoded || defaults == OpenDispatchJournal::grouped_positions);
         const bool positioned = reveal || grouped || defaults == OpenDispatchJournal::positioned_plan;
@@ -176,15 +189,28 @@ struct Dispatch {
         options.positioned_list = positioned;
         if (rooted && (!in.text(base) || base.front() != '/' || !in.text(canonical) || canonical.front() != '/' ||
                        !in.version(identity))) return false;
-        if (!in.word(count) || count > Options::max_paths || (pos.line && (folder || count != 1))) return false;
+        if (!in.word(count)) return false;
+        if (snapshot) {
+            if (rooted || count > Options::max_bytes || count > in.data.size() ||
+                !options.restore_matches(in.data.substr(0, count), options.failures)) return false;
+            in.data.remove_prefix(count);
+            count = options.positions.size();
+        }
+        if (count > Options::max_paths || (pos.line && (folder || count != 1))) return false;
         items.resize(count);
         size_t available = Options::max_bytes;
         for (size_t i = 0; i < count; ++i) {
+            auto &location = items[i].position;
+            if (snapshot) {
+                location = options.positions[i];
+                continue;
+            }
             auto &record = options.operands.emplace_back();
             if (!in.text(record, Options::max_bytes) || record.size() >= available) return false;
             available -= record.size() + 1;
-            auto &location = items[i].position;
-            if (positioned) {
+            if (literal) {
+                if (record.size() >= PATH_MAX || !location.read_fields(in, available)) return false;
+            } else if (positioned) {
                 if (record.size() >= PATH_MAX || !in.word(location.line) || !Position::valid(location.line) ||
                     !in.word(location.column) || !Position::valid(location.column)) return false;
                 if (encoded && (!in.text(location.encoding, 12) ||
@@ -199,6 +225,7 @@ struct Dispatch {
         }
         if (!in.word(total) || total > count) return false;
         size_t next = 0;
+        std::set<std::tuple<unsigned long, unsigned long, unsigned long>> parents;
         groups.resize(total);
         for (size_t i = 0; i < total; ++i) {
             auto &group = groups[i];
@@ -226,6 +253,13 @@ struct Dispatch {
                                            doc.position.encoding)) return false;
                 items[index].group = i + 1;
                 if (reveal) {
+                    items[index].parent = doc.directory;
+                    items[index].file = doc.version;
+                    if (snapshot) {
+                        if (doc.operand != options.operands[index]) return false;
+                        doc.grep = options.grep.get();
+                        doc.grep_index = index;
+                    }
                     doc.reveal();
                     doc.check_access = true;
                 } else doc.folder = folder;
@@ -233,6 +267,11 @@ struct Dispatch {
                 doc.parent = doc.path.substr(0, slash ? slash : 1);
                 if (folder && (doc.mime != "inode/directory" ||
                     !DocumentLaunch::same_object(doc.directory, batch.documents.front().directory))) return false;
+                if (reveal && !j) {
+                    const auto &dir = doc.directory;
+                    if (index < next || !parents.emplace(dir.filesystem, dir.inode, dir.generation).second) return false;
+                    next = index + 1;
+                }
                 if (rooted) doc.root = &options.root;
             }
             batches.push_back(std::move(batch));
@@ -259,8 +298,15 @@ struct Dispatch {
             size_t index;
             if (!in.word(index) || index >= items.size()) return false;
             auto &item = items[index];
-            if (!item.group || (group && group != item.group) || item.result == Confirmed ||
+            if (!item.group || item.result == Confirmed ||
                 (result != Unknown && item.result != Unknown)) return false;
+            // Corrections can split a saved group or bring two groups into
+            // one directory. Check the effective parent at this frame, not
+            // the final mapping after replaying later edits.
+            if (group && directory_selection) {
+                if (!DocumentLaunch::same_object(items[intent.front()].parent, item.parent) ||
+                    groups[group - 1].fingerprint != groups[item.group - 1].fingerprint) return false;
+            } else if (group && group != item.group) return false;
             group = item.group;
             if (result == Unknown) {
                 // A retry may omit stale or delivered records, but must keep
@@ -465,7 +511,15 @@ struct Dispatch {
                 printf("%zu\tgroup=%zu\tattempt=%zu\t%s\t%s\t%s\t%s", i + 1, item.group, item.attempt,
                        status[i].c_str(), id, printable(options.operands[i]).c_str(), item.error ? strerror(item.error) : "-");
                 item.position.print_fields();
-                if (options.reveal_positions()) printf("\taction=show-in-folder");
+                if (options.reveal_positions()) {
+                    printf("\taction=show-in-folder");
+                    OpenCollectionReport::show_version("document", item.file);
+                    OpenCollectionReport::show_version("parent", item.parent);
+                    if (options.grep) {
+                        const auto &hit = options.grep->records[options.grep->hits[i]];
+                        printf("\tmatch=%s", GrepMatchReview::preview(hit.match).c_str());
+                    }
+                }
                 if (!item.destination.empty()) printf("\tmapped-base=%s\trecord=%s", OpenCollectionReport::escaped(item.destination).c_str(),
                                                        OpenCollectionReport::escaped(item.record).c_str());
                 putchar('\n');
@@ -475,20 +529,27 @@ struct Dispatch {
         if (options.review) {
             if (int error = review_pending(review, saved)) return error;
         }
+        if (directory_selection) {
+            // Rebuild in source order even when corrections have merged
+            // non-contiguous groups. One intent covers every selected hit.
+            std::vector<OpenDocument *> ordered(items.size());
+            for (auto &batch : saved) for (auto &doc : batch.documents)
+                if (!options.review || doc.selected) ordered[doc.input_index] = &doc;
+            FolderGroups directories;
+            for (auto *doc : ordered) if (doc) {
+                auto &handler = groups[items[doc->input_index].group - 1].handler;
+                directories.add(batches, &handler, std::move(*doc));
+            }
+            options.review = true;
+            return 0;
+        }
         for (const auto &batch : saved) for (const auto &doc : batch.documents)
             if (!doc.folder && (!options.review || doc.selected)) interpretations.add(doc);
         for (auto &batch : saved) {
             size_t previous = 0;
             OpenPositionBatch budget;
-            FolderGroups directories;
             for (auto &doc : batch.documents) {
                 if (options.review && !doc.selected) continue;
-                if (options.reveal_positions()) {
-                    // Indexed retries can leave different attempt numbers in
-                    // one folder. Only a relocation can split its selection.
-                    directories.add(batches, batch.handler, std::move(doc));
-                    continue;
-                }
                 if (interpretations.conflicting(doc)) {
                     fprintf(stderr, "xdg-open: conflicting encodings for %s; review matches again\n", printable(doc.path).c_str());
                     review.failure = Conflict;

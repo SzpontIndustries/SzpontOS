@@ -115,6 +115,7 @@ constexpr const char *usage =
     "                         launching or updating the source. Defaults to absolute paths, saved positions\n"
     "                         and corrections; supports --index and --relocate-base. Stale entries\n"
     "                         block export. Retry with --files0-from or --positions0-from as indicated.\n"
+    "                         Folder match reports export verified positions, without grep context.\n"
     "  --export-base=DIR      Write --export-pending0 paths relative to DIR after any relocation.\n"
     "                         All selected paths must be beneath DIR without symlinks. After moving\n"
     "                         the project, retry with --base-directory pointing to its new location.\n"
@@ -123,7 +124,9 @@ constexpr const char *usage =
 #include "GrepMatchReport.hpp"
 #include "GrepMatchReview.hpp"
 
+struct OpenDocument;
 struct Options {
+    using RepairDocument = OpenDocument;
     int nano_completion{-1};
     static constexpr size_t max_paths = OpenPositionBatch::max_records, max_bytes = OpenPositionBatch::max_bytes;
     Mode mode{Mode::Open};
@@ -321,7 +324,8 @@ struct Options {
         }
         if (nano_completion >= 0 && (mode != Mode::App || id != "nano" || operands.size() != 1 || files0_from ||
             folder || review || remember || state || resume || review_state || discard || failures.name || remaining0)) return false;
-        if (non_interactive && (!grep || review || mode == Mode::Choose || mode == Mode::Print0 || filtering() || state || remaining0))
+        if (non_interactive && (!grep || review || mode == Mode::Choose || mode == Mode::Print0 || filtering() ||
+                                (state && !reveal_positions()) || remaining0))
             return false;
         if (grep) {
             if (base_directory || remember) return false;
@@ -453,11 +457,13 @@ struct Options {
                     if (positioned_list) continue;
                 } else if (!location.line) {
                     if (!Position::number(field, location.line)) return fail("invalid or out-of-range line");
+                    if (reveal_positions() && (state || failures.name)) location.line_field = field;
                     if (preserve) position_records.push_back(path + '\0' + field);
                     field.clear();
                     continue;
                 } else {
                     if (!Position::number(field, location.column)) return fail("invalid or out-of-range column");
+                    if (reveal_positions() && (state || failures.name)) location.column_field = field;
                     if (preserve) position_records.back().append(1, '\0').append(field);
                     field.clear();
                     if (failures.name) failures.items.emplace_back().position = location;
@@ -549,8 +555,19 @@ struct OpenDocument : Document {
                (!check_access || !access(path.c_str(), R_OK) || fail(strerror(errno)));
     }
 
+    bool match_current() const {
+        if (!grep) return true;
+        if (!current()) return false;
+        // Individually repaired hits from one original path may now refer
+        // to distinct files. Never reuse another candidate's scan.
+        auto &source = grep->source(grep->records[grep->hits[grep_index]]);
+        if (source.checked && (!DocumentLaunch::same_object(source.version, version) ||
+                               source.version.changes != version.changes)) source.checked = false;
+        return grep->verify(grep_index, *this);
+    }
+
     bool recheck_type() const {
-        if (grep && !grep->verify(grep_index, *this)) return fail("stale grep match");
+        if (!match_current()) return fail("stale grep match");
         std::string type;
         if (folder && position.line) {
             // Document::probe treats folder requests as directories. Probe
@@ -581,7 +598,9 @@ struct OpenDocument : Document {
     }
 
     bool prepare_path(const std::string &arg, const Options &options, const OpenCollectionRoot *collection) {
-        if (options.grep) {
+        const bool mapped = options.failures.relocate ||
+            (options.failures.created && !options.failures.items[input_index].mapped.empty());
+        if (options.grep && !mapped) {
             operand = arg; // Literal absolute path from SZGREP1.
             char resolved[PATH_MAX];
             if (!realpath(arg.c_str(), resolved)) return false;
@@ -594,7 +613,7 @@ struct OpenDocument : Document {
             return true;
         }
         check_access = options.failures.name;
-        if (options.failures.relocate || (options.failures.created && !options.failures.items[input_index].mapped.empty())) {
+        if (mapped) {
             root = collection;
             mapped_record = &arg;
             if (!root->snapshot(arg, path, directory, version, &operand)) {
@@ -733,7 +752,7 @@ struct Review {
                 label = "#" + std::to_string(doc.input_index + 1) + " +" + std::to_string(doc.position.line) +
                         ":" + std::to_string(doc.position.column) + "  " + label;
             else if (resuming) label = "#" + std::to_string(doc.input_index + 1) + "  " + label;
-            if (resuming && !doc.position.encoding.empty()) label += " [" + doc.position.encoding + "]";
+            if (resuming && !doc.grep && !doc.position.encoding.empty()) label += " [" + doc.position.encoding + "]";
             if (doc.grep ? !doc.grep->inspect(doc.grep_index, filter, label) : label.find(filter) == std::string::npos)
                 continue;
             matched = true;
@@ -1169,7 +1188,7 @@ int main(int argc, char **argv) {
         if (options.grep) {
             doc.grep = options.grep.get();
             doc.grep_index = i;
-            if (!ready || !doc.valid_position_type() || !doc.grep->verify(i, doc)) {
+            if (!ready || !doc.valid_position_type() || !doc.match_current()) {
                 if (ready) report.mark(i, report.Changed);
                 std::string label = printable(record);
                 if (options.review) doc.grep->inspect(i, {}, label);
@@ -1351,7 +1370,8 @@ int main(int argc, char **argv) {
         auto &handler = handlers.at(doc.mime);
         if (!handler.count) continue;
         if (options.review && !handler.selected && !doc.selected) {
-            report.mark(doc.input_index, report.Skipped);
+            // Narrowing a retry must not permanently discard other hits.
+            if (!report.retry || !options.reveal_positions()) report.mark(doc.input_index, report.Skipped);
             continue;
         }
         if (doc.folder) {

@@ -109,8 +109,9 @@ struct PendingExport {
             } else bytes.append(doc.operand);
             bytes.push_back('\0');
             if (doc.position.line) {
-                bytes.append(std::to_string(doc.position.line)).push_back('\0');
-                bytes.append(std::to_string(doc.position.column)).push_back('\0');
+                const auto &pos = doc.position;
+                bytes.append(pos.line_field.empty() ? std::to_string(pos.line) : pos.line_field).push_back('\0');
+                bytes.append(pos.column_field.empty() ? std::to_string(pos.column) : pos.column_field).push_back('\0');
             }
             if (bytes.size() > Options::max_bytes) {
                 fputs("xdg-open: export exceeds 512 KiB; select fewer indices\n", stderr);
@@ -172,6 +173,8 @@ struct PendingExport {
             else if (!root->version().filesystem && !options.root.prepare(report.base.c_str())) return stale(i);
             auto &doc = documents.emplace_back(item.position);
             doc.input_index = i;
+            doc.grep = options.grep.get();
+            doc.grep_index = i;
             const auto &record = !report.relocate && !item.replacement.empty() ? item.replacement : options.operands[i];
             if (!root || !doc.prepare_path(record, options, root) ||
                 (!item.mime.empty() && item.mime != doc.source_mime)) return stale(i);

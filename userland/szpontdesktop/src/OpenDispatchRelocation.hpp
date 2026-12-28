@@ -76,8 +76,11 @@ int Dispatch::relocate(Options &options, std::vector<Batch> &saved, const std::s
         const auto &record = options.replacement ? replacement : options.operands[i];
         printf("\t%s\tfrom=%s\tto=%s\tmime=%s\tapp=%s", item.result == Unknown ? "unknown:requires=--retry-unknown" :
                item.result == Failed ? "failed" : "unsent", Report::escaped(old.path).c_str(),
-               Report::escaped(root.join(record)).c_str(), Report::escaped(old.mime).c_str(), group.handler.app.id.c_str());
+               Report::escaped(root.join(record)).c_str(), Report::escaped(options.reveal_positions() ? old.source_mime : old.mime).c_str(),
+               group.handler.app.id.c_str());
         OpenDocument doc(old.position);
+        doc.grep = old.grep;
+        doc.grep_index = old.grep_index;
         doc.input_index = i;
         doc.root = &root;
         doc.mapped_record = &record;
@@ -98,7 +101,8 @@ int Dispatch::relocate(Options &options, std::vector<Batch> &saved, const std::s
         }
         bool compatible = doc.mime == old.mime && doc.folder == old.folder;
         if (options.reveal_positions()) compatible = doc.valid_position_type() && doc.source_mime == old.source_mime;
-        if (!compatible) printf("\tblocked:type-changed=%s", Report::escaped(doc.mime).c_str());
+        if (!compatible) printf("\tblocked:type-changed=%s", Report::escaped(options.reveal_positions() ? doc.source_mime : doc.mime).c_str());
+        else if (doc.grep && !doc.recheck_type()) { puts("\tblocked:stale-match"); continue; }
         if (!eligible(group, saved[item.group - 1].documents.size(), old, options, terminal, candidates)) {
             printf("\tblocked:stale-application");
             compatible = false;

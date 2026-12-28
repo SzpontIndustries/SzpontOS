@@ -69,6 +69,9 @@ public:
     // Source positions stay in input order. Directory groups reference
     // non-contiguous indices and store the source MIME, not inode/directory.
     static constexpr unsigned long reveal_positions = 6, reveal_matches = 7;
+    // V2 keeps the literal decimal fields or the complete SZGREP1 snapshot
+    // (including context). Delivery and correction frames still use hit indices.
+    static constexpr unsigned long reveal_positions_v2 = 8, reveal_matches_v2 = 9;
 
     // Outside the v1 delivery result range. One frame commits the entire edit.
     static constexpr unsigned long correction = 4, correction_version = 1;

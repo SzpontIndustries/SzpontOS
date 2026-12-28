@@ -13,7 +13,9 @@ inline void OpenCollectionReport::write_repair(Writer &out, size_t index, const 
     out.version(doc.directory); out.version(doc.version);
 }
 
-inline int OpenCollectionReport::repair(const std::vector<std::string> &args, const std::string &path, bool apply) {
+template<class Options>
+int OpenCollectionReport::repair(Options &options, const std::string &path, bool apply) {
+    const auto &args = options.operands;
     const size_t index = *indices.begin();
     const auto &item = items[index - 1];
     if (historical(item)) {
@@ -27,7 +29,9 @@ inline int OpenCollectionReport::repair(const std::vector<std::string> &args, co
     const std::string leaf = path.substr(slash + 1);
     if (leaf.empty() || path.size() >= PATH_MAX) return Usage;
     OpenCollectionRoot root;
-    Document doc("xdg-open");
+    typename Options::RepairDocument doc(item.position);
+    doc.grep = options.grep.get();
+    doc.grep_index = index - 1;
     doc.approved = true;
     const auto &old = item.path.empty() ? args[index - 1] : item.path;
     // Older frames and missing operands may only have a name to classify.
@@ -40,7 +44,7 @@ inline int OpenCollectionReport::repair(const std::vector<std::string> &args, co
         }
         if (journal.aliases(doc.version)) return doc.fail("report cannot replace a document");
         doc.parent = root.path();
-        if (!doc.probe(doc.mime) || !doc.current()) return false;
+        if (!doc.probe(doc.mime) || !doc.current() || (doc.grep && !doc.recheck_type())) return false;
         const bool same = DocumentLaunch::same_object(item.file, doc.version);
         const bool unchanged = same && item.file.changes == doc.version.changes;
         const bool same_parent = DocumentLaunch::same_object(item.parent, doc.directory);
@@ -66,8 +70,7 @@ inline int OpenCollectionReport::repair(const std::vector<std::string> &args, co
         return true;
     };
     auto validate = [&] {
-        std::string type;
-        return doc.probe(type) && type == doc.mime && root.matches(leaf, doc.path, doc.directory, doc.version) && attached();
+        return doc.recheck_type() && root.matches(leaf, doc.path, doc.directory, doc.version) && attached();
     };
     if (!apply) {
         Writer preview;

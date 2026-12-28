@@ -14,6 +14,21 @@ enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp, 
 struct Position {
     size_t line{}, column{};
     std::string encoding{};
+    std::string line_field{}, column_field{};
+
+    bool read_fields(OpenDispatchJournal::Reader &in, size_t &left) {
+        auto field = [&](std::string &text, size_t &value) {
+            if (!in.text(text, left) || text.size() >= left || !number(text, value)) return false;
+            left -= text.size() + 1;
+            return true;
+        };
+        return field(line_field, line) && field(column_field, column);
+    }
+
+    void write_fields(OpenDispatchJournal::Writer &out) const {
+        out.text(line_field);
+        out.text(column_field);
+    }
 
     static bool valid(size_t value) { return value != 0 && value <= LONG_MAX; }
     void print_fields() const {
@@ -63,7 +78,7 @@ struct OpenCollectionReport {
     const char *relocate{};
     std::map<std::string, OpenCollectionRoot> roots;
     bool retry{}, inspect{}, accept{}, literal{}, rooted{}, folder{}, created{}, base_ok{};
-    bool positioned{};
+    bool positioned{}, literal_positions{};
     std::string_view matches; // Borrowed from the immutable GrepMatchReview input.
     std::set<size_t> indices;
     std::string base;
@@ -78,6 +93,7 @@ struct OpenCollectionReport {
     std::vector<Item> items;
 
     const char *format() const {
+        if (literal_positions) return "collection-report/4";
         if (!matches.empty()) return "collection-report/3";
         return positioned ? "collection-report/2" : "collection-report/1";
     }
@@ -112,7 +128,8 @@ struct OpenCollectionReport {
             size_t flags;
             if (!in.text(tag, 32)) return false;
             const bool encoded = tag == "collection-report/3";
-            positioned = encoded || tag == "collection-report/2";
+            literal_positions = tag == "collection-report/4";
+            positioned = literal_positions || encoded || tag == "collection-report/2";
             if ((!encoded && tag != format()) || !in.word(flags) || flags > 7 ||
                 !in.text(base) || base.front() != '/' || !in.word(count)) return false;
             literal = flags & 1;
@@ -120,7 +137,7 @@ struct OpenCollectionReport {
             folder = flags & 4;
             // The folder bit changes delivery only; V2 triples and V3 matches
             // still describe the source documents, including repeated hits.
-            if ((rooted || positioned) && !literal) return false;
+            if (((rooted || positioned) && !literal) || (literal_positions && !folder)) return false;
             // V3 stores the original bounded SZGREP1 stream instead of triples.
             // Reuse its parser so retry checks the same match, range and context.
             if (encoded) {
@@ -139,7 +156,9 @@ struct OpenCollectionReport {
                 left -= arg.size() + 1;
                 // V2 binds a positive pair to each literal operand in the immutable
                 // plan. Status and relocation frames only refer to original indices.
-                if (positioned) {
+                if (literal_positions) {
+                    if (!items[i].position.read_fields(in, left)) return false;
+                } else if (positioned) {
                     auto &pos = items[i].position;
                     if (!in.word(pos.line) || !in.word(pos.column) || !Position::valid(pos.line) ||
                         !Position::valid(pos.column)) return false;
@@ -154,7 +173,7 @@ struct OpenCollectionReport {
         if (!plan && !count && !in.data.empty()) {
             std::string tag;
             size_t index;
-            if (!matches.empty() || !in.text(tag, 32) || tag != "repair/1" || !in.word(index) || !index || index > items.size()) return false;
+            if ((!matches.empty() && !folder) || !in.text(tag, 32) || tag != "repair/1" || !in.word(index) || !index || index > items.size()) return false;
             auto &item = items[index - 1];
             OpenCollectionRoot syntax;
             if (historical(item) || !in.text(item.path) || item.path.front() != '/' ||
@@ -227,7 +246,8 @@ struct OpenCollectionReport {
             else out.word(args.size());
             for (size_t i = 0; matches.empty() && i < args.size(); ++i) {
                 out.text(args[i]);
-                if (positioned) {
+                if (literal_positions) items[i].position.write_fields(out);
+                else if (positioned) {
                     out.word(items[i].position.line);
                     out.word(items[i].position.column);
                 }
@@ -287,7 +307,7 @@ struct OpenCollectionReport {
             created = true;
             options.positioned_list = positioned;
             if (options.review && matches.empty() && !(folder && positioned)) return Usage;
-            if (!matches.empty() && (options.replacement || options.export_pending || accept)) {
+            if (!matches.empty() && !folder && (options.replacement || options.export_pending || accept)) {
                 fputs("xdg-open: encoded matches require their original source; use --retry-report or regenerate matches\n", stderr);
                 return Usage;
             }
@@ -303,7 +323,7 @@ struct OpenCollectionReport {
                 }
                 return 0;
             }
-            if (options.replacement) return repair(options.operands, options.replacement, options.apply);
+            if (options.replacement) return repair(options, options.replacement, options.apply);
             if (relocate) {
                 if (!rooted) {
                     fputs("xdg-open: relocation requires a collection report with --base-directory\n", stderr);
@@ -344,6 +364,7 @@ struct OpenCollectionReport {
             positioned = options.positioned_list;
             rooted = options.base_directory;
             folder = options.folder;
+            literal_positions = folder && positioned && !options.grep;
             char cwd[PATH_MAX];
             if (options.grep) base = "/"; // All SZGREP1 paths are absolute.
             else {
@@ -394,7 +415,8 @@ struct OpenCollectionReport {
     const OpenCollectionRoot *retry_root(size_t i);
     static const char *conflict(const Item &, const file_version_t &, const file_version_t &, const file_version_t &);
     int preview(const std::vector<std::string> &args) const;
-    int repair(const std::vector<std::string> &args, const std::string &path, bool apply);
+    template<class Options>
+    int repair(Options &options, const std::string &path, bool apply);
     bool compatible(const Item &item, const Document &doc, const std::string &expected) const;
     static void write_repair(Writer &out, size_t index, const Document &doc);
     bool capture_mapped(size_t i, const OpenCollectionRoot &root, const Document &doc, bool ready, int error);
