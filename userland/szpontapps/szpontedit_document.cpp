@@ -123,7 +123,7 @@ struct Directory {
             }
             file_version_t current{}, locked{};
             if (!valid() || fversion(fd, &current) || !same_generation(current, id) || (intent && !intent->current_intent()) ||
-                (guarded_parent && !same_folder_metadata(path, *guarded_parent)) ||
+                (guarded_parent && (!same_folder_metadata(path, *guarded_parent) || access(path.c_str(), W_OK | X_OK))) ||
                 (session && (!lease || !private_folder() || szpont_lversion(session->c_str(), &locked) ||
                              !same_version(locked, *lease)))) {
                 errno = EAGAIN;
@@ -1156,7 +1156,8 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         return StoreResult::Rejected;
     }
     Directory dir(folder(target.path));
-    if (recreate && (rescue || split_link || job.batch || unresolved || sync_pending || path.empty() ||
+    if (recreate && (rescue || split_link || unresolved || sync_pending || path.empty() ||
+        (job.batch && job.batch->entries.at(job.batch_index).choice != SaveBatch::Choice::Recreate) ||
         path != target.path || target.state != FileResult::Missing || !same_generation(parent, target.parent) ||
         inspect().change != DiskChange::Deleted || access(dir.path.c_str(), W_OK | X_OK))) {
         error = "Name no longer free, folder changed or access denied. Buffer kept.";
@@ -1175,8 +1176,10 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
             error = "Finish the pending save or choose a new filename for a copy.";
             return StoreResult::Rejected;
         }
+        const bool barrier_only = job.batch && unresolved->recreates() &&
+            job.batch->entries.at(job.batch_index).choice != SaveBatch::Choice::Recreate;
         return finish_publication(*this, dir, std::make_shared<Publication>(*unresolved), buffer, store, error, issue,
-                                  sync_only_retry || publication_barrier);
+                                  sync_only_retry || publication_barrier || barrier_only);
     }
     std::string text;
     bool unsupported;
@@ -1230,12 +1233,12 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     auto result = prepare_file(dir, target, text, buffer, *attempt, error, &issue);
     if (result != StoreResult::NotPublished) return result;
     if (split_link || recreate) attempt->guarded_parent = parent_info.identity;
+    if ((rescue || recreate) && job.batch && !job.batch->stage_creation(job, *attempt, error)) {
+        issue.account(SavePhase::Batch, errno, job.batch->pending.bytes.size());
+        dir.publish(attempt->temporary, nullptr, attempt->staged);
+        return StoreResult::Rejected;
+    }
     if (rescue) {
-        if (job.batch && !job.batch->stage_copy(job, *attempt, error)) {
-            issue.account(SavePhase::Batch, errno, job.batch->pending.bytes.size());
-            dir.publish(attempt->temporary, nullptr, attempt->staged);
-            return StoreResult::Rejected;
-        }
         // Emergency export remains possible even when HOME is full/read-only.
         // It can only create a new name and never consumes the pending save.
         job.copy_intent = attempt;
@@ -5312,12 +5315,16 @@ bool SaveBatch::acquire(bool loading, std::string &error) {
             std::memcpy(&ext, rest.data(), sizeof(ext));
             rest.remove_prefix(sizeof(ext));
             if (ext.destination > 4096 || ext.destination > rest.size() || ext.image > rest.size() - ext.destination ||
-                ext.uncertain > 1) return recovery_error(error, "batch image", EINVAL);
+                (ext.flags & ~(ext.uncertain | ext.recreate))) return recovery_error(error, "batch image", EINVAL);
             e.destination = rest.substr(0, ext.destination);
             if (!e.destination.empty() && !valid_name(e.destination)) return recovery_error(error, "destination", EINVAL);
             e.parent = ext.parent;
             e.staged = ext.staged;
-            e.uncertain = ext.uncertain;
+            e.uncertain = ext.flags & ext.uncertain;
+            e.recreation = ext.flags & ext.recreate;
+            if (e.recreation && (portable || r.copy || e.path.empty() || e.destination != e.path ||
+                !e.parent.filesystem || !same_generation(e.parent, r.target.parent)))
+                return recovery_error(error, "batch recreation", EINVAL);
             e.image = rest.substr(ext.destination, ext.image);
             rest.remove_prefix(ext.destination + ext.image);
         }
@@ -5353,7 +5360,8 @@ bool SaveBatch::write(std::string &error, bool clear) {
         e.record.length = e.path.size();
         bytes.append(reinterpret_cast<const char *>(&e.record), sizeof(e.record));
         bytes += e.path;
-        BatchJournal::Extension ext{e.image.size(), e.destination.size(), e.parent, e.staged, e.uncertain};
+        BatchJournal::Extension ext{e.image.size(), e.destination.size(), e.parent, e.staged};
+        ext.flags = (e.uncertain ? ext.uncertain : 0) | (e.recreation ? ext.recreate : 0);
         bytes.append(reinterpret_cast<const char *>(&ext), sizeof(ext));
         bytes += e.destination;
         bytes += e.image;
@@ -5436,6 +5444,8 @@ void SaveBatch::preflight() {
         if (!e.base || e.choice == Choice::Skip || e.choice == Choice::Review || e.choice == Choice::Keep) continue;
         const auto &doc = *e.base;
         const bool copy = e.choice == Choice::Copy;
+        const bool recreate = e.choice == Choice::Recreate;
+        if (!copy) e.can_recreate = false;
         const auto intent = copy ? nullptr : doc.unresolved;
         std::string path = e.selection ? e.selection->path : intent ? intent->target.path : doc.path;
         std::string bytes;
@@ -5457,6 +5467,16 @@ void SaveBatch::preflight() {
             e.problem = "Destination folder changed or unavailable.";
             continue;
         }
+        if (intent && intent->recreates()) {
+            std::string reason;
+            auto state = reconcile(dir, *intent, reason);
+            e.can_recreate = state == StoreResult::NotPublished && bytes == intent->contents && path == e.path &&
+                             same_generation(dir.id, e.record.target.parent);
+            if (state == StoreResult::SyncPending && !recreate && bytes == intent->contents) continue;
+            if (!e.can_recreate) e.problem = "Prepared recreation changed. Review or save a copy.";
+            else if (!recreate) e.problem = "Deleted · Confirm Recreate or save a copy.";
+            continue;
+        }
         if (intent) {
             std::string reason;
             auto state = reconcile(dir, *intent, reason);
@@ -5464,7 +5484,15 @@ void SaveBatch::preflight() {
             else if (bytes != intent->contents) e.problem = "Finish the earlier revision first.";
             continue; // The temporary inode already exists.
         }
-        if (e.selection) {
+        if (!e.selection && (recreate || disk.state == FileResult::Missing)) {
+            e.can_recreate = path == e.path && same_generation(dir.id, e.record.target.parent) &&
+                disk.state == FileResult::Missing && doc.can_recreate(doc.inspect());
+            if (!e.can_recreate || !recreate) {
+                e.problem = e.can_recreate ? "Deleted · Choose Recreate, copy or skip." :
+                                            "Cannot recreate: name or original folder changed.";
+                continue;
+            }
+        } else if (e.selection) {
             if (e.selection->version || disk.state != FileResult::Missing || path == doc.path ||
                 (doc.unresolved && path == doc.unresolved->target.path)) {
                 e.problem = "Choose a new, unused filename.";
@@ -5541,8 +5569,8 @@ void SaveBatch::preflight() {
     needs_review = std::any_of(entries.begin(), entries.end(), [](const Entry &e) { return !e.problem.empty(); });
 }
 
-bool SaveBatch::confirm_copy(Entry &e, const Buffer &buffer, std::string &error) {
-    if (!e.record.copy || !e.staged.filesystem || e.destination.empty()) return false;
+bool SaveBatch::confirm_creation(Entry &e, const Buffer &buffer, std::string &error) {
+    if ((!e.record.copy && !e.recreation) || !e.staged.filesystem || e.destination.empty()) return false;
     Directory parent(folder(e.destination));
     std::string contents, reason;
     if (!parent.valid() || !same_generation(parent.id, e.parent) || !e.record.target.boot ||
@@ -5615,7 +5643,7 @@ void SaveBatch::rescue(FileJob &job) {
             continue;
         }
         if (e.uncertain && e.record.copy) {
-            if (confirm_copy(e, pin.buffer, job.error)) {
+            if (confirm_creation(e, pin.buffer, job.error)) {
                 if (!job.error.empty()) return;
                 continue;
             }
@@ -5688,6 +5716,7 @@ void SaveBatch::rescue(FileJob &job) {
         }
         if (e.record.saved || e.record.skipped || !e.included) continue;
         e.destination = prefix + e.copy_name;
+        e.recreation = false;
         e.parent = dir.id;
         e.record.copy = 1;
         e.staged = {};
@@ -5730,7 +5759,7 @@ void SaveBatch::inspect() {
             std::string error;
             if (!BatchJournal::thaw(e, *pin) || r.text != fingerprint(pin->buffer.text) ||
                 r.metadata != fingerprint(pin->buffer.metadata()) || !r.copy ||
-                folder(e.destination) != rescue_folder || confirm_copy(e, pin->buffer, error)) continue;
+                folder(e.destination) != rescue_folder || confirm_creation(e, pin->buffer, error)) continue;
             e.cost = recovery_cost(pin->document, pin->buffer);
             if (!allowance.take(e.cost)) continue;
             pin->detach();
@@ -5766,10 +5795,34 @@ void SaveBatch::inspect() {
             auto frozen = std::make_unique<Recovery>();
             if (!BatchJournal::thaw(e, *frozen) || !matches(frozen->buffer) ||
                 fingerprint(frozen->document.saved) != r.target.hash) continue;
-            if (confirm_copy(e, frozen->buffer, diagnostic)) continue;
-            const auto &intent = draft->document.unresolved;
+            const auto intent = draft->document.unresolved;
             const bool submitted = intent && matches(intent->submitted) && intent->target.path ==
                 (e.destination.empty() ? e.path : e.destination);
+            // Prefer the session's intent when available so its lease and
+            // recovery slots are retired along with the completed save.
+            if ((!e.recreation || !submitted || draft->publication != StoreResult::SyncPending) &&
+                confirm_creation(e, frozen->buffer, diagnostic)) continue;
+            // A missing pathname normally detaches a loose recovery. Rebind
+            // only the pinned batch image to an independently verified parent.
+            if (!readable && !r.copy && !e.path.empty() && r.target.boot &&
+                (!reboot || (r.target.parent.filesystem & (1UL << 63)))) {
+                Directory parent(folder(e.path));
+                auto &original = frozen->document;
+                if (parent.valid() && same_generation(parent.id, original.parent)) {
+                    original.parent_info.capture(parent.fd);
+                    const auto &info = original.parent_info;
+                    const auto &id = info.identity;
+                    e.can_recreate = id.st_ino == r.target.folder_inode && id.st_mode == r.target.folder_mode &&
+                        id.st_uid == r.target.folder_uid && id.st_gid == r.target.folder_gid &&
+                        info.type == r.target.type && info.volume == r.target.volume &&
+                        original.can_recreate(original.inspect()) && !access(parent.path.c_str(), W_OK | X_OK) &&
+                        (!intent || (submitted && intent->recreates() && draft->publication == StoreResult::NotPublished));
+                    if (e.can_recreate && claimed && !intent && draft->detached_path == e.path && matches(draft->buffer)) {
+                        draft->document = original;
+                        draft->detached_path.clear();
+                    }
+                }
+            }
             if (!claimed || draft->buffer.text != frozen->buffer.text ||
                 draft->buffer.metadata() != frozen->buffer.metadata() ||
                 (!submitted && (draft->document.path != e.path || draft->document.saved != frozen->document.saved))) {
@@ -5793,8 +5846,10 @@ void SaveBatch::inspect() {
                     draft->document.parent = disk.parent;
                     draft->document.version = disk.version;
                     draft->document.parent_info = disk.parent_info;
-                } else if (!readable || reboot || !same_generation(disk.parent, r.target.parent)) draft->detach();
-                else draft->document.parent_info = disk.parent_info;
+                } else if (!e.can_recreate) {
+                    if (!readable || reboot || !same_generation(disk.parent, r.target.parent)) draft->detach();
+                    else draft->document.parent_info = disk.parent_info;
+                }
             }
         }
         auto &doc = draft->document;
@@ -5835,14 +5890,14 @@ void SaveBatch::inspect() {
             readable && doc.path == e.path && r.target.compare(disk) == DiskChange::Unchanged &&
             doc.saved == disk.saved && !draft->disk;
         if (intent && !r.copy) e.destination = intent->target.path;
-        if (exact && unchanged && !e.uncertain && !e.fork_draft && diagnostic.empty() && (!intent ||
+        if (exact && unchanged && !e.recreation && !e.uncertain && !e.fork_draft && diagnostic.empty() && (!intent ||
             (draft->publication == StoreResult::NotPublished && intent->submitted.text == buffer.text &&
              intent->submitted.metadata() == buffer.metadata()))) {
             e.state = State::Pending;
             e.choice = r.copy ? Choice::Copy : Choice::Resume;
         } else {
             if (readable || e.path.empty()) e.state = State::Changed;
-            e.choice = Choice::Review;
+            e.choice = e.can_recreate ? Choice::Skip : Choice::Review;
         }
         draft->disk.reset(); // Compare always obtains a fresh image through F7.
         e.store = std::move(store);
@@ -5870,17 +5925,40 @@ void SaveBatch::select(std::string &error) {
         }
     }
     preflight();
-    if (needs_review) return;
+    // Once the user has opted in, preserve the pinned revisions even when
+    // the second capacity/permission check stops the plan before staging.
+    if (needs_review && (committed || std::none_of(entries.begin(), entries.end(), [](const Entry &e) {
+        return e.choice == Choice::Recreate;
+    }))) return;
     for (auto &entry : entries) {
         if (entry.record.saved || entry.record.skipped || entry.fork_draft ||
-            (committed && entry.choice == Choice::Skip)) continue;
-        if (entry.selection) {
+            (committed && !entry.base && entry.choice == Choice::Skip)) continue;
+        const bool recreate = entry.choice == Choice::Recreate;
+        if (recreate != entry.recreation) {
+            entry.staged = {};
+            entry.uncertain = false;
+        }
+        entry.recreation = recreate;
+        if (entry.recreation) {
+            entry.destination = entry.path;
+            entry.parent = entry.record.target.parent;
+            if (entry.base->unresolved) entry.staged = entry.base->unresolved->staged;
+        } else if (entry.selection) {
             entry.destination = entry.selection->path;
             entry.parent = entry.selection->parent;
+        } else if (entry.base && !entry.base->unresolved) {
+            entry.destination.clear();
+            entry.parent = {};
         }
         entry.record.skipped = entry.choice == Choice::Skip || entry.choice == Choice::Review || entry.choice == Choice::Keep;
         entry.record.copy = entry.choice == Choice::Copy;
-        if (entry.record.skipped) entry.image.clear();
+        if (entry.record.skipped && !needs_review) entry.image.clear();
+    }
+    if (needs_review) {
+        write(error);
+        // The live picker can still undo a skip before the plan passes.
+        for (auto &e : entries) if (e.base) e.record.skipped = 0;
+        return;
     }
     if (write(error)) for (auto &e : entries) {
         e.draft.reset();
@@ -5899,7 +5977,15 @@ bool SaveBatch::bind_revision(FileJob &job) {
         return false;
     }
     const auto &doc = *job.base;
-    if (!failed && r.revision == job.revision && r.inode == job.store->session_inode() &&
+    const bool recreating = !job.rescue && (job.recreate || (entry.choice == Choice::Recreate &&
+        doc.unresolved && doc.unresolved->recreates()));
+    if (recreating && (entry.choice != Choice::Recreate || !entry.recreation || job.path != entry.path ||
+        !same_generation(entry.parent, job.target->parent) || !same_generation(entry.parent, doc.parent))) {
+        job.error = "Recreation requires confirmation for the original folder.";
+        return false;
+    }
+    if (!failed && entry.recreation == recreating && r.copy == job.rescue &&
+        r.revision == job.revision && r.inode == job.store->session_inode() &&
         r.text == fingerprint(job.buffer.text) && r.metadata == fingerprint(job.buffer.metadata()) &&
         entry.path == doc.path && same_version(r.target.version, doc.version) &&
         (entry.destination.empty() ? entry.path : entry.destination) == job.path) return true;
@@ -5930,21 +6016,23 @@ bool SaveBatch::bind_revision(FileJob &job) {
     r.encoding = unsigned(job.buffer.encoding);
     r.ending = job.buffer.preferred;
     r.copy = job.rescue;
+    entry.recreation = recreating;
     entry.path = doc.path;
     entry.destination = job.path;
     entry.parent = job.target->parent;
     entry.image = BatchJournal::freeze(doc, job.buffer);
-    entry.staged = {};
+    entry.staged = recreating && doc.unresolved ? doc.unresolved->staged : file_version_t{};
     return write(job.error);
 }
 
-bool SaveBatch::stage_copy(FileJob &job, const Publication &attempt, std::string &error) {
+bool SaveBatch::stage_creation(FileJob &job, const Publication &attempt, std::string &error) {
     auto &entry = entries.at(job.batch_index);
     entry.destination = attempt.target.path;
     entry.parent = attempt.target.parent;
     entry.staged = attempt.staged;
     entry.uncertain = true;
-    entry.record.copy = 1;
+    entry.record.copy = job.rescue;
+    entry.recreation = attempt.recreates();
     return write(error);
 }
 
@@ -6802,7 +6890,7 @@ void FileJob::run() {
     case Operation::Save:
         if (base->preview) { error = "Read-only preview. Export the selection instead."; break; }
         if (recreate && (!external || external->change != DiskChange::Deleted || path != base->path ||
-                         automatic || batch || nano || selection || copy || reviewed || target || split_link)) {
+                         automatic || nano || selection || copy || reviewed || target || split_link)) {
             error = "Review the missing file again (Ctrl+F7).";
             result = StoreResult::Conflict;
             break;

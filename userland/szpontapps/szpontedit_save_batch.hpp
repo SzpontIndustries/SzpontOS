@@ -28,7 +28,7 @@ struct SaveBatch {
         std::string summary() const;
     };
     enum class State { Pending, Saved, Changed, Unavailable, Skipped };
-    enum class Choice { Skip, Resume, Copy, Review, Keep };
+    enum class Choice { Skip, Resume, Recreate, Copy, Review, Keep };
     struct Record {
         SessionBase target{};
         unsigned long inode{}, revision{}, text{}, metadata{}, encoding{}, ending{}, length{};
@@ -44,6 +44,8 @@ struct SaveBatch {
         std::string image, destination;
         file_version_t parent{}, staged{};
         bool uncertain{}, fork_draft{};
+        bool recreation{}; // Journal intent, never permission to resume.
+        bool can_recreate{};
         // Picker tokens are valid only for this run. Recovery must ask again.
         std::optional<SzpontUI::FilePicker::SaveTarget> selection;
         std::string problem;
@@ -68,7 +70,7 @@ struct SaveBatch {
     file_version_t rescue_parent{};
     bool ready_to_copy{}, rescue_only{}, portable{};
     void rescue(FileJob &job);
-    bool confirm_copy(Entry &entry, const Buffer &buffer, std::string &error);
+    bool confirm_creation(Entry &entry, const Buffer &buffer, std::string &error);
 
     SaveBatch() = default;
     SaveBatch(const SaveBatch &) = delete;
@@ -81,7 +83,7 @@ struct SaveBatch {
     void select(std::string &error);
     bool bind_revision(FileJob &job);
     void complete(FileJob &job);
-    bool stage_copy(FileJob &job, const Publication &attempt, std::string &error);
+    bool stage_creation(FileJob &job, const Publication &attempt, std::string &error);
 };
 
 } // namespace SzpontEdit

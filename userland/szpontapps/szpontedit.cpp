@@ -1061,6 +1061,7 @@ class BatchReview final : public Widget {
     using State = SaveBatch::State;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<Button> toggle{std::make_shared<Button>("Resume / review")};
+    std::shared_ptr<Button> recreate{std::make_shared<Button>("Recreate")};
     std::shared_ptr<Button> copy{std::make_shared<Button>("Save as copy…")};
     std::shared_ptr<Button> skip{std::make_shared<Button>("Skip")};
     std::shared_ptr<Button> folder{std::make_shared<Button>("Rescue to folder…")};
@@ -1089,6 +1090,13 @@ class BatchReview final : public Widget {
         update();
     }
 
+    void update_recreate() {
+        if (!plan || busy) return;
+        const auto i = size_t(selected());
+        recreate->set_enabled(i < plan->entries.size() && plan->entries[i].can_recreate &&
+                              plan->entries[i].draft && (!live || plan->entries[i].base));
+    }
+
     void choose(Choice choice) {
         if (picking()) return;
         if (rescuing) {
@@ -1105,6 +1113,7 @@ class BatchReview final : public Widget {
         if (i < 0 || size_t(i) >= plan->entries.size()) return;
         auto &e = plan->entries[i];
         if (!e.draft || picking()) return;
+        if (choice == Choice::Recreate && !e.can_recreate) return;
         if (live) {
             if (!e.base || e.choice == Choice::Keep || e.choice == Choice::Review) return;
             if (choice == Choice::Copy || (choice == Choice::Resume && e.base->path.empty() && !e.base->unresolved)) {
@@ -1121,7 +1130,7 @@ class BatchReview final : public Widget {
             }
             e.choice = choice;
             e.selection.reset();
-            e.problem = choice == Choice::Skip ? "" : "Recheck original";
+            e.problem = choice == Choice::Skip || choice == Choice::Recreate ? "" : "Recheck original";
             return refresh();
         }
         if (choice == Choice::Resume && e.state != State::Pending) choice = Choice::Review;
@@ -1158,6 +1167,8 @@ public:
         add_child(list);
         add_child(folder);
         add_child(browse);
+        add_child(recreate);
+        recreate->on_click.connect([this]() { choose(Choice::Recreate); });
         browse->on_click.connect([this]() {
             if (picking() || !plan || size_t(selected()) >= plan->entries.size()) return;
             if (plan->rescue_only && plan->issue.volume.filesystem) {
@@ -1171,7 +1182,7 @@ public:
         });
         add_child(name);
         folder->on_click.connect([this]() { pick_folder(); });
-        list->on_selected.connect([this](int) { load_name(); });
+        list->on_selected.connect([this](int) { load_name(); update_recreate(); });
         name->on_text_changed.connect([this](const std::string &text) {
             if (editing) return;
             if (auto *e = current()) {
@@ -1196,6 +1207,7 @@ public:
         apply->set_visible(!only || (live && plan->issue.exhausted() && !plan->portable));
         folder->set_visible(!rescuing);
         browse->set_visible(!rescuing);
+        recreate->set_visible(!rescuing && !only);
         name->set_visible(rescuing);
         skip->set_visible(!rescuing && !only);
         compare->set_visible(!rescuing && !only);
@@ -1231,13 +1243,16 @@ public:
                 }
                 if (e.selection) name += " → " + display_path(e.selection->path);
                 std::string status = e.choice == Choice::Skip ? "Skip (keep draft)" : !e.problem.empty() ? e.problem :
+                                     e.choice == Choice::Recreate ? "Recreate only if still missing" :
                                      e.choice == Choice::Copy ? "Ready to copy" : "Ready to save";
                 rows.push_back({status, name, ":file"});
                 continue;
             }
-            std::string title = e.state == State::Saved ? "Saved" : e.state == State::Pending ? "Pending" :
+            std::string title = e.state == State::Saved ? (e.recreation ? "Recreated" : "Saved") :
+                e.can_recreate ? "Deleted · confirm Recreate" : e.state == State::Pending ? "Pending" :
                 e.state == State::Changed ? "Changed" : e.state == State::Skipped ? "Skipped" : "Unavailable";
             if (e.draft) title += e.choice == Choice::Resume ? " → Resume" : e.choice == Choice::Copy ? " → Save copy" :
+                e.choice == Choice::Recreate ? " → Recreate" :
                 e.choice == Choice::Review ? " → Open for review" : e.choice == Choice::Keep ? " → Keep in tab" : " → Decide later";
             title += " · r" + std::to_string(e.record.revision) + " · " + encoding_name(Encoding(e.record.encoding));
             title += e.record.ending == Buffer::crlf ? " · CRLF" : e.record.ending == Buffer::cr ? " · CR" : " · LF";
@@ -1251,6 +1266,7 @@ public:
             auto first = std::find_if(plan->entries.begin(), plan->entries.end(), [](auto &e) { return !e.problem.empty(); });
             list->set_selected(first - plan->entries.begin());
         } else list->restore_selection(i < 0 || size_t(i) >= plan->entries.size() ? 0 : i);
+        update_recreate();
         list->set_focus();
         load_name();
         arrange(bounds());
@@ -1264,7 +1280,8 @@ public:
         int top = rescuing ? 3 * row : row;
         list->set_bounds({gap, top, width() - 2 * gap, std::max(1, y - top - gap)});
         browse->set_bounds({gap, y, w, row});
-        folder->set_bounds({2 * gap + w, y, width() - 3 * gap - w, row});
+        folder->set_bounds({2 * gap + w, y, recreate->is_visible() ? w : width() - 3 * gap - w, row});
+        recreate->set_bounds({3 * gap + 2 * w, y, w, row});
         name->set_bounds({gap, y, width() - 2 * gap, row});
         y += gap + row;
         int x = gap;
@@ -7236,8 +7253,18 @@ void EditorTabs::save_all() {
     if (batch_ == Batch::Manifest) return retry_manifest();
     if (batch_ == Batch::Paused) return resume_saves(false);
     if (batch_ != Batch::Idle || blocked()) return;
-    for (auto &tab : tabs_) if (tab->dirty())
+    for (auto &tab : tabs_) {
+        if (!tab->dirty()) {
+            // Save All can beat the directory watch notification.
+            const auto &doc = *tab->document_;
+            file_version_t leaf{};
+            if (doc.path.empty() || doc.preview || !szpont_lversion(doc.path.c_str(), &leaf) ||
+                errno != ENOENT || !doc.can_recreate(doc.inspect())) continue;
+            tab->kept_local_ = true;
+            tab->title();
+        }
         saves_.push_back({tab->id_, tab->generation_, tab->revision_, tab->document_});
+    }
     if (saves_.empty()) return window_.editor->status("All documents are up to date.");
     start_saves();
 }
@@ -7704,6 +7731,9 @@ void EditorTabs::advance_saves() {
                 const auto &selection = *plan_->entries[item.index].selection;
                 tab.save_to(selection.path, Editor::Transition::Batch, item.copy, &selection);
             } else if (item.copy) tab.choose_file(Editor::PickerMode::Copy, Editor::Transition::Batch);
+            else if (plan_ && plan_->entries[item.index].choice == SaveBatch::Choice::Recreate && !tab.document_->unresolved)
+                tab.save_to(plan_->entries[item.index].path, Editor::Transition::Batch, false, nullptr, false, false,
+                            Inspection{DiskChange::Deleted});
             else tab.save_document(false, Editor::Transition::Batch);
             if (!tab.saving_) retry_dispatch();
             return;
