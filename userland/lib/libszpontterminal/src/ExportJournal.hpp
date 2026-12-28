@@ -62,7 +62,7 @@ class ExportJournal {
     }
 
 public:
-    enum class Kind : unsigned long { Legacy, Selection, History, Matches, Command };
+    enum class Kind : unsigned long { Legacy, Selection, History, Matches, Command, Positions };
     enum class Outcome : unsigned long { Unpublished, Published, SyncPending, Ambiguous, HistoryPending };
     struct Record {
         // Keep the original eight-byte header and checksum coverage. Version 1
@@ -83,15 +83,17 @@ public:
             return {ExportFormat::Encoding((header >> 8) & 15), ExportFormat::Ending((header >> 12) & 15)};
         }
         bool valid_header() const {
+            if (kind() == Kind::Positions && (append() || format().encoding != ExportFormat::Utf8 ||
+                                             format().ending != ExportFormat::LF)) return false;
             if (split())
                 return (header & ~0xfff0UL) == (append() ? 0x535A544558500006UL : 0x535A544558500005UL) &&
                        previous.filesystem && previous.filesystem == staged.filesystem &&
                        previous.inode != staged.inode && links() > 1 && S_ISREG(mode & 0xffffffffUL) &&
-                       !(mode & (S_ISUID | S_ISGID | S_ISVTX)) && kind() <= Kind::Command && format().valid();
+                       !(mode & (S_ISUID | S_ISGID | S_ISVTX)) && kind() <= Kind::Positions && format().valid();
             return header == 0x535A544558500001UL ||
                    ((header & ~0xff00UL) == 0x535A544558500002UL && format().valid()) ||
                    ((header & ~0xfff0UL) == (append() ? 0x535A544558500004UL : 0x535A544558500003UL) &&
-                    (!append() || previous.filesystem) && kind() <= Kind::Command && format().valid());
+                    (!append() || previous.filesystem) && kind() <= Kind::Positions && format().valid());
         }
         Outcome outcome{};
         file_version_t parent{}, staged{}, previous{};

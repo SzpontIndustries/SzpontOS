@@ -7,7 +7,8 @@
 #include <climits>
 #include <cstdlib>
 #include <fcntl.h>
-#include <set>
+#include <map>
+#include <memory>
 #include <string>
 #include <strings.h>
 #include <sys/mman.h>
@@ -15,6 +16,7 @@
 #include <tuple>
 #include <unistd.h>
 #include "../../../szpontdesktop/include/DocumentLaunch.hpp"
+#include "AppendDocument.hpp"
 
 namespace SzpontTerminal::DocumentOpen {
 
@@ -194,17 +196,42 @@ inline const char *selection_record(std::string_view text, const std::string &ba
     return reason;
 }
 
-inline void append_position(std::string &stream, const std::string &path, size_t line, size_t column) {
-    stream.append(path).append(1, '\0').append(std::to_string(line)).append(1, '\0')
-          .append(std::to_string(column)).append(1, '\0');
-}
-
 struct Diagnostic {
     size_t row{};
     Launch::File source;
-    std::string canonical, directory, label;
+    std::string canonical, directory;
     const char *skip{};
-    bool relative{};
+
+    // Hard links and repeated hits share decoding work, never positions.
+    using Encodings = std::map<std::tuple<unsigned long, unsigned long, unsigned long, unsigned long>, std::string>;
+
+    const char *encoding(Encodings &cache, const std::atomic<bool> &cancelled) const {
+        const auto &v = source.version;
+        auto key = std::make_tuple(v.filesystem, v.inode, v.generation, v.changes);
+        if (auto it = cache.find(key); it != cache.end()) return it->second.c_str();
+        int fd = open(canonical.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) return nullptr;
+        struct Guard { int fd; ~Guard() { close(fd); } } guard{fd};
+        auto pinned = [&] {
+            file_version_t actual{};
+            return !fversion(fd, &actual) && Launch::same_object(actual, v) && actual.changes == v.changes;
+        };
+        struct stat st{};
+        if (!pinned() || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+            size_t(st.st_size) > SzpontUI::max_text_bytes) return nullptr;
+        std::string bytes(size_t(st.st_size), '\0');
+        for (size_t pos = 0; pos < bytes.size();) {
+            if (cancelled) return nullptr;
+            auto n = read(fd, bytes.data() + pos, std::min<size_t>(65536, bytes.size() - pos));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return nullptr;
+            pos += n;
+        }
+        ExportFormat format;
+        if (!pinned() || AppendDocument{}.inspect(bytes, format, false, cancelled)) return nullptr;
+        auto name = format.encoding == ExportFormat::Utf8Bom ? "UTF-8" : format.name();
+        return cache.emplace(key, name).first->second.c_str();
+    }
 
     // Also used in the forked child: no allocations or UI state here.
     bool current() const {
@@ -218,7 +245,7 @@ struct Diagnostic {
                source.version.changes == file.changes;
     }
 
-    void inspect() {
+    void inspect(Encodings &cache, const std::atomic<bool> &cancelled) {
         char resolved[PATH_MAX];
         if (!realpath(source.path.c_str(), resolved) || !printable(resolved)) {
             skip = "Document unavailable";
@@ -233,6 +260,10 @@ struct Diagnostic {
             return;
         }
         if (!current()) skip = "Document changed or not a readable file";
+        else if (auto name = encoding(cache, cancelled)) {
+            if (!source.encoding.empty() && source.encoding != name) skip = "Document encoding changed";
+            else source.encoding = name;
+        } else skip = "Unsupported or unreadable document";
     }
 };
 
@@ -242,7 +273,7 @@ struct Diagnostics {
     std::string base;
     file_version_t version{};
     size_t eligible{};
-    bool selection{}, limited{};
+    std::shared_ptr<const std::string> approved;
 
     bool base_current() const {
         file_version_t now{};
@@ -252,38 +283,52 @@ struct Diagnostics {
     }
 
     bool current() const {
-        if (selection) {
-            for (const auto &item : items)
-                if (!item.skip && ((item.relative && !base_current()) || !item.current())) return false;
-            return true;
-        }
         if (!base_current()) return false;
         for (const auto &item : items) if (!item.skip && !item.current()) return false;
         return base_current();
     }
 
-    // Build a fresh, immutable stdin for each attempt. A pipe could block
-    // before the opener is running, and a retry must start at offset zero.
-    const char *stage(int &input) const {
-        std::set<std::tuple<unsigned long, unsigned long, unsigned long>> tabs;
-        std::string stream;
-        if (selection) stream = Launch::position_header;
-        size_t count = 0;
+    bool revalidate(const std::atomic<bool> &cancelled) const {
+        if (!approved || !base_current()) return false;
+        Diagnostic::Encodings cache;
         for (const auto &item : items) {
+            if (item.skip) continue;
+            if (cancelled || !item.current()) return false;
+            auto name = item.encoding(cache, cancelled);
+            if (!name || item.source.encoding != name) return false;
+        }
+        return current();
+    }
+
+    // Both consumers use these exact SZPOS1 bytes, in occurrence order.
+    const char *review(const std::atomic<bool> &cancelled) {
+        if (!base_current()) return "Base folder changed; choose it again";
+        Diagnostic::Encodings cache;
+        std::string stream(Launch::position_header);
+        for (auto &item : items) {
+            if (cancelled) return "Cancelled";
+            item.inspect(cache, cancelled);
             if (item.skip) continue;
             const auto &file = item.source;
             const auto &v = file.version;
-            tabs.emplace(v.filesystem, v.inode, v.generation);
-            append_position(stream, item.canonical, file.line ? file.line : 1, file.column ? file.column : 1);
-            if (selection) {
-                stream += ':'; // SZPOS1: keep automatic decoding, but bind the exact file version.
-                for (auto word : {v.filesystem, v.inode, v.generation, v.changes}) Launch::append_word(stream, word);
-                stream += '\0';
-            }
-            if (++count > max_records || stream.size() > max_bytes || tabs.size() > 512)
+            stream.append(item.canonical).push_back('\0');
+            stream.append(std::to_string(file.line)).push_back('\0');
+            stream.append(std::to_string(file.column)).push_back('\0');
+            stream.append(file.encoding).push_back(':');
+            for (auto word : {v.filesystem, v.inode, v.generation, v.changes}) Launch::append_word(stream, word);
+            stream.push_back('\0');
+            if (++eligible > max_records || stream.size() > max_bytes || cache.size() > 512)
                 return "Select fewer positions (512 tabs / 4096 records / 512 KiB)";
         }
-        if (!count) return "No available diagnostics";
+        if (!current()) return "Source changed; press R to review again";
+        if (eligible) approved = std::make_shared<const std::string>(std::move(stream));
+        return nullptr;
+    }
+
+    // Each launch needs a fresh descriptor at offset zero.
+    const char *stage(int &input) const {
+        if (!approved) return "No available diagnostics";
+        const auto &stream = *approved;
         input = memfd_create("szponterm-positions", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         if (input == STDIN_FILENO) {
             input = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);

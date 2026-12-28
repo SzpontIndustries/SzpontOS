@@ -9,8 +9,8 @@ struct AppendDocument {
 
     // Inspect scalars only for validation and line boundaries. Never round-trip
     // the prefix: mixed line endings and even a BOM-only file must survive.
-    int prepare(std::string &bytes, const std::string &snapshot, ExportFormat &format,
-                bool alternate, unsigned &unsupported, const std::atomic<bool> &cancelled) {
+    int inspect(std::string_view raw, ExportFormat &format, bool alternate,
+                const std::atomic<bool> &cancelled) {
         namespace Legacy = SzpontDesktop::LegacyText;
         namespace Wide = SzpontDesktop::Utf16;
         using F = ExportFormat;
@@ -27,7 +27,6 @@ struct AppendDocument {
             last = c;
             return true;
         };
-        std::string_view raw(bytes);
         if (Wide::has_bom(raw)) {
             format.encoding = raw.front() == '\xff' ? F::Utf16LE : F::Utf16BE;
             if (!Wide::read_text(raw, raw.size(), observe)) return cancelled ? ECANCELED : EINVAL;
@@ -53,6 +52,12 @@ struct AppendDocument {
         }
         if (!found && last == '\r') format.ending = F::CR;
         separator = last && last != '\r' && last != '\n';
+        return 0;
+    }
+
+    int prepare(std::string &bytes, const std::string &snapshot, ExportFormat &format,
+                bool alternate, unsigned &unsupported, const std::atomic<bool> &cancelled) {
+        if (int rc = inspect(bytes, format, alternate, cancelled)) return rc;
         std::string suffix = separator ? "\n" + snapshot : snapshot;
         if (int rc = format.convert(suffix, unsupported, cancelled, !bytes.empty())) return rc;
         if (bytes.size() > SzpontUI::max_text_bytes - suffix.size()) return EFBIG;

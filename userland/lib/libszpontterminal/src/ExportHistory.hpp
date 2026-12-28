@@ -19,7 +19,7 @@ public:
         char path[256]{};
 
         std::string label() const {
-            const char *types[] = {"Export", "Selection", "History", "Matches", "Command"};
+            const char *types[] = {"Export", "Selection", "History", "Matches", "Command", "xdg-open positions"};
             struct tm local{};
             char date[32] = "Unknown time";
             if (localtime_r(&saved, &local)) strftime(date, sizeof(date), "%Y-%m-%d %H:%M", &local);
@@ -103,7 +103,7 @@ public:
         for (size_t i = 0; i < next.count; ++i) {
             const auto &e = next.entries[i];
             if (next.operations[i][12] || (next.operations[i][0] && !ExportJournal::valid_id(next.operations[i]))) return EINVAL;
-            if (e.kind > Kind::Command || !e.document.filesystem || !e.parent.filesystem ||
+            if (e.kind > Kind::Positions || !e.document.filesystem || !e.parent.filesystem ||
                 e.path[255] || !valid_path(e.path)) return EINVAL;
         }
         data_ = next;
