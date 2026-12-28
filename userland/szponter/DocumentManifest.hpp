@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstdlib>
 #include <fcntl.h>
+#include <functional>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -172,7 +173,7 @@ inline int ExportPlan::encode() {
 // Publication and durability are separate outcomes: never retry a successful
 // rename just because the directory barrier failed.
 inline int save(const Target &target, const ExportPlan &plan, bool &published, std::atomic_flag &commit_gate,
-                std::string &changed) {
+                std::string &changed, const std::function<bool()> &still_current = {}) {
     published = false;
     const auto &[files, bytes, source, base, positions, relative] = plan;
     if (bytes.empty() || !valid(target.path) || positioned(target.path) != positions) return EINVAL;
@@ -238,6 +239,7 @@ inline int save(const Target &target, const ExportPlan &plan, bool &published, s
                 if (source && !current(*source)) { changed = source->path; return EAGAIN; }
                 if (int rc = check_export_destination(parent, dir, target.path, bool(target.version), 0)) return rc;
                 if (target.conflict()) return EAGAIN;
+                if (still_current && !still_current()) return ECANCELED;
                 // Escape and the first publication attempt compete for this gate.
                 if (!attempt && commit_gate.test_and_set()) return ECANCELED;
             }

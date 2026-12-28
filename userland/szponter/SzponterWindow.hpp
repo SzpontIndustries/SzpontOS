@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Locale.hpp"
+#include "SearchFilters.hpp"
 
 #include "FileOperations.hpp"
 #include "SzponterSession.hpp"
@@ -17,6 +18,8 @@
 #include <sys/stat.h>
 
 namespace Szponter {
+
+struct DocumentCriteria;
 
 // Only bind presentation properties. Editable text, focus, checked state and
 // command callbacks belong to the existing widget throughout a profile change.
@@ -302,6 +305,12 @@ private:
     bool recursive_{}, search_pending_{}, search_incomplete_{};
     bool resort_results_{}, refresh_results_{};
     bool search_contents_{}, match_case_{};
+    SearchFilters filters_;
+    std::shared_ptr<const DocumentCriteria> criteria_;
+    SzpontUI::ConnectionId search_region_{};
+    bool require_reselection_{};
+    bool refresh_calendar();
+    bool current_result(const FileItem &item, const file_version_t &version) const;
     Message search_status_;
     void toggle_search();
     void restart_search(bool preserve = false);

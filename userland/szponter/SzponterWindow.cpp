@@ -1593,6 +1593,10 @@ class SavedSearchPanel final : public Widget {
         contents = std::make_shared<LocalButton>(tr("Document text", "Tekst dokumentu")), exact = std::make_shared<LocalButton>(tr("Match case", "Uwzględnij wielkość liter")),
         hidden = std::make_shared<LocalButton>(tr("Include hidden", "Uwzględnij ukryte"));
     std::shared_ptr<LocalInput> name = std::make_shared<LocalInput>(), query = std::make_shared<LocalInput>();
+    std::shared_ptr<LocalInput> minimum = std::make_shared<LocalInput>(), maximum = std::make_shared<LocalInput>(),
+        date_value = std::make_shared<LocalInput>();
+    Btn modified = std::make_shared<LocalButton>();
+    enum DateMode { Any, Today, Yesterday, Recent, Range } date_mode{Any};
     SavedSearches::Catalog catalog;
     Definition here, draft;
     std::string original;
@@ -1606,8 +1610,18 @@ class SavedSearchPanel final : public Widget {
     void controls() {
         bool edit = ready && !job;
         bool selected = edit && !original.empty();
-        for (auto &b : {save, create, contents, exact, hidden}) b->set_enabled(edit);
-        for (auto &b : {remove, run, bind}) b->set_enabled(selected);
+        for (auto &b : {save, create, contents, exact, hidden, modified, run}) b->set_enabled(edit);
+        for (auto &b : {remove, bind}) b->set_enabled(selected);
+        minimum->set_enabled(edit);
+        maximum->set_enabled(edit);
+        date_value->set_enabled(edit && date_mode >= Recent);
+        modified->set_text(date_mode == Any ? tr("Modified: any", "Zmiana: dowolna") :
+            date_mode == Today ? tr("Modified: today", "Zmiana: dzisiaj") :
+            date_mode == Yesterday ? tr("Modified: yesterday", "Zmiana: wczoraj") :
+            date_mode == Recent ? tr("Last N days", "Ostatnie N dni") : tr("Date range", "Zakres dat"));
+        modified->set_style(date_mode == Any ? ButtonStyle::Default : ButtonStyle::Primary);
+        date_value->set_placeholder(date_mode == Range ? tr("YYYY-MM-DD..YYYY-MM-DD", "RRRR-MM-DD..RRRR-MM-DD") :
+            date_mode == Recent ? tr("Days including today", "Liczba dni z dzisiejszym") : tr("Click Modified to change", "Kliknij Zmiana, aby zmienić"));
         rows->set_enabled(edit);
         name->set_enabled(edit);
         query->set_enabled(edit);
@@ -1638,7 +1652,30 @@ class SavedSearchPanel final : public Widget {
         rows->set_selected(index, false);
         name->set_text(original);
         query->set_text(draft.query);
+        minimum->set_text(draft.filters.minimum);
+        maximum->set_text(draft.filters.maximum);
+        auto &date = draft.filters.modified;
+        date_mode = date.empty() ? Any : date == "today" ? Today : date == "yesterday" ? Yesterday :
+                    date.find("..") != date.npos ? Range : Recent;
+        date_value->set_text(date_mode >= Recent ? date : "");
         reset_confirmation();
+    }
+
+    bool read_fields(Definition &value) {
+        value = draft;
+        value.query = trim(query->text());
+        auto &f = value.filters;
+        f.minimum = trim(minimum->text());
+        f.maximum = trim(maximum->text());
+        f.modified = date_mode == Any ? "" : date_mode == Today ? "today" : date_mode == Yesterday ? "yesterday" : trim(date_value->text());
+        uint64_t days;
+        if (!f.valid() || (date_mode == Recent && !SearchFilters::number(f.modified, days)) ||
+            (date_mode == Range && f.modified.size() != 22)) {
+            notify(tr("Check byte limits, positive day count or inclusive date range.",
+                      "Sprawdź granice w bajtach, dodatnią liczbę dni lub zakres dat włącznie."));
+            return false;
+        }
+        return true;
     }
 
     void complete() {
@@ -1674,8 +1711,7 @@ class SavedSearchPanel final : public Widget {
         if (!original.empty()) next->expected = catalog.at(original);
         if (action == Job::Save || action == Job::Rebind) {
             next->name = trim(name->text());
-            next->proposed = draft;
-            next->proposed.query = trim(query->text());
+            if (!read_fields(next->proposed)) return;
             if (action == Job::Rebind) next->proposed.base = here.base;
             if (!SavedSearches::valid_text(next->name, 128) ||
                 !SavedSearches::valid_text(next->proposed.query, SavedSearches::max_query))
@@ -1699,10 +1735,19 @@ class SavedSearchPanel final : public Widget {
     }
 
 public:
-    Btn run = std::make_shared<LocalButton>(tr("Run saved", "Uruchom zapisane")), close = std::make_shared<LocalButton>(tr("Close", "Zamknij"));
+    Btn run = std::make_shared<LocalButton>(tr("Run search", "Szukaj")), close = std::make_shared<LocalButton>(tr("Close", "Zamknij"));
     std::shared_ptr<LocalList> rows = std::make_shared<LocalList>();
     SavedSearchPanel() : Widget("SavedSearchPanel") {
         add_child(rows); add_child(name); add_child(query);
+        add_child(minimum); add_child(maximum); add_child(modified); add_child(date_value);
+        minimum->set_placeholder(tr("Min size (bytes)", "Min. rozmiar (bajty)"));
+        maximum->set_placeholder(tr("Max size (bytes)", "Maks. rozmiar (bajty)"));
+        modified->on_click.connect([this] {
+            date_mode = date_mode == Range ? Any : DateMode(date_mode + 1);
+            date_value->set_text(date_mode == Recent ? "7" : "");
+            reset_confirmation();
+            if (date_mode >= Recent) date_value->set_focus();
+        });
         for (auto &b : {create, save, remove, bind, contents, exact, hidden, run, close}) add_child(b);
         name->set_placeholder(tr("Search name", "Nazwa wyszukiwania"));
         query->set_placeholder(tr("Search query", "Zapytanie"));
@@ -1714,7 +1759,7 @@ public:
         contents->on_click.connect([this] { draft.contents = !draft.contents; reset_confirmation(); });
         exact->on_click.connect([this] { draft.exact = !draft.exact; reset_confirmation(); });
         hidden->on_click.connect([this] { draft.hidden = !draft.hidden; reset_confirmation(); });
-        for (auto &field : {name, query}) field->on_text_changed.connect([this](const auto &) { reset_confirmation(); });
+        for (auto &field : {name, query, minimum, maximum, date_value}) field->on_text_changed.connect([this](const auto &) { reset_confirmation(); });
         set_visible(false);
     }
     ~SavedSearchPanel() override {
@@ -1722,8 +1767,15 @@ public:
         if (job) pthread_join(job->thread, nullptr);
     }
     bool busy() const { return !!job; }
-    const Definition *selected() const {
-        return !job && ready && !original.empty() ? &catalog.at(original) : nullptr;
+    std::optional<Definition> selected() {
+        Definition value;
+        if (job || !ready || !read_fields(value)) return {};
+        if (!SavedSearches::valid_text(value.query, SavedSearches::max_query) ||
+            !SavedSearches::valid_base(value.base.path) || !Session::usable(value.base.identity)) {
+            notify(tr("Enter a query and choose an available folder.", "Podaj zapytanie i wybierz dostępny katalog."));
+            return {};
+        }
+        return value;
     }
     void notify(Message text) { message = std::move(text); update(); }
     void open(Definition current) {
@@ -1732,7 +1784,8 @@ public:
         original.clear();
         catalog.clear();
         rows->set_entries({});
-        name->set_text({}); query->set_text({});
+        for (auto &field : {name, query, minimum, maximum, date_value}) field->set_text({});
+        date_mode = Any;
         draft = here;
         set_visible(true);
         controls();
@@ -1740,7 +1793,7 @@ public:
     }
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
-        int pad = ui_px(8), w = std::min(width() - 2 * pad, ui_px(760)), h = std::min(height(), ui_px(490));
+        int pad = ui_px(8), w = std::min(width() - 2 * pad, ui_px(760)), h = std::min(height(), ui_px(580));
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
         int row = ThemeManager::instance().control_height(), x = card.x + pad, y = card.bottom();
         auto group = [&](std::initializer_list<Btn> buttons) {
@@ -1750,6 +1803,12 @@ public:
         };
         group({run, bind, remove, close});
         group({contents, exact, hidden});
+        y -= row + pad;
+        modified->set_bounds({x, y, w / 2 - pad, row});
+        date_value->set_bounds({x + w / 2, y, w / 2 - 2 * pad, row});
+        y -= row + pad;
+        minimum->set_bounds({x, y, w / 2 - pad, row});
+        maximum->set_bounds({x + w / 2, y, w / 2 - 2 * pad, row});
         y -= row + pad;
         query->set_bounds({x, y, w - 2 * pad, row});
         y -= row + pad;
@@ -2030,6 +2089,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     set_app_id("szponter");
     session_panel_ = std::make_shared<SessionPanel>();
     searches_ = std::make_shared<SavedSearchPanel>();
+    search_region_ = ThemeManager::instance().region_changed.connect([this](auto) { refresh_calendar(); });
     occurrences_ = std::make_shared<OccurrencePanel>();
     occurrences_action_.on_click.connect([this] { show_occurrences(); });
     occurrences_->prev->on_click.connect([this] { change_page(true); });
@@ -3584,6 +3644,9 @@ struct OccurrencePage {
 // A single producer owns the traversal. Once published, a slot belongs to
 // the UI and is never touched again by the worker, even on cancellation.
 struct SzponterWindow::Search {
+    SearchFilters filters;
+    std::shared_ptr<const DocumentCriteria> criteria;
+    std::atomic<bool> criteria_ready{};
     static constexpr size_t limit = 1024, max_depth = 32, max_query = SavedSearches::max_query;
     static constexpr size_t max_document = 64 * 1024 * 1024, context = 12, preview = 80;
     FileItem hits[limit];
@@ -3782,7 +3845,9 @@ struct SzponterWindow::Search {
     void publish_manifest() {
         bool published = false;
         std::string changed;
-        int rc = DocumentManifest::save(*destination, *plan, published, commit_gate, changed);
+        int rc = DocumentManifest::save(*destination, *plan, published, commit_gate, changed,
+                                       [this] { return !criteria || criteria->current(); });
+        if (rc == ECANCELED) { cancelled = true; return; }
         save_error = rc;
         sync_failed = published && rc;
         if (sync_failed) message = tr("List published, but directory sync failed: ", "Lista opublikowana, błąd synchronizacji katalogu: ");
@@ -4062,13 +4127,14 @@ struct SzponterWindow::Search {
                 (!identity.filesystem && item.version.generation != identity.generation)) continue;
             if (item.type == FileType::Directory) {
                 if (item.full_path == trash || FileOperations::reserved_trash_path(item.full_path)) continue;
-                if (!contents && name_matches(item.name)) {
+                if (!criteria && !contents && name_matches(item.name)) {
                     size_t index = published.load();
                     hits[index] = item;
                     published.store(index + 1);
                 }
                 if (published < limit) walk(item.full_path, item.version, depth + 1, dirfd(scan.dir));
             } else if (item.type != FileType::Executable && item.type != FileType::DesktopApp &&
+                       (!criteria || criteria->matches(item.size, item.modified.tv_sec)) &&
                        (contents ? content_matches(dirfd(scan.dir), item) : name_matches(item.name))) {
                 if (item.type == FileType::Other) {
                     if (!still_present(item) || document_mime(item).empty()) continue;
@@ -4094,7 +4160,15 @@ struct SzponterWindow::Search {
             if (fd >= 0) ::close(fd);
             if (!ok) job.page_item.reset();
         } else if (job.source || job.destination || !job.paths.empty()) job.process_manifest();
-        else job.walk(job.root, job.identity, 0);
+        else {
+            if (job.filters.active() && !job.criteria) {
+                auto snapshot = std::make_shared<DocumentCriteria>();
+                if (snapshot->prepare(job.filters)) job.criteria = std::move(snapshot);
+                else job.message = tr("Cannot load the search calendar.", "Nie można wczytać kalendarza wyszukiwania.");
+            }
+            job.criteria_ready = true;
+            if (job.message.empty()) job.walk(job.root, job.identity, 0);
+        }
         job.done = true;
         return nullptr;
     }
@@ -4256,11 +4330,16 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Oc
     job->generation = navigation_;
     job->trash = trash_root_;
     job->exporting = save;
+    if (save && recursive_ && !collection_) {
+        if (refresh_calendar()) return;
+        job->criteria = criteria_;
+    }
     job->exporting_positions = positions;
     if (save) job->position_source = collection_source_ ? collection_source_ : position_source_;
     if (transfer) job->transfer = std::make_shared<FileOperations::ManifestTransfer>();
     if (panel) {
         const auto &item = panel->item;
+        if (!current_result(item, item.version)) return restart_search();
         DocumentManifest::File file{item.full_path, item.version, item.parent};
         if (panel->marked.empty()) {
             const auto &hit = item.occurrences->hits[panel->rows->selected()];
@@ -4283,6 +4362,7 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Oc
             const auto &item = files_[index];
             auto it = selected_.find(item.row_key());
             if (!all && it == selected_.end()) continue;
+            if (!current_result(item, all ? item.version : it->second)) return restart_search();
             if (positions && (!item.match_line || !item.match_column || (!all && !same_version(item.version, it->second))))
                 return paste_status(tr("Select current text matches to export.", "Wybierz aktualne trafienia do eksportu."));
             if (positions && item.occurrences) job->matches.emplace(item.full_path, item.occurrences);
@@ -4368,6 +4448,7 @@ void SzponterWindow::confirm_manifest(bool change_base) {
     if (change_base) {
         auto next = std::make_shared<Search>();
         next->generation = job->generation;
+        next->criteria = job->criteria;
         next->trash = job->trash;
         next->position_source = job->position_source;
         // Reconsider rejected paths under the new base, retaining explicit exclusions.
@@ -4494,12 +4575,17 @@ void SzponterWindow::pick_manifest_root(std::shared_ptr<Search> job, bool destin
 }
 
 void SzponterWindow::start_manifest(std::shared_ptr<Search> job) {
+    if (job->criteria && !job->criteria->current()) {
+        refresh_calendar();
+        return paste_status(tr("Search date changed. Select results again.", "Data wyszukiwania zmieniła się. Wybierz wyniki ponownie."));
+    }
     if (manifest_ || closing_ || request_ || executor_.active() || (!job->plan && job->generation != navigation_))
         return paste_status(tr("Folder or operation changed. Choose again.", "Katalog lub operacja zmienione. Wybierz ponownie."));
     if (job->plan) {
         // A new thread and cancellation gate per attempt; only the snapshot is shared.
         auto attempt = std::make_shared<Search>();
         attempt->plan = job->plan;
+        attempt->criteria = job->criteria;
         attempt->destination = job->destination;
         attempt->exporting = true;
         job = std::move(attempt);
@@ -4582,6 +4668,8 @@ void SzponterWindow::accept_collection(std::shared_ptr<Search> job) {
     }
     stop_search();
     collection_ = true;
+    filters_ = {};
+    criteria_.reset();
     if (!job->recheck) {
         collection_source_ = job->source;
         relative_collection_ = job->relative_import;
@@ -4758,6 +4846,7 @@ void SzponterWindow::show_searches() {
     current.contents = !recursive_ || collection_ || search_contents_;
     current.exact = match_case_;
     current.hidden = show_hidden_;
+    if (recursive_ && !collection_) current.filters = filters_;
     searches_->open(std::move(current));
     set_focus_scope(searches_.get());
 }
@@ -4789,6 +4878,7 @@ void SzponterWindow::toggle_search() {
         position_source_.reset();
         collection_source_.reset();
         recursive_ = false;
+        filters_ = {};
         if (restore_search_hidden_) {
             restore_search_hidden_ = false;
             show_hidden_ = hidden_preference_;
@@ -4807,8 +4897,32 @@ void SzponterWindow::toggle_search() {
     layout_controls();
 }
 
+bool SzponterWindow::refresh_calendar() {
+    if (closing_ || !recursive_ || collection_ || !criteria_ || criteria_->current()) return false;
+    restart_search();
+    return true;
+}
+
+bool SzponterWindow::current_result(const FileItem &item, const file_version_t &version) const {
+    if (!recursive_ || collection_) return true;
+    if (!same_version(item.version, version) || !DocumentManifest::current({item.full_path, version, item.parent})) return false;
+    if (!filters_.active()) return true;
+    struct stat st{};
+    return criteria_ && criteria_->current() && !lstat(item.full_path.c_str(), &st) && S_ISREG(st.st_mode) &&
+           st.st_size >= 0 && size_t(st.st_size) == item.size && st.st_mtim.tv_sec == item.modified.tv_sec &&
+           st.st_mtim.tv_nsec == item.modified.tv_nsec && criteria_->matches(st.st_size, st.st_mtim.tv_sec);
+}
+
 void SzponterWindow::restart_search(bool preserve) {
     if (collection_) return;
+    // Do not turn the first hit of a different calendar day into an implicit
+    // replacement for the user's selection, even on a background rescan.
+    const bool expired = criteria_ && !criteria_->current();
+    if (expired) preserve = false;
+    if (!preserve) {
+        require_reselection_ = expired;
+        criteria_.reset();
+    }
     if (queued_open_ || (opening_ && opening_->step != OpenJob::Step::Save)) cancel_open();
     stop_search();
     error_.clear();
@@ -4860,6 +4974,8 @@ void SzponterWindow::poll_search() {
         job_->trash = trash_root_;
         job_->hidden = show_hidden_;
         job_->contents = search_contents_;
+        job_->filters = filters_;
+        job_->criteria = criteria_;
         job_->exact = match_case_;
         job_->prepare(trim(search_->text()));
         if (int rc = job_->start()) {
@@ -4869,6 +4985,9 @@ void SzponterWindow::poll_search() {
     }
     bool done = !job_ || job_->done.load();
     size_t count = job_ ? job_->published.load() : files_.size();
+    // Observe the calendar even during a long walk with no matches yet.
+    if (job_ && job_->criteria_ready) criteria_ = job_->criteria;
+    if (refresh_calendar()) return;
     if (!scan_ && refresh_results_ && job_ && done) {
         refresh_results_ = resort_results_ = false;
         scan_ = std::make_unique<Scan>();
@@ -4892,13 +5011,14 @@ void SzponterWindow::poll_search() {
         bool preserve = !files_.empty();
         auto top = replace_entries(scan_->entries, preserve);
         scan_.reset();
-        update_filter({}, preserve, top);
+        update_filter({}, preserve || require_reselection_, top);
     }
     if (job_) {
         if (!done || refresh_results_ || files_.size() != count) return;
-        search_incomplete_ = count == Search::limit || job_->incomplete;
+        search_incomplete_ = count == Search::limit || job_->incomplete || !job_->message.empty();
         search_status_ = count == Search::limit ? tr("Result limit reached — refine search", "Limit wyników — zawęź wyszukiwanie") :
             job_->incomplete ? tr("Incomplete search — some files or folders skipped", "Niepełne wyniki — pominięto pliki lub katalogi") : tr("Search finished", "Wyszukiwanie zakończone");
+        if (!job_->message.empty()) search_status_ = job_->message;
         job_.reset();
         update(status_);
     }
@@ -4964,6 +5084,7 @@ void SzponterWindow::start_monitor(int fd) {
     });
     poll_timer_ = app->set_interval(1500, [this, epoch] {
         if (epoch != monitor_epoch_) return;
+        if (refresh_calendar()) return;
         refresh_trashes();
         refresh_bookmarks();
         file_version_t now{};
@@ -4980,7 +5101,7 @@ void SzponterWindow::start_monitor(int fd) {
             while (count--) {
                 search_check_ %= files_.size();
                 const auto &hit = files_[search_check_++];
-                if (!still_present(hit)) return restart_search(true);
+                if (criteria_ ? !current_result(hit, hit.version) : !still_present(hit)) return restart_search(true);
             }
         }
         // Child writes need not advance the parent directory counter.
@@ -5485,6 +5606,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     if (next->saved_search) {
         const auto &d = *next->saved_search;
         search_contents_ = d.contents;
+        filters_ = d.filters;
         match_case_ = d.exact;
         restore_search_hidden_ = true;
         show_hidden_ = d.hidden;
@@ -6998,6 +7120,7 @@ void SzponterWindow::run_directory_tree(FileOperations::Request request) {
 }
 
 SzponterWindow::~SzponterWindow() {
+    ThemeManager::instance().region_changed.disconnect(search_region_);
     if (page_timer_) Application::instance()->cancel_timer(page_timer_);
     if (manifest_timer_) Application::instance()->cancel_timer(manifest_timer_);
     if (user_dirs_->fd() >= 0) Application::instance()->unwatch_fd(user_dirs_->fd());
@@ -7274,6 +7397,7 @@ void SzponterWindow::duplicate_selected() {
 }
 
 void SzponterWindow::copy_selected(bool cut) {
+    if (refresh_calendar()) return;
     if (collection_ && cut) return;
     if (cut && (request_ || unavailable_ || waiting_ || executor_.active() || editing_name() ||
                 protected_path(current_path_) || !current_directory())) return;
@@ -7290,15 +7414,16 @@ void SzponterWindow::copy_selected(bool cut) {
         if (selected == selected_.end()) continue;
         ++rows;
         if (!copied.insert(item.full_path).second) continue;
+        if (!current_result(item, selected->second)) return restart_search();
         if (cut && protected_path(item.full_path)) return paste_status(tr("Use Restore to move items out of Trash.", "Użyj Przywróć, aby przenieść elementy z kosza."));
         file_version_t v{};
         if (szpont_lversion(item.full_path.c_str(), &v)) {
-            if (selected_.size() < 2 || !selected->second.filesystem ||
+            if (recursive_ || selected_.size() < 2 || !selected->second.filesystem ||
                 (errno != EACCES && errno != EPERM && errno != ENOENT && errno != ENOTDIR))
                 return paste_status(tr("Selection unavailable: ", "Zaznaczenie niedostępne: ") + item.name);
             v = selected->second; // Let preflight defer this exact object, never a later namesake.
         }
-        if (!same_object(selected->second, v))
+        if (!same_object(selected->second, v) || (recursive_ && !same_version(selected->second, v)))
             return paste_status(tr("Selection unavailable or replaced: ", "Zaznaczenie niedostępne lub podmienione: ") + item.name);
         if (cut && recursive_) {
             auto parent = item.full_path.substr(0, std::max<size_t>(1, item.full_path.rfind('/')));
@@ -7310,6 +7435,7 @@ void SzponterWindow::copy_selected(bool cut) {
         offer.files.push_back({item.full_path, v});
     }
     if (rows != selected_.size()) return paste_status(tr("Selection changed. Please select again.", "Zaznaczenie zmienione. Wybierz ponownie."));
+    if (refresh_calendar()) return;
     auto formats = encode_selection(offer, parents);
     if (formats.empty()) return paste_status(tr("Invalid, duplicate, nested or oversized file selection.", "Błędne, powtórzone, zagnieżdżone lub zbyt duże zaznaczenie."));
     auto status = message_text(cut ? tr("Items cut: %1", "Wycięto: %1 elem.")
@@ -8652,6 +8778,16 @@ void SzponterWindow::on_paint(Painter &painter) {
         text = tr("{name} name without extension · {001} number from 001, {5} from 5 · {ext} keep extension with dot", "{name} nazwa bez rozszerzenia · {001} numer od 001, {5} od 5 · {ext} zachowaj rozszerzenie z kropką");
     } else if (recursive_) {
         text = search_status_ + "  |  " + std::to_string(files_.size()) + tr(" results", " wyn.");
+        if (!filters_.minimum.empty() || !filters_.maximum.empty())
+            text += "  |  " + filters_.minimum + ".." + filters_.maximum + " B";
+        const auto &date = filters_.modified;
+        if (!date.empty()) {
+            text += "  |  ";
+            if (date == "today") text += tr("Today", "Dzisiaj").text();
+            else if (date == "yesterday") text += tr("Yesterday", "Wczoraj").text();
+            else if (date.find("..") != date.npos) text += date;
+            else text += (tr("Last days: ", "Ostatnie dni: ") + date).text();
+        }
     } else {
         if (detached_ || std::any_of(history_.begin(), history_.end(), [](auto &e) { return e.deferred; }))
             text = tr("More → Unavailable locations  |  ", "Więcej → Niedostępne lokalizacje  |  ");

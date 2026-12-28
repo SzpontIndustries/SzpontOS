@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Locale.hpp"
+#include "SearchFilters.hpp"
 
 #include "SzponterSession.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
@@ -14,10 +15,12 @@ struct Definition {
     Session::Directory base;
     std::string query;
     bool contents{}, exact{}, hidden{};
+    SearchFilters filters;
 
     bool operator==(const Definition &other) const {
         return base.path == other.base.path && base.matches(other.base.identity) &&
-               query == other.query && contents == other.contents && exact == other.exact && hidden == other.hidden;
+               query == other.query && contents == other.contents && exact == other.exact && hidden == other.hidden &&
+               filters == other.filters;
     }
 };
 using Catalog = std::map<std::string, Definition>;
@@ -51,17 +54,24 @@ inline std::string encode_catalog(const Catalog &entries, bool portable = false)
             auto id = d.base.identity;
             put(id.filesystem, 8); put(id.inode, 8); put(id.generation, 8);
         }
-        put(d.contents | (d.exact << 1) | (d.hidden << 2), 1);
+        if (!d.filters.valid()) return {};
+        put(d.contents | (d.exact << 1) | (d.hidden << 2) | (d.filters.active() << 3), 1);
+        if (d.filters.active()) {
+            for (auto s : {&d.filters.minimum, &d.filters.maximum, &d.filters.modified}) {
+                put(s->size(), 1);
+                bytes += *s;
+            }
+        }
     }
     return bytes;
 }
 
 inline bool write_catalog(FILE *stream, const Catalog &entries) {
     auto bytes = encode_catalog(entries);
-    return fwrite(bytes.data(), 1, bytes.size(), stream) == bytes.size();
+    return !bytes.empty() && fwrite(bytes.data(), 1, bytes.size(), stream) == bytes.size();
 }
 
-constexpr size_t catalog_limit = 6 + max_entries * (128 + max_query + 255 + 31);
+constexpr size_t catalog_limit = 6 + max_entries * (128 + max_query + 255 + 31 + 3 + 19 + 19 + 22);
 inline bool decode_catalog(const std::string &bytes, Catalog &out, bool portable = false) {
     if (bytes.size() < 6 || bytes.size() > catalog_limit || bytes.compare(0, 4, portable ? "SQB1" : "SQS1")) return false;
     size_t pos = 4;
@@ -71,6 +81,7 @@ inline bool decode_catalog(const std::string &bytes, Catalog &out, bool portable
             value |= static_cast<unsigned long>(static_cast<unsigned char>(bytes[pos++])) << (8 * i);
         return value;
     };
+    Catalog decoded;
     auto count = get(2);
     if (count > max_entries) return false;
     while (count--) {
@@ -88,9 +99,21 @@ inline bool decode_catalog(const std::string &bytes, Catalog &out, bool portable
         if (!portable) d.base.identity = {get(8), get(8), get(8), 0};
         auto flags = get(1);
         d.contents = flags & 1; d.exact = flags & 2; d.hidden = flags & 4;
-        if (flags > 7 || (!portable && !Session::usable(d.base.identity)) || !out.emplace(name, std::move(d)).second) return false;
+        if (flags & 8) {
+            for (auto s : {&d.filters.minimum, &d.filters.maximum, &d.filters.modified}) {
+                if (pos == bytes.size()) return false;
+                auto length = get(1);
+                if (length > bytes.size() - pos) return false;
+                s->assign(bytes, pos, length);
+                pos += length;
+            }
+            if (!d.filters.active() || !d.filters.valid()) return false;
+        }
+        if (flags > 15 || (!portable && !Session::usable(d.base.identity)) || !decoded.emplace(name, std::move(d)).second) return false;
     }
-    return pos == bytes.size();
+    if (pos != bytes.size()) return false;
+    out.swap(decoded);
+    return true;
 }
 
 inline bool load(int fd, Catalog &out) {
