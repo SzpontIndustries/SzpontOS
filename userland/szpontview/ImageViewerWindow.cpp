@@ -222,7 +222,7 @@ struct ImageViewerWindow::Export {
     std::atomic<Outcome> outcome{Preparing};
     bool retry{};
     bool pending() const { return outcome == Unknown || outcome == Published; }
-    const char *retry_label() const { return outcome == Unknown ? "Check PNG" : "Retry sync"; }
+    const char *retry_label() const { return outcome == Unknown ? tr("Check PNG") : tr("Retry sync"); }
     // Keep the original directory pinned even across a failed inspection.
     std::unique_ptr<File> directory;
     std::string folder, temporary;
@@ -325,7 +325,7 @@ int ImageViewerWindow::Export::check_sources() {
         if (cancelled) return ECANCELED;
         Snapshot named;
         if (!named.lookup(entry.path) || !S_ISREG(named.info.st_mode) || !entry.accepts(named)) {
-            conflict = comparison ? "Comparison source changed or unavailable" : "Sheet source changed or unavailable";
+            conflict = comparison ? tr("Comparison source changed or unavailable") : tr("Sheet source changed or unavailable");
             return EAGAIN;
         }
     }
@@ -472,7 +472,7 @@ int ImageViewerWindow::Export::prepare_sheet(std::unique_ptr<SingleExportJournal
     }
     int error = journal.create(lock, bytes, checkpoint_unchanged, true);
     if (error == ENOSPC && !lock) {
-        conflict = "Sheet log full; finish or forget an earlier sheet";
+        conflict = tr("Sheet log full; finish or forget an earlier sheet");
         error = EBUSY;
     }
     if (error && checkpoint_unchanged) journal = {};
@@ -518,21 +518,21 @@ bool ImageViewerWindow::Export::verified(int fd) const {
 }
 
 int ImageViewerWindow::Export::protect(std::unique_ptr<SingleExportJournal::Profile> &lock, const std::string &bytes) {
-    allocation = "Undo copy";
+    allocation = tr("Undo copy");
     if (!single) {
         if (int error = undo.capacity()) return error;
     }
-    allocation = "Account log";
+    allocation = tr("Account log");
     int error = journal.create(lock, bytes, checkpoint_unchanged, false, true);
     if (error) {
         if (!checkpoint_unchanged && journal.current()) journal.retire();
-        if (!lock && error == ENOSPC) conflict = "PNG history full; delete a backup in PNG log";
+        if (!lock && error == ENOSPC) conflict = tr("PNG history full; delete a backup in PNG log");
         return error;
     }
     // The preparing record can never authorize a rename. Only promote it
     // after the private copy has passed readback and the directory barrier.
     File input(target.path, O_NOFOLLOW);
-    allocation = "Undo copy";
+    allocation = tr("Undo copy");
     file_version_t now{};
     if (input.fd < 0 || fversion(input.fd, &now) || !ExportUndoJournal::same(now, *target.version)) error = EAGAIN;
     else error = undo.prepare(journal.slot, input.fd, *target.version, cancelled);
@@ -547,7 +547,7 @@ int ImageViewerWindow::Export::protect(std::unique_ptr<SingleExportJournal::Prof
         checkpoint_unchanged = true;
         return EINVAL;
     }
-    allocation = "Account log";
+    allocation = tr("Account log");
     error = record_stage(*lock, ready);
     if (error && checkpoint_unchanged) undo.discard(journal);
     return error;
@@ -814,7 +814,7 @@ struct ImageViewerWindow::Import {
             // malformed groups as a unit rather than losing that binding.
             FileSelection selection;
             if (FileSelection::decode(data, CollectionInput::max_records, selection))
-                return "Invalid or oversized Szponter selection";
+                return tr("Invalid or oversized Szponter selection");
             clip.cut = selection.cut;
             for (auto &file : selection.files) {
                 records.push_back({std::move(file.path), {}});
@@ -822,7 +822,7 @@ struct ImageViewerWindow::Import {
             }
         } else {
             std::string_view bytes(data.bytes);
-            if (bytes.find('\0') != bytes.npos) return "Invalid clipboard file list";
+            if (bytes.find('\0') != bytes.npos) return tr("Invalid clipboard file list");
             auto line = [&] {
                 auto end = bytes.find('\n');
                 auto value = bytes.substr(0, end);
@@ -832,26 +832,26 @@ struct ImageViewerWindow::Import {
             };
             if (data.format == FileSelection::gnome) {
                 auto action = line();
-                if (action != "copy" && action != "cut") return "Invalid clipboard action";
+                if (action != "copy" && action != "cut") return tr("Invalid clipboard action");
                 clip.cut = action == "cut";
-            } else if (data.format != FileSelection::uris) return "Unsupported clipboard format";
+            } else if (data.format != FileSelection::uris) return tr("Unsupported clipboard format");
             while (!bytes.empty()) {
                 auto uri = line();
                 if (uri.empty() || (data.format == FileSelection::uris && uri.front() == '#')) continue;
-                if (records.size() == CollectionInput::max_records) return "More than 4096 clipboard entries";
+                if (records.size() == CollectionInput::max_records) return tr("More than 4096 clipboard entries");
                 CollectionInput::Record row;
                 if (!FileSelection::local_uri(uri, row.path)) {
                     row.path = "URI #" + std::to_string(records.size() + 1);
-                    row.error = "Invalid or non-local document URI";
+                    row.error = tr("Invalid or non-local document URI");
                 }
                 records.push_back(std::move(row));
             }
         }
-        if (records.empty()) return "Empty clipboard file list";
+        if (records.empty()) return tr("Empty clipboard file list");
         std::string().swap(data.bytes);
         for (const auto &entry : *clip.original) {
             auto path = entry.path;
-            if (!absolute(path) || per_file + path.size() > remaining) return "Collection exceeds save limits";
+            if (!absolute(path) || per_file + path.size() > remaining) return tr("Collection exceeds save limits");
             remaining -= per_file + path.size();
             clip.paths.insert(std::move(path));
             clip.identities.insert(Audit::key(entry.version));
@@ -872,10 +872,10 @@ struct ImageViewerWindow::ExportPair {
 
     const char *check(bool png) const {
         const auto &entry = files[png];
-        const char *unknown = png ? "PNG cannot be verified" : "Original cannot be verified";
-        const char *changed = png ? "PNG changed" : "Original changed";
+        const char *unknown = png ? tr("PNG cannot be verified") : tr("Original cannot be verified");
+        const char *changed = png ? tr("PNG changed") : tr("Original changed");
         auto unavailable = [&] {
-            if (errno == ENOENT || errno == ENOTDIR) return png ? "PNG missing" : "Original missing";
+            if (errno == ENOENT || errno == ENOTDIR) return png ? tr("PNG missing") : tr("Original missing");
             return errno == ELOOP ? changed : unknown;
         };
         if (!entry.version.filesystem || !has_choice(entry) || (!png && !entry.pinned.version.filesystem))
@@ -1080,7 +1080,7 @@ struct ImageViewerWindow::Worker {
             decoder_generation = &generation;
             decoder_ticket = job->generation;
             try { render(*job); }
-            catch (const std::bad_alloc &) { job->error = "Not enough memory for image"; }
+            catch (const std::bad_alloc &) { job->error = tr("Not enough memory for image"); }
             decoder_budget = decoder_limit;
             decoder_generation = nullptr;
             pthread_mutex_lock(&mutex);
@@ -1164,7 +1164,7 @@ void ImageViewerWindow::checkpoint(bool remove) try {
             task->source.files.push_back({{current_file_, displayed_.token(), current_->source_parent}, displayed_});
     } else current_->recovery.reset();
     enqueue(std::move(task));
-} catch (const std::bad_alloc &) { fail("recovery", "Not enough memory for snapshot"); }
+} catch (const std::bad_alloc &) { fail(tr("recovery"), tr("Not enough memory for snapshot")); }
 
 void ImageViewerWindow::dispatch(std::function<int()> work, std::function<void(int)> finish) {
     auto task = std::make_unique<Checkpoint>();
@@ -1197,7 +1197,7 @@ void ImageViewerWindow::retry_recovery() {
         failed_ = std::move(task->next);
         enqueue(std::move(task));
     }
-    recovery_error_ = "Retrying recovery storage…";
+    recovery_error_ = tr("Retrying recovery storage…");
     update();
 }
 
@@ -1215,7 +1215,7 @@ uint64_t ImageViewerWindow::worker_revision() const { return worker_->revision.l
 #include "CollectionMerge.hpp"
 
 ImageViewerWindow::ImageViewerWindow(int width, int height)
-    : Window(Size{ui_px(width), ui_px(height)}, "Image Viewer") {
+    : Window(Size{ui_px(width), ui_px(height)}, tr("Image Viewer")) {
     set_app_id("szpontview");
     auto button = [this](const char *name, std::function<void()> action) {
         auto control = std::make_shared<Button>(name);
@@ -1223,106 +1223,106 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         controls_.push_back(control);
         add_child(control);
     };
-    button("Open", [this]() { choose_file(); });
-    button("Prev", [this]() { if (comparison_) step_export_pair(-1); else prev_image(); });
-    button("Next", [this]() { if (comparison_) step_export_pair(1); else next_image(); });
+    button(tr("Open"), [this]() { choose_file(); });
+    button(tr("Prev"), [this]() { if (comparison_) step_export_pair(-1); else prev_image(); });
+    button(tr("Next"), [this]() { if (comparison_) step_export_pair(1); else next_image(); });
     button("−", [this]() { zoom_out(); });
     button("+", [this]() { zoom_in(); });
-    button("Fit", [this]() { zoom_fit(); });
+    button(tr("Fit"), [this]() { zoom_fit(); });
     button("100%", [this]() { zoom_actual(); });
     button("−90°", [this] { edit_orientation(Edit::Left); });
     button("+90°", [this] { rotate_90(); });
-    button("Flip H", [this] { edit_orientation(Edit::Horizontal); });
-    button("Flip V", [this] { edit_orientation(Edit::Vertical); });
-    button("Reset", [this] { edit_orientation(Edit::Reset); });
-    button("Undo", [this] { edit_orientation(Edit::Undo); });
-    button("Redo", [this] { edit_orientation(Edit::Redo); });
-    button("Resize", [this]() { choose_resize(); });
-    button("Crop", [this] { toggle_crop(); });
-    button("Play F6", [this] { toggle_slides(); });
+    button(tr("Flip H"), [this] { edit_orientation(Edit::Horizontal); });
+    button(tr("Flip V"), [this] { edit_orientation(Edit::Vertical); });
+    button(tr("Reset"), [this] { edit_orientation(Edit::Reset); });
+    button(tr("Undo"), [this] { edit_orientation(Edit::Undo); });
+    button(tr("Redo"), [this] { edit_orientation(Edit::Redo); });
+    button(tr("Resize"), [this]() { choose_resize(); });
+    button(tr("Crop"), [this] { toggle_crop(); });
+    button(tr("Play F6"), [this] { toggle_slides(); });
     play_button_ = controls_.back();
-    button("Stop", [this] { stop_slides(); });
-    button("Delay 5s", [this] { change_delay(); });
+    button(tr("Stop"), [this] { stop_slides(); });
+    button(tr("Delay 5s"), [this] { change_delay(); });
     delay_button_ = controls_.back();
-    button("Loop off", [this] { toggle_loop(); });
+    button(tr("Loop off"), [this] { toggle_loop(); });
     loop_button_ = controls_.back();
-    button("Forward", [this] {
+    button(tr("Forward"), [this] {
         local_direction_ = true;
         playback_forward_ = !playback_forward_;
-        direction_button_->set_text(playback_forward_ ? "Forward" : "Reverse");
+        direction_button_->set_text(playback_forward_ ? tr("Forward") : tr("Reverse"));
     });
     direction_button_ = controls_.back();
-    button("Defaults…", [this] { show_defaults(); });
+    button(tr("Defaults…"), [this] { show_defaults(); });
     defaults_button_ = controls_.back();
     read_defaults();
-    button("Collections", [this] { browse_collections(); });
-    button("Repair tree…", [this] { choose_tree(); });
-    button("Save list", [this] { stop_slides(); save_collection(false); });
-    button("Import NUL", [this] { choose_list_import(); });
-    button("Export NUL", [this] {
+    button(tr("Collections"), [this] { browse_collections(); });
+    button(tr("Repair tree…"), [this] { choose_tree(); });
+    button(tr("Save list"), [this] { stop_slides(); save_collection(false); });
+    button(tr("Import NUL"), [this] { choose_list_import(); });
+    button(tr("Export NUL"), [this] {
         stop_slides();
         if (refresh_blocked() || !worker_available()) return;
-        if (!current_ || current_->detached()) return (void)fail("Export NUL", "Open a disk image first");
+        if (!current_ || current_->detached()) return (void)fail(tr("Export NUL"), tr("Open a disk image first"));
         choose_list_mode(parent_path(current_file_), [this](Base base) { choose_list_export(std::move(base)); });
     });
-    button("Resume", [this] {
+    button(tr("Resume"), [this] {
         stop_slides();
         if (failed_ && !outstanding_) { retry_recovery(); return; }
         if (profile_busy_ || closing_ || refresh_blocked()) return;
         if (pending_profile_) { resolve_profile(false); return; }
         review_recovery(false);
     });
-    button("Clear list", [this] {
+    button(tr("Clear list"), [this] {
         stop_slides();
         if (!closing_ && !profile_busy_ && !refresh_blocked())
-            confirm_->present("Clear saved collection?", "Forget the saved list, view and edits. Images stay on disk.",
-                              "Clear", [this] { save_collection(true); });
+            confirm_->present(tr("Clear saved collection?"), tr("Forget the saved list, view and edits. Images stay on disk."),
+                              tr("Clear"), [this] { save_collection(true); });
     });
-    button("Presets…", [this] { choose_presets(); });
-    button("Batch PNG", [this] { choose_batch(); });
-    button("Originals…", [this] { choose_batch({}, true); });
-    button("Sheet PNG", [this] { choose_sheet(); });
-    button("PNG log", [this] {
+    button(tr("Presets…"), [this] { choose_presets(); });
+    button(tr("Batch PNG"), [this] { choose_batch(); });
+    button(tr("Originals…"), [this] { choose_batch({}, true); });
+    button(tr("Sheet PNG"), [this] { choose_sheet(); });
+    button(tr("PNG log"), [this] {
         stop_slides();
         if (checking_png_ || refresh_blocked() || !worker_available()) return;
         if (pending_sync_) return resolve_sync({});
-        confirm_->present("PNG log", "Review replacements and their backups, or resume other exports.",
-            "Replacements", [this] { review_png(SingleExportJournal::first_undo); },
-            "Other exports", [this] { review_png(); });
+        confirm_->present(tr("PNG log"), tr("Review replacements and their backups, or resume other exports."),
+            tr("Replacements"), [this] { review_png(SingleExportJournal::first_undo); },
+            tr("Other exports"), [this] { review_png(); });
     });
     recovery_button_ = controls_.back();
-    button("Wallpaper…", [this] { choose_wallpaper(); });
-    button("Copy PNG", [this] { copy_image(); });
-    button("Copy files…", [this] { choose_file_copy(); });
-    button("Open with…", [this] { choose_transfer(false); });
-    button("Show in folder", [this] { choose_transfer(true); });
+    button(tr("Wallpaper…"), [this] { choose_wallpaper(); });
+    button(tr("Copy PNG"), [this] { copy_image(); });
+    button(tr("Copy files…"), [this] { choose_file_copy(); });
+    button(tr("Open with…"), [this] { choose_transfer(false); });
+    button(tr("Show in folder"), [this] { choose_transfer(true); });
     compare_button_ = controls_.size();
-    button("vs Original", [this] { begin_comparison(false); });
-    button("vs Disk", [this] { begin_comparison(true); });
-    button("Compare…", [this] { choose_reference(); });
-    button("Side by side", [this] { switch_comparison(true); });
+    button(tr("vs Original"), [this] { begin_comparison(false); });
+    button(tr("vs Disk"), [this] { begin_comparison(true); });
+    button(tr("Compare…"), [this] { choose_reference(); });
+    button(tr("Side by side"), [this] { switch_comparison(true); });
     button("A/B", [this] { switch_comparison(false); });
-    button("Wipe", [this] {
+    button(tr("Wipe"), [this] {
         if (comparison_ && comparison_->rebase) confirm_rebase(true);
         else compose_comparison(PngComparison::Wipe);
     });
-    button("Difference", [this] {
+    button(tr("Difference"), [this] {
         if (comparison_ && comparison_->rebase) confirm_rebase(false);
         else compose_comparison(PngComparison::Difference);
     });
-    button("BG: alpha", [this] {
+    button(tr("BG: alpha"), [this] {
         if (!comparison_ || exporting_) return;
         auto &layout = comparison_->layout;
         layout.background = layout.background == PngSheet::Transparent ? PngSheet::White :
                             layout.background == PngSheet::White ? PngSheet::Black : PngSheet::Transparent;
-        controls_[compare_button_ + 7]->set_text(layout.background == PngSheet::White ? "BG: white" :
-            layout.background == PngSheet::Black ? "BG: black" : "BG: alpha");
+        controls_[compare_button_ + 7]->set_text(layout.background == PngSheet::White ? tr("BG: white") :
+            layout.background == PngSheet::Black ? tr("BG: black") : tr("BG: alpha"));
         if (!comparison_->exports.empty() && layout.mode == PngComparison::Beside) update();
         else compose_comparison(layout.mode);
     });
-    button("End compare", [this] { end_comparison(); });
+    button(tr("End compare"), [this] { end_comparison(); });
     for (size_t i = compare_button_ + 3; i < controls_.size(); ++i) controls_[i]->set_enabled(false);
-    button("Save PNG copy", [this]() { if (exporting_) cancel_export(); else choose_export(); });
+    button(tr("Save PNG copy"), [this]() { if (exporting_) cancel_export(); else choose_export(); });
     confirm_ = std::make_shared<DialogPanel>();
     add_child(confirm_);
     refresh_style();
@@ -1336,7 +1336,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         end_comparison();
         if (batch_window_ && batch_window_->is_visible()) return false;
         for (const auto &window : result_windows_)
-            if (window->is_visible()) return fail("Batch export", "Close the result collection first");
+            if (window->is_visible()) return fail(tr("Batch export"), tr("Close the result collection first"));
         if (sheet_window_ && sheet_window_->is_visible()) return false;
         if (transfer_window_ && transfer_window_->is_visible()) return false;
         if (writing_list_) { writing_list_->cancel(); return false; }
@@ -1345,8 +1345,8 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
             (resize_options_ && resize_options_->is_visible())) return false;
         if (transforming()) {
-            confirm_->present("Transformation in progress", "Cancel the transformation and close?",
-                              "Cancel edit", [this] { cancel_transform(); close(); });
+            confirm_->present(tr("Transformation in progress"), tr("Cancel the transformation and close?"),
+                              tr("Cancel edit"), [this] { cancel_transform(); close(); });
             return false;
         }
         if (exporting_) {
@@ -1373,13 +1373,13 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (pending_profile_) { resolve_profile(true); return false; }
         if (!needs_resolution() && !collection_dirty_) {
             if (failed_ && !abandon_) {
-                confirm_->present("Recovery storage not confirmed", recovery_error_, "Retry",
-                    [this] { closing_ = true; retry_recovery(); }, "Close anyway", [this] { abandon_ = true; close(); });
+                confirm_->present(tr("Recovery storage not confirmed"), recovery_error_, tr("Retry"),
+                    [this] { closing_ = true; retry_recovery(); }, tr("Close anyway"), [this] { abandon_ = true; close(); });
                 return false;
             }
             if (pending_defaults_ && !defer_defaults && worker_available()) {
-                confirm_->present("Defaults not confirmed", defaults_error_ + "\nReview the intent before closing?",
-                    "Review", [this] { show_defaults(); }, "Keep and close", [this] {
+                confirm_->present(tr("Defaults not confirmed"), defaults_error_ + tr("\nReview the intent before closing?"),
+                    tr("Review"), [this] { show_defaults(); }, tr("Keep and close"), [this] {
                         defer_defaults_close_ = true;
                         close();
                     });
@@ -1443,9 +1443,9 @@ void ImageViewerWindow::choose_file() {
     cancel_open();
     if (picker_ && picker_->is_visible()) picker_->close();
     std::vector<FilePicker::Filter> filters{
-        {"Images", {std::begin(image_extensions), std::end(image_extensions)}}
+        {tr("Images"), {std::begin(image_extensions), std::end(image_extensions)}}
     };
-    picker_ = std::make_shared<FilePicker>("Open Images", false, current_file_, this, std::move(filters));
+    picker_ = std::make_shared<FilePicker>(tr("Open Images"), false, current_file_, this, std::move(filters));
     picker_->set_multiple(true);
     picker_->on_paths.connect([this, ticket = worker_->generation.load()](const Collection &files) {
         if (worker_->stopping || ticket != worker_->generation || files.empty()) return;
@@ -1459,18 +1459,18 @@ void ImageViewerWindow::choose_reference() try {
         (batch_window_ && batch_window_->is_visible())) return;
     stop_slides();
     std::vector<FilePicker::Filter> filters{
-        {"Images", {std::begin(image_extensions), std::end(image_extensions)}}
+        {tr("Images"), {std::begin(image_extensions), std::end(image_extensions)}}
     };
-    picker_ = std::make_shared<FilePicker>("Compare with image", false, current_file_, this, std::move(filters));
+    picker_ = std::make_shared<FilePicker>(tr("Compare with image"), false, current_file_, this, std::move(filters));
     picker_->set_multiple(true); // on_paths delivers the approved file and parent versions.
     picker_->on_paths.connect([this, ticket = worker_ticket()](const Collection &files) {
         if (!session_current(ticket)) return;
-        if (files.size() != 1) { fail("comparison", "Select one reference image"); return; }
+        if (files.size() != 1) { fail(tr("comparison"), tr("Select one reference image")); return; }
         begin_comparison(false, &files.front());
     });
     picker_->show();
 } catch (const std::bad_alloc &) {
-    fail(current_file_, "Not enough memory for file picker");
+    fail(current_file_, tr("Not enough memory for file picker"));
 }
 
 void ImageViewerWindow::begin_comparison(bool disk, const FilePicker::OpenFile *choice) try {
@@ -1480,10 +1480,10 @@ void ImageViewerWindow::begin_comparison(bool disk, const FilePicker::OpenFile *
     stop_slides();
     auto pair = std::make_unique<Comparison>();
     pair->reference = current_;
-    pair->label = "Original";
+    pair->label = tr("Original");
     if (disk || choice) {
         if (disk && current_->detached()) {
-            fail(current_file_, "No linked disk file; use Compare…");
+            fail(current_file_, tr("No linked disk file; use Compare…"));
             return;
         }
         pair->reference = std::make_shared<Document>();
@@ -1491,17 +1491,17 @@ void ImageViewerWindow::begin_comparison(bool disk, const FilePicker::OpenFile *
         doc.path = choice ? choice->path : current_file_;
         if (!doc.expected.lookup(doc.path) || !S_ISREG(doc.expected.info.st_mode) ||
             (choice && !doc.expected.matches_choice(*choice))) {
-            fail(doc.path, "Comparison file changed or unavailable");
+            fail(doc.path, tr("Comparison file changed or unavailable"));
             return;
         }
         doc.require_version = true;
         if (choice) doc.collection = std::make_shared<Files>(1, Entry{*choice, {}});
-        pair->label = disk ? "Disk" : filename_only(doc.path);
+        pair->label = disk ? tr("Disk") : filename_only(doc.path);
     }
     show_comparison(std::move(pair));
 } catch (const std::bad_alloc &) {
     end_comparison();
-    fail(current_file_, "Not enough memory for comparison");
+    fail(current_file_, tr("Not enough memory for comparison"));
 }
 
 void ImageViewerWindow::show_comparison(std::unique_ptr<Comparison> pair) {
@@ -1518,12 +1518,12 @@ void ImageViewerWindow::show_comparison(std::unique_ptr<Comparison> pair) {
         controls_.back()->set_enabled(false);
         batch_window_->hide();
     } else if (comparison_->rebase) {
-        controls_[compare_button_ + 5]->set_text("Apply edits");
-        controls_[compare_button_ + 6]->set_text("Reload raw");
+        controls_[compare_button_ + 5]->set_text(tr("Apply edits"));
+        controls_[compare_button_ + 6]->set_text(tr("Reload raw"));
         controls_[compare_button_ + 7]->set_enabled(false);
         controls_.back()->set_enabled(!comparison_->raw_reference);
-        controls_.back()->set_text("Save old PNG");
-    } else controls_.back()->set_text("Export pair…");
+        controls_.back()->set_text(tr("Save old PNG"));
+    } else controls_.back()->set_text(tr("Export pair…"));
     if (comparison_->exports.empty()) {
         notice_.clear();
         status_.clear();
@@ -1594,10 +1594,10 @@ void ImageViewerWindow::end_comparison(bool redraw) {
     comparison_.reset();
     is_dragging_ = false;
     if (!redraw) return;
-    controls_[compare_button_ + 5]->set_text("Wipe");
-    controls_[compare_button_ + 6]->set_text("Difference");
-    controls_[compare_button_ + 7]->set_text("BG: alpha");
-    controls_.back()->set_text("Save PNG copy");
+    controls_[compare_button_ + 5]->set_text(tr("Wipe"));
+    controls_[compare_button_ + 6]->set_text(tr("Difference"));
+    controls_[compare_button_ + 7]->set_text(tr("BG: alpha"));
+    controls_.back()->set_text(tr("Save PNG copy"));
     for (size_t i = 0; i < controls_.size(); ++i)
         controls_[i]->set_enabled(i < compare_button_ + 3 || i + 1 == controls_.size());
     request_render();
@@ -1663,10 +1663,10 @@ class ResizeOptions final : public Window {
     std::shared_ptr<TextBox> width_box_ = std::make_shared<TextBox>();
     std::shared_ptr<TextBox> height_box_ = std::make_shared<TextBox>();
     std::shared_ptr<TextBox> scale_ = std::make_shared<TextBox>();
-    std::shared_ptr<CheckBox> lock_ = std::make_shared<CheckBox>("Lock current aspect ratio", true);
-    std::shared_ptr<CheckBox> nearest_ = std::make_shared<CheckBox>("Pixel art (nearest) — off: photo (bilinear)");
+    std::shared_ptr<CheckBox> lock_ = std::make_shared<CheckBox>(tr("Lock current aspect ratio"), true);
+    std::shared_ptr<CheckBox> nearest_ = std::make_shared<CheckBox>(tr("Pixel art (nearest) — off: photo (bilinear)"));
     std::shared_ptr<Label> preview_ = std::make_shared<Label>();
-    std::shared_ptr<Button> next_ = std::make_shared<Button>("Apply");
+    std::shared_ptr<Button> next_ = std::make_shared<Button>(tr("Apply"));
 
     static int dimension(const std::string &text, int limit = PngSize::max_side) {
         int n = 0;
@@ -1696,8 +1696,8 @@ class ResizeOptions final : public Window {
 
     void validate() {
         next_->set_enabled(result_.valid());
-        preview_->set_text(result_.valid() ? "Document: " + std::to_string(result_.width) + " × " +
-                           std::to_string(result_.height) + " px" : "Use 1–16384 px per side, up to 16,777,216 pixels");
+        preview_->set_text(result_.valid() ? tr("Document: ") + std::to_string(result_.width) + " × " +
+                           std::to_string(result_.height) + " px" : tr("Use 1–16384 px per side, up to 16,777,216 pixels"));
         if (change_) change_(result_, nearest_->is_checked(), false);
         update();
     }
@@ -1721,25 +1721,25 @@ class ResizeOptions final : public Window {
 
 public:
     ResizeOptions(PngSize source, bool nearest, std::function<void(PngSize, bool, bool)> change)
-        : Window({ui_px(440), ui_px(300)}, "Resize image"), source_(source) {
+        : Window({ui_px(440), ui_px(300)}, tr("Resize image")), source_(source) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w) {
             add_child(widget);
             widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(32)});
         };
-        place(std::make_shared<Label>("Width (px)"), 16, 6, 128);
-        place(std::make_shared<Label>("Height (px)"), 156, 6, 128);
-        place(std::make_shared<Label>("Current (%)"), 296, 6, 128);
+        place(std::make_shared<Label>(tr("Width (px)")), 16, 6, 128);
+        place(std::make_shared<Label>(tr("Height (px)")), 156, 6, 128);
+        place(std::make_shared<Label>(tr("Current (%)")), 296, 6, 128);
         place(width_box_, 16, 40, 128);
         place(height_box_, 156, 40, 128);
         place(scale_, 296, 40, 128);
         place(lock_, 16, 80, 408);
         place(nearest_, 16, 120, 408);
         place(preview_, 16, 166, 408);
-        place(std::make_shared<Label>("Live preview in the main window"), 16, 198, 408);
+        place(std::make_shared<Label>(tr("Live preview in the main window")), 16, 198, 408);
         nearest_->set_checked(nearest);
-        auto original = std::make_shared<Button>("Current size");
-        auto cancel = std::make_shared<Button>("Cancel");
+        auto original = std::make_shared<Button>(tr("Current size"));
+        auto cancel = std::make_shared<Button>(tr("Cancel"));
         place(original, 16, 244, 140);
         place(cancel, 192, 244, 100);
         place(next_, 304, 244, 120);
@@ -1778,18 +1778,18 @@ ImageViewerWindow::Frame ImageViewerWindow::Preset::resolve(PngSize source) cons
 }
 
 static const char *orientation_name(Orientation t) {
-    const char *operations[] = {"No rotation", "Transpose", "Flip X", "90° CW",
-                                "Flip Y", "90° CCW", "180°", "Transpose + flip X/Y"};
+    const char *operations[] = {tr("No rotation"), tr("Transpose"), tr("Flip X"), tr("90° CW"),
+                                tr("Flip Y"), tr("90° CCW"), "180°", tr("Transpose + flip X/Y")};
     return operations[t.transpose | (t.flip_x << 1) | (t.flip_y << 2)];
 }
 
 std::string ImageViewerWindow::Preset::description() const {
     std::string text = orientation_name(frame.transform);
-    if (frame.cropped(reference)) text += " · fixed crop";
-    if (frame.resize == Frame::original(reference).resize) return text + " · native scale";
+    if (frame.cropped(reference)) text += tr(" · fixed crop");
+    if (frame.resize == Frame::original(reference).resize) return text + tr(" · native scale");
     auto size = frame.resize.size.oriented(frame.transform);
-    return text + " · grid " + std::to_string(size.width) + "×" + std::to_string(size.height) +
-           (frame.resize.nearest ? " · nearest" : " · smooth");
+    return text + tr(" · grid ") + std::to_string(size.width) + "×" + std::to_string(size.height) +
+           (frame.resize.nearest ? tr(" · nearest") : tr(" · smooth"));
 }
 
 // The batch owns a separate decoder generation and publication lock. The main
@@ -1812,7 +1812,7 @@ struct ImageViewerWindow::FileCopy {
         const auto &v = entry.version;
         if (!v.filesystem) return EAGAIN;
         if (!objects.emplace(v.filesystem, v.inode, v.generation).second) {
-            problem = "Duplicate file — select only one: " + entry.path;
+            problem = tr("Duplicate file — select only one: ") + entry.path;
             return EEXIST;
         }
         offer.files.push_back({entry.path, v});
@@ -1822,7 +1822,7 @@ struct ImageViewerWindow::FileCopy {
     int encode() {
         formats = X11Backend::encode_files(offer);
         if (!formats.empty()) return 0;
-        problem = "Unsupported path or clipboard limit exceeded. Select fewer files.";
+        problem = tr("Unsupported path or clipboard limit exceeded. Select fewer files.");
         return E2BIG;
     }
 };
@@ -1830,7 +1830,7 @@ struct ImageViewerWindow::FileCopy {
 bool ImageViewerWindow::publish_file_copy(const FileCopy &copy, const std::string &message) {
     if (closing_ || !X11Backend::instance().copy_data(backend_handle(), copy.formats, [this, message] {
             if (notice_ != message || closing_) return;
-            notice_ = "Clipboard changed · files no longer offered";
+            notice_ = tr("Clipboard changed · files no longer offered");
             update();
         })) return false;
     status_.clear();
@@ -1899,12 +1899,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
 
         std::string description() const {
             std::string text = orientation_name(transform);
-            if (window == SourceWindow::full(reference)) return text + " · full image";
+            if (window == SourceWindow::full(reference)) return text + tr(" · full image");
             auto percent = [](int64_t value, int side) {
                 auto n = (value * 10000 + side * SourceWindow::unit / 2) / (side * SourceWindow::unit);
                 return std::to_string(n / 100) + "." + std::to_string(100 + n % 100).substr(1) + "%";
             };
-            return text + " · source X " + percent(window.left, reference.width) + "–" + percent(window.right, reference.width) +
+            return text + tr(" · source X ") + percent(window.left, reference.width) + "–" + percent(window.right, reference.width) +
                 " · Y " + percent(window.top, reference.height) + "–" + percent(window.bottom, reference.height);
         }
     };
@@ -1962,13 +1962,13 @@ struct ImageViewerWindow::BatchWindow final : Window {
     bool consent_selected{};
     std::string picked_folder;
     file_version_t picked_version{};
-    std::shared_ptr<Button> browse = std::make_shared<Button>("Browse…");
-    std::shared_ptr<Button> relink = std::make_shared<Button>("Relink…");
+    std::shared_ptr<Button> browse = std::make_shared<Button>(tr("Browse…"));
+    std::shared_ptr<Button> relink = std::make_shared<Button>(tr("Relink…"));
     using Match = SingleExportJournal::Match;
     std::string link_folder;
     file_version_t link_parent{};
     std::vector<std::pair<size_t, Match>> links;
-    std::shared_ptr<CheckBox> replace_files = std::make_shared<CheckBox>("Replace existing files (ask first)");
+    std::shared_ptr<CheckBox> replace_files = std::make_shared<CheckBox>(tr("Replace existing files (ask first)"));
     enum class Operation { Load, Forget, Plan, Begin, ExportRow, Open, Reveal, List, Copy, QueueUndo, UndoRow,
                            PlanRecovery, RecoverRow, FindLinks, ApplyLinks } operation = Operation::Load;
     // A separate, transient result list. Only the original rows may be checkpointed.
@@ -1977,13 +1977,13 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::string recovery_folder;
     file_version_t recovery_parent{};
     std::optional<ExportCapacity> recovery_space;
-    std::shared_ptr<Button> recover = std::make_shared<Button>("Recover selected…");
+    std::shared_ptr<Button> recover = std::make_shared<Button>(tr("Recover selected…"));
     std::set<int> undo_selection;
-    std::shared_ptr<Button> history = std::make_shared<Button>("Next group");
-    std::shared_ptr<Button> fresh = std::make_shared<Button>("New group");
-    std::shared_ptr<Button> undo_marked = std::make_shared<Button>("Undo selected");
-    std::shared_ptr<Button> undo_all = std::make_shared<Button>("Undo all");
-    std::shared_ptr<Button> resume_undo = std::make_shared<Button>("Retry undo");
+    std::shared_ptr<Button> history = std::make_shared<Button>(tr("Next group"));
+    std::shared_ptr<Button> fresh = std::make_shared<Button>(tr("New group"));
+    std::shared_ptr<Button> undo_marked = std::make_shared<Button>(tr("Undo selected"));
+    std::shared_ptr<Button> undo_all = std::make_shared<Button>(tr("Undo all"));
+    std::shared_ptr<Button> resume_undo = std::make_shared<Button>(tr("Retry undo"));
     ImageViewerWindow &owner;
     std::shared_ptr<FilePicker> picker;
     std::shared_ptr<ListExport> results;
@@ -2005,7 +2005,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::string estimate, log_estimate;
     std::shared_ptr<Label> capacity = std::make_shared<Label>();
     std::shared_ptr<Label> log_capacity = std::make_shared<Label>();
-    std::shared_ptr<Button> recheck = std::make_shared<Button>("Recheck space");
+    std::shared_ptr<Button> recheck = std::make_shared<Button>(tr("Recheck space"));
     file_version_t parent{};
     int longest{};
     bool keep{}, nearest{}, running{}, started{}, preview{};
@@ -2013,47 +2013,47 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::shared_ptr<Export> active;
     std::shared_ptr<TextBox> destination = std::make_shared<TextBox>();
     std::shared_ptr<TextBox> limit = std::make_shared<TextBox>();
-    std::shared_ptr<CheckBox> copies = std::make_shared<CheckBox>("Keep both; off: skip conflicts", true);
-    std::shared_ptr<CheckBox> edits = std::make_shared<CheckBox>("Current crop and orientation");
-    std::shared_ptr<CheckBox> per_image = std::make_shared<CheckBox>("Use each image’s edits");
+    std::shared_ptr<CheckBox> copies = std::make_shared<CheckBox>(tr("Keep both; off: skip conflicts"), true);
+    std::shared_ptr<CheckBox> edits = std::make_shared<CheckBox>(tr("Current crop and orientation"));
+    std::shared_ptr<CheckBox> per_image = std::make_shared<CheckBox>(tr("Use each image’s edits"));
     std::shared_ptr<Label> parameters = std::make_shared<Label>();
-    std::shared_ptr<CheckBox> pixels = std::make_shared<CheckBox>("Nearest (pixel art)");
+    std::shared_ptr<CheckBox> pixels = std::make_shared<CheckBox>(tr("Nearest (pixel art)"));
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
     std::shared_ptr<ProgressBar> progress = std::make_shared<ProgressBar>();
     std::shared_ptr<Label> totals = std::make_shared<Label>();
     std::shared_ptr<Label> message = std::make_shared<Label>();
-    std::shared_ptr<Button> back = std::make_shared<Button>("Preview all");
-    std::shared_ptr<Button> action = std::make_shared<Button>("Preview selected");
-    std::shared_ptr<Button> cancel = std::make_shared<Button>("Close");
-    std::shared_ptr<Button> forget = std::make_shared<Button>("Forget record");
-    std::shared_ptr<Button> replace = std::make_shared<Button>("Use current source / new copy");
-    std::shared_ptr<Button> open_results = std::make_shared<Button>("Open PNGs");
-    std::shared_ptr<Button> copy_results = std::make_shared<Button>("Copy files");
-    std::shared_ptr<Button> compare = std::make_shared<Button>("Compare");
-    std::shared_ptr<Button> reveal = std::make_shared<Button>("Show in folder");
-    std::shared_ptr<Button> save_paths = std::make_shared<Button>("Export NUL…");
-    std::shared_ptr<Button> retry = std::make_shared<Button>("Retry selected");
+    std::shared_ptr<Button> back = std::make_shared<Button>(tr("Preview all"));
+    std::shared_ptr<Button> action = std::make_shared<Button>(tr("Preview selected"));
+    std::shared_ptr<Button> cancel = std::make_shared<Button>(tr("Close"));
+    std::shared_ptr<Button> forget = std::make_shared<Button>(tr("Forget record"));
+    std::shared_ptr<Button> replace = std::make_shared<Button>(tr("Use current source / new copy"));
+    std::shared_ptr<Button> open_results = std::make_shared<Button>(tr("Open PNGs"));
+    std::shared_ptr<Button> copy_results = std::make_shared<Button>(tr("Copy files"));
+    std::shared_ptr<Button> compare = std::make_shared<Button>(tr("Compare"));
+    std::shared_ptr<Button> reveal = std::make_shared<Button>(tr("Show in folder"));
+    std::shared_ptr<Button> save_paths = std::make_shared<Button>(tr("Export NUL…"));
+    std::shared_ptr<Button> retry = std::make_shared<Button>(tr("Retry selected"));
     std::unique_ptr<Worker> worker = std::make_unique<Worker>();
 
     BatchWindow(ImageViewerWindow &viewer, Files files, const std::string &initial, int selected,
                 std::optional<Preset> chosen, bool copy_originals, std::optional<PagePlan> plan = {})
-        : Window({ui_px(704), ui_px(plan ? 566 : 606)}, plan ? "Contact sheet pages" : copy_originals ? "Copy originals" : "Batch PNG"),
+        : Window({ui_px(viewer_span(704)), ui_px(plan ? 566 : 606)}, plan ? tr("Contact sheet pages") : copy_originals ? tr("Copy originals") : tr("Batch PNG")),
           requested_pages(plan), pages(plan), requested(chosen), preset(chosen),
           originals(copy_originals), journal(originals, bool(pages)),
           owner(viewer), initial_selection(selected), choices(std::move(files)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
             add_child(widget);
-            widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
+            widget->set_bounds({ui_px(viewer_span(x)), ui_px(y), ui_px(viewer_span(w)), ui_px(h)});
         };
-        place(std::make_shared<Label>("Output folder"), 14, 10, 126);
+        place(std::make_shared<Label>(tr("Output folder")), 14, 10, 126);
         place(destination, 144, 10, 324);
         place(relink, 474, 10, 102);
         relink->on_click.connect([this] { choose_links(); });
         place(browse, 582, 10, 108);
         browse->on_click.connect([this] {
             if (active || blocked || preview || (picker && picker->is_visible())) return;
-            picker = std::make_shared<FilePicker>(started ? "Redirect unfinished exports" : "Choose output folder",
+            picker = std::make_shared<FilePicker>(started ? tr("Redirect unfinished exports") : tr("Choose output folder"),
                                                   false, started ? "/" : destination->text(), this);
             picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
                 if (active || blocked || preview) return;
@@ -2072,21 +2072,21 @@ struct ImageViewerWindow::BatchWindow final : Window {
         });
         destination->set_text(initial);
         if (pages) {
-            place(std::make_shared<Label>("Name pattern ({page} = 0001)"), 14, 48, 258);
+            place(std::make_shared<Label>(tr("Name pattern ({page} = 0001)")), 14, 48, 258);
             place(limit, 278, 48, 412);
             limit->set_text(pages->pattern);
         } else if (originals) {
-            open_results->set_text("Open copies");
-            place(std::make_shared<Label>("JPEG, PNG, BMP · original names, extensions and embedded metadata"), 14, 48, 676);
+            open_results->set_text(tr("Open copies"));
+            place(std::make_shared<Label>(tr("JPEG, PNG, BMP · original names, extensions and embedded metadata")), 14, 48, 676);
             place(replace_files, 324, 84, 366);
-            copies->set_text("Keep both; neither: skip");
+            copies->set_text(tr("Keep both; neither: skip"));
         } else {
-            place(std::make_shared<Label>("Max edge (px, blank = original)"), 14, 48, 258);
+            place(std::make_shared<Label>(tr("Max edge (px, blank = original)")), 14, 48, 258);
             place(limit, 278, 48, 108);
             place(pixels, 398, 48, 174);
-            replace_files->set_text("Replace");
+            replace_files->set_text(tr("Replace"));
             place(replace_files, 576, 48, 114);
-            copies->set_text("Keep both");
+            copies->set_text(tr("Keep both"));
             place(edits, 220, 84, 240);
             place(per_image, 464, 84, 226);
             per_image->on_toggled.connect([this](bool on) {
@@ -2172,8 +2172,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (!confirm_forget) {
                 controls();
                 confirm_forget = true;
-                forget->set_text("Confirm forget");
-                return message->set_text("Delete this history and its backups? Output files stay on disk.");
+                forget->set_text(tr("Confirm forget"));
+                return message->set_text(tr("Delete this history and its backups? Output files stay on disk."));
             }
             operation = Operation::Forget;
             auto job = std::make_shared<Export>();
@@ -2184,11 +2184,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (active || !started) return;
             int index = list->selected();
             if (index < 0 || size_t(index) >= rows.size() || !rows[index].conflict)
-                return message->set_text("Select a changed source or output first.");
+                return message->set_text(tr("Select a changed source or output first."));
             if (rows[index].backup.phase || rows[index].undo || rows[index].state != Row::Unpublished)
-                return message->set_text("Use New group to preserve this history and its backup.");
+                return message->set_text(tr("Use New group to preserve this history and its backup."));
             if (individual && rows[index].source_changed)
-                return message->set_text("Restore the original source or start a new batch for the changed image.");
+                return message->set_text(tr("Restore the original source or start a new batch for the changed image."));
             resolve = index;
             preview = false;
             prepare(false);
@@ -2212,7 +2212,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     if (!prior_rows.empty()) return load_record();
                     preview = false;
                     controls();
-                    message->set_text("Adjust conflict handling, then preview unfinished items again.");
+                    message->set_text(tr("Adjust conflict handling, then preview unfinished items again."));
                 }
                 return;
             }
@@ -2233,7 +2233,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (picker && picker->is_visible()) return false;
             if (!active) return true;
             interrupt();
-            message->set_text("Cancelling…");
+            message->set_text(tr("Cancelling…"));
             return false;
         });
         on_close.connect([this] { shutdown(); });
@@ -2243,7 +2243,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             load_record();
         }
         else {
-            message->set_text("Cannot start export worker");
+            message->set_text(tr("Cannot start export worker"));
             action->set_enabled(false);
             back->set_enabled(false);
             forget->set_enabled(false);
@@ -2255,15 +2255,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
     void switch_group(bool vacant) {
         if (active || (picker && picker->is_visible())) return;
         if (int error = journal.select(vacant))
-            return message->set_text(error == ENOENT ? "No other saved groups." : error == ENOSPC ?
-                "History full. Forget a group to free a slot." : strerror(error));
+            return message->set_text(error == ENOENT ? tr("No other saved groups.") : error == ENOSPC ?
+                tr("History full. Forget a group to free a slot.") : viewer_error(error));
         started = recorded = false;
         list->set_entries({});
         load_record();
     }
     void load_record() {
         prior_rows.clear();
-        message->set_text("Looking for a saved batch…");
+        message->set_text(tr("Looking for a saved batch…"));
         operation = Operation::Load;
         blocked = running = preview = false;
         journal_error = 0;
@@ -2319,14 +2319,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
         undo_marked->set_enabled(review);
         undo_all->set_enabled(review);
         resume_undo->set_enabled(review && has_queued());
-        undo_marked->set_text("Undo selected");
-        undo_all->set_text("Undo all");
+        undo_marked->set_text(tr("Undo selected"));
+        undo_all->set_text(tr("Undo all"));
         pending_consent.clear();
-        retry->set_text(prior_rows.empty() ? "Retry selected" : "Apply & retry");
+        retry->set_text(prior_rows.empty() ? tr("Retry selected") : tr("Apply & retry"));
         recheck->set_enabled(worker->started && !active && (blocked || started || preview));
-        recheck->set_text(blocked ? "Reload record" : "Recheck space");
+        recheck->set_text(blocked ? tr("Reload record") : tr("Recheck space"));
         confirm_forget = false;
-        forget->set_text("Forget record");
+        forget->set_text(tr("Forget record"));
         forget->set_enabled(!active && recorded && !blocked && prior_rows.empty());
         replace->set_enabled(!active && started && !blocked && prior_rows.empty());
         for (auto button : {open_results, reveal, save_paths}) button->set_enabled(!active && started && !blocked);
@@ -2340,21 +2340,21 @@ struct ImageViewerWindow::BatchWindow final : Window {
         const bool editable = !active && !preview && !blocked;
         destination->set_enabled(editable && !started);
         browse->set_enabled(editable);
-        browse->set_text(started ? "Redirect…" : "Browse…");
+        browse->set_text(started ? tr("Redirect…") : tr("Browse…"));
         replace_files->set_enabled(editable);
         const bool options = editable && !started && !preset;
         per_image->set_enabled(options);
         limit->set_enabled(options && !per_image->is_checked());
         pixels->set_enabled(options && !per_image->is_checked());
         edits->set_enabled(options && !per_image->is_checked());
-        replace->set_text(pages ? "New copy for changed output" : "Resolve as copy");
+        replace->set_text(pages ? tr("New copy for changed output") : tr("Resolve as copy"));
         copies->set_enabled(editable);
-        cancel->set_text(active ? "Cancel" : "Close");
+        cancel->set_text(active ? tr("Cancel") : tr("Close"));
         back->set_enabled(!active && !blocked && (preview || (!started && !pages)));
-        back->set_text(!prior_rows.empty() ? "Discard redirect" : started ? "Change policy" : pages ? "Change options" : preview ? "Change selection" : "Preview all");
+        back->set_text(!prior_rows.empty() ? tr("Discard redirect") : started ? tr("Change policy") : pages ? tr("Change options") : preview ? tr("Change selection") : tr("Preview all"));
         action->set_enabled(!active && !blocked && (!pages || started || !choices.empty()));
-        action->set_text(preview ? (!prior_rows.empty() ? "Apply & resume" : started ? "Resume all ready" : originals ? "Copy originals" : "Export PNG") :
-                         started ? "Verify batch" : pages ? "Preview pages" : "Preview selected");
+        action->set_text(preview ? (!prior_rows.empty() ? tr("Apply & resume") : started ? tr("Resume all ready") : originals ? tr("Copy originals") : tr("Export PNG")) :
+                         started ? tr("Verify batch") : pages ? tr("Preview pages") : tr("Preview selected"));
         if (!active && !links.empty()) {
             for (auto button : {history, fresh, undo_marked, undo_all, resume_undo, recover, forget, replace,
                                 save_paths, copy_results, compare, browse, relink, open_results, reveal, retry, recheck})
@@ -2362,8 +2362,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
             copies->set_enabled(false);
             replace_files->set_enabled(false);
             back->set_enabled(true);
-            back->set_text("Discard mapping");
-            action->set_text("Relink verified");
+            back->set_text(tr("Discard mapping"));
+            action->set_text(tr("Relink verified"));
             action->set_enabled(std::any_of(links.begin(), links.end(), [](auto link) { return link.second == Match::Verified; }));
         }
         if (!recovered.empty()) {
@@ -2372,11 +2372,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
             copies->set_enabled(false);
             replace_files->set_enabled(false);
             back->set_enabled(idle);
-            back->set_text("Back to history");
+            back->set_text(tr("Back to history"));
             retry->set_enabled(idle);
-            retry->set_text("Skip / include");
-            recheck->set_text("Recheck");
-            action->set_text("Recover pending");
+            retry->set_text(tr("Skip / include"));
+            recheck->set_text(tr("Recheck"));
+            action->set_text(tr("Recover pending"));
             action->set_enabled(idle && recovery_space && std::any_of(recovered.begin(), recovered.end(),
                 [](const Row &item) { return item.ready && !item.skipped; }));
             bool saved = idle && std::any_of(recovered.begin(), recovered.end(), [](const Row &r) { return r.confirmed(); });
@@ -2388,14 +2388,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
     void describe_mode() {
         if (pages) {
             size_t n = started || preview ? sources->size() : choices.size();
-            return parameters->set_text(std::to_string(n) + " images · " + std::to_string(pages->count(n)) +
-                " pages · " + std::to_string(pages->layout.columns) + " columns × " + std::to_string(pages->rows) + " rows/page");
+            return parameters->set_text(std::to_string(n) + tr(" images · ") + std::to_string(pages->count(n)) +
+                tr(" pages · ") + std::to_string(pages->layout.columns) + tr(" columns × ") + std::to_string(pages->rows) + tr(" rows/page"));
         }
-        if (originals) return parameters->set_text("Byte-for-byte from disk · unsaved edits and view transforms are excluded.");
-        if (preset) return parameters->set_text("Preset · " + preset->description());
-        if (per_image->is_checked()) return parameters->set_text("Exact crop, orientation and resize per image");
-        parameters->set_text(edits->is_checked() ? "Current crop, rotation and flips for all images" :
-                                                  "Disk originals · no manual crop, rotation or flips");
+        if (originals) return parameters->set_text(tr("Byte-for-byte from disk · unsaved edits and view transforms are excluded."));
+        if (preset) return parameters->set_text(tr("Preset · ") + preset->description());
+        if (per_image->is_checked()) return parameters->set_text(tr("Exact crop, orientation and resize per image"));
+        parameters->set_text(edits->is_checked() ? tr("Current crop, rotation and flips for all images") :
+                                                  tr("Disk originals · no manual crop, rotation or flips"));
     }
     void select_sources(int selected) {
         preview = false;
@@ -2408,10 +2408,10 @@ struct ImageViewerWindow::BatchWindow final : Window {
         list->set_multiple(!pages);
         list->set_entries(std::move(items));
         list->set_selected(pages ? -1 : selected);
-        message->set_text(pages ? "All listed images will be included in order. Choose a folder and preview pages." :
-                          originals ? "Ctrl / Shift to select disk originals. Preview before copying." :
-                          preset ? "Ctrl / Shift to select. Images outside the crop bounds will be skipped." :
-                                   "Ctrl / Shift to select. Per-image mode uses original pixels for unedited images.");
+        message->set_text(pages ? tr("All listed images will be included in order. Choose a folder and preview pages.") :
+                          originals ? tr("Ctrl / Shift to select disk originals. Preview before copying.") :
+                          preset ? tr("Ctrl / Shift to select. Images outside the crop bounds will be skipped.") :
+                                   tr("Ctrl / Shift to select. Per-image mode uses original pixels for unedited images."));
         controls();
     }
     void submit(std::shared_ptr<Export> job) {
@@ -2434,20 +2434,20 @@ struct ImageViewerWindow::BatchWindow final : Window {
             controls();
             pending_consent = replacements;
             consent_selected = selected_only;
-            (selected_only ? retry : action)->set_text("Confirm replace");
-            return message->set_text("Back up and replace " + std::to_string(replacements.size()) +
-                                     " marked files? Click again to confirm.");
+            (selected_only ? retry : action)->set_text(tr("Confirm replace"));
+            return message->set_text(tr("Back up and replace ") + std::to_string(replacements.size()) +
+                                     tr(" marked files? Click again to confirm."));
         }
         if (std::none_of(rows.begin(), rows.end(), [](const Row &row) { return row.ready; }))
-            return message->set_text("No pending work. Change policy to verify again.");
+            return message->set_text(tr("No pending work. Change policy to verify again."));
         if (selected_only) {
             const auto &marks = list->selected_indices();
             if (std::none_of(marks.begin(), marks.end(), [this](int i) { return rows[i].ready; }))
-                return message->set_text("Select ready or sync-pending rows in the verified preview.");
+                return message->set_text(tr("Select ready or sync-pending rows in the verified preview."));
             for (size_t i = 0; i < rows.size(); ++i) {
                 if (!rows[i].ready || marks.count(i)) continue;
                 rows[i].ready = false;
-                if (rows[i].state != Row::Sync) rows[i].result = "Deferred";
+                if (rows[i].state != Row::Sync) rows[i].result = tr("Deferred");
             }
         }
         preview = false;
@@ -2500,7 +2500,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             }
             return false;
         };
-        if (task.cancelled || evidence.reconcile(0, true)) return reject("Output missing, replaced or unavailable");
+        if (task.cancelled || evidence.reconcile(0, true)) return reject(tr("Output missing, replaced or unavailable"));
         const bool published = evidence.outcome == Export::Published;
         File png(published ? row.path : row.temporary, O_NOFOLLOW);
         if (!published) evidence.outcome = Export::Unknown;
@@ -2510,15 +2510,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (error || !checked.capture(png.fd) ||
             !checked.matches_token(row.staged) || checked.version.changes != row.staged.changes ||
             evidence.reconcile(0, true) || published != (evidence.outcome == Export::Published))
-            return reject("Output changed or unreadable");
+            return reject(tr("Output changed or unreadable"));
         row.conflict = false;
         if (!published) {
-            row.result = "Staged; not published";
+            row.result = tr("Staged; not published");
             return true;
         }
         if (row.state != Row::Saved) row.state = Row::Sync;
         row.ready = row.state == Row::Sync;
-        row.result = row.ready ? "Published; sync pending" : "Saved · verified";
+        row.result = row.ready ? tr("Published; sync pending") : tr("Saved · verified");
         if (pin) *pin = checked;
         return true;
     }
@@ -2527,7 +2527,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (active || !started || blocked || pages || originals || (picker && picker->is_visible())) return;
         if (owner.refresh_blocked() || !owner.worker_available() || owner.pending_sync_ || owner.profile_busy_ ||
             owner.previewing_ || owner.receiving_files_ || owner.navigation_pending_)
-            return message->set_text("Finish the current viewer operation before comparing.");
+            return message->set_text(tr("Finish the current viewer operation before comparing."));
         auto review = std::make_unique<Comparison>();
         const auto &selected = list->selected_indices();
         bool matched = selected.empty();
@@ -2546,12 +2546,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
             review->exports.push_back(std::move(pair));
         }
         if (review->exports.empty() || !matched)
-            return message->set_text("Select confirmed PNGs to compare.");
+            return message->set_text(tr("Select confirmed PNGs to compare."));
         owner.stop_slides();
         owner.show_comparison(std::move(review));
     } catch (const std::bad_alloc &) {
         owner.end_comparison();
-        message->set_text("Not enough memory for comparison.");
+        message->set_text(tr("Not enough memory for comparison."));
     }
 
     std::vector<Row> &result_rows() { return recovered.empty() ? rows : recovered; }
@@ -2560,18 +2560,18 @@ struct ImageViewerWindow::BatchWindow final : Window {
         selected_rows.clear();
         for (int i : list->selected_indices()) {
             if (size_t(i) < result_rows().size() && result_rows()[i].confirmed()) selected_rows.insert(i);
-            else if (op == Operation::Copy) return message->set_text("Select only confirmed outputs. Clipboard unchanged.");
+            else if (op == Operation::Copy) return message->set_text(tr("Select only confirmed outputs. Clipboard unchanged."));
         }
-        if (selected_rows.empty()) return message->set_text("Ctrl/Shift to select confirmed files. Verify batch to refresh.");
+        if (selected_rows.empty()) return message->set_text(tr("Ctrl/Shift to select confirmed files. Verify batch to refresh."));
         operation = op;
         results = std::make_shared<ListExport>();
         if (op == Operation::Copy) clipboard = std::make_unique<FileCopy>();
         if (op != Operation::List) return run_results();
-        picker = std::make_shared<FilePicker>("Export confirmed image paths", true, "exports.files0", this,
-                                               std::vector<FilePicker::Filter>{{"NUL paths", {".files0"}}});
+        picker = std::make_shared<FilePicker>(tr("Export confirmed image paths"), true, "exports.files0", this,
+                                               std::vector<FilePicker::Filter>{{tr("NUL paths"), {".files0"}}});
         picker->set_save_extension(".files0");
         picker->on_save().connect([this](const FilePicker::SaveTarget &target) {
-            if (target.version) return message->set_text("Choose an unused name for the result list.");
+            if (target.version) return message->set_text(tr("Choose an unused name for the result list."));
             results->target = target;
             run_results();
         });
@@ -2580,7 +2580,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                             history, fresh, undo_marked, undo_all, resume_undo, recover}) button->set_enabled(false);
         list->set_enabled(false);
         picker->show();
-    } catch (const std::bad_alloc &) { controls(); message->set_text("Not enough memory for selection"); }
+    } catch (const std::bad_alloc &) { controls(); message->set_text(tr("Not enough memory for selection")); }
 
     void run_results() {
         auto job = std::make_shared<Export>();
@@ -2623,14 +2623,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 Snapshot named;
                 if (entry.audit(named) != Entry::Valid) {
                     result_rows()[index].conflict = true;
-                    result_rows()[index].result = "Output changed during verification";
+                    result_rows()[index].result = tr("Output changed during verification");
                     return EAGAIN;
                 }
             }
             if (cancelled()) return ECANCELED;
             return operation == Operation::Reveal ? Handoff::run(input, {}, nullptr, cancelled) : 0;
         };
-        message->set_text("Checking selected file versions and checksums…");
+        message->set_text(tr("Checking selected file versions and checksums…"));
         submit(job);
     }
 
@@ -2641,14 +2641,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (error) {
             if (recovered.empty()) report(false); else recovery_report();
             if (copy && !copy->problem.empty()) return message->set_text(copy->problem);
-            if (verified->phase == ListExport::Published) return message->set_text("List published; directory sync failed");
+            if (verified->phase == ListExport::Published) return message->set_text(tr("List published; directory sync failed"));
             if (operation == Operation::Reveal && error != EAGAIN) return message->set_text(Handoff::diagnosis(error));
-            return message->set_text(error == EAGAIN ? "File or destination changed. Verify batch and select again." :
-                error == E2BIG ? "Selection too large; select fewer files." : strerror(error));
+            return message->set_text(error == EAGAIN ? tr("File or destination changed. Verify batch and select again.") :
+                error == E2BIG ? tr("Selection too large; select fewer files.") : viewer_error(error));
         }
         if (operation == Operation::Copy) {
-            auto text = "Copied output files: " + std::to_string(selected_rows.size()) + " · Paste in Szponter";
-            if (!owner.publish_file_copy(*copy, text)) return message->set_text("Cannot take ownership of the X11 clipboard.");
+            auto text = tr("Copied output files: ") + std::to_string(selected_rows.size()) + tr(" · Paste in Szponter");
+            if (!owner.publish_file_copy(*copy, text)) return message->set_text(tr("Cannot take ownership of the X11 clipboard."));
             return message->set_text(text);
         }
         if (operation == Operation::Open) {
@@ -2659,11 +2659,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
             viewer->show();
             auto files = std::make_shared<Files>(std::move(verified->files));
             if (!viewer->start_open(files->front().path, files, 0, OpenMode::Next, files->size()))
-                return message->set_text("Cannot open the result collection");
+                return message->set_text(tr("Cannot open the result collection"));
         }
-        message->set_text(std::to_string(selected_rows.size()) + (operation == Operation::Open ? " images opened in a new collection" :
-            operation == Operation::Reveal ? " images sent to Szponter" : " image paths exported to " + verified->target.path));
-    } catch (const std::bad_alloc &) { message->set_text("Not enough memory for the result collection"); }
+        message->set_text(std::to_string(selected_rows.size()) + (operation == Operation::Open ? tr(" images opened in a new collection") :
+            operation == Operation::Reveal ? tr(" images sent to Szponter") : tr(" image paths exported to ") + verified->target.path));
+    } catch (const std::bad_alloc &) { message->set_text(tr("Not enough memory for the result collection")); }
     static std::string image_extension(const std::string &path) {
         auto dot = path.rfind('.');
         if (dot == std::string::npos || dot < path.rfind('/') + 1) return {};
@@ -2793,8 +2793,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 if (entry.version.filesystem) entry.pinned.version = entry.version;
                 else { st.st_dev = entry.version.generation; st.st_ino = entry.version.inode; }
             }
-            row.result = row.skipped ? "Skipped: name conflict" : row.state == Row::Saved ? "Saved" : row.state == Row::Sync ? "Sync pending" :
-                         row.state == Row::Staged ? "Check publication" : "Not published";
+            row.result = row.skipped ? tr("Skipped: name conflict") : row.state == Row::Saved ? tr("Saved") : row.state == Row::Sync ? tr("Sync pending") :
+                         row.state == Row::Staged ? tr("Check publication") : tr("Not published");
         }
         // Old records end directly in a CRC. A legacy replacement has no
         // backup, so it can never authorize removal or restoration.
@@ -2814,7 +2814,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     (row.restore_path.empty() ? row.restored.filesystem || row.undo == Row::Done :
                      !row.restored.filesystem || parent_path(row.restore_path) != parent_path(row.path) ||
                      !SingleExportJournal::stage_name(row.restore_path)))) return false;
-                if (reading && row.skipped) row.result = "Skipped";
+                if (reading && row.skipped) row.result = tr("Skipped");
             }
         }
         return io.finish();
@@ -2830,42 +2830,42 @@ struct ImageViewerWindow::BatchWindow final : Window {
             folder = destination->text();
             while (folder.size() > 1 && folder.back() == '/') folder.pop_back();
             if (folder.empty() || folder.find('\0') != std::string::npos || folder.size() >= 256)
-                return message->set_text("Enter an existing output folder");
+                return message->set_text(tr("Enter an existing output folder"));
             longest = 0;
             individual = !pages && !originals && !preset && per_image->is_checked();
             if (pages) {
                 pages->pattern = limit->text();
-                if (!pages->valid_pattern()) return message->set_text("Use one {page} and a .png suffix, e.g. album-{page}.png");
+                if (!pages->valid_pattern()) return message->set_text(tr("Use one {page} and a .png suffix, e.g. album-{page}.png"));
             } else if (!individual) for (char c : limit->text()) {
                 if (c < '0' || c > '9' || (longest = longest * 10 + c - '0') > PngSize::max_side)
-                    return message->set_text("Use a maximum edge of 1–16384 pixels");
+                    return message->set_text(tr("Use a maximum edge of 1–16384 pixels"));
             }
-            if (!pages && !individual && !longest && !limit->text().empty()) return message->set_text("Leave blank for original size");
+            if (!pages && !individual && !longest && !limit->text().empty()) return message->set_text(tr("Leave blank for original size"));
             nearest = preset ? preset->frame.resize.nearest : !individual && pixels->is_checked();
             recipe.reset();
             if (!individual && !preset && edits->is_checked()) {
                 if (!owner.current_ || owner.loading_ || owner.pasting_ || owner.transforming() || owner.cropping_)
-                    return message->set_text("Open an image and finish applying edits before previewing.");
+                    return message->set_text(tr("Open an image and finish applying edits before previewing."));
                 auto frame = owner.painted_.frame();
                 auto reference = owner.current_->original.oriented_size();
-                if (!frame.valid(reference)) return message->set_text("Invalid reference image or crop");
+                if (!frame.valid(reference)) return message->set_text(tr("Invalid reference image or crop"));
                 auto window = frame.resize.source;
                 if (frame.crop) window = window.subset(*frame.crop, frame.resize.size);
-                if (!window.fits(reference)) return message->set_text("Crop too small for relative export");
+                if (!window.fits(reference)) return message->set_text(tr("Crop too small for relative export"));
                 recipe = Recipe{reference, window, frame.transform};
             }
             parent = folder == picked_folder ? picked_version : file_version_t{};
             sources = std::make_shared<Files>();
             for (size_t i = 0; i < choices.size(); ++i)
                 if (pages || all || list->selected_indices().count(i)) sources->push_back(choices[i]);
-            if (sources->empty()) return message->set_text("Select at least one image");
+            if (sources->empty()) return message->set_text(tr("Select at least one image"));
             rows.assign(pages ? pages->count(sources->size()) : sources->size(), {});
             if (individual) for (size_t i = 0; i < rows.size(); ++i) {
                 const auto &edit = (*sources)[i].edit;
                 if (!edit) continue;
                 const auto *selected = edit->selected();
                 if (!selected)
-                    return message->set_text("Invalid collection edits for image " + std::to_string(i + 1));
+                    return message->set_text(tr("Invalid collection edits for image ") + std::to_string(i + 1));
                 rows[i].source = edit->reference;
                 rows[i].edit = *selected;
             }
@@ -2873,7 +2873,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         keep = copies->is_checked();
         overwrite = !pages && !keep && replace_files->is_checked();
         progress->set_value(0);
-        message->set_text("Checking sources and output names…");
+        message->set_text(tr("Checking sources and output names…"));
         operation = Operation::Plan;
         auto job = std::make_shared<Export>();
         job->batch_step = [this](Worker &engine, Export &task) { return plan(engine, task); };
@@ -2912,8 +2912,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 row.conflict = !overwrite || !disk.lookup(row.path) || !replaceable(disk) || access(row.path.c_str(), W_OK);
             }
             row.ready = !row.conflict;
-            row.result = row.conflict ? "Destination changed or blocked" : row.previous ? "REPLACE" :
-                         row.path != path ? "Keep both" : "Ready";
+            row.result = row.conflict ? tr("Destination changed or blocked") : row.previous ? tr("REPLACE") :
+                         row.path != path ? tr("Keep both") : tr("Ready");
             return;
         }
         std::string chosen;
@@ -2922,27 +2922,27 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (!error) {
             row.path = std::move(chosen);
             row.ready = true;
-            row.result = row.path == path ? "Ready" : parent_path(entry.path) == folder ?
-                         "Same file: keep both" : "Collision: keep both";
+            row.result = row.path == path ? tr("Ready") : parent_path(entry.path) == folder ?
+                         tr("Same file: keep both") : tr("Collision: keep both");
             return;
         }
-        if (error != EEXIST) { row.result = strerror(error); return; }
+        if (error != EEXIST) { row.result = viewer_error(error); return; }
         row.skipped = true;
         File file(path, O_NOFOLLOW);
         Snapshot disk;
         bool present = disk.capture(file.fd);
-        if (present && disk.same_object(entry.pinned)) row.result = "Skipped: same file · " + leaf;
-        else if (!overwrite || row.retained || names.reserved.count(path)) row.result = "Skipped: name conflict · " + leaf;
-        else if (!present || !replaceable(disk) || access(path.c_str(), W_OK)) row.result = "Skipped: protected · " + leaf;
+        if (present && disk.same_object(entry.pinned)) row.result = tr("Skipped: same file · ") + leaf;
+        else if (!overwrite || row.retained || names.reserved.count(path)) row.result = tr("Skipped: name conflict · ") + leaf;
+        else if (!present || !replaceable(disk) || access(path.c_str(), W_OK)) row.result = tr("Skipped: protected · ") + leaf;
         else if (disk.info.st_size <= 0 || disk.info.st_size > ExportUndoJournal::limit)
-            row.result = "Skipped: backup requires 1 B–80 MiB · " + leaf;
+            row.result = tr("Skipped: backup requires 1 B–80 MiB · ") + leaf;
         else {
             names.reserved.insert(path);
             row.path = path;
             row.previous = disk.version;
             row.skipped = false;
             row.ready = true;
-            row.result = "REPLACE";
+            row.result = tr("REPLACE");
         }
     }
 
@@ -2951,7 +2951,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         const bool new_copy = int(i) == resolve;
         if (!new_copy && row.skipped && !keep) {
             row.conflict = true;
-            row.result = "Skipped: name conflict";
+            row.result = tr("Skipped: name conflict");
             return;
         }
         if (!new_copy && row.state != Row::Unpublished && !verify(row, task)) return;
@@ -2963,11 +2963,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 // A source conflict cannot invalidate an already verified PNG
                 // or turn a directory sync retry into a second render.
                 if (published) {
-                    row.result += " · source " + std::to_string(j + 1) + " changed";
+                    row.result += tr(" · source ") + std::to_string(j + 1) + tr(" changed");
                     return;
                 }
                 row.conflict = true;
-                row.result = "Source " + std::to_string(j + 1) + " changed; restore or start a new plan";
+                row.result = tr("Source ") + std::to_string(j + 1) + tr(" changed; restore or start a new plan");
                 return;
             }
             const auto &entry = (*sources)[j];
@@ -2982,8 +2982,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 input.document->path = entry.path;
                 if (!entry.edit->selected() || !engine.decode(input) || !(size == entry.edit->reference)) {
                     row.conflict = true;
-                    row.result = "Source " + std::to_string(j + 1) + ": " +
-                                 (input.error ? input.error : "Edit dimensions do not match");
+                    row.result = tr("Source ") + std::to_string(j + 1) + ": " +
+                                 (input.error ? input.error : tr("Edit dimensions do not match"));
                     return;
                 }
             }
@@ -2995,7 +2995,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (error) {
                 row.conflict = error == EEXIST;
                 if (row.path.empty()) row.skipped = row.conflict;
-                row.result = row.conflict ? "Skipped: name conflict" : strerror(error);
+                row.result = row.conflict ? tr("Skipped: name conflict") : viewer_error(error);
                 return;
             }
             row = {};
@@ -3004,8 +3004,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         FilePicker::SaveTarget target{row.path, parent, std::nullopt};
         row.conflict = target.conflict() != nullptr;
         row.ready = !row.conflict;
-        row.result = row.conflict ? "Destination changed" : row.state == Row::Staged ? "Staged; publish" : "Ready";
-        if (row.ready && row.path.substr(row.path.rfind('/') + 1) != pages->name(i)) row.result += " · keep both";
+        row.result = row.conflict ? tr("Destination changed") : row.state == Row::Staged ? tr("Staged; publish") : tr("Ready");
+        if (row.ready && row.path.substr(row.path.rfind('/') + 1) != pages->name(i)) row.result += tr(" · keep both");
     }
 
     // Source drift is independent of the proof for an already published PNG.
@@ -3070,7 +3070,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 verify(row, task);
                 if (row.state == Row::Staged) {
                     row.conflict = true;
-                    row.result = "Reconnect original folder to check publication";
+                    row.result = tr("Reconnect original folder to check publication");
                 }
                 continue;
             }
@@ -3092,19 +3092,19 @@ struct ImageViewerWindow::BatchWindow final : Window {
             auto path = parent_path(entry.path);
             if (!dir_before.lookup(path, true) || !file.lookup(entry.path) || !dir_after.lookup(path, true)) {
                 row.source_changed = row.conflict = true;
-                row.result = "Source unavailable";
+                row.result = tr("Source unavailable");
                 continue;
             }
             if (!S_ISREG(file.info.st_mode) || !dir_before.same_object(dir_after) ||
                 ((!resolve_this || individual) && !entry.accepts(file))) {
                 row.source_changed = true;
                 row.conflict = true;
-                row.result = individual ? "Restore original" : "Source or folder changed";
+                row.result = individual ? tr("Restore original") : tr("Source or folder changed");
                 continue;
             }
             if (originals && (file.info.st_size <= 0 || image_extension(entry.path).empty())) {
                 row.skipped = true;
-                row.result = "Skipped: empty or unsupported file";
+                row.result = tr("Skipped: empty or unsupported file");
                 continue;
             }
             if (resolve_this) {
@@ -3112,7 +3112,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 int error = names.choose(folder, entry.path, true, task.cancelled, chosen, originals);
                 if (error) {
                     row.conflict = true;
-                    row.result = strerror(error);
+                    row.result = viewer_error(error);
                     continue;
                 }
                 Row replacement;
@@ -3159,7 +3159,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                         previous.info.st_size <= 0 || previous.info.st_size > ExportUndoJournal::limit) {
                         rows[i].ready = false;
                         rows[i].conflict = true;
-                        rows[i].result = "Cannot preserve previous version";
+                        rows[i].result = tr("Cannot preserve previous version");
                         continue;
                     }
                     disk.backup(previous.info.st_size);
@@ -3185,7 +3185,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 row.ready = false;
                 row.conflict = input.conflict;
                 audit_source(i);
-                row.result = input.error ? input.error : "Cannot measure image";
+                row.result = input.error ? input.error : tr("Cannot measure image");
                 continue;
             }
             auto result = output_size(row, size);
@@ -3194,7 +3194,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 row.conflict = row.source.valid();
                 row.source_changed = individual && row.conflict;
                 row.skipped = !row.conflict;
-                row.result = row.conflict ? "Source dimensions changed" : "Skipped: incompatible crop or dimensions";
+                row.result = row.conflict ? tr("Source dimensions changed") : tr("Skipped: incompatible crop or dimensions");
                 continue;
             }
             row.source = size;
@@ -3288,7 +3288,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     }
     void choose_links() {
         if (active || blocked || !recorded || preview || !recovered.empty() || (picker && picker->is_visible())) return;
-        picker = std::make_shared<FilePicker>("Find completed exports in moved folder", false, "/", this);
+        picker = std::make_shared<FilePicker>(tr("Find completed exports in moved folder"), false, "/", this);
         picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
             if (active || blocked || preview || !recorded || !recovered.empty()) return;
             link_folder = path;
@@ -3299,7 +3299,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     }
     void check_links(bool apply) {
         operation = apply ? Operation::ApplyLinks : Operation::FindLinks;
-        message->set_text(apply ? "Rechecking verified results…" : "Checking completed exports by version and checksum…");
+        message->set_text(apply ? tr("Rechecking verified results…") : tr("Checking completed exports by version and checksum…"));
         auto job = std::make_shared<Export>();
         job->batch_step = [this, apply](Worker &, Export &task) {
             using Log = SingleExportJournal;
@@ -3380,10 +3380,10 @@ struct ImageViewerWindow::BatchWindow final : Window {
                              SingleExportJournal::relocated(link_folder, path), {}});
         }
         list->set_entries(std::move(items));
-        capacity->set_text("New location: " + link_folder);
-        totals->set_text(std::to_string(verified) + " verified · " + std::to_string(ambiguous) + " ambiguous · " +
-                         std::to_string(links.size() - verified - ambiguous) + " changed or missing");
-        message->set_text("Only verified results and their undo paths will change. No images will be written.");
+        capacity->set_text(tr("New location: ") + link_folder);
+        totals->set_text(std::to_string(verified) + tr(" verified · ") + std::to_string(ambiguous) + tr(" ambiguous · ") +
+                         std::to_string(links.size() - verified - ambiguous) + tr(" changed or missing"));
+        message->set_text(tr("Only verified results and their undo paths will change. No images will be written."));
         controls();
     }
     void choose_recovery() {
@@ -3391,8 +3391,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         std::vector<size_t> indices;
         for (int index : list->selected_indices())
             if (size_t(index) < rows.size()) indices.push_back(index);
-        if (indices.empty()) return message->set_text("Ctrl/Shift: select replacements to recover their previous images.");
-        picker = std::make_shared<FilePicker>("Recover previous images to another folder", false, "/", this);
+        if (indices.empty()) return message->set_text(tr("Ctrl/Shift: select replacements to recover their previous images."));
+        picker = std::make_shared<FilePicker>(tr("Recover previous images to another folder"), false, "/", this);
         picker->choose_directory().connect([this, indices](const std::string &path, file_version_t version) {
             if (active || blocked || !recorded || preview || !recovered.empty()) return;
             recovery_indices = indices;
@@ -3408,7 +3408,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     void plan_recovery() {
         operation = Operation::PlanRecovery;
         recovery_space.reset();
-        message->set_text("Checking private backup versions, contents and available names…");
+        message->set_text(tr("Checking private backup versions, contents and available names…"));
         auto job = std::make_shared<Export>();
         job->batch_step = [this](Worker &, Export &task) {
             if (!journal.current()) return EAGAIN;
@@ -3439,24 +3439,24 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 item.ready = false;
                 item.path.clear();
                 if (backup.phase != ExportUndoJournal::Prepared) {
-                    item.result = "No confirmed backup";
+                    item.result = tr("No confirmed backup");
                     continue;
                 }
                 File input(backup_path(index), O_NOFOLLOW);
                 if (!backup.available(journal, index, input.fd, task.cancelled)) {
-                    item.result = input.fd < 0 ? "Backup missing or inaccessible" : "Backup changed or damaged";
+                    item.result = input.fd < 0 ? tr("Backup missing or inaccessible") : tr("Backup changed or damaged");
                     continue;
                 }
                 const auto &from = previous_path(index);
                 if (int error = names.choose(recovery_folder, from, true, task.cancelled, item.path, true)) {
                     item.path.clear();
-                    item.result = strerror(error);
+                    item.result = viewer_error(error);
                     continue;
                 }
                 item.directory = recovery_parent;
                 item.proof = backup.previous;
                 item.ready = true;
-                item.result = owner.filename_only(from) == owner.filename_only(item.path) ? "Verified" : "Conflict: keep both";
+                item.result = owner.filename_only(from) == owner.filename_only(item.path) ? tr("Verified") : tr("Conflict: keep both");
             }
             if (task.cancelled) return ECANCELED;
             if (!journal.current()) return EAGAIN;
@@ -3474,11 +3474,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
             const auto &item = recovered[n];
             const auto &from = previous_path(recovery_indices[n]);
             std::string label = item.result;
-            if (item.confirmed()) { ++done; label = "Recovered"; }
-            else if (item.skipped) { ++skipped; label = "Skipped · " + label; }
+            if (item.confirmed()) { ++done; label = tr("Recovered"); }
+            else if (item.skipped) { ++skipped; label = tr("Skipped · ") + label; }
             else if (item.ready || !disk) {
                 ++pending;
-                label = "Pending · " + label;
+                label = tr("Pending · ") + label;
                 if (disk && item.state == Row::Unpublished) {
                     bytes += item.proof.length;
                     disk->original(item.proof.length);
@@ -3488,15 +3488,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (!item.path.empty()) label += " → " + owner.filename_only(item.path) + " · " + std::to_string(item.proof.length) + " B";
             items.push_back({label, from + " → " + item.path, {}});
         }
-        parameters->set_text("Previous images · independent copies · exports and Undo history stay intact");
+        parameters->set_text(tr("Previous images · independent copies · exports and Undo history stay intact"));
         list->set_entries(std::move(items));
-        capacity->set_text(disk ? std::to_string(bytes) + " B needed · " + disk->summary(true) : "Recheck before recovery");
-        log_capacity->set_text("Conflicts use numbered copies. Select rows and click Skip / include to change the plan.");
+        capacity->set_text(disk ? std::to_string(bytes) + tr(" B needed · ") + disk->summary(true) : tr("Recheck before recovery"));
+        log_capacity->set_text(tr("Conflicts use numbered copies. Select rows and click Skip / include to change the plan."));
         progress->set_value(float(done) / recovered.size());
-        totals->set_text(std::to_string(done) + " recovered · " + std::to_string(pending) + " pending · " +
-                         std::to_string(skipped) + " skipped · " + std::to_string(unavailable) + " unavailable");
-        message->set_text(done ? "Select recovered files to open or show in folder. Recheck to refresh pending names." :
-                                "Review names and space. Recheck if a file or backup changes.");
+        totals->set_text(std::to_string(done) + tr(" recovered · ") + std::to_string(pending) + tr(" pending · ") +
+                         std::to_string(skipped) + tr(" skipped · ") + std::to_string(unavailable) + tr(" unavailable"));
+        message->set_text(done ? tr("Select recovered files to open or show in folder. Recheck to refresh pending names.") :
+                                tr("Review names and space. Recheck if a file or backup changes."));
         controls();
     }
     void advance_recovery() {
@@ -3504,7 +3504,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (cursor == recovered.size()) return recovery_report();
         operation = Operation::RecoverRow;
         progress->set_value(float(cursor) / recovered.size());
-        message->set_text("Recovering · " + recovered[cursor].path);
+        message->set_text(tr("Recovering · ") + recovered[cursor].path);
         list->set_selected(cursor);
         auto job = std::make_shared<Export>();
         job->batch_step = [this](Worker &engine, Export &task) {
@@ -3520,7 +3520,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (!backup.available(journal, index, input.fd, task.cancelled)) {
                 if (!task.cancelled) {
                     item.ready = false;
-                    item.result = "Backup missing, changed or damaged";
+                    item.result = tr("Backup missing, changed or damaged");
                 }
                 return EAGAIN;
             }
@@ -3546,18 +3546,18 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 item.temporary = std::move(job.temporary);
                 item.state = error ? Row::Sync : Row::Saved;
                 item.ready = bool(error);
-                item.result = error ? "Published; sync pending" : "Recovered";
+                item.result = error ? tr("Published; sync pending") : tr("Recovered");
             } else if (error && item.ready && !job.cancelled) {
-                item.result = error == EAGAIN ? "File or folder changed; recheck" : strerror(error);
+                item.result = error == EAGAIN ? tr("File or folder changed; recheck") : viewer_error(error);
             }
             ++cursor;
             if (!job.cancelled && error != ECANCELED && BatchExportJournal::classify(error) == Failure::Clear)
                 return advance_recovery();
         }
         recovery_report();
-        if (job.cancelled || error == ECANCELED) message->set_text("Cancelled. Completed files are kept; retry pending items.");
-        else if (error == EINVAL) message->set_text("Choose a different folder from the export. Go back to history to select it.");
-        else if (error) message->set_text(error == ENOSPC ? "No space left. Free space, recheck and retry pending items." : strerror(error));
+        if (job.cancelled || error == ECANCELED) message->set_text(tr("Cancelled. Completed files are kept; retry pending items."));
+        else if (error == EINVAL) message->set_text(tr("Choose a different folder from the export. Go back to history to select it."));
+        else if (error) message->set_text(error == ENOSPC ? tr("No space left. Free space, recheck and retry pending items.") : viewer_error(error));
     }
     void queue_undo(bool marked) {
         if (active || blocked || !recorded || preview || (picker && picker->is_visible())) return;
@@ -3570,14 +3570,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
             selected.insert(i);
             if (row.previous) ++replacements;
         }
-        if (selected.empty()) return message->set_text("No eligible confirmed outputs. Check selection or retry pending undo.");
+        if (selected.empty()) return message->set_text(tr("No eligible confirmed outputs. Check selection or retry pending undo."));
         if (selected != undo_selection || consent_selected != marked) {
             controls();
             undo_selection = selected;
             consent_selected = marked;
-            (marked ? undo_marked : undo_all)->set_text("Confirm");
-            return message->set_text("Remove " + std::to_string(selected.size() - replacements) + " new files and restore " +
-                std::to_string(replacements) + " backups? Click again to confirm.");
+            (marked ? undo_marked : undo_all)->set_text(tr("Confirm"));
+            return message->set_text(tr("Remove ") + std::to_string(selected.size() - replacements) + tr(" new files and restore ") +
+                std::to_string(replacements) + tr(" backups? Click again to confirm."));
         }
         for (int i : selected) rows[i].undo = Row::Queued;
         selected_rows = std::move(selected);
@@ -3592,7 +3592,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                (!selected_rows.empty() && !selected_rows.count(cursor)))) ++cursor;
         if (cursor == rows.size()) return report(false);
         operation = Operation::UndoRow;
-        message->set_text("Undo · " + rows[cursor].path);
+        message->set_text(tr("Undo · ") + rows[cursor].path);
         progress->set_value(float(cursor) / rows.size());
         auto job = std::make_shared<Export>();
         job->batch_step = [this](Worker &engine, Export &task) {
@@ -3726,7 +3726,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         int error = 0;
         if (row.previous && row.state != Row::Sync) {
             error = protect_copy(row, output);
-            if (error) output.conflict = "Backup not confirmed; destination kept";
+            if (error) output.conflict = tr("Backup not confirmed; destination kept");
             output.publication_guard = [this] { return journal.current() && backup_current(cursor); };
         }
         if (!error) error = row.state == Row::Unpublished ? convert(engine, output) : resume_stage(engine, output);
@@ -3821,9 +3821,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (!journal_error) {
                 destination->set_text(folder);
                 report(false);
-                if (operation == Operation::ApplyLinks && !job->error) return message->set_text("Verified results relinked.");
-                return message->set_text(job->error || job->cancelled ? "Relink stopped. Check folder and result versions." :
-                    "No lost completed results to relink here.");
+                if (operation == Operation::ApplyLinks && !job->error) return message->set_text(tr("Verified results relinked."));
+                return message->set_text(job->error || job->cancelled ? tr("Relink stopped. Check folder and result versions.") :
+                    tr("No lost completed results to relink here."));
             }
         }
         if (operation == Operation::PlanRecovery || operation == Operation::RecoverRow) return finish_recovery(*job);
@@ -3842,15 +3842,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (running) report(true);
             controls();
             auto cause = BatchExportJournal::classify(job->error);
-            return message->set_text(std::string("Batch journal: ") + (journal.sync_pending ? "Sync unconfirmed" :
-                cause == Failure::Clear ? strerror(job->error) : BatchExportJournal::describe(cause)) +
-                (retry_plan ? ". Recheck space and retry." : ". Reload record to retry."));
+            return message->set_text(std::string(tr("Batch journal: ")) + (journal.sync_pending ? tr("Sync unconfirmed") :
+                cause == Failure::Clear ? viewer_error(job->error) : BatchExportJournal::describe(cause)) +
+                (retry_plan ? tr(". Recheck space and retry.") : tr(". Reload record to retry.")));
         }
         if (operation == Operation::QueueUndo || operation == Operation::UndoRow) {
             if (operation == Operation::QueueUndo && job->error) return load_record();
             if (operation == Operation::UndoRow) {
-                if (job->error) rows[cursor].result = job->cancelled ? "Cancelled" :
-                    job->error == EAGAIN ? "Check file, folder or backup" : strerror(job->error);
+                if (job->error) rows[cursor].result = job->cancelled ? tr("Cancelled") :
+                    job->error == EAGAIN ? tr("Check file, folder or backup") : viewer_error(job->error);
                 ++cursor;
             }
             if (job->cancelled) return report(true);
@@ -3874,7 +3874,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 started = recorded = false;
                 progress->set_value(0);
                 select_sources(initial_selection);
-                if (choices.empty()) message->set_text("No saved batch. Open a collection to export images.");
+                if (choices.empty()) message->set_text(tr("No saved batch. Open a collection to export images."));
                 return;
             }
             recorded = started = true;
@@ -3886,8 +3886,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
             copies->set_checked(keep);
             replace_files->set_checked(overwrite);
             report(false);
-            if (pages && !choices.empty()) message->set_text("Saved pages loaded. Forget the record to use your new selection.");
-            if (requested) message->set_text("Saved batch loaded. Choose New group to use the selected preset.");
+            if (pages && !choices.empty()) message->set_text(tr("Saved pages loaded. Forget the record to use your new selection."));
+            if (requested) message->set_text(tr("Saved batch loaded. Choose New group to use the selected preset."));
             return;
         }
         if (operation == Operation::Begin) {
@@ -3904,12 +3904,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     estimate.clear();
                     log_estimate.clear();
                     report(false);
-                    return message->set_text(job->cancelled ? "Cancelled. Discard redirect to restore the saved plan." :
-                        std::string("Discard redirect or recheck: ") + strerror(job->error));
+                    return message->set_text(job->cancelled ? tr("Cancelled. Discard redirect to restore the saved plan.") :
+                        std::string(tr("Discard redirect or recheck: ")) + viewer_error(job->error));
                 }
                 controls();
-                return message->set_text(job->cancelled ? "Preview cancelled" :
-                    job->error == EAGAIN ? "Output folder changed" : strerror(job->error));
+                return message->set_text(job->cancelled ? tr("Preview cancelled") :
+                    job->error == EAGAIN ? tr("Output folder changed") : viewer_error(job->error));
             }
             preview = true;
             return report(false);
@@ -3921,19 +3921,19 @@ struct ImageViewerWindow::BatchWindow final : Window {
         row.ready = false;
         if (row.state == Row::Sync) {
             row.conflict = job->conflict != nullptr;
-            row.result = job->conflict ? job->conflict : "Published; sync unconfirmed";
+            row.result = job->conflict ? job->conflict : tr("Published; sync unconfirmed");
         }
-        else if (row.state == Row::Saved) row.result = "Saved";
+        else if (row.state == Row::Saved) row.result = tr("Saved");
         else if (row.state == Row::Staged) row.result = job->conflict ? job->conflict :
-            job->error == EAGAIN ? "Source or destination changed" : "Check staged file";
-        else if (job->cancelled) row.result = "Cancelled";
-        else if (row.failure != Failure::Clear) row.result = "Not published";
+            job->error == EAGAIN ? tr("Source or destination changed") : tr("Check staged file");
+        else if (job->cancelled) row.result = tr("Cancelled");
+        else if (row.failure != Failure::Clear) row.result = tr("Not published");
         else if (job->conflict) row.result = job->conflict;
-        else row.result = job->error == EAGAIN ? "Source or destination changed" : strerror(job->error);
+        else row.result = job->error == EAGAIN ? tr("Source or destination changed") : viewer_error(job->error);
         ++cursor;
         if (row.failure == Failure::Space || row.failure == Failure::Quota) {
             report(true);
-            return message->set_text(std::string(BatchExportJournal::describe(row.failure)) + ". Redirect unfinished items or free space and recheck.");
+            return message->set_text(std::string(BatchExportJournal::describe(row.failure)) + tr(". Redirect unfinished items or free space and recheck."));
         }
         if (job->cancelled) return report(true);
         advance();
@@ -3950,11 +3950,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
             auto &row = rows[i];
             if (stopped && row.ready) {
                 row.ready = false;
-                if (row.state != Row::Sync) row.result = "Not attempted";
+                if (row.state != Row::Sync) row.result = tr("Not attempted");
             }
             if (row.undo) {
-                auto label = row.undo == Row::Queued ? "Undo pending · " + row.result :
-                    row.previous ? std::string("Previous version restored") : std::string("New file removed");
+                auto label = row.undo == Row::Queued ? tr("Undo pending · ") + row.result :
+                    row.previous ? std::string(tr("Previous version restored")) : std::string(tr("New file removed"));
                 items.push_back({label + "   " + row.path, (*sources)[i].path, {}});
                 continue;
             }
@@ -3973,22 +3973,22 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (individual && row.edit) {
                 dimensions += " · ";
                 dimensions += orientation_name(row.edit->transform);
-                if (row.edit->cropped(row.source)) dimensions += " · cropped";
+                if (row.edit->cropped(row.source)) dimensions += tr(" · cropped");
                 if (!(row.edit->resize == Frame::original(row.source).resize))
-                    dimensions += row.edit->resize.nearest ? " · nearest" : " · smooth";
+                    dimensions += row.edit->resize.nearest ? tr(" · nearest") : tr(" · smooth");
             }
             auto prefix = pages ? "#" + std::to_string(i + 1) + " · " + pages->range(i, sources->size()) + " · " : std::string{};
             if (!pages && row.state == Row::Saved)
-                prefix = !row.previous ? "New · " : row.backup.phase == ExportUndoJournal::Prepared ?
-                    "Replaced · " : "No backup · cannot undo · ";
+                prefix = !row.previous ? tr("New · ") : row.backup.phase == ExportUndoJournal::Prepared ?
+                    tr("Replaced · ") : tr("No backup · cannot undo · ");
             if (pages) {
                 auto edits = std::count_if(sources->begin() + pages->first(i), sources->begin() + pages->end(i, sources->size()),
                                            [](const Entry &entry) { return bool(entry.edit); });
-                if (edits) prefix += std::to_string(edits) + " edited · ";
+                if (edits) prefix += std::to_string(edits) + tr(" edited · ");
             }
             if (row.source_changed) {
                 ++changed;
-                prefix += "Source changed or missing · ";
+                prefix += tr("Source changed or missing · ");
             }
             auto source = (*sources)[pages ? pages->first(i) : i].path;
             auto mapping = row.path;
@@ -3997,37 +3997,37 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 if (from.empty()) from = pages ? pages->name(i) : source;
                 mapping = from.substr(from.rfind('/') + 1) + " → " + (row.path.empty() ? "—" : row.path.substr(row.path.rfind('/') + 1));
                 source = from + " → " + row.path;
-                prefix = "Pending · " + prefix;
-            } else if (row.state >= Row::Sync && !prior_rows.empty()) prefix = "Existing · " + prefix;
+                prefix = tr("Pending · ") + prefix;
+            } else if (row.state >= Row::Sync && !prior_rows.empty()) prefix = tr("Existing · ") + prefix;
             items.push_back({prefix + reason + row.result + "   " + mapping + dimensions, source, {}});
         }
         list->set_multiple(started);
         list->set_entries(std::move(items));
         controls();
-        totals->set_text((pages ? "" : "Group " + std::to_string(journal.index() + 1) + " · ") +
-                         std::to_string(saved) + " confirmed · " + std::to_string(sync) + " need sync · " +
+        totals->set_text((pages ? "" : tr("Group ") + std::to_string(journal.index() + 1) + " · ") +
+                         std::to_string(saved) + tr(" confirmed · ") + std::to_string(sync) + tr(" need sync · ") +
                          std::to_string(unfinished) +
-                         " failed/unfinished" + (preview ? " · " + std::to_string(pending) + " ready" : "") +
-                         (changed ? " · " + std::to_string(changed) + " source issues" : ""));
+                         tr(" failed/unfinished") + (preview ? " · " + std::to_string(pending) + tr(" ready") : "") +
+                         (changed ? " · " + std::to_string(changed) + tr(" source issues") : ""));
         if (!preview) progress->set_value(float(saved) / rows.size());
-        message->set_text(!started ? "Review output names before exporting." : preview ?
-            "Ctrl/Shift: select confirmed files or retry ready rows." :
-            std::string(stopped ? "Stopped · " : "") + "Ctrl/Shift: select confirmed outputs, then Copy files to paste in Szponter.");
+        message->set_text(!started ? tr("Review output names before exporting.") : preview ?
+            tr("Ctrl/Shift: select confirmed files or retry ready rows.") :
+            std::string(stopped ? tr("Stopped · ") : "") + tr("Ctrl/Shift: select confirmed outputs, then Copy files to paste in Szponter."));
         action->set_enabled(!blocked && (!preview || pending != 0));
         retry->set_enabled(!blocked && started && preview && pending != 0);
-        if (preview && tight) message->set_text("Space may be insufficient. Retry fewer rows or choose another folder.");
-        else if (!prior_rows.empty()) message->set_text("Apply redirects all pending names. Only ready items will be written.");
-        else if (started && !preview && unfinished) message->set_text("Redirect… chooses another folder for unfinished items. Verify batch to retry here.");
-        if (!preview && has_queued()) message->set_text("Undo incomplete. Retry undo rechecks pending files and backups.");
+        if (preview && tight) message->set_text(tr("Space may be insufficient. Retry fewer rows or choose another folder."));
+        else if (!prior_rows.empty()) message->set_text(tr("Apply redirects all pending names. Only ready items will be written."));
+        else if (started && !preview && unfinished) message->set_text(tr("Redirect… chooses another folder for unfinished items. Verify batch to retry here."));
+        if (!preview && has_queued()) message->set_text(tr("Undo incomplete. Retry undo rechecks pending files and backups."));
     }
 };
 
 struct ImageViewerWindow::SheetWindow final : Window {
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
-    std::shared_ptr<CheckBox> all = std::make_shared<CheckBox>("All images (off: Ctrl / Shift selection)", true);
+    std::shared_ptr<CheckBox> all = std::make_shared<CheckBox>(tr("All images (off: Ctrl / Shift selection)"), true);
     std::shared_ptr<Label> preview = std::make_shared<Label>();
-    std::shared_ptr<Button> save = std::make_shared<Button>("Save as…");
-    std::shared_ptr<Button> copy = std::make_shared<Button>("Copy page");
+    std::shared_ptr<Button> save = std::make_shared<Button>(tr("Save as…"));
+    std::shared_ptr<Button> copy = std::make_shared<Button>(tr("Copy page"));
     std::shared_ptr<TextBox> page_box = std::make_shared<TextBox>();
     size_t copy_page{};
     std::array<std::shared_ptr<TextBox>, 4> fields;
@@ -4055,34 +4055,34 @@ struct ImageViewerWindow::SheetWindow final : Window {
         bool paginate = !fields[3]->text().empty();
         int page_number = number(page_box->text());
         copy->set_enabled(false);
-        save->set_text(paginate ? "Pages…" : "Save as…");
+        save->set_text(paginate ? tr("Pages…") : tr("Save as…"));
         if (paginate && ready && count) {
             auto n = plan.count(count);
             save->set_enabled(n != 0);
-            if (count > SheetPages::max_images) return preview->set_text("Select at most 65536 images");
+            if (count > SheetPages::max_images) return preview->set_text(tr("Select at most 65536 images"));
             if (plan.rows > 0 && layout.columns > 0 && count > SheetPages::max_pages * plan.capacity())
-                return preview->set_text("More than 4096 pages. Increase rows or columns.");
-            if (!n) return preview->set_text("Invalid rows or page size (max 16384 px/side, 16 MP)");
+                return preview->set_text(tr("More than 4096 pages. Increase rows or columns."));
+            if (!n) return preview->set_text(tr("Invalid rows or page size (max 16384 px/side, 16 MP)"));
             if (page_number < 1 || size_t(page_number) > n)
-                return preview->set_text("Choose a page from 1 to " + std::to_string(n) + " to copy");
+                return preview->set_text(tr("Choose a page from 1 to ") + std::to_string(n) + tr(" to copy"));
             copy_page = page_number - 1;
             copy->set_enabled(true);
             auto details = [&](size_t page) {
                 auto size = plan.dimensions(page, count);
                 return plan.range(page, count) + ": " + std::to_string(size.width) + "×" + std::to_string(size.height);
             };
-            return preview->set_text("Page " + std::to_string(page_number) + " of " + std::to_string(n) +
-                                     " · Images " + details(copy_page) + " px");
+            return preview->set_text(tr("Page ") + std::to_string(page_number) + tr(" of ") + std::to_string(n) +
+                                     tr(" · Images ") + details(copy_page) + " px");
         }
         auto size = layout.dimensions(count);
         save->set_enabled(ready && count <= 4096 && size.valid());
         copy_page = 0;
         copy->set_enabled(ready && count <= 4096 && size.valid() && page_number == 1);
-        preview->set_text(!ready ? "Checking source versions…" : !count ? "Select at least one image" :
-            count > 4096 ? "Enter rows per page for more than 4096 images" :
-            !size.valid() ? "Invalid layout: max 16384 px per side and 16,777,216 pixels" :
-            page_number != 1 ? "Single sheet: choose page 1 to copy" :
-            std::to_string(count) + " images · PNG " + std::to_string(size.width) + " × " +
+        preview->set_text(!ready ? tr("Checking source versions…") : !count ? tr("Select at least one image") :
+            count > 4096 ? tr("Enter rows per page for more than 4096 images") :
+            !size.valid() ? tr("Invalid layout: max 16384 px per side and 16,777,216 pixels") :
+            page_number != 1 ? tr("Single sheet: choose page 1 to copy") :
+            std::to_string(count) + tr(" images · PNG ") + std::to_string(size.width) + " × " +
             std::to_string(size.height) + " px");
     }
 
@@ -4091,13 +4091,13 @@ struct ImageViewerWindow::SheetWindow final : Window {
     }
 
     SheetWindow(ImageViewerWindow &owner, std::shared_ptr<Files> files, size_t active, uint64_t ticket)
-        : Window({ui_px(600), ui_px(470)}, "PNG contact sheet"), total(files->size()) {
+        : Window({ui_px(600), ui_px(470)}, tr("PNG contact sheet")), total(files->size()) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
             add_child(widget);
             widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
         };
-        const char *labels[] = {"Columns", "Cell (px)", "Gap (px)", "Rows/page"};
+        const char *labels[] = {tr("Columns"), tr("Cell (px)"), tr("Gap (px)"), tr("Rows/page")};
         for (int i = 0; i < 4; ++i) {
             place(std::make_shared<Label>(labels[i]), 16 + i * 112, 8, 104);
             fields[i] = std::make_shared<TextBox>();
@@ -4106,24 +4106,24 @@ struct ImageViewerWindow::SheetWindow final : Window {
             place(fields[i], 16 + i * 112, 42, 100);
             fields[i]->on_text_changed.connect([this](const auto &) { refresh(); });
         }
-        auto background = std::make_shared<Button>("Transparent");
-        place(std::make_shared<Label>("Background"), 464, 8, 120);
+        auto background = std::make_shared<Button>(tr("Transparent"));
+        place(std::make_shared<Label>(tr("Background")), 464, 8, 120);
         place(background, 464, 42, 120);
         background->on_click.connect([this, button = background.get()] {
             layout.background = layout.background == PngSheet::Transparent ? PngSheet::White :
                                 layout.background == PngSheet::White ? PngSheet::Black : PngSheet::Transparent;
-            button->set_text(layout.background == PngSheet::White ? "White" :
-                             layout.background == PngSheet::Black ? "Black" : "Transparent");
+            button->set_text(layout.background == PngSheet::White ? tr("White") :
+                             layout.background == PngSheet::Black ? tr("Black") : tr("Transparent"));
         });
         place(all, 16, 84, 568);
         place(list, 16, 120, 568, 206);
         std::vector<ListEntry> items;
         for (size_t i = 0; i < total; ++i) {
             const auto &entry = (*files)[i];
-            std::string label = i == active ? "[Current] " : "";
+            std::string label = i == active ? tr("[Current] ") : "";
             if (entry.edit) {
                 const auto *frame = entry.edit->selected();
-                if (!frame) label += "[Invalid edits] ";
+                if (!frame) label += tr("[Invalid edits] ");
                 else {
                     auto region = frame->region();
                     label += Preset{entry.edit->reference, *frame}.description() + " · " +
@@ -4137,14 +4137,14 @@ struct ImageViewerWindow::SheetWindow final : Window {
         list->set_selected(active < total ? int(active) : 0);
         list->on_selected.connect([this](int) { refresh(); });
         all->on_toggled.connect([this](bool) { refresh(); });
-        place(std::make_shared<Label>("Copy page no."), 16, 330, 116);
+        place(std::make_shared<Label>(tr("Copy page no.")), 16, 330, 116);
         page_box->set_text("1");
         place(page_box, 134, 330, 72);
         page_box->on_text_changed.connect([this](const auto &) { refresh(); });
-        place(std::make_shared<Label>("Blank rows = one PNG · Keeps edits"), 220, 330, 364);
+        place(std::make_shared<Label>(tr("Blank rows = one PNG · Keeps edits")), 220, 330, 364);
         place(preview, 16, 366, 568);
-        auto cancel = std::make_shared<Button>("Cancel");
-        auto resume = std::make_shared<Button>("Resume saved pages…");
+        auto cancel = std::make_shared<Button>(tr("Cancel"));
+        auto resume = std::make_shared<Button>(tr("Resume saved pages…"));
         place(resume, 16, 418, 194);
         place(copy, 218, 418, 124);
         resume->on_click.connect([this, &owner] {
@@ -4161,7 +4161,7 @@ struct ImageViewerWindow::SheetWindow final : Window {
             if (!owner.current_ || ticket != owner.worker_->generation || owner.transforming() ||
                 revision != owner.edit_generation_ || owner.exporting_ || owner.loading_ || owner.pasting_ ||
                 owner.cropping_ || owner.comparison_ || owner.worker_->stopping)
-                return preview->set_text("Collection changed; reopen sheet options");
+                return preview->set_text(tr("Collection changed; reopen sheet options"));
             try {
                 auto sources = std::make_shared<Files>();
                 size_t first = 0, end = total, selected = 0;
@@ -4175,11 +4175,11 @@ struct ImageViewerWindow::SheetWindow final : Window {
                     if (!all->is_checked() && !list->selected_indices().count(i)) continue;
                     if (selected++ < first) continue;
                     if (!(*files)[i].pinned.info.st_mode) {
-                        preview->set_text("Changed or unreadable: " + owner.filename_only((*files)[i].path));
+                        preview->set_text(tr("Changed or unreadable: ") + owner.filename_only((*files)[i].path));
                         return;
                     }
                     if ((*files)[i].edit && !(*files)[i].edit->selected())
-                        return preview->set_text("Invalid edits for image " + std::to_string(i + 1));
+                        return preview->set_text(tr("Invalid edits for image ") + std::to_string(i + 1));
                     sources->push_back((*files)[i]);
                 }
                 if (copying) {
@@ -4198,7 +4198,7 @@ struct ImageViewerWindow::SheetWindow final : Window {
                 if (!layout.dimensions(sources->size()).valid()) return refresh();
                 close();
                 owner.save_sheet(sources, layout, ticket);
-            } catch (const std::bad_alloc &) { preview->set_text("Not enough memory for selection"); }
+            } catch (const std::bad_alloc &) { preview->set_text(tr("Not enough memory for selection")); }
         };
         save->on_click.connect([start] { start(false); });
         copy->on_click.connect([start] { start(true); });
@@ -4217,7 +4217,7 @@ struct ImageViewerWindow::Transfer {
 
 struct ImageViewerWindow::TransferWindow : Window {
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
-    std::shared_ptr<Label> hint = std::make_shared<Label>("Checking image versions…");
+    std::shared_ptr<Label> hint = std::make_shared<Label>(tr("Checking image versions…"));
     std::shared_ptr<Button> action, secondary;
     bool reviewing{};
     TransferWindow(const char *title, const char *label, std::vector<ListEntry> items, int selected, bool multiple)
@@ -4232,13 +4232,13 @@ struct ImageViewerWindow::TransferWindow : Window {
         list->set_multiple(multiple);
         list->set_entries(std::move(items));
         list->set_selected(selected);
-        auto cancel = std::make_shared<Button>("Cancel");
+        auto cancel = std::make_shared<Button>(tr("Cancel"));
         place(cancel, 16, 370, 108, 34);
         cancel->on_click.connect([this] { close(); });
         action = std::make_shared<Button>(label);
         place(action, 144, 370, 200, 34);
         if (multiple) {
-            secondary = std::make_shared<Button>("Export current PNG first…");
+            secondary = std::make_shared<Button>(tr("Export current PNG first…"));
             place(secondary, 356, 370, 248, 34);
             secondary->set_enabled(false);
             action->set_enabled(false);
@@ -4251,25 +4251,25 @@ struct ImageViewerWindow::TransferWindow : Window {
 
 void ImageViewerWindow::choose_list_mode(const std::string &initial, std::function<void(Base)> proceed) {
     auto ticket = worker_ticket();
-    confirm_->present("NUL path list", "Portable lists use paths relative to a folder you choose.\nAbsolute lists use the original paths.",
-        "Choose base…", [this, initial, proceed, ticket] {
+    confirm_->present(tr("NUL path list"), tr("Portable lists use paths relative to a folder you choose.\nAbsolute lists use the original paths."),
+        tr("Choose base…"), [this, initial, proceed, ticket] {
             if (!session_current(ticket)) return;
-            picker_ = std::make_shared<FilePicker>("Choose collection base folder", false, initial, this);
+            picker_ = std::make_shared<FilePicker>(tr("Choose collection base folder"), false, initial, this);
             picker_->choose_directory().connect([this, proceed, ticket](const std::string &path, file_version_t token) {
-                if (!session_current(ticket)) return (void)fail(path, "View changed; choose the list again");
+                if (!session_current(ticket)) return (void)fail(path, tr("View changed; choose the list again"));
                 auto base = std::make_shared<PortableCollection>();
-                if (!base->pin(path, &token)) return (void)fail(path, PortableCollection::changed);
+                if (!base->pin(path, &token)) return (void)fail(path, tr(PortableCollection::changed));
                 proceed(std::move(base));
             });
             picker_->show();
-        }, "Absolute paths", [this, proceed, ticket] { if (session_current(ticket)) proceed({}); });
+        }, tr("Absolute paths"), [this, proceed, ticket] { if (session_current(ticket)) proceed({}); });
 }
 
 void ImageViewerWindow::choose_list_import() {
     stop_slides();
     if (refresh_blocked() || !worker_available()) return;
-    picker_ = std::make_shared<FilePicker>("Import NUL path list", false, current_file_, this,
-        std::vector<FilePicker::Filter>{{"NUL paths", {".files0"}}});
+    picker_ = std::make_shared<FilePicker>(tr("Import NUL path list"), false, current_file_, this,
+        std::vector<FilePicker::Filter>{{tr("NUL paths"), {".files0"}}});
     picker_->on_paths.connect([this](const Collection &files) {
         if (files.size() != 1) return;
         choose_list_mode(parent_path(files.front().path), [this, source = files.front()](Base base) {
@@ -4336,8 +4336,8 @@ size_t ImageViewerWindow::collect_originals(Files &files) {
 void ImageViewerWindow::choose_file_copy() try {
     stop_slides();
     if (refresh_blocked() || !worker_available()) return;
-    if (!current_) return (void)fail("Copy files", "Open an image first");
-    auto options = std::make_shared<TransferWindow>("Copy files · Ctrl+Shift+C", "Copy originals",
+    if (!current_) return (void)fail(tr("Copy files"), tr("Open an image first"));
+    auto options = std::make_shared<TransferWindow>(tr("Copy files · Ctrl+Shift+C"), tr("Copy originals"),
                                                     std::vector<ListEntry>{}, -1, true);
     auto ui = options.get();
     auto job = std::make_shared<ListExport>();
@@ -4347,29 +4347,29 @@ void ImageViewerWindow::choose_file_copy() try {
                !loading_ && !pasting_ && !exporting_ && !transforming() && !cropping_ && !comparison_ &&
                !confirm_->is_visible() && !(picker_ && picker_->is_visible());
     };
-    ui->secondary->set_text("Copy current PNG with edits");
+    ui->secondary->set_text(tr("Copy current PNG with edits"));
     ui->secondary->set_enabled(true);
     ui->secondary->on_click.connect([this, ui, ready] {
-        if (!ready()) return ui->hint->set_text("Image changed or busy. Reopen Copy files.");
+        if (!ready()) return ui->hint->set_text(tr("Image changed or busy. Reopen Copy files."));
         ui->close();
         copy_image();
     });
     ui->on_close.connect([job] { job->cancel(); });
     if (current_->detached()) {
-        ui->hint->set_text("No original file. Copy the rendered PNG or save a PNG copy first.");
-        ui->list->set_entries({{current_->clipboard_owner ? "[No file] Clipboard image" : "[No file] Recovered image", {}, {}}});
+        ui->hint->set_text(tr("No original file. Copy the rendered PNG or save a PNG copy first."));
+        ui->list->set_entries({{current_->clipboard_owner ? tr("[No file] Clipboard image") : tr("[No file] Recovered image"), {}, {}}});
         transfer_window_ = options;
         return options->show();
     }
 
     auto active = collect_originals(job->files);
     auto select = [this, job, ui, ready, weak = std::weak_ptr<TransferWindow>(options)] {
-        if (!ready()) return ui->hint->set_text("Image changed or busy. Reopen Copy files.");
+        if (!ready()) return ui->hint->set_text(tr("Image changed or busy. Reopen Copy files."));
         auto selected = ui->list->selected_indices();
-        if (selected.empty()) return ui->hint->set_text("Select at least one original file.");
+        if (selected.empty()) return ui->hint->set_text(tr("Select at least one original file."));
         for (auto i : selected) {
             if (size_t(i) >= job->files.size() || job->states[i] != Entry::Valid || !job->files[i].version.filesystem)
-                return ui->hint->set_text("Deselect missing, changed or unversioned files first.");
+                return ui->hint->set_text(tr("Deselect missing, changed or unversioned files first."));
         }
         auto result = std::make_shared<FileCopy>();
         dispatch([job, selected, result, engine = worker_.get()] {
@@ -4386,7 +4386,7 @@ void ImageViewerWindow::choose_file_copy() try {
                 Snapshot named;
                 auto state = entry.audit(named);
                 if (state != Entry::Valid) {
-                    result->problem = (state == Entry::Missing ? "Missing: " : "Changed: ") + entry.path;
+                    result->problem = (state == Entry::Missing ? tr("Missing: ") : tr("Changed: ")) + entry.path;
                     return EAGAIN;
                 }
             }
@@ -4397,57 +4397,57 @@ void ImageViewerWindow::choose_file_copy() try {
             window->list->set_enabled(true);
             window->action->set_enabled(true);
             window->secondary->set_enabled(true);
-            if (!ready()) return window->hint->set_text("Image changed or busy. Reopen Copy files.");
-            if (error) return window->hint->set_text(result->problem.empty() ? strerror(error) : result->problem);
-            auto message = "Copied originals: " + std::to_string(count) + " · Paste in Szponter";
-            if (!publish_file_copy(*result, message)) return window->hint->set_text("Cannot take ownership of the X11 clipboard.");
+            if (!ready()) return window->hint->set_text(tr("Image changed or busy. Reopen Copy files."));
+            if (error) return window->hint->set_text(result->problem.empty() ? viewer_error(error) : result->problem);
+            auto message = tr("Copied originals: ") + std::to_string(count) + tr(" · Paste in Szponter");
+            if (!publish_file_copy(*result, message)) return window->hint->set_text(tr("Cannot take ownership of the X11 clipboard."));
             window->close();
         });
         ui->list->set_enabled(false);
         ui->action->set_enabled(false);
         ui->secondary->set_enabled(false);
-        ui->hint->set_text("Checking selected originals…");
+        ui->hint->set_text(tr("Checking selected originals…"));
     };
     ui->action->on_click.connect([ui, select] {
         try { select(); }
-        catch (const std::bad_alloc &) { ui->hint->set_text("Not enough memory to copy files."); }
+        catch (const std::bad_alloc &) { ui->hint->set_text(tr("Not enough memory to copy files.")); }
     });
     dispatch([job, engine = worker_.get()] { return job->inspect(engine->generation); },
         [job, options, active](int error) {
             if (!options->is_visible()) return;
-            if (error) return options->hint->set_text(strerror(error));
+            if (error) return options->hint->set_text(viewer_error(error));
             std::vector<ListEntry> rows;
             for (size_t i = 0; i < job->files.size(); ++i) {
                 const auto &entry = job->files[i];
-                std::string tag = job->states[i] == Entry::Missing ? "[Missing] " :
-                                  job->states[i] == Entry::Changed ? "[Changed] " :
-                                  !entry.version.filesystem ? "[Unversioned] " : "";
-                if (i == active) tag += "[Current] ";
+                std::string tag = job->states[i] == Entry::Missing ? tr("[Missing] ") :
+                                  job->states[i] == Entry::Changed ? tr("[Changed] ") :
+                                  !entry.version.filesystem ? tr("[Unversioned] ") : "";
+                if (i == active) tag += tr("[Current] ");
                 rows.push_back({tag + entry.path, {}, {}});
             }
             options->list->set_entries(std::move(rows));
             options->list->set_selected(active);
-            options->hint->set_text("Ctrl/Shift: select originals in list order. Only PNG includes edits.");
+            options->hint->set_text(tr("Ctrl/Shift: select originals in list order. Only PNG includes edits."));
             options->action->set_enabled(true);
         });
     transfer_window_ = options;
     options->show();
-} catch (const std::bad_alloc &) { fail("Copy files", "Not enough memory for image list"); }
+} catch (const std::bad_alloc &) { fail(tr("Copy files"), tr("Not enough memory for image list")); }
 
 void ImageViewerWindow::choose_list_export(Base base) try {
     stop_slides();
     if (refresh_blocked() || !worker_available()) return;
-    if (!current_ || current_->detached()) return (void)fail("Export NUL", "Open a disk image first");
+    if (!current_ || current_->detached()) return (void)fail(tr("Export NUL"), tr("Open a disk image first"));
     auto job = std::make_shared<ListExport>();
     job->base = std::move(base);
     job->ticket = worker_ticket();
     auto active = collect_originals(job->files);
-    auto options = std::make_shared<TransferWindow>("Export NUL path list", "Export selected…",
+    auto options = std::make_shared<TransferWindow>(tr("Export NUL path list"), tr("Export selected…"),
                                                     std::vector<ListEntry>{}, -1, true);
-    options->secondary->set_text("Export all in order…");
+    options->secondary->set_text(tr("Export all in order…"));
     auto select = [this, job, ui = options.get()](bool all) {
         if (!session_current(job->ticket) || loading_ || exporting_ || confirm_->is_visible() ||
-            (picker_ && picker_->is_visible())) return ui->hint->set_text("View changed or busy. Reopen export.");
+            (picker_ && picker_->is_visible())) return ui->hint->set_text(tr("View changed or busy. Reopen export."));
         size_t valid = 0, missing = 0, changed = 0, bytes = 0;
         job->include.assign(job->files.size(), false);
         for (size_t i = 0; i < job->files.size(); ++i) {
@@ -4460,19 +4460,19 @@ void ImageViewerWindow::choose_list_export(Base base) try {
                 bytes += (job->base ? job->base->relative(job->files[i].path).size() : job->files[i].path.size()) + 1;
             }
         }
-        auto counts = std::to_string(valid) + " valid · " + std::to_string(missing) + " missing · " +
-                      std::to_string(changed) + " changed";
-        if (!valid) return ui->hint->set_text(counts + " — select valid images.");
+        auto counts = std::to_string(valid) + tr(" valid · ") + std::to_string(missing) + tr(" missing · ") +
+                      std::to_string(changed) + tr(" changed");
+        if (!valid) return ui->hint->set_text(counts + tr(" — select valid images."));
         if (valid > CollectionInput::max_records || bytes > CollectionInput::max_bytes)
-            return ui->hint->set_text("Select fewer images (4096 paths / 512 KiB including NULs).");
-        picker_ = std::make_shared<FilePicker>("Export NUL path list", true, "images.files0", this,
-                                               std::vector<FilePicker::Filter>{{"NUL paths", {".files0"}}});
+            return ui->hint->set_text(tr("Select fewer images (4096 paths / 512 KiB including NULs)."));
+        picker_ = std::make_shared<FilePicker>(tr("Export NUL path list"), true, "images.files0", this,
+                                               std::vector<FilePicker::Filter>{{tr("NUL paths"), {".files0"}}});
         picker_->on_save().connect([this, job, counts, skip = missing || changed](const auto &target) {
-            if (!session_current(job->ticket)) return (void)fail(target.path, "View changed; export cancelled");
+            if (!session_current(job->ticket)) return (void)fail(target.path, tr("View changed; export cancelled"));
             job->target = target;
-            confirm_->present(target.version ? "Replace existing list?" : "Export disk paths?",
-                counts + (job->base ? " · Base: " + job->base->root() : "") + "\n" + target.path,
-                skip ? "Skip & save" : target.version ? "Replace" : "Save",
+            confirm_->present(target.version ? tr("Replace existing list?") : tr("Export disk paths?"),
+                counts + (job->base ? tr(" · Base: ") + job->base->root() : "") + "\n" + target.path,
+                skip ? tr("Skip & save") : target.version ? tr("Replace") : tr("Save"),
                 [this, job] { write_list(job); });
         });
         ui->close();
@@ -4486,47 +4486,47 @@ void ImageViewerWindow::choose_list_export(Base base) try {
         [job, options, active](int error) {
             options->reviewing = false;
             if (!options->is_visible()) return;
-            if (error) return options->hint->set_text(error == EAGAIN ? PortableCollection::changed : strerror(error));
+            if (error) return options->hint->set_text(error == EAGAIN ? tr(PortableCollection::changed) : viewer_error(error));
             std::vector<ListEntry> items;
             for (size_t i = 0; i < job->files.size(); ++i) {
-                const char *tag = job->states[i] == Entry::Missing ? "[Missing] " :
-                                  job->states[i] == Entry::Changed ? "[Changed] " : "[Valid] ";
+                const char *tag = job->states[i] == Entry::Missing ? tr("[Missing] ") :
+                                  job->states[i] == Entry::Changed ? tr("[Changed] ") : tr("[Valid] ");
                 auto name = job->files[i].path;
                 if (job->base) {
                     auto relative = job->base->relative(name);
-                    if (relative.empty()) tag = "[Outside base] ";
+                    if (relative.empty()) tag = tr("[Outside base] ");
                     else name = std::move(relative);
                 }
                 items.push_back({tag + name, {}, {}});
             }
             options->list->set_entries(std::move(items));
             options->list->set_selected(active);
-            options->hint->set_text("Ctrl/Shift to select. Disk paths only; edits are not saved.");
+            options->hint->set_text(tr("Ctrl/Shift to select. Disk paths only; edits are not saved."));
             options->action->set_enabled(true);
             options->secondary->set_enabled(true);
         });
     transfer_window_ = options;
     options->show();
-} catch (const std::bad_alloc &) { fail("Export NUL", "Not enough memory for image list"); }
+} catch (const std::bad_alloc &) { fail(tr("Export NUL"), tr("Not enough memory for image list")); }
 
 void ImageViewerWindow::write_list(const std::shared_ptr<ListExport> &job) try {
-    if (!session_current(job->ticket) || writing_list_) return (void)fail(job->target.path, "View changed or busy");
+    if (!session_current(job->ticket) || writing_list_) return (void)fail(job->target.path, tr("View changed or busy"));
     dispatch([job, engine = worker_.get()] { return job->save(engine->generation); }, [this, job](int error) {
         writing_list_.reset();
         notice_.clear();
         if (error) return (void)fail(job->target.path, job->phase == ListExport::Published ?
-            "List published; directory sync failed" : job->base && !job->base->current() ? PortableCollection::changed :
-            error == EAGAIN ? "Source or target changed; review again" :
-            error == EACCES ? "Choose a separate writable list file" :
-            error == ECANCELED ? "List export cancelled" : strerror(error));
-        notice_ = "Exported NUL list: " + job->target.path;
+            tr("List published; directory sync failed") : job->base && !job->base->current() ? tr(PortableCollection::changed) :
+            error == EAGAIN ? tr("Source or target changed; review again") :
+            error == EACCES ? tr("Choose a separate writable list file") :
+            error == ECANCELED ? tr("List export cancelled") : viewer_error(error));
+        notice_ = tr("Exported NUL list: ") + job->target.path;
         update();
     });
     writing_list_ = job;
     status_.clear();
-    notice_ = "Saving paths… Esc to cancel";
+    notice_ = tr("Saving paths… Esc to cancel");
     update();
-} catch (const std::bad_alloc &) { fail(job->target.path, "Not enough memory for export"); }
+} catch (const std::bad_alloc &) { fail(job->target.path, tr("Not enough memory for export")); }
 
 bool ImageViewerWindow::transfer_current(const Transfer &request) const {
     return current_ && session_current(request.ticket) && request.edit == edit_generation_ &&
@@ -4536,7 +4536,7 @@ bool ImageViewerWindow::transfer_current(const Transfer &request) const {
 void ImageViewerWindow::choose_transfer(bool folder) try {
     stop_slides();
     if (refresh_blocked() || !worker_available()) return;
-    if (!current_) return (void)fail("SzpontView", "Open an image first");
+    if (!current_) return (void)fail("SzpontView", tr("Open an image first"));
     if (pending_sync_) return resolve_sync({});
     const bool detached = current_->detached();
     const size_t active = current_->collection ? current_->position : 0;
@@ -4546,10 +4546,10 @@ void ImageViewerWindow::choose_transfer(bool folder) try {
     if (!detached) (*files)[active] = {{current_file_, displayed_.token(), current_->source_parent}, displayed_};
     std::vector<ListEntry> items;
     for (size_t i = 0; i < files->size(); ++i)
-        items.push_back({detached ? "Current image (no source file)" :
-                         (i == active ? "[Current] " : "") + (*files)[i].path, {}, {}});
-    auto options = std::make_shared<TransferWindow>(folder ? "Show in folder" : "Open with",
-        folder ? "Show source folders" : "Open originals…", std::move(items), active, true);
+        items.push_back({detached ? tr("Current image (no source file)") :
+                         (i == active ? tr("[Current] ") : "") + (*files)[i].path, {}, {}});
+    auto options = std::make_shared<TransferWindow>(folder ? tr("Show in folder") : tr("Open with"),
+        folder ? tr("Show source folders") : tr("Open originals…"), std::move(items), active, true);
     auto select = [this, files, active, folder, ui = options.get(), ticket = worker_ticket(), edit = edit_generation_]
                   (bool export_png) {
         try {
@@ -4558,42 +4558,42 @@ void ImageViewerWindow::choose_transfer(bool folder) try {
             request->edit = edit;
             request->folder = folder;
             if (!transfer_current(*request) || exporting_ || pending_sync_ || confirm_->is_visible() ||
-                (picker_ && picker_->is_visible())) return ui->hint->set_text("Image changed or busy. Reopen this dialog.");
+                (picker_ && picker_->is_visible())) return ui->hint->set_text(tr("Image changed or busy. Reopen this dialog."));
             for (size_t i = 0; i < files->size(); ++i) {
                 if (!ui->list->selected_indices().count(i)) continue;
                 const auto &file = (*files)[i];
                 if (export_png && i == active) request->active = request->files.size();
                 else if (!file.pinned.info.st_mode)
-                    return ui->hint->set_text("Changed or unavailable: " + filename_only(file.path));
+                    return ui->hint->set_text(tr("Changed or unavailable: ") + filename_only(file.path));
                 request->files.push_back(file);
             }
             if (request->files.empty() || (export_png && request->active == SIZE_MAX))
-                return ui->hint->set_text(export_png ? "Select the current image to export it." : "Select an image.");
+                return ui->hint->set_text(export_png ? tr("Select the current image to export it.") : tr("Select an image."));
             ui->close();
             if (export_png) choose_export({}, request);
             else send_transfer(request);
-        } catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for selection"); }
+        } catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory for selection")); }
     };
     options->action->on_click.connect([select] { select(false); });
     options->secondary->on_click.connect([select] { select(true); });
     pin_sources(files, worker_ticket(), *options, [options, detached, dirty = unsaved_](int error) {
-        if (error) return options->hint->set_text("Cannot verify selection. Reopen this dialog.");
-        options->hint->set_text(detached ? "Export a PNG to continue." : dirty ?
-            "Unsaved edits: use disk originals or export the current image first." :
-            "Ctrl/Shift to select. Only the current image can be exported here.");
+        if (error) return options->hint->set_text(tr("Cannot verify selection. Reopen this dialog."));
+        options->hint->set_text(detached ? tr("Export a PNG to continue.") : dirty ?
+            tr("Unsaved edits: use disk originals or export the current image first.") :
+            tr("Ctrl/Shift to select. Only the current image can be exported here."));
         options->action->set_enabled(!detached);
         options->secondary->set_enabled(true);
     });
     transfer_window_ = options;
     options->show();
-} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for selection"); }
+} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory for selection")); }
 
 void ImageViewerWindow::send_transfer(std::shared_ptr<Transfer> request, std::string app) try {
     if (!transfer_current(*request) || transfer_busy_ || exporting_)
-        return (void)fail(current_file_, "Image changed or busy; select again");
+        return (void)fail(current_file_, tr("Image changed or busy; select again"));
     const bool discover = !request->folder && app.empty();
     status_.clear();
-    notice_ = discover ? "Finding compatible applications…" : "Opening selection…";
+    notice_ = discover ? tr("Finding compatible applications…") : tr("Opening selection…");
     dispatch([request, discover, app, engine = worker_.get()]() -> int {
         auto cancelled = [&] { return engine->generation != request->ticket; };
         Handoff::Input input;
@@ -4615,15 +4615,15 @@ void ImageViewerWindow::send_transfer(std::shared_ptr<Transfer> request, std::st
         if (error) {
             fail(request->failed_path.empty() ? "xdg-open" : request->failed_path, Handoff::diagnosis(error));
         } else if (!discover) {
-            notice_ = request->folder ? "Opened containing folders" : "Opened selection";
+            notice_ = request->folder ? tr("Opened containing folders") : tr("Opened selection");
             update();
-        } else if (!transfer_current(*request)) fail(current_file_, "Document changed; select again");
-        else if (request->apps.empty()) fail("Open with", "No other application supports the selection");
+        } else if (!transfer_current(*request)) fail(current_file_, tr("Document changed; select again"));
+        else if (request->apps.empty()) fail(tr("Open with"), tr("No other application supports the selection"));
         else {
             std::vector<ListEntry> rows;
             for (const auto &[id, name] : request->apps) rows.push_back({name + "  ·  " + id, {}, {}});
-            auto options = std::make_shared<TransferWindow>("Open with", "Open", std::move(rows), 0, false);
-            options->hint->set_text("Choose an application for " + std::to_string(request->files.size()) + " image(s)");
+            auto options = std::make_shared<TransferWindow>(tr("Open with"), tr("Open"), std::move(rows), 0, false);
+            options->hint->set_text(tr("Choose an application for ") + std::to_string(request->files.size()) + tr(" image(s)"));
             options->action->on_click.connect([this, request, ui = options.get()] {
                 int index = ui->list->selected();
                 if (index < 0 || size_t(index) >= request->apps.size()) return;
@@ -4637,7 +4637,7 @@ void ImageViewerWindow::send_transfer(std::shared_ptr<Transfer> request, std::st
     });
     transfer_busy_ = true;
     update();
-} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory to open selection"); }
+} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory to open selection")); }
 
 void ImageViewerWindow::choose_sheet() try {
     stop_slides();
@@ -4667,12 +4667,12 @@ void ImageViewerWindow::choose_sheet() try {
     auto options = std::make_shared<SheetWindow>(*this, files,
         active < files->size() && (*files)[active].path == current_file_ ? active : SIZE_MAX, ticket);
     pin_sources(files, ticket, *options, [options](int error) {
-        if (error) options->preview->set_text("Cannot capture collection; reopen sheet options");
+        if (error) options->preview->set_text(tr("Cannot capture collection; reopen sheet options"));
         else { options->ready = true; options->refresh(); }
     });
     sheet_window_ = options;
     options->show();
-} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for contact sheet"); }
+} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory for contact sheet")); }
 
 void ImageViewerWindow::pin_sources(std::shared_ptr<Files> files, uint64_t ticket, Window &window,
                                     std::function<void(int)> ready) {
@@ -4700,14 +4700,14 @@ void ImageViewerWindow::pin_sources(std::shared_ptr<Files> files, uint64_t ticke
 void ImageViewerWindow::save_sheet(std::shared_ptr<const Files> files, PngSheet layout,
                                    uint64_t ticket) try {
     if (refresh_blocked() || pending_sync_ || ticket != worker_->generation)
-        return (void)fail(current_file_, "Collection changed; reopen sheet options");
-    picker_ = std::make_shared<FilePicker>("Save contact sheet", true, "contact-sheet.png", this,
+        return (void)fail(current_file_, tr("Collection changed; reopen sheet options"));
+    picker_ = std::make_shared<FilePicker>(tr("Save contact sheet"), true, "contact-sheet.png", this,
                                            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
     picker_->set_save_extension(".png");
     picker_->on_save().connect([this, files, layout, ticket, frame = painted_.frame()](const auto &target) {
         if (worker_->stopping || exporting_ || loading_ || pending_sync_ || transforming() ||
             ticket != worker_->generation || !(frame == painted_.frame()))
-            return (void)fail(target.path, "Collection changed; sheet cancelled");
+            return (void)fail(target.path, tr("Collection changed; sheet cancelled"));
         auto job = std::make_shared<Export>();
         job->sheet = files;
         job->layout = layout;
@@ -4719,7 +4719,7 @@ void ImageViewerWindow::save_sheet(std::shared_ptr<const Files> files, PngSheet 
         submit_export(job);
     });
     picker_->show();
-} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for contact sheet"); }
+} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory for contact sheet")); }
 
 struct ImageViewerWindow::PresetWindow final : Window {
     using Catalog = std::vector<std::pair<std::string, Preset>>;
@@ -4742,17 +4742,17 @@ struct ImageViewerWindow::PresetWindow final : Window {
     Catalog incoming;
     std::vector<Choice> choices;
     std::vector<std::shared_ptr<Widget>> management, review;
-    std::shared_ptr<Button> include = std::make_shared<Button>("Include");
-    std::shared_ptr<Button> replace = std::make_shared<Button>("Replace");
-    std::shared_ptr<Button> commit = std::make_shared<Button>("Import");
+    std::shared_ptr<Button> include = std::make_shared<Button>(tr("Include"));
+    std::shared_ptr<Button> replace = std::make_shared<Button>(tr("Replace"));
+    std::shared_ptr<Button> commit = std::make_shared<Button>(tr("Import"));
     std::shared_ptr<Label> summary = std::make_shared<Label>();
     std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
     std::shared_ptr<Label> message = std::make_shared<Label>();
-    std::shared_ptr<Button> apply = std::make_shared<Button>("Apply to image");
-    std::shared_ptr<Button> batch = std::make_shared<Button>("Batch PNG…");
-    std::shared_ptr<Button> save = std::make_shared<Button>("Save current edits");
-    std::shared_ptr<Button> remove = std::make_shared<Button>("Delete");
+    std::shared_ptr<Button> apply = std::make_shared<Button>(tr("Apply to image"));
+    std::shared_ptr<Button> batch = std::make_shared<Button>(tr("Batch PNG…"));
+    std::shared_ptr<Button> save = std::make_shared<Button>(tr("Save current edits"));
+    std::shared_ptr<Button> remove = std::make_shared<Button>(tr("Delete"));
     std::string confirmation;
 
     static bool valid_name(const std::string &s) {
@@ -4780,39 +4780,39 @@ struct ImageViewerWindow::PresetWindow final : Window {
         if (ticket == owner.worker_ticket() && owner.current_ && !owner.loading_ && !owner.pasting_ &&
             !owner.exporting_ && !owner.comparison_ && !owner.cropping_ && !owner.transforming() &&
             !owner.confirm_->is_visible() && owner.painted_.frame() == current.frame) return true;
-        message->set_text("Image changed or busy. Reopen Presets.");
+        message->set_text(tr("Image changed or busy. Reopen Presets."));
         return false;
     }
     void change(bool erase) try {
         if (mode != Mode::Manage || picking() || !unchanged()) return;
         auto key = name->text();
-        if (!valid_name(key)) return message->set_text("Use 1–64 bytes, no slash, control characters or outer spaces.");
+        if (!valid_name(key)) return message->set_text(tr("Use 1–64 bytes, no slash, control characters or outer spaces."));
         auto next = catalog;
         auto found = std::find_if(next.begin(), next.end(), [&](const auto &item) { return item.first == key; });
         if (found == next.end()) {
-            if (erase) return message->set_text("Select the preset to delete.");
-            if (next.size() >= 128) return message->set_text("Delete a preset first (128 maximum).");
+            if (erase) return message->set_text(tr("Select the preset to delete."));
+            if (next.size() >= 128) return message->set_text(tr("Delete a preset first (128 maximum)."));
             next.emplace_back(key, current);
         } else {
-            auto action = (erase ? "Delete " : "Replace ") + key;
+            auto action = (erase ? tr("Delete ") : tr("Replace ")) + key;
             if (confirmation != action) {
                 confirmation = action;
-                return message->set_text(action + "? Click again to confirm.");
+                return message->set_text(action + tr("? Click again to confirm."));
             }
             if (erase) next.erase(found);
             else found->second = current;
         }
         confirmation.clear();
-        publish(std::move(next), erase ? "" : key, erase ? "Preset deleted." : "Preset saved for this account.");
-    } catch (const std::bad_alloc &) { message->set_text("Not enough memory to save presets."); }
+        publish(std::move(next), erase ? "" : key, erase ? tr("Preset deleted.") : tr("Preset saved for this account."));
+    } catch (const std::bad_alloc &) { message->set_text(tr("Not enough memory to save presets.")); }
 
     void publish(Catalog next, const std::string &key, const std::string &notice) {
         Profile file(profile);
         std::string actual, bytes, error;
         file_version_t observed{}, installed{};
         if (!snapshot(file, true, actual, observed) || !ViewerProfile::exact(version, observed) || actual != base)
-            return message->set_text("Preset file changed or unavailable. Reopen Presets.");
-        if (!transfer(next, bytes, false)) return message->set_text("Invalid preset data.");
+            return message->set_text(tr("Preset file changed or unavailable. Reopen Presets."));
+        if (!transfer(next, bytes, false)) return message->set_text(tr("Invalid preset data."));
         auto result = file.publish([&](FILE *out) {
             return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
         }, {}, error, [&](int fd, const std::string &) {
@@ -4821,7 +4821,7 @@ struct ImageViewerWindow::PresetWindow final : Window {
                    BatchExportJournal::read_bytes(fd, check, 32768) && check == bytes;
         });
         if (result != ProfileSave::Saved) return message->set_text(result == ProfileSave::PublishedUnsynced ?
-            "Published; sync unconfirmed. Reopen Presets." : "Cannot confirm save. Reopen Presets.");
+            tr("Published; sync unconfirmed. Reopen Presets.") : tr("Cannot confirm save. Reopen Presets."));
         catalog = std::move(next);
         base = std::move(bytes);
         version = installed;
@@ -4876,7 +4876,7 @@ struct ImageViewerWindow::PresetWindow final : Window {
         for (auto &w : management) w->set_visible(false);
         for (auto &w : review) w->set_visible(true);
         replace->set_visible(mode == Mode::Import);
-        commit->set_text(mode == Mode::Import ? "Import" : "Save as…");
+        commit->set_text(mode == Mode::Import ? tr("Import") : tr("Save as…"));
         show_plan(0);
         set_focused_widget(list.get());
     }
@@ -4890,14 +4890,14 @@ struct ImageViewerWindow::PresetWindow final : Window {
             bool skip = choice.action == Action::Skip, overwrite = choice.action == Action::Replace;
             count += !skip;
             replacements += overwrite;
-            const char *label = skip ? "Skip" : overwrite ? "Replace" : choice.conflict >= 0 ? "Keep both" : "Include";
+            const char *label = skip ? tr("Skip") : overwrite ? tr("Replace") : choice.conflict >= 0 ? tr("Keep both") : tr("Include");
             entries.push_back({std::string(label) + "   " + (skip || overwrite ? key : choice.destination),
                                preset.description(), {}});
         }
         bool full = mode == Mode::Import && catalog.size() + count - replacements > 128;
-        summary->set_text(std::string(mode == Mode::Import ? "Import " : "Export ") + std::to_string(count) +
-            " of " + std::to_string(choices.size()) + (full ? " · Over 128 presets — skip or replace entries" :
-            replacements ? " · Replacing " + std::to_string(replacements) : " · Select a row to change its action"));
+        summary->set_text(std::string(mode == Mode::Import ? tr("Import ") : tr("Export ")) + std::to_string(count) +
+            tr(" of ") + std::to_string(choices.size()) + (full ? tr(" · Over 128 presets — skip or replace entries") :
+            replacements ? tr(" · Replacing ") + std::to_string(replacements) : tr(" · Select a row to change its action")));
         commit->set_enabled(count && !full);
         list->set_entries(std::move(entries), true);
         list->set_selected(selected);
@@ -4911,40 +4911,40 @@ struct ImageViewerWindow::PresetWindow final : Window {
             for (auto &c : choices) c.action = action;
         } else if (action != Action::Replace || choices[i].conflict >= 0) choices[i].action = action;
         show_plan(i);
-    } catch (const std::bad_alloc &) { message->set_text("Not enough memory for preview."); }
+    } catch (const std::bad_alloc &) { message->set_text(tr("Not enough memory for preview.")); }
 
     void load(const Collection &files) try {
-        if (files.size() != 1) return message->set_text("Select one SVT1 preset file.");
+        if (files.size() != 1) return message->set_text(tr("Select one SVT1 preset file."));
         const auto &choice = files.front();
         File file(choice.path, O_NOFOLLOW);
         Snapshot before, after;
         if (!before.capture(file.fd) || !S_ISREG(before.info.st_mode) || !before.matches_choice(choice) ||
             before.info.st_size < 12 || before.info.st_size > 32768)
-            return message->set_text("Unavailable, changed or invalid preset file (32 KiB maximum).");
+            return message->set_text(tr("Unavailable, changed or invalid preset file (32 KiB maximum)."));
         // Portable copies need not have the private profile's UID or mode.
         std::string bytes(before.info.st_size, '\0');
         Catalog items;
         if (!ViewerProfile::read_bytes(file.fd, reinterpret_cast<unsigned char *>(bytes.data()), bytes.size()) ||
             !after.lookup(choice.path) || !before.matches(after) || !after.matches_choice(choice) ||
             !transfer(items, bytes, true) || items.empty())
-            return message->set_text("Empty, damaged or changed SVT1 file. Nothing imported.");
+            return message->set_text(tr("Empty, damaged or changed SVT1 file. Nothing imported."));
         preview(Mode::Import, std::move(items));
-    } catch (const std::bad_alloc &) { message->set_text("Not enough memory to preview presets."); }
+    } catch (const std::bad_alloc &) { message->set_text(tr("Not enough memory to preview presets.")); }
 
     static const char *write_copy(const FilePicker::SaveTarget &target, const std::string &bytes) {
-        if (target.version) return "Choose an unused file name for the preset copy.";
+        if (target.version) return tr("Choose an unused file name for the preset copy.");
         auto folder = parent_path(target.path);
         File directory(folder, O_DIRECTORY | O_NOFOLLOW);
         file_version_t parent{}, staged{};
         uint64_t nonce;
         if (!target.parent.filesystem || fversion(directory.fd, &parent) || !ViewerProfile::same(parent, target.parent) ||
-            getentropy(&nonce, sizeof nonce)) return "Cannot verify export directory.";
+            getentropy(&nonce, sizeof nonce)) return tr("Cannot verify export directory.");
         auto leaf = ".sv-presets-" + std::to_string(nonce);
         auto temporary = folder + (folder == "/" ? "" : "/") + leaf;
         if (temporary == target.path || temporary.size() >= 256 || target.path.size() >= 256)
-            return "Choose a shorter file path.";
+            return tr("Choose a shorter file path.");
         int fd = openat(directory.fd, leaf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd < 0) return "Cannot stage preset copy.";
+        if (fd < 0) return tr("Cannot stage preset copy.");
         size_t at = 0;
         while (at < bytes.size()) {
             auto n = write(fd, bytes.data() + at, bytes.size() - at);
@@ -4959,31 +4959,31 @@ struct ImageViewerWindow::PresetWindow final : Window {
         if (!synced || !known || closed || fversion(directory.fd, &parent) || !ViewerProfile::same(parent, target.parent) ||
             szpont_publish_sibling(temporary.c_str(), target.path.c_str(), &staged, nullptr, &parent, epoch)) {
             if (known) szpont_publish_file(temporary.c_str(), nullptr, 0, &staged, nullptr);
-            return "Cannot confirm export. Check destination and available space.";
+            return tr("Cannot confirm export. Check destination and available space.");
         }
-        return fsync(directory.fd) ? "Preset copy published; directory sync unconfirmed." : nullptr;
+        return fsync(directory.fd) ? tr("Preset copy published; directory sync unconfirmed.") : nullptr;
     }
 
     void choose_file(bool exporting, std::string bytes = {}) try {
         if (picking()) return;
         confirmation.clear();
-        picker = std::make_shared<FilePicker>(exporting ? "Export presets" : "Import presets", exporting,
-            exporting ? "presets.svt" : "", this, std::vector<FilePicker::Filter>{{"SVT1 presets", {".svt"}}});
+        picker = std::make_shared<FilePicker>(exporting ? tr("Export presets") : tr("Import presets"), exporting,
+            exporting ? "presets.svt" : "", this, std::vector<FilePicker::Filter>{{tr("SVT1 presets"), {".svt"}}});
         if (exporting) {
             picker->set_save_extension(".svt");
             picker->on_save().connect([this, bytes = std::move(bytes)](const auto &target) {
                 try {
                     if (auto error = write_copy(target, bytes)) return message->set_text(error);
                     manage("");
-                    message->set_text("Selected presets exported.");
-                } catch (const std::bad_alloc &) { message->set_text("Cannot confirm export. Check destination."); }
+                    message->set_text(tr("Selected presets exported."));
+                } catch (const std::bad_alloc &) { message->set_text(tr("Cannot confirm export. Check destination.")); }
             });
         } else {
             picker->set_multiple(true);
             picker->on_paths.connect([this](const Collection &files) { load(files); });
         }
         picker->show();
-    } catch (const std::bad_alloc &) { message->set_text("Not enough memory for file picker."); }
+    } catch (const std::bad_alloc &) { message->set_text(tr("Not enough memory for file picker.")); }
 
     void finish_plan() try {
         if (picking() || mode == Mode::Manage) return;
@@ -4998,22 +4998,22 @@ struct ImageViewerWindow::PresetWindow final : Window {
             else next.emplace_back(c.destination, preset);
             if (first.empty()) first = c.action == Action::Replace ? key : c.destination;
         }
-        if (first.empty() || next.size() > 128) return message->set_text("Select presets within the 128-entry limit.");
-        if (mode == Mode::Import) return publish(std::move(next), first, "Imported. Choose Apply to image or Batch PNG.");
+        if (first.empty() || next.size() > 128) return message->set_text(tr("Select presets within the 128-entry limit."));
+        if (mode == Mode::Import) return publish(std::move(next), first, tr("Imported. Choose Apply to image or Batch PNG."));
         std::string bytes;
-        if (!transfer(next, bytes, false)) return message->set_text("Invalid preset data.");
+        if (!transfer(next, bytes, false)) return message->set_text(tr("Invalid preset data."));
         choose_file(true, std::move(bytes));
-    } catch (const std::bad_alloc &) { message->set_text("Not enough memory to transfer presets."); }
+    } catch (const std::bad_alloc &) { message->set_text(tr("Not enough memory to transfer presets.")); }
 
     void select(int index) {
         confirmation.clear();
         if (mode != Mode::Manage) {
             if (index < 0 || size_t(index) >= choices.size()) return;
             int conflict = choices[index].conflict;
-            include->set_text(conflict >= 0 ? "Keep both" : "Include");
+            include->set_text(conflict >= 0 ? tr("Keep both") : tr("Include"));
             replace->set_enabled(conflict >= 0);
-            message->set_text(conflict >= 0 ? "Existing: " + catalog[conflict].second.description() :
-                              "Selected: " + source()[index].first);
+            message->set_text(conflict >= 0 ? tr("Existing: ") + catalog[conflict].second.description() :
+                              tr("Selected: ") + source()[index].first);
             return;
         }
         bool selected = index >= 0 && size_t(index) < catalog.size();
@@ -5021,7 +5021,7 @@ struct ImageViewerWindow::PresetWindow final : Window {
         remove->set_enabled(selected);
         batch->set_enabled(selected);
         apply->set_enabled(selected && catalog[index].second.resolve(current.reference).valid(current.reference));
-        message->set_text("Apply replaces the current edits in one undo step. Batch uses disk originals.");
+        message->set_text(tr("Apply replaces the current edits in one undo step. Batch uses disk originals."));
     }
     void refresh(const std::string &key) {
         std::vector<ListEntry> entries;
@@ -5029,7 +5029,7 @@ struct ImageViewerWindow::PresetWindow final : Window {
         for (auto &[title, preset] : catalog) {
             if (title == key) selected = entries.size();
             auto frame = preset.resolve(current.reference);
-            std::string result = "Crop outside current image";
+            std::string result = tr("Crop outside current image");
             if (frame.valid(current.reference)) {
                 auto size = frame.region().size;
                 result = std::to_string(size.width) + "×" + std::to_string(size.height) + " px";
@@ -5046,9 +5046,9 @@ struct ImageViewerWindow::PresetWindow final : Window {
         if (i < 0 || size_t(i) >= catalog.size() || !unchanged()) return;
         auto preset = catalog[i].second;
         if (collection && owner.batch_window_ && owner.batch_window_->is_visible())
-            return message->set_text("Close the active Batch PNG window before starting another batch.");
+            return message->set_text(tr("Close the active Batch PNG window before starting another batch."));
         auto next = preset.resolve(current.reference);
-        if (!collection && !next.valid(current.reference)) return message->set_text("Crop outside image.");
+        if (!collection && !next.valid(current.reference)) return message->set_text(tr("Crop outside image."));
         close();
         if (collection) return owner.choose_batch(preset);
         if (next == current.frame) return;
@@ -5063,7 +5063,7 @@ struct ImageViewerWindow::PresetWindow final : Window {
         owner.update();
     }
     explicit PresetWindow(ImageViewerWindow &viewer)
-        : Window({ui_px(640), ui_px(394)}, "Transform presets"), owner(viewer), ticket(viewer.worker_ticket()),
+        : Window({ui_px(640), ui_px(394)}, tr("Transform presets")), owner(viewer), ticket(viewer.worker_ticket()),
           current{viewer.current_->original.oriented_size(), viewer.painted_.frame()} {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
@@ -5071,8 +5071,8 @@ struct ImageViewerWindow::PresetWindow final : Window {
             widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
         };
         set_close_guard([this] { return !picking(); });
-        auto title = std::make_shared<Label>("Current: " + current.description());
-        auto caption = std::make_shared<Label>("Name");
+        auto title = std::make_shared<Label>(tr("Current: ") + current.description());
+        auto caption = std::make_shared<Label>(tr("Name"));
         place(title, 14, 6, 612);
         place(caption, 14, 44, 58);
         place(name, 74, 44, 256);
@@ -5080,19 +5080,19 @@ struct ImageViewerWindow::PresetWindow final : Window {
         place(remove, 532, 44, 94);
         place(list, 14, 86, 612, 206);
         place(message, 14, 298, 612);
-        auto import_file = std::make_shared<Button>("Import…");
-        auto export_file = std::make_shared<Button>("Export…");
+        auto import_file = std::make_shared<Button>(tr("Import…"));
+        auto export_file = std::make_shared<Button>(tr("Export…"));
         place(batch, 14, 344, 134);
         place(import_file, 156, 344, 100);
         place(export_file, 264, 344, 100);
-        auto cancel = std::make_shared<Button>("Close");
+        auto cancel = std::make_shared<Button>(tr("Close"));
         place(cancel, 372, 344, 86);
         place(apply, 466, 344, 160);
         management = {title, caption, name, save, remove, batch, import_file, export_file, cancel, apply};
-        auto all = std::make_shared<Button>("Include all");
-        auto none = std::make_shared<Button>("Skip all");
-        auto skip = std::make_shared<Button>("Skip");
-        auto back = std::make_shared<Button>("Back");
+        auto all = std::make_shared<Button>(tr("Include all"));
+        auto none = std::make_shared<Button>(tr("Skip all"));
+        auto skip = std::make_shared<Button>(tr("Skip"));
+        auto back = std::make_shared<Button>(tr("Back"));
         place(summary, 14, 6, 612);
         place(all, 14, 44, 126);
         place(none, 148, 44, 100);
@@ -5113,9 +5113,9 @@ struct ImageViewerWindow::PresetWindow final : Window {
         import_file->on_click.connect([this] { choose_file(false); });
         export_file->on_click.connect([this] {
             if (picking()) return;
-            if (catalog.empty()) return message->set_text("Save or import presets first.");
+            if (catalog.empty()) return message->set_text(tr("Save or import presets first."));
             try { preview(Mode::Export); }
-            catch (const std::bad_alloc &) { message->set_text("Not enough memory for preview."); }
+            catch (const std::bad_alloc &) { message->set_text(tr("Not enough memory for preview.")); }
         });
         cancel->on_click.connect([this] { close(); });
         save->on_click.connect([this] { change(false); });
@@ -5131,7 +5131,7 @@ struct ImageViewerWindow::PresetWindow final : Window {
             save->set_enabled(false);
             import_file->set_enabled(false);
             export_file->set_enabled(false);
-            message->set_text("Cannot read private presets. File left intact.");
+            message->set_text(tr("Cannot read private presets. File left intact."));
             return;
         }
         refresh("");
@@ -5142,11 +5142,11 @@ struct ImageViewerWindow::PresetWindow final : Window {
 void ImageViewerWindow::choose_presets() try {
     stop_slides();
     if (refresh_blocked() || !worker_available()) return;
-    if (!current_) return (void)fail("Presets", "Open an image first");
+    if (!current_) return (void)fail(tr("Presets"), tr("Open an image first"));
     // Share the resize dialog's edit and navigation guards.
     resize_options_ = std::make_shared<PresetWindow>(*this);
     resize_options_->show();
-} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for presets"); }
+} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory for presets")); }
 
 void ImageViewerWindow::choose_batch(std::optional<Preset> preset, bool originals) try {
     stop_slides();
@@ -5175,7 +5175,7 @@ void ImageViewerWindow::choose_batch(std::optional<Preset> preset, bool original
     batch_window_ = std::make_shared<BatchWindow>(*this, std::move(files), destination, selected, preset, originals);
     batch_window_->show();
 } catch (const std::bad_alloc &) {
-    fail(current_file_, "Not enough memory for batch export");
+    fail(current_file_, tr("Not enough memory for batch export"));
 }
 
 void ImageViewerWindow::choose_resize() try {
@@ -5191,7 +5191,7 @@ void ImageViewerWindow::choose_resize() try {
         [this, ticket = worker_->generation.load(), initial](PngSize size, bool nearest, bool apply) {
             if (worker_->stopping || exporting_ || confirm_->is_visible() || (picker_ && picker_->is_visible())) return;
             if (ticket != worker_->generation || loading_ || pasting_ || !(initial == painted_.frame())) {
-                fail(current_file_, "Image changed; choose the size again");
+                fail(current_file_, tr("Image changed; choose the size again"));
                 return;
             }
             previewing_ = !apply && size.valid();
@@ -5210,7 +5210,7 @@ void ImageViewerWindow::choose_resize() try {
                                              scale.source == SourceWindow::full(scale.size));
                 if (!next.valid(current_->original.oriented_size())) {
                     previewing_ = false;
-                    notice_ = "Crop too small to resize";
+                    notice_ = tr("Crop too small to resize");
                 } else if (!(next == initial)) {
                     view_.history.push(next);
                     if (apply) view_.pan_x = view_.pan_y = 0;
@@ -5230,7 +5230,7 @@ void ImageViewerWindow::choose_resize() try {
     });
     resize_options_->show();
 } catch (const std::bad_alloc &) {
-    fail(current_file_, "Not enough memory to resize image");
+    fail(current_file_, tr("Not enough memory to resize image"));
 }
 
 void ImageViewerWindow::scan_png() {
@@ -5241,7 +5241,7 @@ void ImageViewerWindow::scan_png() {
         return 0;
     }, [this, count](int error) {
         if (!error) png_count_ = *count;
-        recovery_button_->set_text(png_count_ ? "PNG · " + std::to_string(png_count_) : "PNG log");
+        recovery_button_->set_text(png_count_ ? "PNG · " + std::to_string(png_count_) : tr("PNG log"));
         update();
     });
 }
@@ -5292,74 +5292,74 @@ void ImageViewerWindow::review_png(unsigned first) {
         update();
         if (refresh_blocked()) return;
         if (error == ENOENT) {
-            notice_ = first == SingleExportJournal::first_undo ? "No PNG replacements" :
-                      first ? "End of PNG log" : "No interrupted PNG exports";
+            notice_ = first == SingleExportJournal::first_undo ? tr("No PNG replacements") :
+                      first ? tr("End of PNG log") : tr("No interrupted PNG exports");
             scan_png();
             return;
         }
         if (job->journal.slot >= SingleExportJournal::first_undo) return review_backup(job, error);
         auto next = [this, job] {
-            if (job->journal.slot + 1 == SingleExportJournal::first_undo) { notice_ = "End of PNG log"; update(); }
+            if (job->journal.slot + 1 == SingleExportJournal::first_undo) { notice_ = tr("End of PNG log"); update(); }
             else review_png(job->journal.slot + 1);
         };
         if (job->recipe || (error && error != EAGAIN)) {
             auto forget = [this, job] {
-                confirm_->present("Forget PNG record?", "Only the record will be removed. Image files and snapshots stay on disk.",
-                    "Forget", [this, job] {
+                confirm_->present(tr("Forget PNG record?"), tr("Only the record will be removed. Image files and snapshots stay on disk."),
+                    tr("Forget"), [this, job] {
                         dispatch([job] {
                             SingleExportJournal::Profile lock(SingleExportJournal::name(job->journal.slot));
                             if (lock.open_locked(true) != ProfileRead::Loaded) return EIO;
                             return job->journal.retire();
                         }, [this](int failure) {
-                            if (failure) fail("PNG log", "Record removal not confirmed");
+                            if (failure) fail(tr("PNG log"), tr("Record removal not confirmed"));
                             scan_png();
                         });
                     });
             };
             if (job->rebuilding && !error) {
-                confirm_->present("Unfinished contact sheet", job->target.path + "\nCheck space and resume from pinned images?",
-                    "Recheck", [this, job] {
+                confirm_->present(tr("Unfinished contact sheet"), job->target.path + tr("\nCheck space and resume from pinned images?"),
+                    tr("Recheck"), [this, job] {
                         if (refresh_blocked() || pending_sync_ || worker_->stopping) return;
                         job->document = current_;
                         job->displayed = displayed_;
                         job->generation = worker_->generation;
                         submit_export(job);
-                    }, "Forget…", forget);
+                    }, tr("Forget…"), forget);
             } else if (job->sheet && job->journal.version.filesystem)
-                confirm_->present("Unverified contact sheet", job->target.path +
-                    (job->recipe ? "\nSource or target changed. Files kept." : "\nPNG missing, changed or incomplete. Files kept."), "Next", next, "Forget…", forget);
+                confirm_->present(tr("Unverified contact sheet"), job->target.path +
+                    (job->recipe ? tr("\nSource or target changed. Files kept.") : tr("\nPNG missing, changed or incomplete. Files kept.")), tr("Next"), next, tr("Forget…"), forget);
             else if (job->journal.version.filesystem)
-                confirm_->present("Unverified PNG export", "Files kept. Use Resume for unsaved edits.", "Next", next, "Forget…", forget);
-            else confirm_->present("Unreadable PNG record", "Files kept. Use Resume for unsaved edits.", "Next", next);
+                confirm_->present(tr("Unverified PNG export"), tr("Files kept. Use Resume for unsaved edits."), tr("Next"), next, tr("Forget…"), forget);
+            else confirm_->present(tr("Unreadable PNG record"), tr("Files kept. Use Resume for unsaved edits."), tr("Next"), next);
             return;
         }
         auto options = [this, job, next] {
-            confirm_->present(job->sheet && job->conflict ? "Contact sheet conflict" : "Recover PNG copy",
+            confirm_->present(job->sheet && job->conflict ? tr("Contact sheet conflict") : tr("Recover PNG copy"),
                 (job->conflict ? job->target.path + "\n" + job->conflict + "\n" : "") +
-                "Choose an unused name or keep this record for later.",
-                "Save as…", [this, job] {
-                    picker_ = std::make_shared<FilePicker>("Recover PNG", true, "Recovered-copy.png", this,
+                tr("Choose an unused name or keep this record for later."),
+                tr("Save as…"), [this, job] {
+                    picker_ = std::make_shared<FilePicker>(tr("Recover PNG"), true, "Recovered-copy.png", this,
                         std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
                     picker_->set_save_extension(".png");
                     picker_->on_save().connect([this, job](const auto &target) {
                         if (target.version || target.path == job->target.path || target.path == job->temporary)
-                            return (void)fail(target.path, "Choose an unused name for recovery");
+                            return (void)fail(target.path, tr("Choose an unused name for recovery"));
                         recover_png(job, target);
                     });
                     picker_->show();
-                }, "Next", next);
+                }, tr("Next"), next);
         };
         if (error || (!job->sheet && job->target.version && job->outcome != Export::Published)) return options();
         bool installed = job->outcome == Export::Published;
         std::string description = job->target.path;
-        if (job->comparison) description += "\nComparison · " + std::to_string(job->composite.width) + " × " + std::to_string(job->composite.height);
-        if (job->sheet) description += "\n" + std::to_string(job->sheet->size()) + " images · " +
-            std::to_string(job->layout.columns) + " columns";
-        confirm_->present(job->sheet ? (installed ? "Published sheet · sync pending" : "Prepared contact sheet") :
-            (installed ? "Published PNG · verify and sync" : "Interrupted PNG export"),
-            description + (installed ? "\nNo re-encoding needed." : job->target.version ?
-                "\nReplace the previously approved version?" : "\nPublish the verified image?"),
-            installed ? "Sync" : "Finish", [this, job] { recover_png(job); }, "More…", options);
+        if (job->comparison) description += tr("\nComparison · ") + std::to_string(job->composite.width) + " × " + std::to_string(job->composite.height);
+        if (job->sheet) description += "\n" + std::to_string(job->sheet->size()) + tr(" images · ") +
+            std::to_string(job->layout.columns) + tr(" columns");
+        confirm_->present(job->sheet ? (installed ? tr("Published sheet · sync pending") : tr("Prepared contact sheet")) :
+            (installed ? tr("Published PNG · verify and sync") : tr("Interrupted PNG export")),
+            description + (installed ? tr("\nNo re-encoding needed.") : job->target.version ?
+                tr("\nReplace the previously approved version?") : tr("\nPublish the verified image?")),
+            installed ? tr("Sync") : tr("Finish"), [this, job] { recover_png(job); }, tr("More…"), options);
     });
     checking_png_ = true;
     update();
@@ -5369,12 +5369,12 @@ void ImageViewerWindow::review_backup(std::shared_ptr<Export> job, int error) {
     using Undo = ExportUndoJournal;
     auto next = [this, job] { review_png(job->journal.slot + 1); };
     if (!job->undo.phase || !job->journal.version.filesystem) {
-        confirm_->present("Unreadable PNG history", "Files kept.", "Next", next);
+        confirm_->present(tr("Unreadable PNG history"), tr("Files kept."), tr("Next"), next);
         return;
     }
     auto remove = [this, job] {
-        confirm_->present("Delete this backup?", job->target.path + "\nRemove backup, record and any unpublished stage. Keep the destination.",
-            "Delete", [this, job] {
+        confirm_->present(tr("Delete this backup?"), job->target.path + tr("\nRemove backup, record and any unpublished stage. Keep the destination."),
+            tr("Delete"), [this, job] {
                 checking_png_ = true;
                 dispatch([job] {
                     SingleExportJournal::Profile lock(SingleExportJournal::name(job->journal.slot));
@@ -5393,73 +5393,73 @@ void ImageViewerWindow::review_backup(std::shared_ptr<Export> job, int error) {
                     return job->undo.discard(job->journal);
                 }, [this](int failure) {
                     checking_png_ = false;
-                    if (failure) fail("PNG history", "Backup removal not confirmed");
-                    else notice_ = "PNG backup deleted";
+                    if (failure) fail(tr("PNG history"), tr("Backup removal not confirmed"));
+                    else notice_ = tr("PNG backup deleted");
                     scan_png();
                 });
             });
     };
     auto save_as = [this, job] {
-        picker_ = std::make_shared<FilePicker>("Save previous image", true, "Previous.png", this,
+        picker_ = std::make_shared<FilePicker>(tr("Save previous image"), true, "Previous.png", this,
             std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
         picker_->set_save_extension(".png");
         picker_->on_save().connect([this, job](const auto &target) {
             if (target.version || target.path == job->target.path || target.path == job->temporary)
-                return (void)fail(target.path, "Choose an unused name for recovery");
+                return (void)fail(target.path, tr("Choose an unused name for recovery"));
             restore_backup(job, target);
         });
         picker_->show();
     };
     auto options = [this, job, remove, save_as] {
-        confirm_->present("Previous version", job->target.path + "\n" + std::to_string(job->undo.previous.length) +
-            " bytes · save to an unused name", "Save as…", save_as, "Delete…", remove);
+        confirm_->present(tr("Previous version"), job->target.path + "\n" + std::to_string(job->undo.previous.length) +
+            tr(" bytes · save to an unused name"), tr("Save as…"), save_as, tr("Delete…"), remove);
     };
     auto phase = job->undo.phase;
     bool published = job->outcome == Export::Published;
-    std::string title = phase == Undo::Preparing ? "Backup preparation interrupted" :
-                        phase == Undo::Restored ? "Undo completed" : phase == Undo::Complete ? "PNG replaced" :
-                        phase == Undo::Restoring ? (published ? "Undo · sync pending" : "Undo prepared") :
-                        published ? "PNG published · sync pending" : "Replacement prepared";
+    std::string title = phase == Undo::Preparing ? tr("Backup preparation interrupted") :
+                        phase == Undo::Restored ? tr("Undo completed") : phase == Undo::Complete ? tr("PNG replaced") :
+                        phase == Undo::Restoring ? (published ? tr("Undo · sync pending") : tr("Undo prepared")) :
+                        published ? tr("PNG published · sync pending") : tr("Replacement prepared");
     std::string detail = job->target.path;
     if (!job->backup_valid) {
-        confirm_->present(title, detail + "\nBackup missing or damaged.", "Next", next, "Delete…", remove);
+        confirm_->present(title, detail + tr("\nBackup missing or damaged."), tr("Next"), next, tr("Delete…"), remove);
         return;
     }
     if (error || phase == Undo::Restored || (phase == Undo::Complete && !published)) {
         if (phase == Undo::Complete) {
-            confirm_->present("Find moved PNG", detail + "\nImage or folder changed. Choose the new folder to verify the result.",
-                "Relink…", [this, job] {
-                    picker_ = std::make_shared<FilePicker>("Find completed PNG", false, "/", this);
+            confirm_->present(tr("Find moved PNG"), detail + tr("\nImage or folder changed. Choose the new folder to verify the result."),
+                tr("Relink…"), [this, job] {
+                    picker_ = std::make_shared<FilePicker>(tr("Find completed PNG"), false, "/", this);
                     picker_->choose_directory().connect([this, job](const std::string &folder, file_version_t parent) {
                         relink_png(job, folder, parent, false);
                     });
                     picker_->show();
-                }, "More…", [this, detail, options, next] {
-                    confirm_->present("Previous image", detail, "Backup…", options, "Next", next);
+                }, tr("More…"), [this, detail, options, next] {
+                    confirm_->present(tr("Previous image"), detail, tr("Backup…"), options, tr("Next"), next);
                 });
             return;
         }
-        if (phase != Undo::Preparing && phase != Undo::Restored) detail += "\nImage or folder changed. Direct recovery blocked.";
-        confirm_->present(title, detail, "Backup…", options, "Next", next);
+        if (phase != Undo::Preparing && phase != Undo::Restored) detail += tr("\nImage or folder changed. Direct recovery blocked.");
+        confirm_->present(title, detail, tr("Backup…"), options, tr("Next"), next);
         return;
     }
     auto actions = [this, job, phase, published, options] {
         bool complete = phase == Undo::Complete;
-        confirm_->present(complete ? "Undo replacement?" : published ? "Finish synchronization?" : "Finish publication?",
-            job->target.path + (complete ? "\nRestore the previous image over this export?" :
-                published ? "\nVerify and sync without rewriting." : "\nReplace only the previously approved version?"),
-            complete ? "Restore" : published ? "Sync" : "Finish", [this, job, complete] {
+        confirm_->present(complete ? tr("Undo replacement?") : published ? tr("Finish synchronization?") : tr("Finish publication?"),
+            job->target.path + (complete ? tr("\nRestore the previous image over this export?") :
+                published ? tr("\nVerify and sync without rewriting.") : tr("\nReplace only the previously approved version?")),
+            complete ? tr("Restore") : published ? tr("Sync") : tr("Finish"), [this, job, complete] {
                 if (complete) restore_backup(job);
                 else recover_png(job);
-            }, "Backup…", options);
+            }, tr("Backup…"), options);
     };
-    confirm_->present(title, detail, "Actions…", [this, job, phase, actions] {
+    confirm_->present(title, detail, tr("Actions…"), [this, job, phase, actions] {
         if (phase != Undo::Complete) return actions();
-        confirm_->present("Verified PNG", job->target.path, "View…", [this, job] {
-            confirm_->present("Exported PNG", job->target.path, "Open", [this, job] { use_png(job, false); },
-                              "Show in folder", [this, job] { use_png(job, true); });
-        }, "Undo / backup…", actions);
-    }, "Next", next);
+        confirm_->present(tr("Verified PNG"), job->target.path, tr("View…"), [this, job] {
+            confirm_->present(tr("Exported PNG"), job->target.path, tr("Open"), [this, job] { use_png(job, false); },
+                              tr("Show in folder"), [this, job] { use_png(job, true); });
+        }, tr("Undo / backup…"), actions);
+    }, tr("Next"), next);
 }
 
 void ImageViewerWindow::use_png(std::shared_ptr<Export> job, bool reveal) {
@@ -5479,7 +5479,7 @@ void ImageViewerWindow::use_png(std::shared_ptr<Export> job, bool reveal) {
     }, [this, files, reveal](int error) {
         checking_png_ = false;
         update();
-        if (error) { fail("PNG result", error == EAGAIN ? "Result changed" : Handoff::diagnosis(error)); return; }
+        if (error) { fail(tr("PNG result"), error == EAGAIN ? tr("Result changed") : Handoff::diagnosis(error)); return; }
         if (!reveal) start_open(files->front().path, files, 0, OpenMode::Next, 1);
     });
 }
@@ -5521,11 +5521,11 @@ void ImageViewerWindow::relink_png(std::shared_ptr<Export> job, std::string fold
         checking_png_ = false;
         update();
         if (error) {
-            fail("Relink PNG", *match == Log::Match::Verified ? "Journal update unconfirmed. Reopen PNG log. Backup kept." :
+            fail(tr("Relink PNG"), *match == Log::Match::Verified ? tr("Journal update unconfirmed. Reopen PNG log. Backup kept.") :
                  Log::describe(*match));
         } else if (apply) review_png(job->journal.slot);
-        else confirm_->present("Verified PNG · relink?", job->target.path + "\n→ " + Log::relocated(folder, job->target.path) +
-            "\nUpdate the result and undo path only.", "Relink", [this, job, folder, parent] {
+        else confirm_->present(tr("Verified PNG · relink?"), job->target.path + "\n→ " + Log::relocated(folder, job->target.path) +
+            tr("\nUpdate the result and undo path only."), tr("Relink"), [this, job, folder, parent] {
                 relink_png(job, folder, parent, true);
             });
     });
@@ -5559,8 +5559,8 @@ void ImageViewerWindow::restore_backup(std::shared_ptr<Export> job, std::optiona
     }, [this, job, copy](int error) {
         checking_png_ = false;
         const auto &path = copy ? copy->path : job->target.path;
-        if (error) fail(path, error == ENOSPC ? "No space for recovery" : "Recovery unconfirmed; check PNG log");
-        else notice_ = "Previous image restored: " + filename_only(path);
+        if (error) fail(path, error == ENOSPC ? tr("No space for recovery") : tr("Recovery unconfirmed; check PNG log"));
+        else notice_ = tr("Previous image restored: ") + filename_only(path);
         scan_png();
         update();
     });
@@ -5602,7 +5602,7 @@ void ImageViewerWindow::recover_png(std::shared_ptr<Export> job, std::optional<F
     }, [this, job, copy](int error) {
         checking_png_ = false;
         scan_png();
-        if (error) fail(job->target.path, "PNG recovery unconfirmed; check PNG log and Resume");
+        if (error) fail(job->target.path, tr("PNG recovery unconfirmed; check PNG log and Resume"));
         else {
             if (job->snapshot && current_ && job->snapshot == current_->recovery && !pending_sync_ &&
                 !exporting_ && !loading_ && !transforming() && edit_generation_ == job->edit_generation &&
@@ -5612,7 +5612,7 @@ void ImageViewerWindow::recover_png(std::shared_ptr<Export> job, std::optional<F
                 checkpoint(true);
                 update_title();
             }
-            notice_ = (job->undo.phase == ExportUndoJournal::Restored ? "Previous image restored: " : "PNG confirmed: ") +
+            notice_ = (job->undo.phase == ExportUndoJournal::Restored ? tr("Previous image restored: ") : tr("PNG confirmed: ")) +
                       filename_only(copy ? copy->path : job->target.path);
         }
         update();
@@ -5635,7 +5635,7 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed, std::shared
         layout = comparison_->layout;
         auto size = layout->dimensions(painted_.frame().region().size, comparison_->reference->original.oriented_size());
         if (!size.valid()) {
-            confirm_->present("Comparison too large", "Maximum 16384 px per side and 16,777,216 pixels. Try a different layout or resize first.",
+            confirm_->present(tr("Comparison too large"), tr("Maximum 16384 px per side and 16,777,216 pixels. Try a different layout or resize first."),
                               "OK", [this] { update(); });
             return;
         }
@@ -5643,9 +5643,10 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed, std::shared
     std::string name = current_->restored ? "Recovered" : current_->clipboard_owner ? "Clipboard" : current_file_;
     auto dot = name.rfind('.');
     if (dot != std::string::npos && dot > name.rfind('/') + 1) name.resize(dot);
-    std::string kind = !layout ? "Copy" : layout->mode == PngComparison::Beside ? "Side by side" :
-                       layout->mode == PngComparison::Wipe ? "Wipe" : "Difference";
-    picker_ = std::make_shared<FilePicker>("Save " + kind + " as PNG", true, name + (layout ? "-comparison.png" : "-copy.png"), this,
+    const char *title = !layout ? tr("Save Copy as PNG") :
+                        layout->mode == PngComparison::Beside ? tr("Save Side by side as PNG") :
+                        layout->mode == PngComparison::Wipe ? tr("Save Wipe as PNG") : tr("Save Difference as PNG");
+    picker_ = std::make_shared<FilePicker>(title, true, name + (layout ? "-comparison.png" : "-copy.png"), this,
                                            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
     picker_->set_save_extension(".png");
     picker_->on_save().connect([this, ticket = worker_->generation.load(), frame = painted_.frame(),
@@ -5654,7 +5655,7 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed, std::shared
     });
     picker_->show();
 } catch (const std::bad_alloc &) {
-    fail(current_file_, "Not enough memory for PNG export");
+    fail(current_file_, tr("Not enough memory for PNG export"));
 }
 
 void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uint64_t generation, Frame frame,
@@ -5663,7 +5664,7 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
     if (worker_->stopping || exporting_) return;
     if (generation != worker_->generation || loading_ || transforming() || bool(layout) != (comparison_ && !comparison_->rebase) || !(painted_.frame() == frame) ||
         (transfer && !transfer_current(*transfer))) {
-        fail(target.path, "Image changed; choose the destination again");
+        fail(target.path, tr("Image changed; choose the destination again"));
         return;
     }
     auto job = std::make_shared<Export>();
@@ -5682,21 +5683,21 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
         job->comparison = layout;
         job->reference = comparison_->reference;
         if (!job->pin_comparison())
-            return export_failed(*job, "Source changed or selected as destination; choose a separate file");
+            return export_failed(*job, tr("Source changed or selected as destination; choose a separate file"));
     }
     if (current_->restored && (target.version || (current_->recovered_source &&
         target.path == current_->recovered_source->path))) {
-        export_failed(*job, "Recovered copy; choose a new file name");
+        export_failed(*job, tr("Recovered copy; choose a new file name"));
         return;
     }
     if ((comparison_ && comparison_->rebase) || (!current_->detached() && !current_->matches_path())) {
         // Recovery is create-only. Never allow a replacement of the new source
         // or an existing destination when the original identity was lost.
         if (target.version || target.path == current_file_) {
-            export_failed(*job, "Source changed; choose a new file name");
+            export_failed(*job, tr("Source changed; choose a new file name"));
             return;
         }
-        confirm_->present("Source changed", "Save the displayed image to a new PNG file?", "Save copy", [this, job] {
+        confirm_->present(tr("Source changed"), tr("Save the displayed image to a new PNG file?"), tr("Save copy"), [this, job] {
             if (worker_->stopping || exporting_ || loading_ || transforming() ||
                 job->generation != worker_->generation || job->document != current_) return;
             job->detached = true;
@@ -5706,13 +5707,13 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
     }
     submit_export(job);
 } catch (const std::bad_alloc &) {
-    fail(target.path, "Not enough memory for PNG export");
+    fail(target.path, tr("Not enough memory for PNG export"));
 }
 
 void ImageViewerWindow::submit_export(const std::shared_ptr<Export> &job) {
     status_.clear();
     notice_.clear();
-    controls_.back()->set_text(job->retry ? "Checking…" : job->clipboard ? "Cancel copy" : "Cancel export");
+    controls_.back()->set_text(job->retry ? tr("Checking…") : job->clipboard ? tr("Cancel copy") : tr("Cancel export"));
     exporting_ = job;
     pthread_mutex_lock(&worker_->mutex);
     worker_->pending_export = job;
@@ -5724,11 +5725,11 @@ void ImageViewerWindow::submit_export(const std::shared_ptr<Export> &job) {
 void ImageViewerWindow::choose_wallpaper() {
     stop_slides();
     if (!worker_available() || refresh_blocked()) return;
-    if (!current_) return (void)fail("Wallpaper", "Open an image first");
+    if (!current_) return (void)fail(tr("Wallpaper"), tr("Open an image first"));
     auto submit = [this, doc = current_, ticket = worker_ticket(), frame = painted_.frame()](bool original) {
         if (!session_current(ticket) || doc != current_ || !(painted_.frame() == frame) || exporting_ ||
             loading_ || transforming() || closing_) return;
-        if (!doc->detached() && !doc->matches_path()) return (void)fail("Wallpaper", "Source changed; reload first");
+        if (!doc->detached() && !doc->matches_path()) return (void)fail(tr("Wallpaper"), tr("Source changed; reload first"));
         auto job = std::make_shared<Export>();
         job->wallpaper = std::make_unique<WallpaperHandoff::Proposal>();
         job->document = doc;
@@ -5738,8 +5739,8 @@ void ImageViewerWindow::choose_wallpaper() {
         job->use_original = original;
         submit_export(job);
     };
-    confirm_->present("Set as wallpaper", "Preview a private copy in Settings. Use current edits or the original image?",
-                      "Current edits", [submit] { submit(false); }, "Original", [submit] { submit(true); });
+    confirm_->present(tr("Set as wallpaper"), tr("Preview a private copy in Settings. Use current edits or the original image?"),
+                      tr("Current edits"), [submit] { submit(false); }, tr("Original"), [submit] { submit(true); });
 }
 
 void ImageViewerWindow::copy_image(std::shared_ptr<const Files> sheet, PngSheet layout) try {
@@ -5761,11 +5762,11 @@ void ImageViewerWindow::copy_image(std::shared_ptr<const Files> sheet, PngSheet 
         job->comparison = comparison_->ready->composite.value_or(comparison_->layout);
         job->reference = comparison_->reference;
         job->displayed = displayed_;
-        if (!job->pin_comparison()) return (void)fail("Clipboard", "Comparison source changed; reopen comparison");
+        if (!job->pin_comparison()) return (void)fail(tr("Clipboard"), tr("Comparison source changed; reopen comparison"));
     } else if (!job->sheet) job->detached = current_->detached() || !current_->matches_path();
     submit_copy(job);
 } catch (const std::bad_alloc &) {
-    fail("Clipboard", "Not enough memory to copy image");
+    fail(tr("Clipboard"), tr("Not enough memory to copy image"));
 }
 
 void ImageViewerWindow::cancel_paste() {
@@ -5778,10 +5779,10 @@ void ImageViewerWindow::cancel_paste() {
 
 void ImageViewerWindow::paste_files() try {
     stop_slides();
-    if (!current_ || !current_->collection) return (void)fail("Clipboard", "Open a collection first");
-    if (draft_.deferred) return (void)fail("Clipboard", "Resolve deferred recovery edits first");
+    if (!current_ || !current_->collection) return (void)fail(tr("Clipboard"), tr("Open a collection first"));
+    if (draft_.deferred) return (void)fail(tr("Clipboard"), tr("Resolve deferred recovery edits first"));
     if (refresh_blocked() || !worker_available() || pending_sync_ || pending_profile_ || profile_busy_)
-        return (void)fail("Clipboard", "Collection busy; finish the current operation first");
+        return (void)fail(tr("Clipboard"), tr("Collection busy; finish the current operation first"));
     auto list = std::make_shared<Import>();
     list->clipboard = std::make_unique<Import::Clipboard>();
     auto &clip = *list->clipboard;
@@ -5798,21 +5799,21 @@ void ImageViewerWindow::paste_files() try {
             receiving_files_ = pasting_ = false;
             auto &clip = *list->clipboard;
             if (!data || !X11Backend::instance().selection_current(data->owner))
-                return (void)fail("Clipboard", "File list unavailable, too large or selection changed");
+                return (void)fail(tr("Clipboard"), tr("File list unavailable, too large or selection changed"));
             if (!session_current(clip.ticket) || !current_ || current_->collection != clip.original ||
                 clip.profile != profile_generation_ || refresh_blocked() || profile_busy_ || pending_profile_ || pending_sync_)
-                return (void)fail("Clipboard", "View changed; import again");
+                return (void)fail(tr("Clipboard"), tr("View changed; import again"));
             clip.data = std::move(*data);
             check_import(list);
         }, this);
 } catch (const std::bad_alloc &) {
     cancel_paste();
-    fail("Clipboard", "Not enough memory for file list");
+    fail(tr("Clipboard"), tr("Not enough memory for file list"));
 }
 
 struct ImageViewerWindow::ClipboardReview final : Window {
     ClipboardReview(ImageViewerWindow &viewer, const std::shared_ptr<Import> &list)
-        : Window({ui_px(660), ui_px(440)}, "Import clipboard files") {
+        : Window({ui_px(660), ui_px(440)}, tr("Import clipboard files")) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
             add_child(widget);
@@ -5821,22 +5822,22 @@ struct ImageViewerWindow::ClipboardReview final : Window {
         auto rows = std::make_shared<ListBox>();
         std::vector<ListEntry> entries;
         for (const auto &row : list->input.records) {
-            auto label = row.error.empty() ? "Add" : "Skip · " + row.error;
+            auto label = row.error.empty() ? tr("Add") : tr("Skip · ") + row.error;
             entries.push_back({label + " · " + viewer.filename_only(row.path), row.path, {}});
         }
         rows->set_entries(std::move(entries));
-        place(std::make_shared<Label>(std::to_string(list->approved.size()) + " available · " +
-            std::to_string(list->issues.size()) + " skipped" +
-            (list->clipboard->cut ? " · Cut selection: no files will be moved" : "")), 12, 6, 636);
+        place(std::make_shared<Label>(std::to_string(list->approved.size()) + tr(" available · ") +
+            std::to_string(list->issues.size()) + tr(" skipped") +
+            (list->clipboard->cut ? tr(" · Cut selection: no files will be moved") : "")), 12, 6, 636);
         place(rows, 12, 44, 636, 340);
-        auto apply = std::make_shared<Button>("Append images");
+        auto apply = std::make_shared<Button>(tr("Append images"));
         apply->set_enabled(!list->approved.empty());
         apply->on_click.connect([this, &viewer, list] {
             close();
             viewer.append_files(list);
         });
         place(apply, 354, 396, 166);
-        auto cancel = std::make_shared<Button>("Cancel");
+        auto cancel = std::make_shared<Button>(tr("Cancel"));
         cancel->on_click.connect([this] { close(); });
         place(cancel, 528, 396, 120);
         set_focused_widget(rows.get());
@@ -5849,9 +5850,9 @@ struct ImageViewerWindow::ClipboardReview final : Window {
 void ImageViewerWindow::review_files(const std::shared_ptr<Import> &list) {
     auto &clip = *list->clipboard;
     if (!X11Backend::instance().selection_current(clip.data.owner))
-        return (void)fail("Clipboard", "Clipboard changed; import again");
+        return (void)fail(tr("Clipboard"), tr("Clipboard changed; import again"));
     if (!current_ || current_->collection != clip.original || clip.profile != profile_generation_ || refresh_blocked())
-        return (void)fail("Clipboard", "View changed; import again");
+        return (void)fail(tr("Clipboard"), tr("View changed; import again"));
     clip.ticket = worker_ticket();
     clip.revision = worker_revision();
     library_window_ = std::make_shared<ClipboardReview>(*this, list);
@@ -5865,7 +5866,7 @@ void ImageViewerWindow::append_files(const std::shared_ptr<Import> &list) try {
                current_ && current_->collection == clip.original && !draft_.deferred && !refresh_blocked() &&
                !profile_busy_ && !pending_profile_ && !pending_sync_ && X11Backend::instance().selection_current(clip.data.owner);
     };
-    if (!current() || list->approved.empty()) return (void)fail("Clipboard", "View or clipboard changed; import again");
+    if (!current() || list->approved.empty()) return (void)fail(tr("Clipboard"), tr("View or clipboard changed; import again"));
     auto layout = std::make_shared<MergeLayout>();
     layout->files = current_->collection;
     layout->active = current_->position;
@@ -5891,9 +5892,9 @@ void ImageViewerWindow::append_files(const std::shared_ptr<Import> &list) try {
         return 0;
     }, [this, layout, current](int error) {
         profile_busy_ = false;
-        if (!current()) return (void)fail("Clipboard", "View or clipboard changed; import again");
-        if (error) return (void)fail("Clipboard", error == EAGAIN ? "Source changed; review files again" :
-            error == EFBIG ? "Cannot save combined collection within limits" : strerror(error));
+        if (!current()) return (void)fail(tr("Clipboard"), tr("View or clipboard changed; import again"));
+        if (error) return (void)fail(tr("Clipboard"), error == EAGAIN ? tr("Source changed; review files again") :
+            error == EFBIG ? tr("Cannot save combined collection within limits") : viewer_error(error));
         // The prefix is unchanged. Never reopen the canvas, even if its
         // backing file has since disappeared or been replaced.
         current_->collection = layout->files;
@@ -5904,7 +5905,7 @@ void ImageViewerWindow::append_files(const std::shared_ptr<Import> &list) try {
     });
     profile_busy_ = true;
     update();
-} catch (const std::bad_alloc &) { fail("Clipboard", "Not enough memory to append files"); }
+} catch (const std::bad_alloc &) { fail(tr("Clipboard"), tr("Not enough memory to append files")); }
 
 void ImageViewerWindow::paste_image() try {
     stop_slides();
@@ -5918,14 +5919,14 @@ void ImageViewerWindow::paste_image() try {
         if (!pasting_) return;
         pasting_ = false;
         if (!data || !X11Backend::instance().selection_current(data->owner)) {
-            fail("Clipboard", "PNG unavailable, too large or selection changed");
+            fail(tr("Clipboard"), tr("PNG unavailable, too large or selection changed"));
             return;
         }
         start_open({}, nullptr, 0, OpenMode::Exact, 0, data->owner, std::move(data->bytes));
     }, this);
 } catch (const std::bad_alloc &) {
     cancel_paste();
-    fail("Clipboard", "Not enough memory to paste image");
+    fail(tr("Clipboard"), tr("Not enough memory to paste image"));
 }
 
 void ImageViewerWindow::confirm_discard(std::function<void()> proceed) {
@@ -5933,13 +5934,13 @@ void ImageViewerWindow::confirm_discard(std::function<void()> proceed) {
     cropping_ = selecting_ = false;
     if (pending_sync_) return resolve_sync(std::move(proceed));
     if (collection_dirty_) {
-        confirm_->present("Leave unsaved collection edits?", "Discard changes across the list, or save to Resume and stay here.",
-                          "Discard", std::move(proceed), "Save list", [this] { save_collection(false); });
+        confirm_->present(tr("Leave unsaved collection edits?"), tr("Discard changes across the list, or save to Resume and stay here."),
+                          tr("Discard"), std::move(proceed), tr("Save list"), [this] { save_collection(false); });
         return;
     }
     auto save = [this, proceed]() mutable { choose_export(std::move(proceed)); };
-    confirm_->present("Discard unsaved changes?", "Save the current image as a PNG copy before continuing?",
-                      "Discard", std::move(proceed), "Save PNG", std::move(save));
+    confirm_->present(tr("Discard unsaved changes?"), tr("Save the current image as a PNG copy before continuing?"),
+                      tr("Discard"), std::move(proceed), tr("Save PNG"), std::move(save));
 }
 
 void ImageViewerWindow::retry_sync(std::function<void()> proceed) {
@@ -5954,14 +5955,14 @@ void ImageViewerWindow::retry_sync(std::function<void()> proceed) {
 void ImageViewerWindow::resolve_sync(std::function<void()> proceed) {
     const auto &job = *pending_sync_;
     const bool unknown = job.outcome == Export::Unknown;
-    const char *message = unknown ? "Publication uncertain. Check again?" : "Folder sync failed. Retry without rewriting the PNG?";
-    confirm_->present(unknown ? "PNG export unresolved" : job.conflict ? "PNG sync conflict" : "PNG published; sync pending",
+    const char *message = unknown ? tr("Publication uncertain. Check again?") : tr("Folder sync failed. Retry without rewriting the PNG?");
+    confirm_->present(unknown ? tr("PNG export unresolved") : job.conflict ? tr("PNG sync conflict") : tr("PNG published; sync pending"),
                       filename_only(job.target.path) + "\n" + (job.conflict ? job.conflict : message),
                       job.retry_label(), [this, proceed] { retry_sync(proceed); },
-                      "Keep for later", [this, proceed] {
+                      tr("Keep for later"), [this, proceed] {
                           pending_sync_.reset();
                           scan_png();
-                          controls_.back()->set_text(comparison_ ? (comparison_->rebase ? "Save old PNG" : "Export pair…") : "Save PNG copy");
+                          controls_.back()->set_text(comparison_ ? (comparison_->rebase ? tr("Save old PNG") : tr("Export pair…")) : tr("Save PNG copy"));
                           update_title();
                           if (!proceed) return;
                           if (unsaved_) confirm_discard(proceed);
@@ -5975,14 +5976,14 @@ void ImageViewerWindow::review_export_space(const std::shared_ptr<Export> &job) 
             job->generation != worker_->generation || job->document != current_ ||
             job->edit_generation != edit_generation_ || !(job->frame == painted_.frame()) ||
             (job->handoff && !transfer_current(*job->handoff)))
-            return (void)fail(job->target.path, "Image changed; reopen PNG export");
+            return (void)fail(job->target.path, tr("Image changed; reopen PNG export"));
         if (selection) {
             if ((job->detached && (selection->version || selection->path == current_file_)) ||
                 (current_->restored && (selection->version || (current_->recovered_source &&
                  selection->path == current_->recovered_source->path))))
-                return export_failed(*job, "Choose a new file name for this copy");
+                return export_failed(*job, tr("Choose a new file name for this copy"));
             for (const auto &input : job->inputs)
-                if (selection->path == input.path) return export_failed(*job, "Choose a separate PNG file");
+                if (selection->path == input.path) return export_failed(*job, tr("Choose a separate PNG file"));
             const auto &prior = job->target;
             bool same = prior.path == selection->path && prior.parent.filesystem == selection->parent.filesystem &&
                         prior.parent.inode == selection->parent.inode && prior.parent.generation == selection->parent.generation &&
@@ -6008,13 +6009,13 @@ void ImageViewerWindow::review_export_space(const std::shared_ptr<Export> &job) 
         submit_export(job);
     };
     auto name = filename_only(job->target.path);
-    std::string title = job->target.version ? "Replace " + name + "?" : "Save " + name + "?";
+    std::string title = job->target.version ? tr("Replace ") + name + "?" : tr("Save ") + name + "?";
     if (job->error && !job->destination_changed) {
-        title = std::string(job->allocation) + (job->error == ENOSPC ? ": no space" : ": quota exceeded");
+        title = std::string(job->allocation) + (job->error == ENOSPC ? tr(": no space") : tr(": quota exceeded"));
         fail(job->target.path, title);
-    } else if (job->space_blocked) title = "Insufficient space for PNG export";
+    } else if (job->space_blocked) title = tr("Insufficient space for PNG export");
     auto choose = [this, resume, path = job->target.path] {
-        picker_ = std::make_shared<FilePicker>("Save PNG as", true, path, this,
+        picker_ = std::make_shared<FilePicker>(tr("Save PNG as"), true, path, this,
             std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
         picker_->set_save_extension(".png");
         picker_->on_save().connect([resume](const auto &target) mutable {
@@ -6025,10 +6026,10 @@ void ImageViewerWindow::review_export_space(const std::shared_ptr<Export> &job) 
     };
     if (job->destination_changed) {
         fail(job->target.path, job->conflict);
-        confirm_->present("PNG destination changed", job->conflict, "Save as…", choose);
+        confirm_->present(tr("PNG destination changed"), job->conflict, tr("Save as…"), choose);
     } else confirm_->present(title, job->space_preview,
-        job->space_blocked ? "Recheck" : job->target.version ? "Replace" : "Save",
-        [resume, check = job->space_blocked] { resume(check, nullptr); }, "Save as…", choose);
+        job->space_blocked ? tr("Recheck") : job->target.version ? tr("Replace") : tr("Save"),
+        [resume, check = job->space_blocked] { resume(check, nullptr); }, tr("Save as…"), choose);
 }
 
 void ImageViewerWindow::export_failed(Export &job, const std::string &reason) {
@@ -6040,14 +6041,14 @@ void ImageViewerWindow::export_failed(Export &job, const std::string &reason) {
     }
     if (job.sheet) {
         if (job.journal.version.filesystem) {
-            confirm_->present("Contact sheet paused", reason + "\nPlan kept in PNG log.", "Recheck",
+            confirm_->present(tr("Contact sheet paused"), reason + tr("\nPlan kept in PNG log."), tr("Recheck"),
                 [this, slot = job.journal.slot] { review_png(slot); });
             return;
         }
-        confirm_->present("Contact sheet not saved", status_, "Sheet options", [this] { choose_sheet(); });
+        confirm_->present(tr("Contact sheet not saved"), status_, tr("Sheet options"), [this] { choose_sheet(); });
         return;
     }
-    confirm_->present("PNG not saved", status_, "Save as…",
+    confirm_->present(tr("PNG not saved"), status_, tr("Save as…"),
                       [this, proceed = job.proceed, transfer = job.handoff]() mutable {
                           choose_export(std::move(proceed), std::move(transfer));
                       });
@@ -6093,7 +6094,7 @@ int ImageViewerWindow::Export::reconcile(int cause, bool inspect_only) {
             return Unknown;
         return NotPublished;
     };
-    conflict = "Export conflict: check the image, temporary file and folder";
+    conflict = tr("Export conflict: check the image, temporary file and folder");
     auto result = inspect();
     if (result == Unknown) return EAGAIN;
     outcome = result;
@@ -6102,13 +6103,13 @@ int ImageViewerWindow::Export::reconcile(int cause, bool inspect_only) {
         return 0;
     }
     if (result == NotPublished) {
-        conflict = "Image not published; destination unchanged";
+        conflict = tr("Image not published; destination unchanged");
         return cause;
     }
     conflict = nullptr;
     if (fsync(directory->fd)) return errno;
     if (inspect() == Published) return 0;
-    conflict = "Published image or folder changed or unavailable";
+    conflict = tr("Published image or folder changed or unavailable");
     return EAGAIN;
 }
 
@@ -6130,7 +6131,7 @@ int ImageViewerWindow::Export::resolve_space_failure(int cause) {
 // Called under the slot lock. A published file never enters the rename path,
 // even if the original image or its checkpoint no longer exists.
 int ImageViewerWindow::Export::resume(SingleExportJournal::Profile &lock) {
-    conflict = "PNG recovery record changed";
+    conflict = tr("PNG recovery record changed");
     if (!journal.current()) return EAGAIN;
     if (int error = reconcile(0, true)) return error;
     bool installed = outcome == Published;
@@ -6145,16 +6146,16 @@ int ImageViewerWindow::Export::resume(SingleExportJournal::Profile &lock) {
                 return journal.read_record(fd, actual, persisted) && ExportUndoJournal::same(actual, journal.version) &&
                        bytes == persisted;
             }) != ProfileRead::Loaded) {
-            conflict = "Cannot confirm PNG backup checkpoint";
+            conflict = tr("Cannot confirm PNG backup checkpoint");
             return EAGAIN;
         }
     }
     File png(installed ? target.path : temporary, O_NOFOLLOW);
-    conflict = "PNG missing, damaged or changed";
+    conflict = tr("PNG missing, damaged or changed");
     if (!verified(png.fd)) return EIO;
     if (!installed) {
         if (target.version && !sheet) {
-            conflict = "Replacement requires a verified backup";
+            conflict = tr("Replacement requires a verified backup");
             if (undo.phase != ExportUndoJournal::Prepared && undo.phase != ExportUndoJournal::Restoring) return EAGAIN;
             File backup(ExportUndoJournal::path(journal.slot), O_NOFOLLOW);
             if (!undo.verified(backup.fd, cancelled)) return EIO;
@@ -6166,10 +6167,10 @@ int ImageViewerWindow::Export::resume(SingleExportJournal::Profile &lock) {
         Snapshot parent;
         if (int error = check_sources()) return error;
         if (single && document && !document->detached() && !detached && !document->matches_path()) {
-            conflict = "PNG source changed";
+            conflict = tr("PNG source changed");
             return EAGAIN;
         }
-        conflict = "PNG destination or folder changed";
+        conflict = tr("PNG destination or folder changed");
         if (!directory || !parent.capture(directory->fd) || !parent.matches_token(target.parent) ||
             !journal.current() || (undo.phase && !undo.current(journal.slot)) ||
             (target.version && access(target.path.c_str(), W_OK))) return EAGAIN;
@@ -6207,7 +6208,7 @@ int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
         if (edit) {
             const auto *selected = edit->selected();
             if (!selected || !(size == edit->reference)) {
-                job.conflict = "Sheet edit does not match source dimensions";
+                job.conflict = tr("Sheet edit does not match source dimensions");
                 return EAGAIN;
             }
             frame = *selected;
@@ -6285,7 +6286,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
         auto &record = *job.snapshot;
         if (record.newest == Recovery::none || record.files[record.newest].generation != job.edit_generation ||
             record.dirty || !record.attached()) {
-            job.conflict = "Retry the unsaved image snapshot with Resume first";
+            job.conflict = tr("Retry the unsaved image snapshot with Resume first");
             return EIO;
         }
         job.lease = record.lease;
@@ -6335,7 +6336,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
         // the same checks against the original selection, never a new one.
         if (journaled && !job.sheet && !restoring) {
             if (current.info.st_size <= 0 || current.info.st_size > ExportUndoJournal::limit) {
-                job.conflict = "Cannot back up empty files or files over 80 MiB";
+                job.conflict = tr("Cannot back up empty files or files over 80 MiB");
                 return EFBIG;
             }
             job.undo.previous.length = current.info.st_size;
@@ -6376,7 +6377,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     // Enforce the viewer's input limit on actual compressed bytes, not the
     // conservative space estimate (large flat images can compress well).
     if (!error && job.comparison && job.proof.length > (32 << 20)) {
-        job.conflict = "Comparison PNG exceeds the viewer's 32 MiB limit";
+        job.conflict = tr("Comparison PNG exceeds the viewer's 32 MiB limit");
         error = EFBIG;
     }
     if (error) fversion(out, &staged);
@@ -6400,12 +6401,12 @@ int ImageViewerWindow::Worker::save(Export &job) {
         std::string bytes;
         job.recipe = false;
         if (!job.transfer(bytes, false)) return abandon(EINVAL);
-        job.allocation = "Account log";
+        job.allocation = tr("Account log");
         int failure = job.sheet || restoring ? job.record_stage(*lock, bytes) :
             job.undo.phase ? job.protect(lock, bytes) :
             job.journal.create(lock, bytes, job.checkpoint_unchanged, false);
         if (job.single && failure == ENOSPC && !lock && !job.undo.phase)
-            job.conflict = "PNG log full; review unfinished exports in PNG log";
+            job.conflict = tr("PNG log full; review unfinished exports in PNG log");
         if (failure && job.undo.phase == ExportUndoJournal::Preparing) {
             return abandon(failure);
         }
@@ -6534,7 +6535,7 @@ void ImageViewerWindow::request_index() {
         pthread_mutex_unlock(&worker_->mutex);
     } catch (const std::bad_alloc &) {
         drop_watch();
-        fail(directory_, "Not enough memory to index folder");
+        fail(directory_, tr("Not enough memory to index folder"));
     }
 }
 
@@ -6702,7 +6703,7 @@ bool ImageViewerWindow::Worker::decode_collection(Job &job) {
         --doc.remaining;
         doc.position = (doc.position + (doc.mode == OpenMode::Previous ? images.size() - 1 : 1)) % images.size();
     }
-    if (!job.error) job.error = "No readable PNG, JPEG or BMP in selection";
+    if (!job.error) job.error = tr("No readable PNG, JPEG or BMP in selection");
     return false;
 }
 
@@ -6711,37 +6712,37 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     const auto &path = doc.path;
     auto fail = [&](const char *error) { job.error = error; return false; };
     if (doc.clipboard_owner) {
-        if (doc.png.empty() || doc.png.size() > X11Backend::clipboard_limit) return fail("Invalid PNG size");
+        if (doc.png.empty() || doc.png.size() > X11Backend::clipboard_limit) return fail(tr("Invalid PNG size"));
         return decode_pixels(job, doc.png);
     }
     auto changed = [&] {
         job.conflict = true;
-        if (job.report) return fail(doc.position ? "PNG changed during reading" : "Original changed during reading");
-        return fail("Selected image changed");
+        if (job.report) return fail(doc.position ? tr("PNG changed during reading") : tr("Original changed during reading"));
+        return fail(tr("Selected image changed"));
     };
     // A replaced selection must stop the collection pass, not silently skip
     // to the next readable image. resolve_conflict checks identity before reload.
     const bool approved = doc.collection && has_choice((*doc.collection)[doc.position]);
     auto base = doc.collection ? (*doc.collection)[doc.position].base : job.probe_base;
     struct stat st{};
-    if (!base && stat(path.c_str(), &st)) return approved && doc.require_version ? changed() : fail("Cannot read image");
-    if (base && !base->current()) return fail(PortableCollection::changed);
-    if (!base && !S_ISREG(st.st_mode)) return approved ? changed() : fail(S_ISDIR(st.st_mode) ? "Directory, not an image" : "Not a regular file");
+    if (!base && stat(path.c_str(), &st)) return approved && doc.require_version ? changed() : fail(tr("Cannot read image"));
+    if (base && !base->current()) return fail(tr(PortableCollection::changed));
+    if (!base && !S_ISREG(st.st_mode)) return approved ? changed() : fail(S_ISDIR(st.st_mode) ? tr("Directory, not an image") : tr("Not a regular file"));
     const bool report_png = job.report && doc.position == 1;
     File file(path, report_png ? O_NOFOLLOW : 0, base.get());
-    if (base && file.fd < 0) return fail(base->current() ? "Missing, inaccessible or linked image" : PortableCollection::changed);
+    if (base && file.fd < 0) return fail(base->current() ? tr("Missing, inaccessible or linked image") : tr(PortableCollection::changed));
     Snapshot before, after, named;
     Snapshot parent;
     if (!job.thumbnail) {
         doc.source_parent = {};
         if (parent.lookup(parent_path(path), true)) doc.source_parent = parent.token();
     }
-    if (!before.capture(file.fd)) return fail("Cannot read image");
+    if (!before.capture(file.fd)) return fail(tr("Cannot read image"));
     if (doc.collection && !(*doc.collection)[doc.position].accepts(before)) return changed();
     if (doc.require_version && !before.matches(doc.expected)) return changed();
     if (!base && (st.st_dev != before.info.st_dev || st.st_ino != before.info.st_ino))
-        return approved ? changed() : fail("File changed before reading");
-    if (!S_ISREG(before.info.st_mode)) return fail("Not a regular file");
+        return approved ? changed() : fail(tr("File changed before reading"));
+    if (!S_ISREG(before.info.st_mode)) return fail(tr("Not a regular file"));
     if (job.thumbnail) {
         if (job.validate && before.matches(doc.expected)) {
             job.unchanged = true;
@@ -6750,11 +6751,11 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
         job.validate = false;
         doc.expected = before;
     }
-    if (before.info.st_size <= 0) return fail("Empty image");
-    if (before.info.st_size > (32 << 20)) return fail("File exceeds 32 MiB");
+    if (before.info.st_size <= 0) return fail(tr("Empty image"));
+    if (before.info.st_size > (32 << 20)) return fail(tr("File exceeds 32 MiB"));
     const int size = static_cast<int>(before.info.st_size);
     if (job.comparing || job.budget) {
-        if (job.budget <= size_t(size)) return fail("Image exceeds memory limit");
+        if (job.budget <= size_t(size)) return fail(tr("Image exceeds memory limit"));
         decoder_budget = std::min(decoder_limit, job.budget - size);
     }
     std::string bytes(size, '\0');
@@ -6763,8 +6764,8 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
         if (obsolete(job)) return false;
         ssize_t n = read(file.fd, bytes.data() + pos, std::min(size - pos, 65536));
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0) return fail("Cannot read image");
-        if (!n) return after.capture(file.fd) && !before.matches(after) ? changed() : fail("Unexpected end of file");
+        if (n < 0) return fail(tr("Cannot read image"));
+        if (!n) return after.capture(file.fd) && !before.matches(after) ? changed() : fail(tr("Unexpected end of file"));
         if (report_png) checksum = crc32(checksum, reinterpret_cast<const Bytef *>(bytes.data() + pos), n);
         pos += static_cast<int>(n);
     }
@@ -6777,7 +6778,7 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     // Check the exact buffer passed to stb, not a previous open of the path.
     if (report_png && (size != job.report->proof.length || checksum != job.report->proof.checksum ||
                        size < 8 || memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8)))
-        return fail("PNG does not match export proof");
+        return fail(tr("PNG does not match export proof"));
     bool decoded = decode_pixels(job, bytes);
     if (!stable()) {
         doc.original = {};
@@ -6787,7 +6788,7 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     if (job.report) {
         auto expected = report_png ? job.report->output : job.report->source;
         if (expected.valid() && !(doc.original.oriented_size() == expected))
-            return fail(report_png ? "PNG dimensions changed" : "Original dimensions changed");
+            return fail(report_png ? tr("PNG dimensions changed") : tr("Original dimensions changed"));
     }
     doc.expected = before;
     return true;
@@ -6799,22 +6800,22 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     auto fail = [&](const char *error) { job.error = error; return false; };
     int w, h, channels;
     if (!stbi_info_from_memory(bytes, size, &w, &h, &channels))
-        return fail("Invalid or unsupported image (PNG, JPEG, BMP)");
+        return fail(tr("Invalid or unsupported image (PNG, JPEG, BMP)"));
     if (bytes[0] == 'B' && h < 0 && h >= -STBI_MAX_DIMENSIONS) h = -h;
     if (w <= 0 || h <= 0 || w > STBI_MAX_DIMENSIONS || h > STBI_MAX_DIMENSIONS ||
-        static_cast<size_t>(w) * h > (16u << 20)) return fail("Image exceeds dimension or memory limit");
-    if ((job.comparing || job.budget) && size_t(w) * h * 8 > job.budget) return fail("Image exceeds memory limit");
+        static_cast<size_t>(w) * h > (16u << 20)) return fail(tr("Image exceeds dimension or memory limit"));
+    if ((job.comparing || job.budget) && size_t(w) * h * 8 > job.budget) return fail(tr("Image exceeds memory limit"));
     const int orientation = jpeg_orientation(bytes, size, generation, job.generation);
     if (obsolete(job)) return false;
     if (job.measure) {
         *job.measure = orientation >= 5 ? PngSize{h, w} : PngSize{w, h};
         return true;
     }
-    if (!complete_payload(bytes, size, w, h)) return fail("Incomplete or corrupt image");
+    if (!complete_payload(bytes, size, w, h)) return fail(tr("Incomplete or corrupt image"));
     int decoded_w, decoded_h;
     std::unique_ptr<unsigned char, decltype(&stbi_image_free)> data(
         stbi_load_from_memory(bytes, size, &decoded_w, &decoded_h, &channels, 4), stbi_image_free);
-    if (!data || decoded_w != w || decoded_h != h) return fail("Corrupt image or decoder memory limit");
+    if (!data || decoded_w != w || decoded_h != h) return fail(tr("Corrupt image or decoder memory limit"));
     if (job.probe) return true;
     std::string().swap(encoded);
     if (obsolete(job)) return false;
@@ -6831,7 +6832,7 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
         const float scale = std::min({1.f, float(job.canvas.width) / sw, float(job.canvas.height) / sh});
         const int tw = std::max(1, int(sw * scale)), th = std::max(1, int(sh * scale));
         job.surface.resize(tw, th);
-        if (!job.surface.pixman_image()) return fail("Cannot allocate thumbnail");
+        if (!job.surface.pixman_image()) return fail(tr("Cannot allocate thumbnail"));
         for (int y = 0; y < th; ++y) {
             if (obsolete(job)) return false;
             const int v = (2 * y + 1) * sh / (2 * th);
@@ -6873,7 +6874,7 @@ void ImageViewerWindow::submit_copy(const std::shared_ptr<Export> &job) {
         job->generation != worker_->generation || job->edit_generation != edit_generation_ ||
         job->document != current_ || bool(job->comparison) != bool(comparison_) ||
         (comparison_ && comparison_->reference != job->reference))
-        return (void)fail("Clipboard", "View changed; start a new copy");
+        return (void)fail(tr("Clipboard"), tr("View changed; start a new copy"));
 
     // Keep the editor, comparison previews, one page and the X11 snapshot
     // within the comparison renderer's 256 MiB working set. Decode one cell at a time.
@@ -6886,14 +6887,14 @@ void ImageViewerWindow::submit_copy(const std::shared_ptr<Export> &job) {
         used += surface_bytes(preview.surface) + surface_bytes(preview.peer->surface);
         if (job->reference != current_) used += pixel_bytes(job->reference->original);
         if (!job->comparison->dimensions(job->frame.region().size, job->reference->original.oriented_size()).valid())
-            return (void)fail("Clipboard", "Comparison exceeds 16384 px per side or 16 MP");
+            return (void)fail(tr("Clipboard"), tr("Comparison exceeds 16384 px per side or 16 MP"));
     }
     if (job->sheet) {
         auto size = job->layout.dimensions(job->sheet->size());
-        if (!size.valid()) return (void)fail("Clipboard", "Invalid sheet dimensions");
+        if (!size.valid()) return (void)fail(tr("Clipboard"), tr("Invalid sheet dimensions"));
         used += size_t(size.width) * size.height * 4;
     }
-    if (used >= limit) return (void)fail("Clipboard", "Copy exceeds 256 MiB memory limit");
+    if (used >= limit) return (void)fail(tr("Clipboard"), tr("Copy exceeds 256 MiB memory limit"));
     if (job->sheet) job->cell_budget = limit - used;
     job->error = 0;
     job->conflict = nullptr;
@@ -6902,29 +6903,29 @@ void ImageViewerWindow::submit_copy(const std::shared_ptr<Export> &job) {
 
 bool ImageViewerWindow::finish_copy(const std::shared_ptr<Export> &job) {
     if (job->cancelled || job->error == ECANCELED) {
-        notice_ = "Copy cancelled";
+        notice_ = tr("Copy cancelled");
         return false;
     }
     auto failed = [&](const char *reason) {
         std::string().swap(job->png);
-        fail("Clipboard", reason);
-        confirm_->present(job->sheet ? "Cannot copy sheet page" : job->comparison ? "Cannot copy comparison" :
-                          "Cannot copy PNG", status_, "Retry", [this, job] { submit_copy(job); });
+        fail(tr("Clipboard"), reason);
+        confirm_->present(job->sheet ? tr("Cannot copy sheet page") : job->comparison ? tr("Cannot copy comparison") :
+                          tr("Cannot copy PNG"), status_, tr("Retry"), [this, job] { submit_copy(job); });
         return false;
     };
     if (job->conflict) return failed(job->conflict);
-    if (job->error == EFBIG) return failed("PNG exceeds 8 MiB");
-    if (job->error) return failed(strerror(job->error));
+    if (job->error == EFBIG) return failed(tr("PNG exceeds 8 MiB"));
+    if (job->error) return failed(viewer_error(job->error));
     try {
         if (job->edit_generation != edit_generation_ || (!job->sheet && !job->detached && !current_->detached() &&
-            !current_->matches_path())) return failed("Source changed while copying");
+            !current_->matches_path())) return failed(tr("Source changed while copying"));
         if (job->check_sources()) return failed(job->conflict);
         std::map<std::string, std::string> formats;
         formats.emplace(X11Backend::png_format, std::move(job->png));
-        if (!X11Backend::instance().copy_data(backend_handle(), formats)) return failed("Cannot copy image");
-    } catch (const std::bad_alloc &) { return failed("Not enough memory to copy image"); }
-    notice_ = job->sheet ? "Copied sheet page to clipboard" : job->comparison ? "Copied comparison to clipboard" :
-              "Copied PNG to clipboard";
+        if (!X11Backend::instance().copy_data(backend_handle(), formats)) return failed(tr("Cannot copy image"));
+    } catch (const std::bad_alloc &) { return failed(tr("Not enough memory to copy image")); }
+    notice_ = job->sheet ? tr("Copied sheet page to clipboard") : job->comparison ? tr("Copied comparison to clipboard") :
+              tr("Copied PNG to clipboard");
     return true;
 }
 
@@ -6938,19 +6939,19 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
         if (job.error) return;
     }
     const auto &base = list.input.base;
-    if (base && !base->current()) { job.error = PortableCollection::changed; return; }
+    if (base && !base->current()) { job.error = tr(PortableCollection::changed); return; }
     if (list.source) {
         const auto &source = *list.source;
         File file(source.path, O_NOFOLLOW);
         Snapshot before, after, named;
         if (!before.capture(file.fd) || !S_ISREG(before.info.st_mode) || !before.matches_choice(source)) {
-            job.error = "List changed or unavailable; select it again";
+            job.error = tr("List changed or unavailable; select it again");
             return;
         }
         list.input.read_from(file.fd);
         if (!after.capture(file.fd) || !before.matches(after) || !named.lookup(source.path) ||
             !before.matches(named) || !named.matches_choice(source)) {
-            job.error = "List changed while reading; select it again";
+            job.error = tr("List changed while reading; select it again");
             return;
         }
         list.source.reset();
@@ -6958,12 +6959,12 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
     list.approved.reserve(records.size());
     for (; list.cursor < records.size(); ++list.cursor) {
         if (stale(job)) return;
-        if (base && !base->current()) { job.error = PortableCollection::changed; return; }
+        if (base && !base->current()) { job.error = tr(PortableCollection::changed); return; }
         auto &record = records[list.cursor];
         if (clip && record.error.empty()) {
-            if (clip->paths.count(record.path)) record.error = "Duplicate path";
+            if (clip->paths.count(record.path)) record.error = tr("Duplicate path");
             else if (clip->original->size() + list.approved.size() >= CollectionInput::max_records)
-                record.error = "Collection full";
+                record.error = tr("Collection full");
         }
         auto cached = list.verified.find(list.cursor);
         if (cached != list.verified.end()) {
@@ -6972,7 +6973,7 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
                 list.approved.push_back(cached->second);
                 continue;
             }
-            record.error = "Previously verified image changed or unavailable";
+            record.error = tr("Previously verified image changed or unavailable");
         }
         if (record.error.empty()) {
             Job probe;
@@ -6982,11 +6983,11 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
             probe.document = std::make_shared<Document>();
             auto &doc = *probe.document;
             doc.path = record.path;
-            if (base && !base->resolve(record.path, doc.path)) record.error = "Expected a relative path without parent steps";
-            else if (!absolute(doc.path)) record.error = "Cannot resolve path within 4095 bytes";
+            if (base && !base->resolve(record.path, doc.path)) record.error = tr("Expected a relative path without parent steps");
+            else if (!absolute(doc.path)) record.error = tr("Cannot resolve path within 4095 bytes");
             else if (!decode(probe)) {
                 if (obsolete(job)) return;
-                record.error = probe.error ? probe.error : "Cannot verify image";
+                record.error = probe.error ? probe.error : tr("Cannot verify image");
                 list.retryable.insert(list.cursor);
             } else {
                 FilePicker::OpenFile file{doc.path, doc.expected.token(), doc.source_parent};
@@ -6994,13 +6995,13 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
                 if (clip && !clip->versions.empty() &&
                     (!doc.expected.matches_token(clip->versions[list.cursor]) ||
                      doc.expected.version.changes != clip->versions[list.cursor].changes)) {
-                    record.error = "Changed since copied";
+                    record.error = tr("Changed since copied");
                 } else if (clip && clip->identities.count(Audit::key(file.version))) {
-                    record.error = "Duplicate image";
+                    record.error = tr("Duplicate image");
                 } else if (!file.parent.inode || !file.version.inode || !doc.expected.matches_choice(file)) {
-                    record.error = "Cannot verify image or parent folder";
+                    record.error = tr("Cannot verify image or parent folder");
                     list.retryable.insert(list.cursor);
-                } else if (cost > list.remaining) record.error = "Saved collection exceeds 512 KiB";
+                } else if (cost > list.remaining) record.error = tr("Saved collection exceeds 512 KiB");
                 else {
                     if (clip) {
                         clip->paths.insert(file.path);
@@ -7016,8 +7017,9 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
         if (cached != list.verified.end()) list.retryable.insert(list.cursor);
         list.issues.push_back(list.cursor);
         if (clip) continue;
-        std::fprintf(stderr, "SzpontView: --files0-from: record %zu: %s\n",
-                     list.cursor + 1, record.error.c_str());
+        const auto label = record.display_path();
+        std::fprintf(stderr, tr("SzpontView: --files0-from: record %zu: %s%s%s\n"),
+                     list.cursor + 1, record.error.c_str(), label.empty() ? "" : ": ", label.c_str());
     }
 }
 
@@ -7035,7 +7037,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
     if (job.restoring) {
         auto &doc = *job.document;
         if (!doc.restored && !doc.recovery->read(doc, true)) {
-            job.error = "Incomplete or corrupt recovery snapshot";
+            job.error = tr("Incomplete or corrupt recovery snapshot");
             return;
         }
         job.view = *doc.restored;
@@ -7053,7 +7055,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
     if (stale(job)) return;
     const auto &original = job.raw_reference ? job.peer->document->original : job.document->original;
     if (job.external_reference) {
-        if (pixel_bytes(original) > job.budget) { job.error = "Comparison exceeds memory limit"; return; }
+        if (pixel_bytes(original) > job.budget) { job.error = tr("Comparison exceeds memory limit"); return; }
         job.budget -= pixel_bytes(original);
     }
     const auto base = Frame::original(original.oriented_size());
@@ -7067,13 +7069,13 @@ void ImageViewerWindow::Worker::render(Job &job) {
         auto &doc = *job.document;
         if (job.rebase) {
             if (!job.rebase->rebase(original.oriented_size(), job.view.history)) {
-                job.error = "Cannot transfer crop or resize within image limits";
+                job.error = tr("Cannot transfer crop or resize within image limits");
                 return;
             }
         } else if (!job.comparing && doc.collection) {
             const auto &edit = (*doc.collection)[doc.position].edit;
             if (edit && !edit->restore(original.oriented_size(), job.view.history)) {
-                if (doc.mode == OpenMode::Rebase) { job.error = "Preview dimensions changed"; return; }
+                if (doc.mode == OpenMode::Rebase) { job.error = tr("Preview dimensions changed"); return; }
                 job.invalid_edit = true;
             }
         }
@@ -7081,20 +7083,20 @@ void ImageViewerWindow::Worker::render(Job &job) {
     if (job.pixels_only) return;
     const auto frame = job.view.frame();
     if (!frame.valid(original.oriented_size())) {
-        job.error = "Invalid image geometry";
+        job.error = tr("Invalid image geometry");
         return;
     }
     const auto &scale = frame.resize;
     if (job.rebase && !(scale == base.resize)) {
         size_t bytes = 4ull * scale.size.width * scale.size.height;
-        if (bytes > job.budget) { job.error = "Comparison exceeds memory limit"; return; }
+        if (bytes > job.budget) { job.error = tr("Comparison exceeds memory limit"); return; }
         job.budget -= bytes;
     }
     if (!job.resized && !(scale == base.resize)) {
         auto pixels = std::make_shared<ImagePixels>();
         int error = resample(original, scale.size, scale.nearest, *pixels, revision, job.revision, scale.source);
         if (error) {
-            job.error = error == ENOMEM ? "Not enough memory to resize image" : "Cannot resize image";
+            job.error = error == ENOMEM ? tr("Not enough memory to resize image") : tr("Cannot resize image");
             return;
         }
         job.resized = std::move(pixels);
@@ -7106,7 +7108,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
     const bool fit = job.view.fit;
     const auto region = frame.region();
     if (!region.fits(source.oriented_size(transform))) {
-        job.error = "Crop outside image bounds";
+        job.error = tr("Crop outside image bounds");
         return;
     }
     const auto extent = job.composite ? job.composite->dimensions(region.size, job.peer->document->original.oriented_size()) : region.size;
@@ -7159,12 +7161,12 @@ void ImageViewerWindow::Worker::render(Job &job) {
     int height = std::min(ch, y + target_h) - job.offset.y;
     if (width <= 0 || height <= 0) return;
     if (int64_t(width) * height > 10000000 || (job.comparing && size_t(width) * height * 4 > job.budget)) {
-        job.error = "Preview exceeds memory limit";
+        job.error = tr("Preview exceeds memory limit");
         return;
     }
     job.surface.resize(width, height);
     if (!job.surface.pixman_image()) {
-        job.error = "Cannot allocate preview";
+        job.error = tr("Cannot allocate preview");
         return;
     }
     for (int dy = 0; dy < height; ++dy) {
@@ -7187,11 +7189,11 @@ bool ImageViewerWindow::open_files0(CollectionInput input) try {
     list->input = std::move(input);
     return check_import(std::move(list));
 } catch (const std::bad_alloc &) {
-    return fail("collection", "Not enough memory to check image list");
+    return fail(tr("collection"), tr("Not enough memory to check image list"));
 }
 
 bool ImageViewerWindow::check_import(std::shared_ptr<Import> list) try {
-    if (!worker_available()) return fail("collection", "Image worker unavailable");
+    if (!worker_available()) return fail(tr("collection"), tr("Image worker unavailable"));
     if (closing_ || (current_ && !list->clipboard) || loading_) return false;
     auto doc = std::make_shared<Document>();
     doc->path = list->clipboard ? "Clipboard" : list->source ? list->source->path : "--files0-from";
@@ -7201,28 +7203,21 @@ bool ImageViewerWindow::check_import(std::shared_ptr<Import> list) try {
     update();
     return request_render();
 } catch (const std::bad_alloc &) {
-    return fail("collection", "Not enough memory to check image list");
+    return fail(tr("collection"), tr("Not enough memory to check image list"));
 }
 
 void ImageViewerWindow::review_import(const std::shared_ptr<Import> &list, size_t issue) {
     if (closing_ || confirm_->is_visible()) return;
-    if (list->input.base && !list->input.base->current()) return (void)fail("collection", PortableCollection::changed);
+    if (list->input.base && !list->input.base->current()) return (void)fail(tr("collection"), tr(PortableCollection::changed));
     auto accept = [this, list, ticket = worker_ticket()] {
         if (!session_current(ticket) || list->approved.empty()) return;
-        if (list->input.base && !list->input.base->current()) return (void)fail("collection", PortableCollection::changed);
+        if (list->input.base && !list->input.base->current()) return (void)fail(tr("collection"), tr(PortableCollection::changed));
         auto files = std::make_shared<Files>(std::move(list->approved));
         start_open(files->front().path, files, 0, OpenMode::Next, files->size());
     };
     if (list->issues.empty()) return accept();
     const size_t index = list->issues[issue];
     const auto &record = list->input.records[index];
-    std::string label;
-    for (unsigned char c : record.path) {
-        if (c == '\n') label += "\\n";
-        else if (c == '\\') label += "\\\\";
-        else if (c < 32 || c == 127) label += '?';
-        else label += c;
-    }
     std::function<void()> next;
     bool retry = issue + 1 == list->issues.size() && !list->retryable.empty();
     if (retry) next = [this, list, ticket = worker_ticket()] {
@@ -7237,23 +7232,23 @@ void ImageViewerWindow::review_import(const std::shared_ptr<Import> &list, size_
     else if (list->issues.size() > 1) next = [this, list, issue] {
         review_import(list, (issue + 1) % list->issues.size());
     };
-    confirm_->present(std::to_string(list->approved.size()) + " valid · Issue " + std::to_string(issue + 1) +
+    confirm_->present(std::to_string(list->approved.size()) + tr(" valid · Issue ") + std::to_string(issue + 1) +
                       "/" + std::to_string(list->issues.size()),
-                      "#" + std::to_string(index + 1) + ": " + record.error + "\n" + label,
-                      list->approved.empty() ? "Close" : "Open valid", accept, retry ? "Retry" : "Next issue", next);
+                      "#" + std::to_string(index + 1) + ": " + record.error + "\n" + record.display_path(),
+                      list->approved.empty() ? tr("Close") : tr("Open valid"), accept, retry ? tr("Retry") : tr("Next issue"), next);
 }
 
 bool ImageViewerWindow::open_comparison(const Collection &files) try {
-    if (files.size() != 2) return fail("comparison", "Select exactly two images");
+    if (files.size() != 2) return fail(tr("comparison"), tr("Select exactly two images"));
     auto pair = std::make_shared<Files>();
     for (auto file : files) {
         Snapshot named, parent;
         if (!absolute(file.path) || !named.lookup(file.path) || !S_ISREG(named.info.st_mode) ||
             !parent.lookup(parent_path(file.path), true))
-            return fail(file.path, "Comparison source unavailable");
-        if (!named.matches_choice(file)) return fail(file.path, "Comparison source changed; select again");
+            return fail(file.path, tr("Comparison source unavailable"));
+        if (!named.matches_choice(file)) return fail(file.path, tr("Comparison source changed; select again"));
         if (!pair->empty() && named.same_object(pair->front().pinned))
-            return fail(file.path, "Both images refer to the same file");
+            return fail(file.path, tr("Both images refer to the same file"));
         if (!has_choice(file)) {
             file.version = named.token();
             file.parent = parent.token();
@@ -7263,7 +7258,7 @@ bool ImageViewerWindow::open_comparison(const Collection &files) try {
     // Neither side may be skipped or replaced by collection navigation.
     return start_open(pair->front().path, pair, 0, OpenMode::Compare, 0, 0, {}, &pair->front().pinned);
 } catch (const std::bad_alloc &) {
-    return fail("comparison", "Not enough memory to open images");
+    return fail(tr("comparison"), tr("Not enough memory to open images"));
 }
 
 bool ImageViewerWindow::open_approved(const Collection &files) try {
@@ -7272,7 +7267,7 @@ bool ImageViewerWindow::open_approved(const Collection &files) try {
     for (const auto &file : files) selection->push_back({file, {}});
     return open_selection(selection, OpenMode::Selection);
 } catch (const std::bad_alloc &) {
-    return fail(current_file_, "Not enough memory for image collection");
+    return fail(current_file_, tr("Not enough memory for image collection"));
 }
 
 bool ImageViewerWindow::open_files(const std::vector<std::string> &paths) try {
@@ -7282,7 +7277,7 @@ bool ImageViewerWindow::open_files(const std::vector<std::string> &paths) try {
     for (const auto &path : paths) files->push_back({{path, {}, {}}, {}});
     return open_selection(std::move(files), OpenMode::Paths);
 } catch (const std::bad_alloc &) {
-    return fail(paths.front(), "Not enough memory to confirm opening images");
+    return fail(paths.front(), tr("Not enough memory to confirm opening images"));
 }
 
 bool ImageViewerWindow::open_selection(std::shared_ptr<const Files> files, OpenMode mode) {
@@ -7295,7 +7290,7 @@ void ImageViewerWindow::cancel_open() {
     if (!loading_) return;
     const bool merging = bool(loading_->layout);
     ++worker_->generation;
-    notice_ = loading_->clipboard_owner ? "Paste cancelled" : "Open cancelled";
+    notice_ = loading_->clipboard_owner ? tr("Paste cancelled") : tr("Open cancelled");
     loading_.reset();
     navigation_pending_ = false;
     navigation_cursor_.clear();
@@ -7319,9 +7314,9 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
                                    std::shared_ptr<Session> session, std::shared_ptr<Recovery> recovery) try {
     if (mode != OpenMode::Slide) stop_slides();
     if (closing_ || comparison_) return false;
-    if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
+    if (!worker_ || !worker_->started || worker_->stopping) return fail(input, tr("Image worker unavailable"));
     if (!owner && mode != OpenMode::Paths && (input.empty() || input.find('\0') != std::string::npos))
-        return fail(input, "Invalid path");
+        return fail(input, tr("Invalid path"));
     if (exporting_ || confirm_->is_visible() || transforming() ||
         (resize_options_ && resize_options_->is_visible())) return false;
     // All file opens (arrows, thumbnails, reloads, drops and picker) pass here.
@@ -7390,7 +7385,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
 } catch (const std::bad_alloc &) {
     loading_.reset();
     view_ = painted_;
-    return fail(input, "Not enough memory for image");
+    return fail(input, tr("Not enough memory for image"));
 }
 
 bool ImageViewerWindow::request_render() try {
@@ -7475,7 +7470,7 @@ bool ImageViewerWindow::request_render() try {
     loading_.reset();
     view_ = painted_;
     stop_slides();
-    return fail(current_file_, "Not enough memory for preview");
+    return fail(current_file_, tr("Not enough memory for preview"));
 }
 
 void ImageViewerWindow::receive_render() try {
@@ -7495,7 +7490,7 @@ void ImageViewerWindow::receive_render() try {
         --outstanding_;
         if (task->finish) {
             try { task->finish(task->error); }
-            catch (const std::bad_alloc &) { fail("storage", "Not enough memory to handle result"); }
+            catch (const std::bad_alloc &) { fail(tr("storage"), tr("Not enough memory to handle result")); }
             if (worker.stopping) return;
             continue;
         }
@@ -7507,9 +7502,9 @@ void ImageViewerWindow::receive_render() try {
             failed_ = std::move(task);
         }
         if (failed_) {
-            recovery_error_ = failed_->document || failed_->selection ? "Snapshot unconfirmed: " : "Snapshot deletion unconfirmed: ";
-            recovery_error_ += failed_->error == ENOSPC ? "No space or free slot" : strerror(failed_->error);
-            recovery_error_ += " · Resume to retry";
+            recovery_error_ = failed_->document || failed_->selection ? tr("Snapshot unconfirmed: ") : tr("Snapshot deletion unconfirmed: ");
+            recovery_error_ += failed_->error == ENOSPC ? tr("No space or free slot") : viewer_error(failed_->error);
+            recovery_error_ += tr(" · Resume to retry");
         } else recovery_error_.clear();
         update();
     }
@@ -7535,17 +7530,17 @@ void ImageViewerWindow::receive_render() try {
             update_title();
         }
         controls_.back()->set_text(pending_sync_ && pending_sync_ != output ? pending_sync_->retry_label() :
-                                   comparison_ ? (comparison_->rebase ? "Save old PNG" : "Export pair…") : "Save PNG copy");
+                                   comparison_ ? (comparison_->rebase ? tr("Save old PNG") : tr("Export pair…")) : tr("Save PNG copy"));
         if (output->generation == worker.generation && current_ == output->document &&
             (output->sheet || output->outcome != Export::Preparing || output->frame == painted_.frame())) {
             bool succeeded = false;
             if (output->wallpaper) {
-                if (output->cancelled) notice_ = "Wallpaper cancelled";
-                else if (!current_->detached() && !current_->matches_path()) fail("Wallpaper", "Source changed; reload first");
-                else if (output->error == EFBIG) fail("Wallpaper", "Resize first: maximum 8192 px per side and 32 MiB PNG");
-                else if (output->error) fail("Wallpaper", strerror(output->error));
-                else if (!output->wallpaper->launch()) fail("Wallpaper", "Cannot start Settings");
-                else notice_ = "Confirm wallpaper in Settings";
+                if (output->cancelled) notice_ = tr("Wallpaper cancelled");
+                else if (!current_->detached() && !current_->matches_path()) fail(tr("Wallpaper"), tr("Source changed; reload first"));
+                else if (output->error == EFBIG) fail(tr("Wallpaper"), tr("Resize first: maximum 8192 px per side and 32 MiB PNG"));
+                else if (output->error) fail(tr("Wallpaper"), viewer_error(output->error));
+                else if (!output->wallpaper->launch()) fail(tr("Wallpaper"), tr("Cannot start Settings"));
+                else notice_ = tr("Confirm wallpaper in Settings");
             } else if (output->clipboard) {
                 succeeded = finish_copy(output);
             } else if (output->pending()) {
@@ -7554,11 +7549,11 @@ void ImageViewerWindow::receive_render() try {
                     if (!output->single) output->resized.reset();
                     pending_sync_ = output;
                     export_failed(*output, output->conflict ? output->conflict : output->outcome == Export::Unknown ?
-                                  "PNG publication uncertain" : "PNG published but folder sync failed");
+                                  tr("PNG publication uncertain") : tr("PNG published but folder sync failed"));
                 } else if (output->sheet || output->comparison) {
                     pending_sync_.reset();
                     update_title();
-                    notice_ = (output->comparison ? "Saved comparison: " : "Saved contact sheet: ") + filename_only(output->target.path);
+                    notice_ = (output->comparison ? tr("Saved comparison: ") : tr("Saved contact sheet: ")) + filename_only(output->target.path);
                     succeeded = true;
                 } else {
                     pending_sync_.reset();
@@ -7571,47 +7566,47 @@ void ImageViewerWindow::receive_render() try {
                     }
                     if (!current_->collection) checkpoint(!unsaved_);
                     update_title();
-                    notice_ = (unsaved_ ? "Earlier PNG synced; newer edits unsaved: " :
-                               output->undo.phase ? "PNG replaced · undo in PNG log: " : "Saved PNG copy: ") +
+                    notice_ = (unsaved_ ? tr("Earlier PNG synced; newer edits unsaved: ") :
+                               output->undo.phase ? tr("PNG replaced · undo in PNG log: ") : tr("Saved PNG copy: ")) +
                               filename_only(output->target.path);
                     succeeded = true;
                 }
-            } else if (output->cancelled) notice_ = "PNG export cancelled";
+            } else if (output->cancelled) notice_ = tr("PNG export cancelled");
             else if (output->single && (output->destination_changed || (!output->conflict &&
                      (output->space_blocked || (!output->error && (output->recheck || !output->confirmed)))))) {
                 review_export_space(output);
             }
             else if (!output->error && (output->target.version || output->sheet || output->comparison) && !output->confirmed) {
-                confirm_->present(output->target.version ? "Replace existing PNG?" : output->comparison ? "Save comparison PNG? Est. / free" : "Save 1 sheet PNG? Est. / free",
+                confirm_->present(output->target.version ? tr("Replace existing PNG?") : output->comparison ? tr("Save comparison PNG? Est. / free") : tr("Save 1 sheet PNG? Est. / free"),
                                   output->sheet || (output->comparison && !output->target.version) ? output->space_preview : filename_only(output->target.path) +
-                                  output->space_preview, output->target.version ? "Replace" : "Save", [this, output] {
+                                  output->space_preview, output->target.version ? tr("Replace") : tr("Save"), [this, output] {
                     if (worker_->stopping || exporting_) return;
                     if (output->generation != worker_->generation || output->document != current_ ||
                         (!output->rebuilding && (output->sheet ? output->edit_generation != edit_generation_ :
                                                  !(output->frame == painted_.frame()))) ||
                         loading_ || transforming()) {
-                        fail(output->target.path, "Image changed; export cancelled");
+                        fail(output->target.path, tr("Image changed; export cancelled"));
                         return;
                     }
                     output->confirmed = true;
                     submit_export(output);
-                }, output->sheet ? "Recheck" : "", output->sheet ? std::function<void()>([this, output] {
+                }, output->sheet ? tr("Recheck") : "", output->sheet ? std::function<void()>([this, output] {
                     if (!refresh_blocked() && output->generation == worker_->generation && output->document == current_)
                         submit_export(output);
                 }) : std::function<void()>{});
             } else if (output->conflict) export_failed(*output, output->conflict);
             else if (BatchExportJournal::classify(output->error) == BatchExportJournal::Failure::Quota)
-                export_failed(*output, "Disk quota exceeded");
-            else if (output->error == ENOSPC) export_failed(*output, "No space left on device");
-            else if (output->error == EACCES) export_failed(*output, "Choose a separate writable PNG file");
+                export_failed(*output, tr("Disk quota exceeded"));
+            else if (output->error == ENOSPC) export_failed(*output, tr("No space left on device"));
+            else if (output->error == EACCES) export_failed(*output, tr("Choose a separate writable PNG file"));
             else if (output->error == EAGAIN || output->error == EEXIST || output->error == ENOENT)
-                export_failed(*output, "File or folder changed; copy not saved");
-            else export_failed(*output, strerror(output->error));
+                export_failed(*output, tr("File or folder changed; copy not saved"));
+            else export_failed(*output, viewer_error(output->error));
 
             if (succeeded && output->handoff && !output->proceed && output->outcome == Export::Published) {
                 auto request = std::move(output->handoff);
                 if (unsaved_ || output->edit_generation != request->edit || !transfer_current(*request))
-                    fail(output->target.path, "Document changed; saved PNG not forwarded");
+                    fail(output->target.path, tr("Document changed; saved PNG not forwarded"));
                 else {
                     request->files[request->active] = {{output->target.path, output->staged, output->target.parent}, {}};
                     send_transfer(std::move(request));
@@ -7636,7 +7631,7 @@ void ImageViewerWindow::receive_render() try {
             stop_slides();
             drop_watch();
             if (!loading_) navigation_pending_ = false;
-            fail(directory_, "Cannot read image folder");
+            fail(directory_, tr("Cannot read image folder"));
         } else {
             folder_images_.swap(index->entries);
             folder_order_.swap(index->order);
@@ -7684,10 +7679,10 @@ void ImageViewerWindow::receive_render() try {
             return;
         }
         if (!job->error && !pair.ready && job->peer->external_reference && !pair.reference->matches_path())
-            job->error = "Comparison file changed before display";
+            job->error = tr("Comparison file changed before display");
         if (!job->error && !pair.ready && pair.launched_pair && !current_->matches_path()) {
             end_comparison();
-            fail(current_file_, "Comparison source changed before display");
+            fail(current_file_, tr("Comparison source changed before display"));
             return;
         }
         if (job->error) {
@@ -7697,8 +7692,8 @@ void ImageViewerWindow::receive_render() try {
             end_comparison();
             fail(source.path, job->error);
             if (can_reload) {
-                confirm_->present("Cannot preview edits", std::string(job->error) + "\nReload without edits and history?",
-                    "Reload raw", [this, path = source.path, files = source.collection, position = source.position,
+                confirm_->present(tr("Cannot preview edits"), std::string(job->error) + tr("\nReload without edits and history?"),
+                    tr("Reload raw"), [this, path = source.path, files = source.collection, position = source.position,
                                    expected = source.expected, ticket = worker_ticket()] {
                         if (session_current(ticket)) start_open(path, files, position,
                             current_->collection ? OpenMode::Reapprove : OpenMode::Exact, 0, 0, {}, &expected, true);
@@ -7733,24 +7728,24 @@ void ImageViewerWindow::receive_render() try {
         else if (doc.inspection->draft.record) review_draft(doc.inspection);
         else if (!doc.inspection->missing.empty()) {
             auto session = doc.inspection;
-            confirm_->present("Missing images: " + std::to_string(session->missing.size()),
-                session->files[*session->missing.begin()].path + "\nMoved a folder with subfolders? Match relative paths.",
-                "Repair tree", [this, session] { choose_tree(session); },
-                "Review files", [this, session] { review_collection(session); });
+            confirm_->present(tr("Missing images: ") + std::to_string(session->missing.size()),
+                session->files[*session->missing.begin()].path + tr("\nMoved a folder with subfolders? Match relative paths."),
+                tr("Repair tree"), [this, session] { choose_tree(session); },
+                tr("Review files"), [this, session] { review_collection(session); });
         } else review_collection(doc.inspection);
         return;
     }
     // A queued result may have outlived a rename or an atomic replacement.
     // A view-only request, however, can always use the last good original.
     if (loading_ && doc.clipboard_owner && !job->error &&
-        !X11Backend::instance().selection_current(doc.clipboard_owner)) job->error = "Clipboard changed";
+        !X11Backend::instance().selection_current(doc.clipboard_owner)) job->error = tr("Clipboard changed");
     if (loading_ && !doc.detached() && !job->error && !doc.matches_path()) {
         job->conflict = true;
-        job->error = "File changed before display";
+        job->error = tr("File changed before display");
     }
-    if (job->invalid_edit && doc.layout) job->error = "Cannot restore merged image edits";
+    if (job->invalid_edit && doc.layout) job->error = tr("Cannot restore merged image edits");
     if (job->invalid_edit && doc.resumed_draft.record)
-        job->error = "Image geometry incompatible; recovery kept for later";
+        job->error = tr("Image geometry incompatible; recovery kept for later");
     if (job->error) {
         worker.preview.reset();
         if (loading_) navigation_pending_ = false;
@@ -7758,12 +7753,12 @@ void ImageViewerWindow::receive_render() try {
         loading_.reset();
         view_ = painted_;
         is_dragging_ = false;
-        fail(doc.clipboard_owner ? "Clipboard" : doc.path, job->error);
-        if (job->restoring && !doc.restored) fail("recovery", "Cannot verify snapshot; kept for later");
+        fail(doc.clipboard_owner ? tr("Clipboard") : doc.path, job->error);
+        if (job->restoring && !doc.restored) fail(tr("recovery"), tr("Cannot verify snapshot; kept for later"));
         if (slide) {
             // Never approve a replacement automatically. Keep the old canvas
             // and carry the error across the next asynchronous open.
-            skipped_slides_ = "Skipped " + std::to_string(++slide_errors_) + " · " +
+            skipped_slides_ = tr("Skipped ") + std::to_string(++slide_errors_) + " · " +
                               filename_only(doc.path) + ": " + job->error;
             const size_t count = image_count();
             if (count && doc.remaining > 1) {
@@ -7771,7 +7766,7 @@ void ImageViewerWindow::receive_render() try {
                 return;
             }
             stop_slides();
-            status_ = "No more readable images · " + skipped_slides_;
+            status_ = tr("No more readable images · ") + skipped_slides_;
         } else if (job->conflict && !doc.layout && doc.mode != OpenMode::Compare) resolve_conflict(doc);
     } else {
         bool changed_dir = false;
@@ -7797,11 +7792,11 @@ void ImageViewerWindow::receive_render() try {
                 auto files = std::make_shared<Files>(*doc.collection);
                 (*files)[doc.position].edit.reset();
                 loading_->collection = std::move(files);
-                notice_ = "Ignored edits: incompatible image geometry or memory limit";
+                notice_ = tr("Ignored edits: incompatible image geometry or memory limit");
             }
             if (doc.skipped) {
                 if (!notice_.empty()) notice_ += " · ";
-                notice_ += "Unreadable images: " + std::to_string(doc.skipped);
+                notice_ += tr("Unreadable images: ") + std::to_string(doc.skipped);
             }
             if (changed_dir || (current_ && !current_->collection)) checkpoint(true);
             // Remember only successful, explicit presentations. Use the final
@@ -7852,7 +7847,7 @@ void ImageViewerWindow::receive_render() try {
                     draft_.pending.insert(doc.position);
                     collection_dirty_ = true;
                 }
-                notice_ = "Edits transferred · save the session or collection to keep them";
+                notice_ = tr("Edits transferred · save the session or collection to keep them");
             }
             missing_ = false;
             navigation_cursor_.clear();
@@ -7950,7 +7945,7 @@ void ImageViewerWindow::receive_render() try {
     loading_.reset();
     view_ = painted_;
     stop_slides();
-    fail(current_file_, "Not enough memory to display image");
+    fail(current_file_, tr("Not enough memory to display image"));
 }
 
 void ImageViewerWindow::review_change() try {
@@ -7961,7 +7956,7 @@ void ImageViewerWindow::review_change() try {
     source.collection = current_->collection ? current_->collection : current_->single_choice;
     source.position = current_->position;
     resolve_conflict(source);
-} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory to review changes"); }
+} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory to review changes")); }
 
 void ImageViewerWindow::confirm_rebase(bool keep) try {
     if (!comparison_ || !comparison_->rebase || exporting_ || confirm_->is_visible() ||
@@ -7973,13 +7968,13 @@ void ImageViewerWindow::confirm_rebase(bool keep) try {
     auto &peer = *pair.ready->peer;
     auto size = peer.document->original.oriented_size();
     auto dimensions = [](PngSize s) { return std::to_string(s.width) + "×" + std::to_string(s.height); };
-    std::string message = "Source: " + dimensions(pair.rebase->reference) + " → " + dimensions(size);
+    std::string message = tr("Source: ") + dimensions(pair.rebase->reference) + " → " + dimensions(size);
     if (keep) {
-        message += " · Result: " + dimensions(peer.view.frame().region().size);
+        message += tr(" · Result: ") + dimensions(peer.view.frame().region().size);
         if (!(size == pair.rebase->reference) && peer.view.frame().cropped(size))
-            message += "\nConfirm the proportional crop shown in B.";
-    } else message += "\nDiscard the previous edits and history?";
-    confirm_->present(keep ? "Apply preview B?" : "Reload without edits?", message, keep ? "Apply" : "Reload",
+            message += tr("\nConfirm the proportional crop shown in B.");
+    } else message += tr("\nDiscard the previous edits and history?");
+    confirm_->present(keep ? tr("Apply preview B?") : tr("Reload without edits?"), message, keep ? tr("Apply") : tr("Reload"),
         [this, keep, ticket = worker_ticket()] {
             if (!session_current(ticket) || !comparison_ || !comparison_->rebase || exporting_ || pending_sync_) return;
             try {
@@ -8004,9 +7999,9 @@ void ImageViewerWindow::confirm_rebase(bool keep) try {
                 // checks again after decoding and immediately before commit.
                 start_open(path, files, position, keep ? OpenMode::Rebase :
                            current_->collection ? OpenMode::Reapprove : OpenMode::Exact, 0, 0, {}, &expected, true);
-            } catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory to apply edits"); }
+            } catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory to apply edits")); }
         });
-} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory to review edits"); }
+} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory to review edits")); }
 
 void ImageViewerWindow::resolve_conflict(const Document &doc) {
     stop_slides();
@@ -8017,7 +8012,7 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
     Snapshot latest, parent;
     if (!latest.lookup(doc.path) || !S_ISREG(latest.info.st_mode) ||
         !parent.lookup(parent_path(doc.path), true)) {
-        fail(doc.path, "Image unavailable; showing last image");
+        fail(doc.path, tr("Image unavailable; showing last image"));
         return;
     }
     bool replaced = files && !latest.matches_identity((*files)[position]);
@@ -8025,10 +8020,10 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
                       files == (current_->collection ? current_->collection : current_->single_choice);
     auto edit = live ? collection_edit(painted_.history) : files ? (*files)[position].edit : nullptr;
     if (edit && current_ && (live || files == current_->collection) && !pending_sync_) {
-        confirm_->present(replaced ? "Image or folder replaced" : "Image changed",
-            filename_only(doc.path) + (live ? "\nCompare the old view with edits on the new source?" :
-                                             "\nCompare the new source before and after saved edits?"),
-            "Preview edits", [this, files, position, path = doc.path, latest, parent, edit, live, ticket = worker_ticket()] {
+        confirm_->present(replaced ? tr("Image or folder replaced") : tr("Image changed"),
+            filename_only(doc.path) + (live ? tr("\nCompare the old view with edits on the new source?") :
+                                             tr("\nCompare the new source before and after saved edits?")),
+            tr("Preview edits"), [this, files, position, path = doc.path, latest, parent, edit, live, ticket = worker_ticket()] {
                 if (!session_current(ticket) || refresh_blocked() || pending_sync_) return;
                 try {
                     auto pair = std::make_unique<Comparison>();
@@ -8047,9 +8042,9 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
                     show_comparison(std::move(pair));
                 } catch (const std::bad_alloc &) {
                     end_comparison();
-                    fail(path, "Not enough memory to compare images");
+                    fail(path, tr("Not enough memory to compare images"));
                 }
-            }, "Skip", [this, position] { if (current_->collection) collection_cursor_ = position; });
+            }, tr("Skip"), [this, position] { if (current_->collection) collection_cursor_ = position; });
         return;
     }
     // Pin the revision offered by this dialog. A second write while it is
@@ -8070,7 +8065,7 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
             start_open(path, approved, position, active ? OpenMode::Reapprove : initial ? OpenMode::Next : OpenMode::Exact,
                        initial ? remaining : 0, 0, {}, &latest);
         } catch (const std::bad_alloc &) {
-            fail(path, "Not enough memory to reload image");
+            fail(path, tr("Not enough memory to reload image"));
         }
     };
     auto skip = [this, files, position, remaining = doc.remaining, path = doc.path] {
@@ -8083,12 +8078,12 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
             start_open((*files)[next].path, files, next, OpenMode::Next, remaining - 1);
             return;
         }
-        fail(path, "Skipped changed image");
+        fail(path, tr("Skipped changed image"));
     };
-    confirm_->present(replaced ? "Image or folder replaced" : "Image changed",
-                      doc.path + (files && (*files)[position].edit ? "\nReload without the previous edits?" :
-                                  replaced ? "\nLoad this replacement?" : "\nLoad the newer version?"),
-                      "Reload", std::move(reload), "Skip", std::move(skip));
+    confirm_->present(replaced ? tr("Image or folder replaced") : tr("Image changed"),
+                      doc.path + (files && (*files)[position].edit ? tr("\nReload without the previous edits?") :
+                                  replaced ? tr("\nLoad this replacement?") : tr("\nLoad the newer version?")),
+                      tr("Reload"), std::move(reload), tr("Skip"), std::move(skip));
 }
 
 bool ImageViewerWindow::slides_blocked() const {
@@ -8108,7 +8103,7 @@ void ImageViewerWindow::stop_slides() {
     playback_ = Playback::Stopped;
     navigation_pending_ = false;
     if (loading_ && loading_->mode == OpenMode::Slide) cancel_open();
-    play_button_->set_text("Play F6");
+    play_button_->set_text(tr("Play F6"));
     update();
 }
 
@@ -8118,17 +8113,17 @@ void ImageViewerWindow::toggle_slides() {
         navigation_pending_ = false;
         playback_ = Playback::Paused;
         if (loading_) cancel_open();
-        play_button_->set_text("Resume F6");
+        play_button_->set_text(tr("Resume F6"));
     } else {
-        if (needs_resolution()) { fail(current_file_, "Save changes before starting slideshow"); return; }
+        if (needs_resolution()) { fail(current_file_, tr("Save changes before starting slideshow")); return; }
         if (slides_blocked() || navigation_pending_) return;
-        if (!image_count() && !index_pending_) { fail(directory_, "No images in folder"); return; }
+        if (!image_count() && !index_pending_) { fail(directory_, tr("No images in folder")); return; }
         if (playback_ == Playback::Stopped) {
             skipped_slides_.clear();
             slide_errors_ = 0;
         }
         playback_ = Playback::Playing;
-        play_button_->set_text("Pause F6");
+        play_button_->set_text(tr("Pause F6"));
         awaiting_paint_ = true;
     }
     update();
@@ -8148,8 +8143,8 @@ bool ImageViewerWindow::defaults_blocked() const {
 void ImageViewerWindow::update_defaults_button() {
     if (defaults_busy_) return;
     if (!view_.local && !local_delay_ && !local_loop_ && !local_direction_) defaults_review_ = false;
-    defaults_button_->set_text(!defaults_error_.empty() ? "Defaults !" :
-                               defaults_review_ ? "Review…" : "Defaults…");
+    defaults_button_->set_text(!defaults_error_.empty() ? tr("Defaults !") :
+                               defaults_review_ ? tr("Review…") : tr("Defaults…"));
 }
 
 void ImageViewerWindow::observe_defaults(bool opening) {
@@ -8188,9 +8183,9 @@ void ImageViewerWindow::apply_defaults() {
     if (!local_delay_) slide_seconds_ = p.seconds;
     if (!local_loop_) loop_slides_ = p.loop;
     if (!local_direction_) playback_forward_ = p.forward;
-    delay_button_->set_text("Delay " + std::to_string(slide_seconds_) + "s");
-    loop_button_->set_text(loop_slides_ ? "Loop on" : "Loop off");
-    direction_button_->set_text(playback_forward_ ? "Forward" : "Reverse");
+    delay_button_->set_text(tr("Delay ") + std::to_string(slide_seconds_) + "s");
+    loop_button_->set_text(loop_slides_ ? tr("Loop on") : tr("Loop off"));
+    direction_button_->set_text(playback_forward_ ? tr("Forward") : tr("Reverse"));
     if (slide_timer_ && before.seconds != slide_seconds_) {
         cancel_slide_timer();
         awaiting_paint_ = true;
@@ -8224,7 +8219,7 @@ void ImageViewerWindow::finish_defaults(const ViewerPreferencesJournal &task, De
         defaults_ = *task.actual;
         if (defaults_.damaged) {
             defaults_.values = previous;
-            defaults_error_ = "Invalid viewer preferences · Defaults to review";
+            defaults_error_ = tr("Invalid viewer preferences · Defaults to review");
         } else {
             const auto &p = defaults_.values;
             if (action != DefaultsAction::Start && action != DefaultsAction::Save &&
@@ -8234,7 +8229,7 @@ void ImageViewerWindow::finish_defaults(const ViewerPreferencesJournal &task, De
             if (action == DefaultsAction::Start || (!defaults_deferred_ && !defaults_blocked())) apply_defaults();
             else defaults_deferred_ = true;
             if (!observing && action != DefaultsAction::Start && defaults_error_.empty()) {
-                notice_ = (saved ? "Saved defaults: " : "Reloaded defaults: ") + defaults_.values.describe();
+                notice_ = (saved ? tr("Saved defaults: ") : tr("Reloaded defaults: ")) + defaults_.values.describe();
             }
         }
     }
@@ -8250,42 +8245,42 @@ void ImageViewerWindow::show_defaults() {
     auto reset = [this] { save_defaults(DefaultsAction::Reset); };
     if (pending_defaults_) {
         if (pending_defaults_->cleanup) {
-            confirm_->present("Defaults journal sync", defaults_error_ + "\nRetry directory sync or reload the account.",
-                              "Retry sync", [this] { save_defaults(DefaultsAction::Retry); }, "Reload", reload);
+            confirm_->present(tr("Defaults journal sync"), defaults_error_ + tr("\nRetry directory sync or reload the account."),
+                              tr("Retry sync"), [this] { save_defaults(DefaultsAction::Retry); }, tr("Reload"), reload);
             return;
         }
         auto review = [this, reload] {
-            confirm_->present("Review pending defaults", "Reload the account or discard only this intent?\n"
-                              "Discard keeps the settings currently on disk.", "Reload", reload, "Discard intent",
+            confirm_->present(tr("Review pending defaults"), std::string(tr("Reload the account or discard only this intent?\n")) +
+                              tr("Discard keeps the settings currently on disk."), tr("Reload"), reload, tr("Discard intent"),
                               [this] { save_defaults(DefaultsAction::Discard); });
         };
-        confirm_->present("Pending viewer defaults", defaults_error_ + "\nRequested: " + pending_defaults_->desired.describe(),
-                          "Retry", [this] { save_defaults(DefaultsAction::Retry); }, "Review…", review);
+        confirm_->present(tr("Pending viewer defaults"), defaults_error_ + tr("\nRequested: ") + pending_defaults_->desired.describe(),
+                          tr("Retry"), [this] { save_defaults(DefaultsAction::Retry); }, tr("Review…"), review);
         return;
     }
     if (defaults_.damaged) {
-        confirm_->present("Invalid viewer preferences", "Reload or replace the damaged profile with system defaults?\n" +
-                          ViewerPreferences{}.describe(), "Reload", reload, "Reset", reset);
+        confirm_->present(tr("Invalid viewer preferences"), tr("Reload or replace the damaged profile with system defaults?\n") +
+                          ViewerPreferences{}.describe(), tr("Reload"), reload, tr("Reset"), reset);
         return;
     }
     if (!defaults_error_.empty()) {
-        confirm_->present("Viewer defaults", defaults_error_ + "\nReload the account settings before saving.",
-                          "Reload", reload);
+        confirm_->present(tr("Viewer defaults"), defaults_error_ + tr("\nReload the account settings before saving."),
+                          tr("Reload"), reload);
         return;
     }
     if (view_.local || local_delay_ || local_loop_ || local_direction_) {
         std::string fields;
-        if (view_.local) fields += " Zoom/pan";
-        if (local_delay_) fields += " Delay";
-        if (local_loop_) fields += " Loop";
-        if (local_direction_) fields += " Direction";
-        confirm_->present(defaults_review_ ? "Account defaults changed" : "Local viewer settings",
-                          "Local:" + fields + "\nCurrent: " + current_preferences().describe() +
-                          "\nAccount: " + defaults_.values.describe(), "Keep local…", [this] {
+        if (view_.local) fields += tr(" Zoom/pan");
+        if (local_delay_) fields += tr(" Delay");
+        if (local_loop_) fields += tr(" Loop");
+        if (local_direction_) fields += tr(" Direction");
+        confirm_->present(defaults_review_ ? tr("Account defaults changed") : tr("Local viewer settings"),
+                          tr("Local:") + fields + tr("\nCurrent: ") + current_preferences().describe() +
+                          tr("\nAccount: ") + defaults_.values.describe(), tr("Keep local…"), [this] {
             defaults_review_ = false;
             update_defaults_button();
             manage_defaults();
-        }, "Use account", [this] {
+        }, tr("Use account"), [this] {
             view_.local = local_delay_ = local_loop_ = local_direction_ = false;
             if (current_ && current_->collection) slot_views_.erase(current_->position);
             apply_defaults();
@@ -8300,22 +8295,22 @@ void ImageViewerWindow::show_defaults() {
 
 void ImageViewerWindow::manage_defaults() {
     auto desired = current_preferences();
-    confirm_->present("Defaults for new images", "Saved: " + defaults_.values.describe() +
-                      "\nCurrent: " + desired.describe() + "\nSystem: " + ViewerPreferences{}.describe(),
-                      "Save current", [this, desired] { save_defaults(DefaultsAction::Save, desired); },
-                      "Reset", [this] { save_defaults(DefaultsAction::Reset); });
+    confirm_->present(tr("Defaults for new images"), tr("Saved: ") + defaults_.values.describe() +
+                      tr("\nCurrent: ") + desired.describe() + tr("\nSystem: ") + ViewerPreferences{}.describe(),
+                      tr("Save current"), [this, desired] { save_defaults(DefaultsAction::Save, desired); },
+                      tr("Reset"), [this] { save_defaults(DefaultsAction::Reset); });
 }
 
 void ImageViewerWindow::save_defaults(DefaultsAction action, ViewerPreferences desired) {
     auto task = std::make_shared<ViewerPreferencesJournal>();
     defaults_busy_ = true;
-    defaults_button_->set_text(action == DefaultsAction::Reload ? "Reading…" : "Saving…");
+    defaults_button_->set_text(action == DefaultsAction::Reload ? tr("Reading…") : tr("Saving…"));
     dispatch([task, base = defaults_, previous = pending_defaults_, desired, action] {
         task->error = task->run(action, base, desired, previous);
         return 0;
     }, [this, task, action](int error) {
         defaults_busy_ = false;
-        if (error) task->error = "Viewer defaults publication unconfirmed";
+        if (error) task->error = tr("Viewer defaults publication unconfirmed");
         finish_defaults(*task, action);
         update();
     });
@@ -8326,7 +8321,7 @@ void ImageViewerWindow::change_delay() {
     const auto &delays = ViewerPreferences::delays;
     auto next = std::upper_bound(std::begin(delays), std::end(delays), slide_seconds_);
     slide_seconds_ = next == std::end(delays) ? delays[0] : *next;
-    delay_button_->set_text("Delay " + std::to_string(slide_seconds_) + "s");
+    delay_button_->set_text(tr("Delay ") + std::to_string(slide_seconds_) + "s");
     if (slide_timer_) {
         cancel_slide_timer();
         awaiting_paint_ = true;
@@ -8337,7 +8332,7 @@ void ImageViewerWindow::change_delay() {
 void ImageViewerWindow::toggle_loop() {
     local_loop_ = true;
     loop_slides_ = !loop_slides_;
-    loop_button_->set_text(loop_slides_ ? "Loop on" : "Loop off");
+    loop_button_->set_text(loop_slides_ ? tr("Loop on") : tr("Loop off"));
 }
 
 void ImageViewerWindow::step_slide(bool forward, bool manual) {
@@ -8358,7 +8353,7 @@ void ImageViewerWindow::step_slide(bool forward, bool manual) {
     const size_t remaining = loop_slides_ || manual ? count - present : (forward ? count - edge : edge);
     if (!remaining) {
         stop_slides();
-        notice_ = count ? "End of slideshow" : "No images in folder";
+        notice_ = count ? tr("End of slideshow") : tr("No images in folder");
         if (slide_errors_) notice_ += " · " + skipped_slides_;
         update();
         return;
@@ -8412,7 +8407,7 @@ void ImageViewerWindow::navigate(bool forward) try {
         navigation_forward_ = forward;
         return;
     }
-    if (folder_images_.empty()) { fail(directory, "No images in folder"); return; }
+    if (folder_images_.empty()) { fail(directory, tr("No images in folder")); return; }
     auto begin = folder_images_.begin(), end = folder_images_.end();
     auto it = forward ? folder_images_.upper_bound(cursor) : folder_images_.lower_bound(cursor);
     if (forward && it == end) it = begin;
@@ -8420,7 +8415,7 @@ void ImageViewerWindow::navigate(bool forward) try {
     // Advance past a broken entry on the next click without changing the displayed image.
     if (open_image(*it) && loading_) navigation_cursor_ = *it;
 } catch (const std::bad_alloc &) {
-    fail(directory_, "Not enough memory to navigate folder");
+    fail(directory_, tr("Not enough memory to navigate folder"));
 }
 
 void ImageViewerWindow::next_image() { navigate(true); }
@@ -8535,7 +8530,7 @@ void ImageViewerWindow::choose_tree(std::shared_ptr<Session> saved) try {
     if (saved && (!session_current(saved->ticket) || saved->profile_generation != profile_generation_ ||
                   saved->edit_generation != edit_generation_)) return;
     if (!saved && (!current_ || !current_->collection)) {
-        fail("collection", "Open a collection or use Resume to repair a saved list");
+        fail(tr("collection"), tr("Open a collection or use Resume to repair a saved list"));
         return;
     }
     auto job = std::make_shared<Relocation>();
@@ -8549,7 +8544,7 @@ void ImageViewerWindow::choose_tree(std::shared_ptr<Session> saved) try {
     task.session->named = saved ? saved->named : opened_list_;
     task.session->edit_generation = edit_generation_;
     if (task.session->named.slot >= 0) task.operation = Library::Update;
-    else if (!task.base) { fail("collection", "Cannot verify saved list; retry Resume"); return; }
+    else if (!task.base) { fail(tr("collection"), tr("Cannot verify saved list; retry Resume")); return; }
     const auto &issues = saved ? saved->missing : problems_;
     const auto &files = *job->original;
     auto common = parent_path(files[issues.empty() ? 0 : *issues.begin()].path);
@@ -8563,7 +8558,7 @@ void ImageViewerWindow::choose_tree(std::shared_ptr<Session> saved) try {
         for (size_t i : issues) include(files[i].path);
     }
 
-    auto window = std::make_shared<Window>(Size{ui_px(584), ui_px(202)}, "Repair collection tree");
+    auto window = std::make_shared<Window>(Size{ui_px(584), ui_px(202)}, tr("Repair collection tree"));
     window->set_app_id("szpontview");
     auto place = [&](std::shared_ptr<Widget> widget, int x, int y, int width) {
         window->add_child(widget);
@@ -8571,12 +8566,12 @@ void ImageViewerWindow::choose_tree(std::shared_ptr<Session> saved) try {
     };
     auto source = std::make_shared<TextBox>(common);
     auto target = std::make_shared<TextBox>();
-    auto hint = std::make_shared<Label>("Enter absolute folders. Subfolder names and image order are preserved.");
-    auto preview = std::make_shared<Button>("Check paths");
-    auto cancel = std::make_shared<Button>("Cancel");
-    place(std::make_shared<Label>("Old folder"), 12, 12, 110);
+    auto hint = std::make_shared<Label>(tr("Enter absolute folders. Subfolder names and image order are preserved."));
+    auto preview = std::make_shared<Button>(tr("Check paths"));
+    auto cancel = std::make_shared<Button>(tr("Cancel"));
+    place(std::make_shared<Label>(tr("Old folder")), 12, 12, 110);
     place(source, 124, 12, 448);
-    place(std::make_shared<Label>("New folder"), 12, 54, 110);
+    place(std::make_shared<Label>(tr("New folder")), 12, 54, 110);
     place(target, 124, 54, 448);
     place(hint, 12, 96, 560);
     place(cancel, 330, 150, 110);
@@ -8588,7 +8583,7 @@ void ImageViewerWindow::choose_tree(std::shared_ptr<Session> saved) try {
         for (auto path : {&job->from, &job->to}) {
             while (path->size() > 1 && path->back() == '/') path->pop_back();
             if (!Relocation::clean(*path) || job->from == job->to)
-                return hint->set_text("Use two different absolute paths without //, . or .. components.");
+                return hint->set_text(tr("Use two different absolute paths without //, . or .. components."));
         }
         dialog->close();
         run_tree(job, false);
@@ -8596,14 +8591,14 @@ void ImageViewerWindow::choose_tree(std::shared_ptr<Session> saved) try {
     window->set_focused_widget(target.get());
     library_window_ = window;
     window->show();
-} catch (const std::bad_alloc &) { fail("collection", "Not enough memory to repair paths"); }
+} catch (const std::bad_alloc &) { fail(tr("collection"), tr("Not enough memory to repair paths")); }
 
 void ImageViewerWindow::run_tree(const std::shared_ptr<Relocation> &job, bool publish) try {
     auto task = job->task;
     if (refresh_blocked() || profile_busy_ || pending_profile_ || !session_current(task->ticket) ||
         task->generation != profile_generation_ || task->session->edit_generation != edit_generation_ ||
         (!job->saved && (!current_ || current_->collection != job->original))) {
-        fail("collection", "View changed; review paths again");
+        fail(tr("collection"), tr("View changed; review paths again"));
         return;
     }
     task->revision = worker_revision();
@@ -8620,37 +8615,37 @@ void ImageViewerWindow::run_tree(const std::shared_ptr<Relocation> &job, bool pu
             if (error) {
                 if (publish && task->repair && error != EBUSY && error != ENOENT)
                     return finish_profile(task, error);
-                fail("collection", !publish ? "Cannot verify new folder; use a real directory without links" :
-                    error == EBUSY || error == ENOENT ? "Paths changed; review tree again" :
-                    "Save not confirmed; reopen the saved collection to verify");
+                fail(tr("collection"), !publish ? tr("Cannot verify new folder; use a real directory without links") :
+                    error == EBUSY || error == ENOENT ? tr("Paths changed; review tree again") :
+                    tr("Save not confirmed; reopen the saved collection to verify"));
                 return;
             }
             if (!publish) {
                 if (!current) return;
-                auto summary = std::to_string(session.repaired) + " matched · " + std::to_string(job->missing) +
-                    " missing · " + std::to_string(job->changed) + " changed · " +
-                    std::to_string(job->ambiguous) + " ambiguous\n" + job->from + " → " + job->to;
+                auto summary = std::to_string(session.repaired) + tr(" matched · ") + std::to_string(job->missing) +
+                    tr(" missing · ") + std::to_string(job->changed) + tr(" changed · ") +
+                    std::to_string(job->ambiguous) + tr(" ambiguous\n") + job->from + " → " + job->to;
                 if (!session.repaired) {
-                    confirm_->present("No safe matches", summary, "Try again", [this, job] { choose_tree(job->saved); });
+                    confirm_->present(tr("No safe matches"), summary, tr("Try again"), [this, job] { choose_tree(job->saved); });
                     return;
                 }
-                const auto target = session.named.slot < 0 ? std::string("Resume list") : session.named.name;
-                confirm_->present("Replace " + target + "?", summary + "\nSave " + std::to_string(session.files.size()) +
-                    (job->saved ? " entries. Unmatched paths stay unchanged." : " open entries, view and edits."),
-                    "Save matches", [this, job] { run_tree(job, true); },
-                    "Change folders", [this, job] { choose_tree(job->saved); });
+                const auto target = session.named.slot < 0 ? std::string(tr("Resume list")) : session.named.name;
+                confirm_->present(tr("Replace ") + target + "?", summary + tr("\nSave ") + std::to_string(session.files.size()) +
+                    (job->saved ? tr(" entries. Unmatched paths stay unchanged.") : tr(" open entries, view and edits.")),
+                    tr("Save matches"), [this, job] { run_tree(job, true); },
+                    tr("Change folders"), [this, job] { choose_tree(job->saved); });
                 return;
             }
             // Update profile baselines without opening a new document over the canvas.
             task->repair = false;
             finish_profile(task, 0);
             if (!current) return;
-            notice_ = "Saved repaired paths: " + std::to_string(session.repaired);
+            notice_ = tr("Saved repaired paths: ") + std::to_string(session.repaired);
             if (job->saved) {
                 if (!current_) {
                     if (session.named.slot < 0) resume_collection();
                     else save_collection(false, Library::Open, session.named);
-                } else notice_ += " · Reopen the collection to view";
+                } else notice_ += tr(" · Reopen the collection to view");
                 return;
             }
             auto files = std::make_shared<Files>(std::move(session.files));
@@ -8675,7 +8670,7 @@ void ImageViewerWindow::run_tree(const std::shared_ptr<Relocation> &job, bool pu
     if (publish) task->generation = ++profile_generation_;
     relocating_ = profile_busy_ = true;
     update();
-} catch (const std::bad_alloc &) { fail("collection", "Not enough memory to check paths"); }
+} catch (const std::bad_alloc &) { fail(tr("collection"), tr("Not enough memory to check paths")); }
 
 void ImageViewerWindow::check_collection(bool notified) {
     full_audit_ |= !notified;
@@ -8820,7 +8815,7 @@ void ImageViewerWindow::synchronize(bool notified) try {
         folder_order_.clear();
         worker_->retire(folder_images_);
         layout_strip(false);
-        if (!missing_) fail(current_file_, "Folder unavailable; showing last image");
+        if (!missing_) fail(current_file_, tr("Folder unavailable; showing last image"));
         missing_ = true;
         return;
     }
@@ -8847,7 +8842,7 @@ void ImageViewerWindow::synchronize(bool notified) try {
     Snapshot now;
     if (!now.lookup(current_file_)) {
         if (!missing_ && !index_pending_ && errno == ENOENT) request_index();
-        if (!missing_) fail(current_file_, "File removed or unavailable; showing last image");
+        if (!missing_) fail(current_file_, tr("File removed or unavailable; showing last image"));
         missing_ = true;
         return;
     }
@@ -8858,14 +8853,14 @@ void ImageViewerWindow::synchronize(bool notified) try {
     observed_ = now;
     missing_ = false;
     if (needs_resolution() || painted_.history.last) {
-        if (!now.matches(displayed_)) fail(current_file_, "Source changed; F5: review edits · Ctrl+S: save old PNG");
+        if (!now.matches(displayed_)) fail(current_file_, tr("Source changed; F5: review edits · Ctrl+S: save old PNG"));
         return;
     }
     start_open(current_file_, current_->collection ? current_->collection : current_->single_choice,
                current_->position);
 } catch (const std::bad_alloc &) {
     drop_watch();
-    fail(directory_, "Not enough memory to refresh folder");
+    fail(directory_, tr("Not enough memory to refresh folder"));
 }
 
 void ImageViewerWindow::zoom_comparison(double factor) {
@@ -8923,16 +8918,16 @@ bool ImageViewerWindow::transforming() const {
 void ImageViewerWindow::cancel_transform() {
     if (!transforming()) return;
     view_ = painted_;
-    notice_ = "Transformation cancelled";
+    notice_ = tr("Transformation cancelled");
     request_render(); // invalidate even a completed result waiting in the event queue
     update();
 }
 
 void ImageViewerWindow::update_title() {
-    set_title("SzpontView - " + (current_->restored ? std::string("Recovered copy") :
-              current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) +
-              (collection_dirty_ ? " (unsaved list edits)" : unsaved_ ? " (unsaved)" : "") + (!pending_sync_ ? "" : pending_sync_->outcome == Export::Unknown ?
-              " (PNG export unresolved)" : " (PNG sync pending)"));
+    set_title("SzpontView - " + (current_->restored ? std::string(tr("Recovered copy")) :
+              current_->clipboard_owner ? tr("Clipboard") : filename_only(current_file_)) +
+              (collection_dirty_ ? tr(" (unsaved list edits)") : unsaved_ ? tr(" (unsaved)") : "") + (!pending_sync_ ? "" : pending_sync_->outcome == Export::Unknown ?
+              tr(" (PNG export unresolved)") : tr(" (PNG sync pending)")));
 }
 
 void ImageViewerWindow::rotate_90() {
@@ -9229,8 +9224,13 @@ void ImageViewerWindow::on_resize(ResizeEvent &event) {
     selecting_ = false;
     int pad = ui_px(8), x = pad, y = pad;
     int row = ThemeManager::instance().control_height();
+    const bool pl = polish();
     for (size_t i = 0; i < controls_.size(); ++i) {
-        int w = ui_px(i == 3 || i == 4 ? 34 : i + 1 == controls_.size() || i + 1 == compare_button_ ? 138 : i >= 16 ? 94 : 62);
+        // Reserve room for alternate captions when switching comparison modes.
+        const bool wide = i + 1 == controls_.size() || i + 1 == compare_button_ ||
+                          (pl && (i == 23 || i >= compare_button_ + 5));
+        int w = ui_px(i == 3 || i == 4 ? 34 : wide ? (pl ? 166 : 138) :
+                      i >= 16 ? (pl ? 116 : 94) : (pl ? 80 : 62));
         if (x + w > width() - pad && x > pad) { x = pad; y += row + pad; }
         controls_[i]->set_bounds({x, y, w, row});
         x += w + pad;
@@ -9246,24 +9246,24 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
     auto &pair = *comparison_;
     const auto *job = pair.ready.get();
     auto &theme = current_theme();
-    std::string primary = pair.launched_pair ? "A: " + filename_only(current_file_) : "A: Edited";
-    std::string caption = !job ? "Loading comparison…" : job->composite ? primary + "   |   B: " + pair.label :
+    std::string primary = pair.launched_pair ? "A: " + filename_only(current_file_) : tr("A: Edited");
+    std::string caption = !job ? tr("Loading comparison…") : job->composite ? primary + "   |   B: " + pair.label :
                           pair.show_reference ? "B: " + pair.label : primary;
     if (job && job->composite) {
         auto layout = *job->composite;
-        if (layout.mode == PngComparison::Wipe) caption += " · Drag split: " + std::to_string(layout.divider(100)) + "%";
-        if (layout.mode == PngComparison::Difference) caption += " · RGB + alpha difference";
+        if (layout.mode == PngComparison::Wipe) caption += tr(" · Drag split: ") + std::to_string(layout.divider(100)) + "%";
+        if (layout.mode == PngComparison::Difference) caption += tr(" · RGB + alpha difference");
     }
     if (job) caption += "   ·   " + std::to_string(int(job->view.zoom * 100 + 0.5f)) +
-                        (job->view.fit ? "% of fit" : "%");
-    caption += "   ·   Ctrl+C: copy pair   ·   Space: A/B   ·   S: beside   ·   Ctrl+S: PNG   ·   Esc: end";
+                        (job->view.fit ? tr("% of fit") : "%");
+    caption += tr("   ·   Ctrl+C: copy pair   ·   Space: A/B   ·   S: beside   ·   Ctrl+S: PNG   ·   Esc: end");
     if (!pair.exports.empty()) {
         const auto &files = pair.exports[pair.position]->files;
         caption = std::to_string(pair.position + 1) + "/" + std::to_string(pair.exports.size()) + " · ";
-        if (!job) caption += std::string(pair.issue ? pair.issue : "Checking pair…") + " · ";
-        caption += "←/→: pair · Esc: report · ";
+        if (!job) caption += std::string(pair.issue ? pair.issue : tr("Checking pair…")) + " · ";
+        caption += tr("←/→: pair · Esc: report · ");
         auto label = [&](size_t side) {
-            std::string text = side ? "B PNG" : "A Original";
+            std::string text = side ? "B PNG" : tr("A Original");
             if (job) {
                 auto size = (side ? job->peer->document : job->document)->original.oriented_size();
                 text += " " + std::to_string(size.width) + "×" + std::to_string(size.height);
@@ -9275,18 +9275,18 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
     }
     if (pair.rebase && job) {
         auto dimensions = [](PngSize s) { return std::to_string(s.width) + "×" + std::to_string(s.height); };
-        std::string a = pair.raw_reference ? "A: New original" : "A: Old view";
-        caption = (job->beside ? a + " | B: New + edits" : pair.show_reference ? "B: New + edits" : a) +
-                  " · Source " + dimensions(pair.rebase->reference) + " → " + dimensions(pair.reference->original.oriented_size()) +
-                  " · Space: A/B · Enter: apply · Esc: cancel";
+        std::string a = pair.raw_reference ? tr("A: New original") : tr("A: Old view");
+        caption = (job->beside ? a + tr(" | B: New + edits") : pair.show_reference ? tr("B: New + edits") : a) +
+                  tr(" · Source ") + dimensions(pair.rebase->reference) + " → " + dimensions(pair.reference->original.oriented_size()) +
+                  tr(" · Space: A/B · Enter: apply · Esc: cancel");
     }
     if (pair.exports.empty() && !notice_.empty()) caption = notice_ + " · " + caption;
     if (pair.exports.empty() && !status_.empty()) caption = status_ + " · " + caption;
-    if (exporting_) caption = exporting_->clipboard ? "Copying comparison · Esc: cancel" :
-                              pair.rebase ? "Saving old PNG · Esc: cancel" : "Exporting comparison · Esc: cancel";
-    if (pair.changed) caption = pair.rebase ? "Preview expired · Esc to cancel, then review the latest version" :
-                                             "Reference changed; showing snapshot   ·   " + caption;
-    if (pair.source_changed) caption = "Source changed on disk   ·   " + caption;
+    if (exporting_) caption = exporting_->clipboard ? tr("Copying comparison · Esc: cancel") :
+                              pair.rebase ? tr("Saving old PNG · Esc: cancel") : tr("Exporting comparison · Esc: cancel");
+    if (pair.changed) caption = pair.rebase ? tr("Preview expired · Esc to cancel, then review the latest version") :
+                                             tr("Reference changed; showing snapshot   ·   ") + caption;
+    if (pair.source_changed) caption = tr("Source changed on disk   ·   ") + caption;
     painter.draw_text({ui_px(10), toolbar_rect_.bottom() - ui_px(25), width() - ui_px(20), ui_px(22)},
                       caption, theme.caption_font(), pair.issue || pair.changed || pair.source_changed ? theme.danger() : theme.text_secondary());
     if (!job && !pair.exports.empty()) return;
@@ -9326,49 +9326,49 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     paint_strip(painter);
     if (comparison_) return paint_comparison(painter);
 
-    std::string caption = receiving_files_ ? "Receiving clipboard files…" : pasting_ ? "Receiving PNG…" : loading_ ? (loading_->clipboard_owner ? "Decoding PNG…" :
-                                     loading_->importing ? "Checking image list… Esc to cancel" :
-                                     loading_->inspection ? "Checking saved collection…" :
-                                     loading_->mode != OpenMode::Exact ? "Loading images…" :
-                                     "Loading " + filename_only(loading_->path)) :
+    std::string caption = receiving_files_ ? tr("Receiving clipboard files…") : pasting_ ? tr("Receiving PNG…") : loading_ ? (loading_->clipboard_owner ? tr("Decoding PNG…") :
+                                     loading_->importing ? tr("Checking image list… Esc to cancel") :
+                                     loading_->inspection ? tr("Checking saved collection…") :
+                                     loading_->mode != OpenMode::Exact ? tr("Loading images…") :
+                                     tr("Loading ") + filename_only(loading_->path)) :
                                      !profile_error_.empty() ? profile_error_ : status_;
     const auto *preview = worker_ ? worker_->preview.get() : nullptr;
     if (cropping_) {
-        caption = selecting_ ? "Crop: " + std::to_string(selection_.size.width) + " × " +
-                  std::to_string(selection_.size.height) + " px   ·   Release to preview   ·   Esc to cancel" :
-                  "Crop: drag on the image to select a region   ·   Esc to cancel";
+        caption = selecting_ ? tr("Crop: ") + std::to_string(selection_.size.width) + " × " +
+                  std::to_string(selection_.size.height) + tr(" px   ·   Release to preview   ·   Esc to cancel") :
+                  tr("Crop: drag on the image to select a region   ·   Esc to cancel");
     } else if (preview) {
         const auto size = preview->view.frame().region().size;
-        caption = "Preview: " + std::to_string(size.width) + " × " + std::to_string(size.height) + " px";
-    } else if (transforming()) caption = "Transforming image… (Esc to cancel)";
-    if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" :
-        exporting_->retry ? "Checking PNG and synchronizing folder…" :
-        exporting_->sheet && exporting_->clipboard ? "Copying sheet page… (Esc to cancel)" :
-        exporting_->sheet ? "Saving contact sheet… (Esc to cancel)" :
-        exporting_->wallpaper ? "Preparing wallpaper… (Esc to cancel)" :
-        exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
+        caption = tr("Preview: ") + std::to_string(size.width) + " × " + std::to_string(size.height) + " px";
+    } else if (transforming()) caption = tr("Transforming image… (Esc to cancel)");
+    if (caption.empty() && exporting_) caption = exporting_->cancelled ? tr("Cancelling…") :
+        exporting_->retry ? tr("Checking PNG and synchronizing folder…") :
+        exporting_->sheet && exporting_->clipboard ? tr("Copying sheet page… (Esc to cancel)") :
+        exporting_->sheet ? tr("Saving contact sheet… (Esc to cancel)") :
+        exporting_->wallpaper ? tr("Preparing wallpaper… (Esc to cancel)") :
+        exporting_->clipboard ? tr("Copying PNG… (Esc to cancel)") : tr("Saving PNG copy… (Esc to cancel)");
     if (caption.empty()) caption = recovery_error_;
-    if (caption.empty() && checking_png_) caption = "Checking PNG recovery…";
-    if (caption.empty() && png_count_ && notice_.empty()) caption = "PNG log · replacement history and export recovery";
-    if (caption.empty() && project_) caption = "Processing project… Esc to cancel";
-    if (caption.empty() && profile_busy_) caption = "Processing saved collection…";
+    if (caption.empty() && checking_png_) caption = tr("Checking PNG recovery…");
+    if (caption.empty() && png_count_ && notice_.empty()) caption = tr("PNG log · replacement history and export recovery");
+    if (caption.empty() && project_) caption = tr("Processing project… Esc to cancel");
+    if (caption.empty() && profile_busy_) caption = tr("Processing saved collection…");
     if (caption.empty()) caption = defaults_error_;
     if (caption.empty()) caption = notice_;
     if (caption.empty() && !problems_.empty()) {
-        caption = std::to_string(problems_.size()) + " changed or unavailable · F5 to review · " +
+        caption = std::to_string(problems_.size()) + tr(" changed or unavailable · F5 to review · ") +
                   filename_only(image_path(*problems_.begin()));
     }
     if (caption.empty() && current_) {
         const auto size = painted_.frame().region().size;
-        caption = (current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) + "   ·   " +
-                  (painted_.frame().cropped(current_->original.oriented_size()) ? "Crop: " : "") +
-                  std::to_string(size.width) + " × " + std::to_string(size.height) + " px   ·   Zoom " +
+        caption = (current_->clipboard_owner ? tr("Clipboard") : filename_only(current_file_)) + "   ·   " +
+                  (painted_.frame().cropped(current_->original.oriented_size()) ? tr("Crop: ") : "") +
+                  std::to_string(size.width) + " × " + std::to_string(size.height) + tr(" px   ·   Zoom ") +
                   std::to_string(static_cast<int>(painted_.zoom * 100)) + "%";
     }
     if (playback_ != Playback::Stopped) {
         if (!skipped_slides_.empty()) caption = skipped_slides_ + " · " + caption;
-        caption = (playback_ == Playback::Paused ? "Paused" : "Slideshow") +
-                  std::string(" · F6 pause/resume · Esc stop · ") + caption;
+        caption = (playback_ == Playback::Paused ? tr("Paused") : tr("Slideshow")) +
+                  std::string(tr(" · F6 pause/resume · Esc stop · ")) + caption;
     }
     if (current_ && current_->collection)
         caption = std::to_string(current_->position + 1) + "/" + std::to_string(current_->collection->size()) +
@@ -9377,7 +9377,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
                       caption, theme.caption_font(), status_.empty() && recovery_error_.empty() && profile_error_.empty() ?
                       theme.text_secondary() : theme.danger());
     if (!current_) {
-        painter.draw_text(canvas_rect_, loading_ ? "Loading…" : "Open, drop or paste an image (Ctrl+V)", theme.default_font(),
+        painter.draw_text(canvas_rect_, loading_ ? tr("Loading…") : tr("Open, drop or paste an image (Ctrl+V)"), theme.default_font(),
                           theme.text_secondary(), TextAlignment::Center);
         return;
     }
@@ -9558,9 +9558,9 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
         if (painted_.history.last && !current_->matches_path()) return review_change();
         if (current_->collection && !problems_.empty()) {
             stop_slides();
-            confirm_->present("Collection problems: " + std::to_string(problems_.size()),
-                image_path(*problems_.begin()) + "\nRepair moved paths or reload the displayed image.",
-                "Repair tree", [this] { choose_tree(); }, "Reload image", [this] {
+            confirm_->present(tr("Collection problems: ") + std::to_string(problems_.size()),
+                image_path(*problems_.begin()) + tr("\nRepair moved paths or reload the displayed image."),
+                tr("Repair tree"), [this] { choose_tree(); }, tr("Reload image"), [this] {
                     if (current_) start_open(current_file_, current_->collection, current_->position);
                 });
             return;

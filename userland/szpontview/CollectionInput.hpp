@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ViewerLocale.hpp"
+
 #include "PortableCollection.hpp"
 #include <memory>
 
@@ -17,6 +19,18 @@ struct CollectionInput {
     static constexpr size_t max_records = 4096, max_path = 4095, max_bytes = 512 * 1024;
     struct Record {
         std::string path, error;
+
+        // Keep a single report line per record without splitting UTF-8 sequences.
+        std::string display_path() const {
+            std::string label;
+            for (unsigned char c : path) {
+                if (c == '\n') label += "\\n";
+                else if (c == '\\') label += "\\\\";
+                else if (c < 32 || c == 127) label += '?';
+                else label += c;
+            }
+            return label;
+        }
     };
     std::vector<Record> records;
     std::shared_ptr<PortableCollection> base;
@@ -48,22 +62,22 @@ struct CollectionInput {
         for (;;) {
             ssize_t n = ::read(fd, block, sizeof block);
             if (n < 0 && errno == EINTR) continue;
-            if (n < 0) return reject(std::string("List read failed: ") + strerror(errno));
+            if (n < 0) return reject(std::string(tr("List read failed: ")) + viewer_error(errno));
             if (!n) {
-                if (!path.empty()) reject("Incomplete record: missing final NUL");
-                else if (records.empty()) reject("Empty image list");
+                if (!path.empty()) reject(tr("Incomplete record: missing final NUL"));
+                else if (records.empty()) reject(tr("Empty image list"));
                 return;
             }
             for (ssize_t i = 0; i < n; ++i) {
-                if (records.size() == max_records) return reject("4096 record limit exceeded; rest omitted");
+                if (records.size() == max_records) return reject(tr("4096 record limit exceeded; rest omitted"));
                 if (block[i]) {
-                    if (bytes == max_bytes) return reject("512 KiB path limit exceeded; rest omitted");
+                    if (bytes == max_bytes) return reject(tr("512 KiB path limit exceeded; rest omitted"));
                     ++bytes;
                     if (path.size() == max_path) overflow = true;
                     else path += block[i];
                 } else {
-                    if (overflow) reject("Path exceeds 4095 bytes");
-                    else if (path.empty()) reject("Empty path");
+                    if (overflow) reject(tr("Path exceeds 4095 bytes"));
+                    else if (path.empty()) reject(tr("Empty path"));
                     else records.push_back({std::move(path), {}});
                     path.clear();
                     overflow = false;

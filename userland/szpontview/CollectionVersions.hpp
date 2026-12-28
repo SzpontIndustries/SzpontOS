@@ -17,15 +17,15 @@ struct ImageViewerWindow::Versions : Window {
             auto describe = [](const Session &session) {
                 const auto &view = session.view;
                 char text[128];
-                snprintf(text, sizeof text, "Start #%zu · %s · Zoom %.3g · Pan %.4g, %.4g",
-                         session.active + 1, view.fit ? "Fit" : "Manual", double(view.zoom), view.pan_x, view.pan_y);
+                snprintf(text, sizeof text, tr("Start #%zu · %s · Zoom %.3g · Pan %.4g, %.4g"),
+                         session.active + 1, view.fit ? tr("Fit") : tr("Manual"), double(view.zoom), view.pan_x, view.pan_y);
                 return std::string(text);
             };
-            entries.push_back({"Version", describe(*saved), {}});
-            entries.push_back({"Current", describe(live), {}});
+            entries.push_back({tr("Version"), describe(*saved), {}});
+            entries.push_back({tr("Current"), describe(live), {}});
             if (saved->damaged_edits || live.damaged_edits)
-                entries.push_back({"Damaged edits ignored", saved->damaged_edits ?
-                    "Only intact version edits can be recovered." : "Current collection contains damaged edits.", {}});
+                entries.push_back({tr("Damaged edits ignored"), saved->damaged_edits ?
+                    tr("Only intact version edits can be recovered.") : tr("Current collection contains damaged edits."), {}});
             std::map<std::string, std::vector<size_t>> positions;
             for (size_t i = live.files.size(); i; --i) positions[live.files[i - 1].path].push_back(i - 1);
             std::vector<bool> matched(live.files.size());
@@ -33,38 +33,38 @@ struct ImageViewerWindow::Versions : Window {
             for (size_t i = 0; i < saved->files.size(); ++i) {
                 const auto &entry = saved->files[i];
                 auto &indices = positions[entry.path];
-                auto title = "#" + std::to_string(i + 1) + (saved->active == i ? " · Start" : "");
-                if (indices.empty()) title += " · Only in version";
+                auto title = "#" + std::to_string(i + 1) + (saved->active == i ? tr(" · Start") : "");
+                if (indices.empty()) title += tr(" · Only in version");
                 else {
                     size_t j = indices.back();
                     indices.pop_back();
                     matched[j] = true;
                     ++common;
                     moved += j != i;
-                    title += " · Current #" + std::to_string(j + 1) + (live.active == j ? " (start)" : "");
+                    title += tr(" · Current #") + std::to_string(j + 1) + (live.active == j ? tr(" (start)") : "");
                     const auto &other = live.files[j];
-                    if (entry.edit && !other.edit) title += " · Edits only in version";
-                    else if (!entry.edit && other.edit) title += " · Edits only in current";
+                    if (entry.edit && !other.edit) title += tr(" · Edits only in version");
+                    else if (!entry.edit && other.edit) title += tr(" · Edits only in current");
                     else if (entry.edit && (entry.edit->cursor != other.edit->cursor ||
                              !(entry.edit->reference == other.edit->reference) || entry.edit->frames != other.edit->frames))
-                        title += " · Edits changed";
+                        title += tr(" · Edits changed");
                     if (!exact(entry.version, other.version) ||
                         (!entry.version.filesystem && !entry.pinned.matches(other.pinned)))
-                        title += " · Different revision";
+                        title += tr(" · Different revision");
                 }
-                if (entry.edit) title += " · " + std::to_string(entry.edit->frames.size()) + " edit states";
+                if (entry.edit) title += " · " + std::to_string(entry.edit->frames.size()) + tr(" edit states");
                 if (!saved->probe(i, entry.path)) {
                     saved->missing.insert(i);
-                    title += " · Missing";
-                } else if (!saved->changes.empty() && saved->changes.back().index == i) title += " · Review source";
+                    title += tr(" · Missing");
+                } else if (!saved->changes.empty() && saved->changes.back().index == i) title += tr(" · Review source");
                 entries.push_back({title, entry.path, {}});
             }
             for (size_t j = 0; j < live.files.size(); ++j) {
-                if (!matched[j]) entries.push_back({"Only in current #" + std::to_string(j + 1) +
-                    (live.active == j ? " · Start" : ""), live.files[j].path, {}});
+                if (!matched[j]) entries.push_back({tr("Only in current #") + std::to_string(j + 1) +
+                    (live.active == j ? tr(" · Start") : ""), live.files[j].path, {}});
             }
-            summary = "Version only: " + std::to_string(saved->files.size() - common) + " · Current only: " +
-                std::to_string(live.files.size() - common) + " · Different position: " + std::to_string(moved);
+            summary = tr("Version only: ") + std::to_string(saved->files.size() - common) + tr(" · Current only: ") +
+                std::to_string(live.files.size() - common) + tr(" · Different position: ") + std::to_string(moved);
             saved->inspected = true;
             saved->historical = true;
             saved->named.slot = temporary_selection;
@@ -114,12 +114,13 @@ struct ImageViewerWindow::Versions : Window {
                 struct tm local{};
                 char stamp[32]{};
                 if (localtime_r(&time, &local)) strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &local);
-                entries.push_back({"#" + std::to_string(row.deletion) + " · " + stamp + " · " + row.name,
-                    std::to_string(row.count) + " images · Start #" + std::to_string(row.position + 1), {}});
+                entries.push_back({"#" + std::to_string(row.deletion) + " · " + stamp + " · " +
+                    (current.slot < 0 ? tr("Resume list") : row.name),
+                    std::to_string(row.count) + tr(" images · Start #") + std::to_string(row.position + 1), {}});
             }
-            summary = rows.empty() ? "No previous versions for this collection." :
-                "Choose a version to compare with the current collection.";
-            if (unreadable) summary += " · Unreadable: " + std::to_string(unreadable);
+            summary = rows.empty() ? tr("No previous versions for this collection.") :
+                tr("Choose a version to compare with the current collection.");
+            if (unreadable) summary += tr(" · Unreadable: ") + std::to_string(unreadable);
             return 0;
         }
 
@@ -132,7 +133,7 @@ struct ImageViewerWindow::Versions : Window {
             if (current.slot < 0) {
                 if (current.version.filesystem && !exact(current.version, task.candidate->token)) return EEXIST;
                 if (task.session->files.empty()) {
-                    summary = "No saved Resume list.";
+                    summary = tr("No saved Resume list.");
                     return 0;
                 }
                 current.version = task.candidate->token;
@@ -158,8 +159,8 @@ struct ImageViewerWindow::Versions : Window {
             viewer.update();
             if (!viewer.session_current(ticket) || revision != viewer.worker_revision() || viewer.refresh_blocked()) return;
             if (error) {
-                viewer.fail("Versions", error == EEXIST ? "Collection or version changed; reopen Collections" :
-                            "Cannot verify collection history");
+                viewer.fail(tr("Versions"), error == EEXIST ? tr("Collection or version changed; reopen Collections") :
+                            tr("Cannot verify collection history"));
                 return;
             }
             viewer.library_window_ = std::make_shared<Versions>(viewer, request);
@@ -168,7 +169,7 @@ struct ImageViewerWindow::Versions : Window {
         ++viewer.profile_generation_;
         viewer.profile_busy_ = true;
         viewer.update();
-    } catch (const std::bad_alloc &) { viewer.fail("Versions", "Not enough memory to load history"); }
+    } catch (const std::bad_alloc &) { viewer.fail(tr("Versions"), tr("Not enough memory to load history")); }
 
     ImageViewerWindow &viewer;
     std::shared_ptr<Request> data;
@@ -177,7 +178,8 @@ struct ImageViewerWindow::Versions : Window {
     std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
 
     Versions(ImageViewerWindow &owner, std::shared_ptr<Request> request)
-        : Window({ui_px(640), ui_px(448)}, "Versions · " + request->current.name), viewer(owner), data(request) {
+        : Window({ui_px(640), ui_px(448)}, tr("Versions · ") +
+                 (request->current.slot < 0 ? tr("Resume list") : request->current.name)), viewer(owner), data(request) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int width, int height = 32) {
             add_child(widget);
@@ -192,22 +194,22 @@ struct ImageViewerWindow::Versions : Window {
         place(list, 12, 12, 616, 300);
         hint->set_text(data->summary);
         place(hint, 12, 318, 616);
-        button("Close", 530, 98, [this] { close(); });
+        button(tr("Close"), 530, 98, [this] { close(); });
         if (!data->saved) {
-            place(std::make_shared<Label>("The account keeps the last " + std::to_string(history_slots) +
-                  " updates across all collections."), 12, 356, 616);
+            place(std::make_shared<Label>(tr("The account keeps the last ") + std::to_string(history_slots) +
+                  tr(" updates across all collections.")), 12, 356, 616);
             list->on_activated.connect([this](int) { select_version(); });
             if (!data->rows.empty()) list->set_selected(0);
-            button("Compare…", 12, 150, [this] { select_version(); });
-            button("Collections", 170, 150, [this] { close(); viewer.browse_collections(); });
+            button(tr("Compare…"), 12, 150, [this] { select_version(); });
+            button(tr("Collections"), 170, 150, [this] { close(); viewer.browse_collections(); });
         } else {
-            place(std::make_shared<Label>("#" + std::to_string(data->selected.deletion) + " · New name"), 12, 356, 180);
+            place(std::make_shared<Label>("#" + std::to_string(data->selected.deletion) + tr(" · New name")), 12, 356, 180);
             name->set_text(data->current.name + " copy");
             place(name, 196, 356, 432);
-            button("Open copy", 12, 116, [this] { apply(Library::Open); });
-            button("Restore as…", 136, 130, [this] { apply(Library::Create); });
-            button("Restore…", 274, 114, [this] { apply(Library::Update); });
-            button("Back", 396, 100, [this] { close(); show_for(viewer, data->current); });
+            button(tr("Open copy"), 12, 116, [this] { apply(Library::Open); });
+            button(tr("Restore as…"), 136, 130, [this] { apply(Library::Create); });
+            button(tr("Restore…"), 274, 114, [this] { apply(Library::Update); });
+            button(tr("Back"), 396, 100, [this] { close(); show_for(viewer, data->current); });
         }
         set_focused_widget(list.get());
     }
@@ -226,7 +228,7 @@ struct ImageViewerWindow::Versions : Window {
         if (operation == Library::Create) {
             auto target = ProfileIO::trim(name->text());
             if (!valid_name(target) || target == data->current.name)
-                return hint->set_text("Enter a different name of 1–80 bytes.");
+                return hint->set_text(tr("Enter a different name of 1–80 bytes."));
             session->restore_target = NamedList{-1, target};
         } else if (operation == Library::Update) {
             session->restore_target = data->current;

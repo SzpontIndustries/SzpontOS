@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ViewerLocale.hpp"
+
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -112,10 +114,10 @@ public:
     }
     static const char *describe(Failure failure) {
         switch (failure) {
-        case Failure::Space: return "No space left";
-        case Failure::Quota: return "Disk quota exceeded";
-        case Failure::Permission: return "Permission denied or read-only";
-        case Failure::Unsynced: return "Sync unconfirmed";
+        case Failure::Space: return tr("No space left");
+        case Failure::Quota: return tr("Disk quota exceeded");
+        case Failure::Permission: return tr("Permission denied or read-only");
+        case Failure::Unsynced: return tr("Sync unconfirmed");
         default: return "";
         }
     }

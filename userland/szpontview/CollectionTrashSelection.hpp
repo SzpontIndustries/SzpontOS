@@ -13,7 +13,7 @@ struct ImageViewerWindow::TrashSelection final : Window {
     std::shared_ptr<Label> hint = std::make_shared<Label>("");
 
     TrashSelection(ImageViewerWindow &owner, std::shared_ptr<ProfileTask> task, std::vector<Entry::State> audit)
-        : Window({ui_px(740), ui_px(554)}, "Recover images · " + task->archived.name), viewer(owner),
+        : Window({ui_px(740), ui_px(554)}, tr("Recover images · ") + task->archived.name), viewer(owner),
           source(std::move(task)), states(std::move(audit)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
@@ -27,25 +27,25 @@ struct ImageViewerWindow::TrashSelection final : Window {
         };
         place(images, 12, 12, 716, 244);
         images->on_activated.connect([this](int) { toggle(); });
-        button("Select / skip", 12, 264, 150, [this] { toggle(); });
-        button("Select available", 170, 264, 168, [this] {
+        button(tr("Select / skip"), 12, 264, 150, [this] { toggle(); });
+        button(tr("Select available"), 170, 264, 168, [this] {
             for (size_t i = 0; i < states.size(); ++i) if (states[i] == Entry::Valid) selected.insert(i);
             refresh(images->selected());
         });
-        button("Clear", 346, 264, 96, [this] { selected.clear(); refresh(images->selected()); });
-        button("Locate original…", 450, 264, 172, [this] { locate(); });
-        button("Cancel", 630, 264, 98, [this] { close(); });
+        button(tr("Clear"), 346, 264, 96, [this] { selected.clear(); refresh(images->selected()); });
+        button(tr("Locate original…"), 450, 264, 172, [this] { locate(); });
+        button(tr("Cancel"), 630, 264, 98, [this] { close(); });
         place(hint, 12, 300, 716);
-        place(std::make_shared<Label>("New name"), 12, 338, 110);
+        place(std::make_shared<Label>(tr("New name")), 12, 338, 110);
         name->set_text(source->archived.name);
         place(name, 124, 338, 414);
-        button("Review new…", 546, 338, 182, [this] { review(false); });
+        button(tr("Review new…"), 546, 338, 182, [this] { review(false); });
         std::vector<ListEntry> targets;
         for (const auto &row : source->catalog)
-            targets.push_back({row.name, std::to_string(row.count) + " saved images", {}});
+            targets.push_back({row.name, std::to_string(row.count) + tr(" saved images"), {}});
         destinations->set_entries(std::move(targets));
         place(destinations, 12, 382, 526, 158);
-        button("Review merge…", 546, 382, 182, [this] { review(true); });
+        button(tr("Review merge…"), 546, 382, 182, [this] { review(true); });
         refresh(int(source->session->active));
         set_focused_widget(images.get());
     }
@@ -59,22 +59,22 @@ struct ImageViewerWindow::TrashSelection final : Window {
             std::string title = selected.count(i) ? "[x] " : "[ ] ";
             title += "#" + std::to_string(i + 1);
             if (i == source->session->active) title += " ★";
-            if (states[i] == Entry::Missing) title += " · Missing";
-            else if (states[i] == Entry::Changed) title += " · Changed";
-            else if (relinked.count(i)) title += " · Relinked";
+            if (states[i] == Entry::Missing) title += tr(" · Missing");
+            else if (states[i] == Entry::Changed) title += tr(" · Changed");
+            else if (relinked.count(i)) title += tr(" · Relinked");
             title += " · " + viewer.filename_only(file.path);
-            std::string detail = file.edit ? Preset{file.edit->reference, file.edit->frames.at(file.edit->cursor)}.description() : "Original";
+            std::string detail = file.edit ? Preset{file.edit->reference, file.edit->frames.at(file.edit->cursor)}.description() : tr("Original");
             rows.push_back({title, detail + " · " + file.path, {}});
         }
         images->set_entries(std::move(rows));
         images->set_selected(focus);
-        hint->set_text(std::to_string(selected.size()) + " selected · Enter a new name or select a saved collection below.");
+        hint->set_text(std::to_string(selected.size()) + tr(" selected · Enter a new name or select a saved collection below."));
     }
 
     void toggle() {
         int i = images->selected();
         if (i < 0 || size_t(i) >= states.size()) return;
-        if (states[i] != Entry::Valid) return hint->set_text("Locate and approve this original before selecting it.");
+        if (states[i] != Entry::Valid) return hint->set_text(tr("Locate and approve this original before selecting it."));
         if (!selected.erase(i)) selected.insert(i);
         refresh(i);
     }
@@ -85,12 +85,12 @@ struct ImageViewerWindow::TrashSelection final : Window {
         if (viewer.picker_ && viewer.picker_->is_visible()) return;
         auto old = source->session->files[i];
         std::weak_ptr<Window> weak = viewer.library_window_;
-        viewer.picker_ = std::make_shared<FilePicker>("Locate " + viewer.filename_only(old.path), false, "", &viewer);
+        viewer.picker_ = std::make_shared<FilePicker>(tr("Locate ") + viewer.filename_only(old.path), false, "", &viewer);
         viewer.picker_->set_multiple(true);
         viewer.picker_->on_paths.connect([weak, old, i](const Collection &choices) {
             auto self = std::static_pointer_cast<TrashSelection>(weak.lock());
             if (!self || !self->is_visible()) return;
-            if (choices.size() != 1) return self->hint->set_text("Choose exactly one original.");
+            if (choices.size() != 1) return self->hint->set_text(tr("Choose exactly one original."));
             auto &owner = self->viewer;
             if (owner.profile_busy_ || !owner.session_current(self->source->ticket)) return;
             auto candidate = std::make_shared<Entry>();
@@ -107,9 +107,9 @@ struct ImageViewerWindow::TrashSelection final : Window {
                 owner.profile_busy_ = false;
                 owner.update();
                 if (!self->is_visible() || !owner.session_current(self->source->ticket)) return;
-                if (error) return self->hint->set_text("Cannot verify image or edit dimensions differ. Choose another original.");
-                owner.confirm_->present("Use this file with the archived edits?", old.path + "\n→ " + candidate->path,
-                    "Use file", [self, candidate, i] {
+                if (error) return self->hint->set_text(tr("Cannot verify image or edit dimensions differ. Choose another original."));
+                owner.confirm_->present(tr("Use this file with the archived edits?"), old.path + "\n→ " + candidate->path,
+                    tr("Use file"), [self, candidate, i] {
                         if (!self->is_visible()) return;
                         self->source->session->files[i] = *candidate;
                         self->states[i] = Entry::Valid;
@@ -125,18 +125,18 @@ struct ImageViewerWindow::TrashSelection final : Window {
     }
 
     void review(bool merge) {
-        if (selected.empty()) return hint->set_text("Select at least one image first.");
-        if (viewer.profile_busy_ || !viewer.session_current(source->ticket)) return hint->set_text("View busy or changed; reopen Trash.");
+        if (selected.empty()) return hint->set_text(tr("Select at least one image first."));
+        if (viewer.profile_busy_ || !viewer.session_current(source->ticket)) return hint->set_text(tr("View busy or changed; reopen Trash."));
         auto incoming = std::make_shared<Session>();
         if (merge) {
             int i = destinations->selected();
-            if (i < 0 || size_t(i) >= source->catalog.size()) return hint->set_text("Choose a saved collection below.");
+            if (i < 0 || size_t(i) >= source->catalog.size()) return hint->set_text(tr("Choose a saved collection below."));
             incoming->named = source->catalog[i];
         } else {
             incoming->named.name = ProfileIO::trim(name->text());
-            if (!valid_name(incoming->named.name)) return hint->set_text("Enter a valid name of 1–80 bytes.");
+            if (!valid_name(incoming->named.name)) return hint->set_text(tr("Enter a valid name of 1–80 bytes."));
             for (const auto &row : source->catalog) if (row.name == incoming->named.name)
-                return hint->set_text("Name in use. Enter another name or review a merge below.");
+                return hint->set_text(tr("Name in use. Enter another name or review a merge below."));
         }
         for (auto i : selected) {
             if (i == source->session->active) {
@@ -171,11 +171,11 @@ void ImageViewerWindow::inspect_trash(const NamedList &row) try {
         profile_busy_ = false;
         update();
         if (!session_current(task->ticket) || refresh_blocked()) return;
-        if (error) return (void)fail("Trash", error == EINVAL ? "Damaged collection or edit history" :
-                                    error == EEXIST ? "Archive changed; reopen Trash" : strerror(error));
+        if (error) return (void)fail(tr("Trash"), error == EINVAL ? tr("Damaged collection or edit history") :
+                                    error == EEXIST ? tr("Archive changed; reopen Trash") : viewer_error(error));
         library_window_ = std::make_shared<TrashSelection>(*this, task, std::move(*states));
         library_window_->show();
     });
     profile_busy_ = true;
     update();
-} catch (const std::bad_alloc &) { fail("Trash", "Not enough memory to inspect collection"); }
+} catch (const std::bad_alloc &) { fail(tr("Trash"), tr("Not enough memory to inspect collection")); }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ViewerLocale.hpp"
+
 #include "CollectionInput.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #include <cerrno>
@@ -94,15 +96,15 @@ enum Outcome { Rejected = -1, Partial = -2, Stale = -3, NoApp = -4, Unknown = -5
 
 inline const char *diagnosis(int error) {
     switch (error) {
-    case ECANCELED: return "Document changed; launch cancelled";
-    case E2BIG: return "Cannot prepare selection: path list exceeds xdg-open limits";
-    case Stale: return "Image or folder removed, replaced or unreadable";
-    case NoApp: return "No compatible application available";
-    case Rejected: return "Cannot start xdg-open or application launch rejected";
-    case Partial: return "Only part of the selection opened; check before retrying";
-    case Unknown: return "Launch not confirmed; check before retrying";
-    case DiscoveryFailed: return "Cannot read compatible applications from xdg-open";
-    default: return "Cannot prepare image selection for xdg-open";
+    case ECANCELED: return tr("Document changed; launch cancelled");
+    case E2BIG: return tr("Cannot prepare selection: path list exceeds xdg-open limits");
+    case Stale: return tr("Image or folder removed, replaced or unreadable");
+    case NoApp: return tr("No compatible application available");
+    case Rejected: return tr("Cannot start xdg-open or application launch rejected");
+    case Partial: return tr("Only part of the selection opened; check before retrying");
+    case Unknown: return tr("Launch not confirmed; check before retrying");
+    case DiscoveryFailed: return tr("Cannot read compatible applications from xdg-open");
+    default: return tr("Cannot prepare image selection for xdg-open");
     }
 }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ViewerLocale.hpp"
+
 #include "BatchExportJournal.hpp"
 
 namespace SzpontView {
@@ -58,11 +60,11 @@ struct SingleExportJournal {
     }
     static const char *describe(Match match) {
         switch (match) {
-        case Match::Verified: return "Verified";
-        case Match::Missing: return "Missing";
-        case Match::Ambiguous: return "Ambiguous name or links";
-        case Match::TooLong: return "Path too long";
-        default: return "Changed or unavailable";
+        case Match::Verified: return tr("Verified");
+        case Match::Missing: return tr("Missing");
+        case Match::Ambiguous: return tr("Ambiguous name or links");
+        case Match::TooLong: return tr("Path too long");
+        default: return tr("Changed or unavailable");
         }
     }
 

@@ -2,6 +2,7 @@
 
 #include <SzpontUI/SzpontUI.hpp>
 #include "PngExport.hpp"
+#include "ViewerLocale.hpp"
 #include "ViewerPreferences.hpp"
 #include <array>
 #include <atomic>

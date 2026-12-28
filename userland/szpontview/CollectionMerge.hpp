@@ -55,7 +55,7 @@ struct ImageViewerWindow::MergePlan {
             missing += state == Entry::Missing;
             size_t group = i;
             size_t match = i;
-            std::string description = "Original";
+            std::string description = tr("Original");
             if (state == Entry::Valid) {
                 group = first.emplace(Audit::key(named.token()), i).first->second;
                 std::string key;
@@ -68,13 +68,13 @@ struct ImageViewerWindow::MergePlan {
                     if (frame.crop) {
                         const auto &box = *frame.crop;
                         description += " · " + std::to_string(box.size.width) + "×" + std::to_string(box.size.height) +
-                                       " at " + std::to_string(box.x) + "," + std::to_string(box.y);
+                                       tr(" at ") + std::to_string(box.x) + "," + std::to_string(box.y);
                     }
                 }
                 match = seen.emplace(std::make_pair(group, std::move(key)), i).first->second;
                 repeats += match != i;
                 variants += match == i && group != i;
-            } else description = state == Entry::Missing ? "Missing" : "Changed or replaced";
+            } else description = state == Entry::Missing ? tr("Missing") : tr("Changed or replaced");
             if (recovering() && i >= split()) {
                 if (state != Entry::Valid) return EAGAIN;
                 if (group < split() && match == i) unresolved.insert(group);
@@ -139,10 +139,10 @@ struct ImageViewerWindow::MergeWindow final : Window {
     std::shared_ptr<MergePlan> plan;
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
     std::shared_ptr<Label> hint = std::make_shared<Label>("");
-    std::shared_ptr<Button> apply = std::make_shared<Button>("Merge");
+    std::shared_ptr<Button> apply = std::make_shared<Button>(tr("Merge"));
 
     MergeWindow(ImageViewerWindow &owner, std::shared_ptr<MergePlan> data)
-        : Window({ui_px(720), ui_px(472)}, "Merge · " + data->read.session->named.name), viewer(owner), plan(std::move(data)) {
+        : Window({ui_px(720), ui_px(472)}, tr("Merge · ") + data->read.session->named.name), viewer(owner), plan(std::move(data)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
             add_child(widget);
@@ -153,24 +153,24 @@ struct ImageViewerWindow::MergeWindow final : Window {
             control->on_click.connect(action);
             place(control, x, 428, w);
         };
-        place(std::make_shared<Label>(std::to_string(plan->repeats) + " repeats · " + std::to_string(plan->variants) +
-              " other edits · " + std::to_string(plan->changed) + " changed · " + std::to_string(plan->missing) + " missing"), 12, 4, 696);
+        place(std::make_shared<Label>(std::to_string(plan->repeats) + tr(" repeats · ") + std::to_string(plan->variants) +
+              tr(" other edits · ") + std::to_string(plan->changed) + tr(" changed · ") + std::to_string(plan->missing) + tr(" missing")), 12, 4, 696);
         place(list, 12, 40, 696, 302);
-        if (plan->recovering()) apply->set_text(plan->split() ? "Update" : "Create");
+        if (plan->recovering()) apply->set_text(plan->split() ? tr("Update") : tr("Create"));
         place(std::make_shared<Label>(plan->recovering() ?
-              "Resolve conflicts with Only this or Keep all. Saving keeps the complete Trash entry." :
-              "Only this / Keep all affect versions of one image. Unavailable and unsaved rows are locked."), 12, 348, 696);
+              tr("Resolve conflicts with Only this or Keep all. Saving keeps the complete Trash entry.") :
+              tr("Only this / Keep all affect versions of one image. Unavailable and unsaved rows are locked.")), 12, 348, 696);
         place(hint, 12, 384, 696);
         list->on_activated.connect([this](int) { choose(Toggle); });
-        button("Keep / skip", 12, 128, [this] { choose(Toggle); });
-        button("Only this", 148, 120, [this] { choose(Only); });
-        button("Keep all", 276, 120, [this] { choose(All); });
+        button(tr("Keep / skip"), 12, 128, [this] { choose(Toggle); });
+        button(tr("Only this"), 148, 120, [this] { choose(Only); });
+        button(tr("Keep all"), 276, 120, [this] { choose(All); });
         place(apply, 476, 428, 112);
         apply->on_click.connect([this] {
             close();
             viewer.run_merge(plan, true);
         });
-        button("Cancel", 596, 112, [this] { close(); });
+        button(tr("Cancel"), 596, 112, [this] { close(); });
         refresh(plan->split());
         set_focused_widget(list.get());
     }
@@ -187,7 +187,7 @@ struct ImageViewerWindow::MergeWindow final : Window {
         size_t index = selected;
         auto group = rows[index].first;
         if (action == Toggle && index < plan->split() && rows[index].keep)
-            return hint->set_text("To replace a current version, select the preferred version and click Only this.");
+            return hint->set_text(tr("To replace a current version, select the preferred version and click Only this."));
         bool group_kept = false;
         auto keep = [&](size_t i) {
             if (rows[i].first != group) return rows[i].keep;
@@ -196,10 +196,10 @@ struct ImageViewerWindow::MergeWindow final : Window {
         };
         for (size_t i = 0; i < rows.size(); ++i) {
             if (keep(i) != rows[i].keep && plan->locked(i))
-                return hint->set_text("Locked version: save local edits or repair unavailable sources first.");
+                return hint->set_text(tr("Locked version: save local edits or repair unavailable sources first."));
             if (rows[i].first == group && keep(i)) group_kept = true;
         }
-        if (!group_kept && group < plan->split()) return hint->set_text("Keep at least one version of each current image.");
+        if (!group_kept && group < plan->split()) return hint->set_text(tr("Keep at least one version of each current image."));
         for (size_t i = 0; i < rows.size(); ++i) rows[i].keep = keep(i);
         if (action != Toggle) plan->unresolved.erase(group);
         refresh(index);
@@ -214,24 +214,24 @@ struct ImageViewerWindow::MergeWindow final : Window {
             count += row.keep;
             if (row.keep) bytes += Import::per_file + path.size();
             incoming += row.keep && i >= plan->split();
-            std::string title = "#" + std::to_string(i + 1) + (i < plan->split() ? " Current" : " Incoming");
-            if (plan->unresolved.count(row.first)) title += " · Conflict";
+            std::string title = "#" + std::to_string(i + 1) + (i < plan->split() ? tr(" Current") : tr(" Incoming"));
+            if (plan->unresolved.count(row.first)) title += tr(" · Conflict");
             if (i == plan->before->active) title += " ★";
-            title += row.keep ? " · Keep" : " · Skip";
-            if (row.match != i) title += " · Repeat #" + std::to_string(row.match + 1);
-            else if (row.first != i) title += " · Other edit #" + std::to_string(row.first + 1);
+            title += row.keep ? tr(" · Keep") : tr(" · Skip");
+            if (row.match != i) title += tr(" · Repeat #") + std::to_string(row.match + 1);
+            else if (row.first != i) title += tr(" · Other edit #") + std::to_string(row.first + 1);
             items.push_back({title + " · " + viewer.filename_only(path), row.description + " · " + path, {}});
         }
         list->set_entries(std::move(items));
         list->set_selected(int(focus));
         bool fits = count <= CollectionInput::max_records && bytes <= CollectionInput::max_bytes;
         apply->set_enabled(incoming && fits && plan->unresolved.empty());
-        if (!plan->unresolved.empty()) return hint->set_text("Resolve competing edits for #" +
-            std::to_string(*plan->unresolved.begin() + 1) + " first.");
-        if (plan->recovering() && fits) return hint->set_text(std::to_string(incoming) + " incoming · " +
-            std::to_string(count) + " total → " + plan->read.session->named.name);
-        hint->set_text(std::to_string(incoming) + " incoming · " + std::to_string(count) +
-                       (fits ? " total · Use Collections → Save new to keep a separate copy." : " total · Limit: 4096 images / 512 KiB metadata."));
+        if (!plan->unresolved.empty()) return hint->set_text(tr("Resolve competing edits for #") +
+            std::to_string(*plan->unresolved.begin() + 1) + tr(" first."));
+        if (plan->recovering() && fits) return hint->set_text(std::to_string(incoming) + tr(" incoming · ") +
+            std::to_string(count) + tr(" total → ") + plan->read.session->named.name);
+        hint->set_text(std::to_string(incoming) + tr(" incoming · ") + std::to_string(count) +
+                       (fits ? tr(" total · Use Collections → Save new to keep a separate copy.") : tr(" total · Limit: 4096 images / 512 KiB metadata.")));
     }
 };
 
@@ -252,12 +252,12 @@ void ImageViewerWindow::preview_trash_merge(const NamedList &archive, std::share
     plan->read.revision = worker_revision();
     plan->generation = profile_generation_;
     run_merge(plan, false);
-} catch (const std::bad_alloc &) { fail("Trash", "Not enough memory for preview"); }
+} catch (const std::bad_alloc &) { fail(tr("Trash"), tr("Not enough memory for preview")); }
 
 void ImageViewerWindow::preview_merge(const NamedList &row) try {
     stop_slides();
     if (!current_ || !current_->collection || !worker_available()) return;
-    if (draft_.deferred) return (void)fail("Merge", "Resolve deferred recovery edits first");
+    if (draft_.deferred) return (void)fail(tr("Merge"), tr("Resolve deferred recovery edits first"));
     auto plan = std::make_shared<MergePlan>();
     plan->read.operation = Library::Open;
     plan->read.session->named = row;
@@ -273,7 +273,7 @@ void ImageViewerWindow::preview_merge(const NamedList &row) try {
     before.problems = problems_;
     before.dirty = collection_dirty_;
     run_merge(plan, false);
-} catch (const std::bad_alloc &) { fail("Merge", "Not enough memory for preview"); }
+} catch (const std::bad_alloc &) { fail(tr("Merge"), tr("Not enough memory for preview")); }
 
 void ImageViewerWindow::run_merge(std::shared_ptr<MergePlan> plan, bool apply) try {
     auto current = [this, plan] {
@@ -281,15 +281,15 @@ void ImageViewerWindow::run_merge(std::shared_ptr<MergePlan> plan, bool apply) t
                profile_generation_ == plan->generation && (plan->recovering() || (current_ && current_->collection == plan->before->files)) &&
                !refresh_blocked() && !pending_sync_ && !pending_profile_ && !profile_busy_;
     };
-    if (!current()) return (void)fail("Merge", "View changed or busy; reopen Collections");
+    if (!current()) return (void)fail(tr("Merge"), tr("View changed or busy; reopen Collections"));
     dispatch([plan, apply] { return apply ? plan->build() : plan->inspect(); },
         [this, current, plan, apply](int error) {
             profile_busy_ = false;
             update();
-            if (!current()) return (void)fail("Merge", "View changed; review collections again");
-            if (error) return (void)fail("Merge", error == EFBIG ? "Result exceeds saved collection limits or cannot be encoded" :
-                error == EEXIST || error == EAGAIN ? "Collection or source changed; review again" :
-                error == EINVAL ? "Damaged collection or edit history" : strerror(error));
+            if (!current()) return (void)fail(tr("Merge"), tr("View changed; review collections again"));
+            if (error) return (void)fail(tr("Merge"), error == EFBIG ? tr("Result exceeds saved collection limits or cannot be encoded") :
+                error == EEXIST || error == EAGAIN ? tr("Collection or source changed; review again") :
+                error == EINVAL ? tr("Damaged collection or edit history") : viewer_error(error));
             if (apply && plan->recovering()) {
                 auto task = std::make_shared<ProfileTask>();
                 task->operation = plan->split() ? Library::Update : Library::Create;
@@ -311,7 +311,7 @@ void ImageViewerWindow::run_merge(std::shared_ptr<MergePlan> plan, bool apply) t
     profile_busy_ = true;
     status_.clear();
     update();
-} catch (const std::bad_alloc &) { fail("Merge", "Not enough memory to merge"); }
+} catch (const std::bad_alloc &) { fail(tr("Merge"), tr("Not enough memory to merge")); }
 
 bool ImageViewerWindow::can_undo_merge() const {
     return merge_undo_ && current_ && current_->collection && merged_files_.lock() == current_->collection;
@@ -320,7 +320,7 @@ bool ImageViewerWindow::can_undo_merge() const {
 void ImageViewerWindow::apply_layout(std::shared_ptr<MergeLayout> layout) {
     stop_slides();
     if (refresh_blocked() || profile_busy_ || pending_sync_ || pending_profile_ || !worker_available())
-        return (void)fail("Merge", "View busy; reopen Collections");
+        return (void)fail(tr("Merge"), tr("View busy; reopen Collections"));
     const auto &target = layout->files->at(layout->active);
     const auto &active = current_->collection->at(current_->position);
     // Changing the selected edit (or undoing after navigation) must render
@@ -353,6 +353,6 @@ void ImageViewerWindow::finish_layout(MergeLayout &layout) {
     invalidate_strip();
     full_audit_ = deferred_sync_ = true;
     status_.clear();
-    notice_ = merge_undo_ ? "Merged · Collections → Save new or Undo merge" : "Merge undone";
+    notice_ = merge_undo_ ? tr("Merged · Collections → Save new or Undo merge") : tr("Merge undone");
     update();
 }

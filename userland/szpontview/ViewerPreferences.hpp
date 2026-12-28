@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ViewerLocale.hpp"
+
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <array>
@@ -18,9 +20,9 @@ struct ViewerPreferences {
     bool loop{}, forward{true};
 
     std::string describe() const {
-        return (fit ? std::string("Fit") : std::to_string(int(zoom * 100 + .5f)) + "%") +
-               " · " + std::to_string(seconds) + "s · " + (forward ? "Forward" : "Reverse") +
-               (loop ? " · Loop on" : " · Loop off");
+        return (fit ? std::string(tr("Fit")) : std::to_string(int(zoom * 100 + .5f)) + "%") +
+               " · " + std::to_string(seconds) + "s · " + (forward ? tr("Forward") : tr("Reverse")) +
+               (loop ? tr(" · Loop on") : tr(" · Loop off"));
     }
 };
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ViewerLocale.hpp"
+
 #include "PngExport.hpp"
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <sys/statvfs.h>
@@ -38,22 +40,22 @@ class ExportCapacity {
             return known && ((fs.f_flag & ST_RDONLY) || (fs.f_files && files > fs.f_favail) || low(need));
         }
         std::string shortage(uint64_t need, unsigned files) const {
-            if (!known) return "unknown";
-            if (fs.f_flag & ST_RDONLY) return "read-only";
-            if (fs.f_files && files > fs.f_favail) return "low inodes";
-            if (low(need)) return "short " + std::to_string(need - fs.f_bavail) + " blk";
-            return unit && fs.f_blocks ? "OK" : "unknown";
+            if (!known) return tr("unknown");
+            if (fs.f_flag & ST_RDONLY) return tr("read-only");
+            if (fs.f_files && files > fs.f_favail) return tr("low inodes");
+            if (low(need)) return tr("short ") + std::to_string(need - fs.f_bavail) + tr(" blk");
+            return unit && fs.f_blocks ? "OK" : tr("unknown");
         }
         std::string describe(bool compact = false) const {
-            if (!known) return "capacity unknown";
+            if (!known) return tr("capacity unknown");
             bool storage = unit && fs.f_blocks;
             std::string result;
-            if (fs.f_flag & ST_RDONLY) result = "Read-only · ";
-            else if (fs.f_files && nodes > fs.f_favail) result = "Low inodes · ";
-            else if (storage && blocks > fs.f_bavail) result = "May not fit · ";
+            if (fs.f_flag & ST_RDONLY) result = tr("Read-only · ");
+            else if (fs.f_files && nodes > fs.f_favail) result = tr("Low inodes · ");
+            else if (storage && blocks > fs.f_bavail) result = tr("May not fit · ");
             result += storage ? std::to_string(blocks) + "/" + std::to_string(fs.f_bavail) : "?";
-            result += (compact ? " blk · " : " blocks · ") + std::to_string(nodes) + "/" +
-                (fs.f_files ? std::to_string(fs.f_favail) : "?") + " inodes";
+            result += (compact ? tr(" blk · ") : tr(" blocks · ")) + std::to_string(nodes) + "/" +
+                (fs.f_files ? std::to_string(fs.f_favail) : "?") + tr(" inodes");
             return result;
         }
     } output, profile;
@@ -77,8 +79,8 @@ public:
         auto png = output.shortage(image, 1);
         auto account = profile.shortage(history, nodes);
         auto undo = profile.shortage(copy + (shared ? image : 0), copy_nodes + unsigned(shared));
-        return {"PNG: " + png + " · ≤" + std::to_string(bytes) + " B" + (shared ? " · shared" : "") +
-                "\n" + (previous ? "Undo: " + undo + " · " : "") + "Account log: " + account,
+        return {"PNG: " + png + " · ≤" + std::to_string(bytes) + " B" + (shared ? tr(" · shared") : "") +
+                "\n" + (previous ? tr("Undo: ") + undo + " · " : "") + tr("Account log: ") + account,
                 output.insufficient(image, 1) || profile.insufficient(history, nodes),
                 output.low(image) || (shared && profile.low(history))};
     }
@@ -119,17 +121,17 @@ public:
                (!shared && profile.insufficient(profile.blocks, profile.nodes));
     }
     std::string summary(bool originals = false) const {
-        return std::to_string(files) + (originals ? " copies · est./free: " : " new PNG · est./free: ") + output.describe() +
-               (unknown ? " · partial" : "");
+        return std::to_string(files) + (originals ? tr(" copies · est./free: ") : tr(" new PNG · est./free: ")) + output.describe() +
+               (unknown ? tr(" · partial") : "");
     }
     std::string log(bool originals = false) const {
-        if (shared && originals) return "Journal included · replacements need space for both files";
-        return shared ? "Journal included · PNG upper bound, actual size may be smaller" :
-                        "Journal est./free: " + profile.describe();
+        if (shared && originals) return tr("Journal included · replacements need space for both files");
+        return shared ? tr("Journal included · PNG upper bound, actual size may be smaller") :
+                        tr("Journal est./free: ") + profile.describe();
     }
     std::string sheet_preview() const {
-        return output.describe(true) + "\n" + (shared ? "1 PNG + log · upper estimate / free" :
-            "Log: " + profile.describe(true));
+        return output.describe(true) + "\n" + (shared ? tr("1 PNG + log · upper estimate / free") :
+            tr("Log: ") + profile.describe(true));
     }
 };
 } // namespace SzpontView
