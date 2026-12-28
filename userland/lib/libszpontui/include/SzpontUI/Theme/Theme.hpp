@@ -115,7 +115,7 @@ public:
     Signal<> changed;
     Signal<> appearance_changed;
     // Snapshots may be retained by jobs. Connect/disconnect on the GUI thread;
-    // notifications run there after the entire committed profile is installed.
+    // notifications run there once the complete region is active.
     using Region = std::shared_ptr<const RegionalSettings>;
     Region region() const { return std::atomic_load(&region_); }
     Signal<Region> region_changed;
@@ -152,6 +152,8 @@ public:
                                   const BeforePublish &before = {});
 
 private:
+    friend class X11Backend;
+    void reconcile_region();
     ThemeManager();
     ~ThemeManager();
     std::shared_ptr<Theme> theme_;

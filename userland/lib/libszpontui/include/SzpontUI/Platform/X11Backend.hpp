@@ -22,6 +22,8 @@ union _XEvent;
 
 #include <functional>
 
+namespace SzpontSession { struct ActiveProfile; }
+
 namespace SzpontUI {
 
 using RawEventFilter = std::function<bool(const void *native_event)>;
@@ -195,6 +197,10 @@ public:
     void set_raw_event_filter(RawEventFilter filter) { raw_event_filter_ = std::move(filter); }
 
 private:
+    friend class ThemeManager;
+    bool read_active_profile(SzpontSession::ActiveProfile &profile);
+    XID activation_atom_{};
+    int activation_event_{-1};
     X11Backend();
     ~X11Backend() override;
 

@@ -2,6 +2,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Widgets/Window.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
+#include <SzpontSession/active_profile.h>
 #include <hb.h>
 #include <clocale>
 #include <set>
@@ -369,6 +370,36 @@ void X11Backend::shutdown() {
     input_method_ = nullptr;
     XCloseDisplay(dpy_);
     dpy_ = nullptr;
+    activation_atom_ = 0;
+    activation_event_ = -1;
+}
+
+bool X11Backend::read_active_profile(SzpontSession::ActiveProfile &profile) {
+    if (!dpy_) return false;
+    if (!activation_atom_) {
+        // Subscribe before sampling so an activation during startup isn't lost.
+        XWindowAttributes attrs{};
+        if (!XGetWindowAttributes(dpy_, root_, &attrs)) return false;
+        activation_atom_ = XInternAtom(dpy_, SzpontSession::activation_atom, False);
+        if (!activation_atom_) return false;
+        XSelectInput(dpy_, root_, attrs.your_event_mask | PropertyChangeMask);
+        int base, error;
+        if (XFixesQueryExtension(dpy_, &base, &error)) {
+            activation_event_ = base + XFixesSelectionNotify;
+            XFixesSelectSelectionInput(dpy_, root_, activation_atom_, XFixesSetSelectionOwnerNotifyMask |
+                                       XFixesSelectionWindowDestroyNotifyMask | XFixesSelectionClientCloseNotifyMask);
+        }
+    }
+    Atom type{};
+    int format{};
+    unsigned long count{}, tail{};
+    unsigned char *data{};
+    bool ok = XGetWindowProperty(dpy_, root_, activation_atom_, 0, (sizeof(profile) + 3) / 4,
+                                 False, activation_atom_, &type, &format, &count, &tail, &data) == Success &&
+              type == activation_atom_ && format == 8 && count == sizeof(profile) && !tail && data;
+    if (ok) memcpy(&profile, data, sizeof(profile));
+    if (data) XFree(data);
+    return ok && profile.valid() && profile.owner == XGetSelectionOwner(dpy_, activation_atom_);
 }
 
 int X11Backend::connection_fd() const {
@@ -2798,9 +2829,15 @@ void X11Backend::pump_events() {
     if (!dpy_) return;
 
     bool display_changed = false;
+    bool activation_changed = false;
     for (int budget = 256; budget && XPending(dpy_) > 0; --budget) {
         XEvent xev;
         XNextEvent(dpy_, &xev);
+        if (activation_atom_ && xev.xany.window == root_ &&
+            ((xev.type == PropertyNotify && xev.xproperty.atom == activation_atom_) ||
+             (xev.type == activation_event_ &&
+              reinterpret_cast<const XFixesSelectionNotifyEvent &>(xev).selection == activation_atom_)))
+            activation_changed = true;
         if (presentation_event(xev)) continue;
 
         if (randr_event_ >= 0 && (xev.type == randr_event_ + RRScreenChangeNotify ||
@@ -2963,6 +3000,7 @@ void X11Backend::pump_events() {
                 break;
         }
     }
+    if (activation_changed) ThemeManager::instance().reconcile_region();
     if (display_changed && on_display_change) on_display_change();
 }
 

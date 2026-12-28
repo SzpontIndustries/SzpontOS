@@ -3,7 +3,7 @@
 #include <SzpontUI/Core/FileSync.hpp>
 #include <SzpontUI/Theme/SzpontTheme.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
-#include <SzpontSession/session_settings.h>
+#include <SzpontUI/Platform/X11Backend.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -23,6 +23,8 @@
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <SzpontSession/active_profile.h>
+#undef Success // Xlib macro conflicts with the theme color role.
 
 namespace SzpontUI {
 namespace ProfileIO {
@@ -507,6 +509,7 @@ struct ThemeManager::ProfileMonitor {
 
     struct Scan {
         std::string home;
+        bool read_session{};
         file_version_t account{}, coordinator{};
         std::optional<session_settings_t> session;
         ProfileStage stage;
@@ -524,7 +527,7 @@ struct ThemeManager::ProfileMonitor {
             versions = read.versions();
             if (!same_object(account, versions[7]) ||
                 (coordinator.filesystem && !same_object(coordinator, versions[1]))) return;
-            if (versions[6].filesystem) {
+            if (read_session && versions[6].filesystem) {
                 int dir = session_lock_profile(home.c_str(), LOCK_SH);
                 if (dir < 0) return;
                 session_update_t update{};
@@ -547,6 +550,21 @@ struct ThemeManager::ProfileMonitor {
     };
     std::unique_ptr<Scan> scan;
     std::string home;
+    std::string desktop_session;
+    std::map<uint32_t, uint32_t> sequences;
+
+    static Region install_region(ThemeManager &manager, const session_settings_t &s) {
+        auto previous = manager.region();
+        RegionalSettings next{previous->revision + 1, s.lang + 5, s.lang + 5, s.zone + 3, session_layout(&s)};
+        if (!manager.message_override_.empty()) next.messages = manager.message_override_;
+        if (!manager.all_override_.empty()) next.language = next.messages = manager.all_override_;
+        if (previous->language == next.language && previous->messages == next.messages &&
+            previous->timezone == next.timezone && previous->keyboard_layout == next.keyboard_layout) return {};
+        auto published = std::make_shared<const RegionalSettings>(std::move(next));
+        std::atomic_store(&manager.region_, published);
+        return published;
+    }
+
     file_version_t account{}, coordinator{};
     std::optional<CommittedRead::Versions> installed;
     ProfileStage stage;
@@ -664,6 +682,33 @@ Appearance ThemeManager::snapshot_appearance(ProfileRead &status) {
     return read_profile("appearance", Appearance{}, load_appearance, &status);
 }
 
+void ThemeManager::reconcile_region() {
+    if (!monitor_ || monitor_->desktop_session.empty()) return;
+    auto &m = *monitor_;
+    const char *session = getenv(SzpontSession::activation_env);
+    const char *home = getenv("HOME");
+    if (!session || m.desktop_session != session || !home || m.home != home ||
+        getuid() != geteuid() || getgid() != getegid()) return;
+
+    SzpontSession::ActiveProfile active{};
+    if (!X11Backend::instance().read_active_profile(active)) return;
+    file_version_t account{}, directory{};
+    if (!named_version(m.home, account) || !same_object(m.account, account) ||
+        !named_version(coordinator_directory(), directory) ||
+        (m.coordinator.filesystem && !same_object(m.coordinator, directory)) ||
+        !session_same_object(&active.parent, &directory)) return;
+
+    // Each selection owner starts its own sequence. Remember even unknown
+    // outcomes so a delayed success cannot undo a later RestoreFailed.
+    auto &last = m.sequences[active.owner];
+    if (last && (active.sequence == last || active.sequence - last >= 0x80000000u)) return;
+    last = active.sequence;
+    // Applied/NoDPMS describe the new settings; Restored and known Rejected
+    // carry the previous live ones, even when session.conf is already newer.
+    if (!active.known) return;
+    if (auto published = ProfileMonitor::install_region(*this, active.values)) region_changed(published);
+}
+
 void ThemeManager::enable_profile() {
     if (profile_enabled_ || profile_directory().empty() || coordinator_directory().empty()) return;
     monitor_ = std::make_unique<ProfileMonitor>();
@@ -674,10 +719,13 @@ void ThemeManager::enable_profile() {
         return;
     }
     profile_enabled_ = true;
+    if (auto session = getenv(SzpontSession::activation_env)) monitor_->desktop_session = session;
+    reconcile_region();
     refresh_profile(true);
     // Audit periodically: a rename of an ancestor need not generate any
     // event on the watched inode. Also covers a silently lost descriptor.
     if (auto *app = Application::instance()) app->set_interval(5000, [this] {
+        reconcile_region(); // Also covers lost events and servers without XFixes.
         if (!watching() || monitor_->scan) return;
         CommittedRead read;
         if (monitor_->installed && read.begin() && read.matches(*monitor_->installed) &&
@@ -755,6 +803,7 @@ void ThemeManager::scan_profile(bool background) {
     m.dirty = false;
     m.scan = std::make_unique<ProfileMonitor::Scan>();
     m.scan->home = m.home;
+    m.scan->read_session = m.desktop_session.empty();
     m.scan->account = m.account;
     m.scan->coordinator = m.coordinator;
     m.scan->stage = m.stage;
@@ -801,19 +850,7 @@ void ThemeManager::finish_profile() {
     m.installed = scan->versions;
     m.coordinator = scan->versions[1];
     m.delivering = true;
-    Region published;
-    if (scan->session) {
-        auto previous = region();
-        const auto &s = *scan->session;
-        RegionalSettings next_region{previous->revision + 1, s.lang + 5, s.lang + 5, s.zone + 3, session_layout(&s)};
-        if (!message_override_.empty()) next_region.messages = message_override_;
-        if (!all_override_.empty()) next_region.language = next_region.messages = all_override_;
-        if (previous->language != next_region.language || previous->messages != next_region.messages ||
-            previous->timezone != next_region.timezone || previous->keyboard_layout != next_region.keyboard_layout) {
-            published = std::make_shared<const RegionalSettings>(std::move(next_region));
-            std::atomic_store(&region_, published);
-        }
-    }
+    Region published = scan->session ? ProfileMonitor::install_region(*this, *scan->session) : Region{};
     const bool terminal_changed = scan->install && scan->install();
     auto &next = scan->next;
     if (!(next == appearance_)) {
