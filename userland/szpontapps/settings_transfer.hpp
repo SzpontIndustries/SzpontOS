@@ -16,6 +16,39 @@
 #include "settings_search_transfer.hpp"
 
 namespace SettingsTransfer {
+namespace AppSearch {
+// A picker may stay open while Szponter changes its catalog. Keep marks
+// tied to the reviewed snapshot, never to positions in a later read.
+struct FileExport {
+    Snapshot reviewed;
+    std::set<std::string> selected;
+
+    bool load() {
+        selected.clear();
+        return reviewed.capture(Files) && !reviewed.files.empty();
+    }
+
+    bool export_to(Sections &out) const {
+        if (selected.empty() || !reviewed.matches()) return false;
+        auto subset = reviewed;
+        for (auto it = subset.files.begin(); it != subset.files.end();) {
+            if (selected.count(it->first)) ++it;
+            else it = subset.files.erase(it);
+        }
+        return subset.files.size() == selected.size() && subset.export_to(Files, out);
+    }
+};
+
+// Resolve once at preview. The transaction verifies this exact directory
+// again at staging, publication and commit, never silently rebinding it.
+inline void resolve_home_folders(Edit &edit) {
+    for (auto &row : edit.rows) {
+        Directory folder{row.suggested(), {}};
+        if (inspect(folder.path, folder.identity)) row.mapped = std::move(folder);
+    }
+}
+} // namespace AppSearch
+
 using SettingsPresets::Draft;
 inline constexpr auto header = SzpontDesktop::XdgRegistry::settings_header;
 inline constexpr const char *invalid = "Invalid or unsupported settings backup.";

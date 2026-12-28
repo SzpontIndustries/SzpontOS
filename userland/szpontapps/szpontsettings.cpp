@@ -3988,6 +3988,9 @@ private:
     };
     std::array<CatalogPanel, Searches::Count> catalogs_;
     Searches::Sections backup_catalogs_;
+    Searches::FileExport file_export_;
+    std::shared_ptr<ListBox> file_export_list_ = std::make_shared<ListBox>();
+    std::shared_ptr<ListBox> file_export_details_ = std::make_shared<ListBox>();
 
     static std::string describe(const Searches::FM::Definition &d) {
         return tr(d.contents ? "Document text" : "File names") + (d.exact ? " · " + tr("Match case") : "") +
@@ -3996,6 +3999,34 @@ private:
     static std::string describe(const Searches::Term::Entry &e) {
         return tr(e.regex ? "Regular expression" : "Literal text") + (e.exact ? " · " + tr("Match case") : "") +
                (e.words ? " · " + tr("Whole words") : "") + " · " + e.query;
+    }
+    void select_file_export(size_t index) {
+        const auto &files = file_export_.reviewed.files;
+        std::vector<ListEntry> details;
+        if (index < files.size()) {
+            const auto &definition = std::next(files.begin(), index)->second;
+            auto hint = Searches::hint(definition.base.path);
+            append_text(details, hint.empty() ? tr("Folder omitted. Choose a folder on import.") : "~" + hint);
+            append_text(details, describe(definition));
+        }
+        file_export_details_->set_entries(std::move(details));
+    }
+    void show_file_export(int index) {
+        std::vector<ListEntry> rows;
+        for (const auto &[name, definition] : file_export_.reviewed.files)
+            rows.push_back({tr(file_export_.selected.count(name) ? "Included" : "Excluded") + " · " + name,
+                            definition.query, {}});
+        file_export_list_->set_entries(std::move(rows));
+        file_export_list_->set_selected(index, false);
+        select_file_export(index);
+    }
+    void reset_file_export(bool enabled) {
+        if (!enabled || !file_export_.load()) {
+            file_export_ = {};
+            catalogs_[Searches::Files].include->set_checked(false, false);
+            if (enabled) set_status(tr("No readable Szponter searches."), true);
+        }
+        show_file_export(0);
     }
     static std::string local_search(const Searches::Edit &edit, const std::string &name) {
         auto it = edit.base.files.find(name);
@@ -4025,10 +4056,9 @@ private:
             if (p.preview.conflict(r.name)) label += " · " + tr("Same name");
             std::string detail = describe(r.terminal);
             if (app == Searches::Files) {
-                file_version_t id{};
                 auto path = r.mapped.path.empty() ? r.suggested() : r.mapped.path;
-                bool available = r.mapped.path.empty() ? Searches::inspect(path, id) : r.current();
-                detail = (!available ? tr("Unavailable") + " · " : r.mapped.path.empty() ? tr("Choose folder") + " · " : "✓ ") + path;
+                detail = (r.mapped.path.empty() ? tr("Choose folder") + " · " :
+                          r.current() ? "✓ " : tr("Unavailable") + " · ") + path;
             }
             rows.push_back({label + " · " + r.name, detail, {}});
         }
@@ -4041,6 +4071,7 @@ private:
         auto &p = catalogs_[app];
         p.preview = {};
         p.readable = backup_catalogs_[app] && p.preview.read(app, *backup_catalogs_[app]);
+        if (p.readable && app == Searches::Files) Searches::resolve_home_folders(p.preview);
         p.full->set_checked(false, false);
         p.full->set_enabled(p.readable && history_local_.has_value());
         show_catalog(app);
@@ -4056,8 +4087,14 @@ private:
             r.mapped = std::move(location);
         } else {
             auto name = action == QueryAction::Rename ? p.name->text() : r.original;
-            if (action == QueryAction::Rename && (name.empty() || p.preview.conflict(name)))
-                return set_status(tr("Name conflict. Rename, replace or skip the search."), true);
+            if (action != QueryAction::Skip) {
+                if (name.empty() || (action != QueryAction::Replace && p.preview.conflict(name)) ||
+                    std::any_of(p.preview.rows.begin(), p.preview.rows.end(), [&](const auto &other) {
+                        return &other != &r && other.selected && other.name == name;
+                    })) return set_status(tr("Name conflict. Rename, replace or skip the search."), true);
+                if (app == Searches::Files && (!Searches::FM::valid_text(name, 128) || !r.current()))
+                    return set_status(tr("Check the search name and choose a valid folder."), true);
+            }
             r.name = name;
             r.selected = action != QueryAction::Skip;
             r.replace = action == QueryAction::Replace && p.preview.conflict(name);
@@ -5436,17 +5473,20 @@ private:
                 return BackupState::Failed;
             }
             Searches::Sections catalogs;
-            for (auto app : Searches::apps) if (catalogs_[app].include->is_checked() &&
-                !SettingsBackup::Journal::capture_catalog(app, catalogs)) {
-                validation_error = Searches::changed;
+            auto files = catalogs_[Searches::Files].include->is_checked() ? &file_export_ : nullptr;
+            if (!SettingsBackup::Journal::capture_catalogs(files, catalogs_[Searches::Terminal].include->is_checked(), catalogs)) {
+                validation_error = files && files->selected.empty() ? "Select searches for export. If changed, toggle export off and on." :
+                                   "Searches changed or unreadable. Toggle export off and on.";
                 return BackupState::Failed;
             }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
                                                   choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs);
             std::string().swap(image);
             auto result = publish(bytes);
-            if (result == BackupState::Complete || journal.version.filesystem)
-                for (auto app : Searches::apps) catalogs_[app].include->set_checked(false, false);
+            if (result == BackupState::Complete || journal.version.filesystem) {
+                reset_file_export(false);
+                catalogs_[Searches::Terminal].include->set_checked(false, false);
+            }
             if (queries.catalog && (result == BackupState::Complete || journal.version.filesystem)) reset_query_export(false);
             if (!snippets.empty() && (result == BackupState::Complete || journal.version.filesystem)) reset_export_text(false);
             return result;
@@ -6273,8 +6313,23 @@ private:
         backup->add_row("Export directory bookmarks", "HOME and XDG are portable; other paths stay absolute", export_bookmarks_);
         backup->add_row("Export custom wallpaper", "Include the original PNG or JPEG (up to 32 MiB)", export_wallpaper_);
         backup->add_row("Default launcher scope", "Export the saved search scope", export_scope_);
-        for (auto app : Searches::apps)
-            backup->add_row(Searches::titles[app], "All definitions, unencrypted. No results or history.", catalogs_[app].include);
+        backup->add_row(Searches::titles[Searches::Terminal], "All definitions, unencrypted. No results or history.", catalogs_[Searches::Terminal].include);
+        auto &file_toggle = catalogs_[Searches::Files].include;
+        backup->add_row(Searches::titles[Searches::Files], "Selected queries are saved unencrypted.", file_toggle);
+        file_toggle->on_toggled.connect([this](bool enabled) { reset_file_export(enabled); });
+        file_export_list_->on_selected.connect([this](int i) { select_file_export(i); });
+        backup->add_full_widget(file_export_list_, 132);
+        backup->add_full_widget(file_export_details_, 96);
+        auto mark_file = button("Include / exclude search");
+        mark_file->on_click.connect([this] {
+            size_t index = file_export_list_->selected();
+            const auto &files = file_export_.reviewed.files;
+            if (index >= files.size()) return;
+            const auto &name = std::next(files.begin(), index)->first;
+            if (!file_export_.selected.erase(name)) file_export_.selected.insert(name);
+            show_file_export(index);
+        });
+        backup->add_full_widget(mark_file, 38);
         backup->add_row("Desktop searches", "Selected queries are saved unencrypted.", export_queries_toggle_);
         export_queries_toggle_->on_toggled.connect([this](bool enabled) { reset_query_export(enabled); });
         backup->add_full_widget(export_queries_list_, 132);
@@ -6359,7 +6414,7 @@ private:
             card->add_full_widget(p.name, 36);
             card->add_full_widget(action("Rename and append", QueryAction::Rename), 38);
             if (app == Searches::Files) {
-                card->add_row("Choose folder", "Confirm an absolute path under HOME for each imported search.", nullptr);
+                card->add_row("Choose folder", "HOME folders are matched automatically. Reassign missing folders or skip.", nullptr);
                 card->add_full_widget(p.folder, 36);
                 card->add_full_widget(action("Choose folder", QueryAction::Map), 38);
             }
@@ -9535,6 +9590,7 @@ private:
             sync_configs(DirsFile, DirsFile);
         }
         for (auto app : Searches::apps) if (tx.draft.catalogs[app]) reset_catalog(app);
+        if (tx.draft.catalogs[Searches::Files]) reset_file_export(false);
         if (tx.draft.searches) {
             search_draft_.reset();
             read_queries(std::move(backup_queries_));
