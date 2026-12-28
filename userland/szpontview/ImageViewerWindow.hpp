@@ -162,6 +162,9 @@ private:
         std::shared_ptr<const std::map<size_t, Entry>> deferred;
     } draft_;
     struct Session {
+        // Historical opens are detached. Only an explicit restore carries a destination.
+        std::optional<NamedList> restore_target;
+        bool historical{};
         Draft draft;
         NamedList named;
         Presentation view;
@@ -244,6 +247,7 @@ private:
     uint64_t worker_ticket() const;
     uint64_t worker_revision() const;
     struct LibraryWindow;
+    struct Versions;
     struct Project;
     std::shared_ptr<Project> project_;
     void cancel_project();

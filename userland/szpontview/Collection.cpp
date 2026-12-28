@@ -29,6 +29,7 @@ std::string profile_name() {
 }
 
 constexpr int library_slots = 32;
+constexpr int history_slots = 16; // Account-wide FIFO, each record <= max_named + 128.
 constexpr int temporary_selection = -2; // -1 is the persistent resume list.
 constexpr size_t name_limit = 80;
 
@@ -287,7 +288,9 @@ struct ImageViewerWindow::CollectionJournal {
     int32_t slot = -1;
     uint32_t clear{}, payload_crc{};
 
-    // SVT1 wraps the exact named profile, including optional edit records.
+    bool history{};
+    // SVT1 and SVH1 wrap the exact named profile, including optional edit records.
+    // For history, the archive event fields hold a monotonic serial and save time.
     // The name remains in its original checksummed SVC envelope.
     struct Archive {
         int32_t source{-1};
@@ -295,8 +298,8 @@ struct ImageViewerWindow::CollectionJournal {
         NamedList row;
         std::string bytes;
 
-        std::string encode() const {
-            std::string data("SVT1");
+        std::string encode(bool history = false) const {
+            std::string data(history ? "SVH1" : "SVT1");
             auto put = [&](auto v) { data.append(reinterpret_cast<const char *>(&v), sizeof v); };
             put(source); put(row.deletion); put(row.deleted_at);
             put(version.filesystem); put(version.inode); put(version.generation); put(version.changes);
@@ -305,7 +308,7 @@ struct ImageViewerWindow::CollectionJournal {
             return data;
         }
 
-        bool read(int fd, int index) {
+        bool read(int fd, int index, bool history = false) {
             std::string data;
             if (!private_file(fd) || fversion(fd, &row.version) || !row.version.filesystem ||
                 !load_bytes(fd, data, true, true) || data.size() <= encode().size()) return false;
@@ -316,12 +319,14 @@ struct ImageViewerWindow::CollectionJournal {
             get(version.filesystem); get(version.inode); get(version.generation); get(version.changes);
             bytes.assign(data, pos, data.size() - pos - 4);
             return source >= 0 && source < library_slots && row.deletion && row.deleted_at > 0 &&
-                   version.filesystem && version.inode && bytes.size() <= max_named && data == encode();
+                   version.filesystem && version.inode && bytes.size() <= max_named && data == encode(history);
         }
     };
 
     NamedList trash;
-    std::string bin(int index) const { return profile_name() + "-trash-" + std::to_string(index); }
+    std::string bin(int index) const {
+        return profile_name() + (history ? "-version-" : "-trash-") + std::to_string(index);
+    }
 
     int browse(ProfileTask &task) const {
         for (int i = 0; i < library_slots; ++i) {
@@ -353,13 +358,19 @@ struct ImageViewerWindow::CollectionJournal {
     int archive(ProfileTask &task, const ProfileVersion &original) {
         if (original.bytes.empty() || !original.token.filesystem) return EINVAL;
         int free = -1;
-        for (int i = 0; i < library_slots; ++i) {
+        NamedList oldest;
+        uint64_t newest = 0;
+        for (int i = 0; i < (history ? history_slots : library_slots); ++i) {
             File file(bin(i));
             Archive item;
             auto state = file.open_locked(false);
             if (state == ProfileRead::Loaded)
-                state = file.snapshot([&](int fd, const std::string &) { return item.read(fd, i); });
+                state = file.snapshot([&](int fd, const std::string &) { return item.read(fd, i, history); });
             if (state == ProfileRead::Missing && free < 0) free = i;
+            if (history && state == ProfileRead::Loaded) {
+                newest = std::max(newest, item.row.deletion);
+                if (!oldest.deletion || item.row.deletion < oldest.deletion) oldest = item.row;
+            }
             // Crash between archive and intent: reuse only a byte-identical
             // copy of this very revision, after confirming its directory sync.
             if (state == ProfileRead::Loaded && item.source == slot && exact(item.version, original.token) &&
@@ -368,23 +379,34 @@ struct ImageViewerWindow::CollectionJournal {
                 return sync_parent_directory(path) ? 0 : EIO;
             }
         }
-        if (free < 0) { task.message = "Trash full; permanently delete a trash entry first"; return ENOSPC; }
+        const bool rotate = history && free < 0;
+        if (rotate) free = oldest.slot;
+        if (free < 0) {
+            task.message = history ? "Version archive unavailable" : "Trash full; permanently delete a trash entry first";
+            return ENOSPC;
+        }
         File file(bin(free));
-        if (file.open_locked(true) != ProfileRead::Loaded ||
-            file.snapshot([](int, const std::string &) { return false; }) != ProfileRead::Missing) return EIO;
+        if (file.open_locked(true) != ProfileRead::Loaded) return EIO;
+        auto state = file.snapshot([&](int fd, const std::string &) {
+            Archive prior;
+            return rotate && prior.read(fd, free, true) && exact(prior.row.version, oldest.version) &&
+                   prior.row.deletion == oldest.deletion;
+        });
+        if (state != (rotate ? ProfileRead::Loaded : ProfileRead::Missing)) return EIO;
         Archive item;
         item.source = slot;
         item.version = original.token;
         item.bytes = original.bytes;
         item.row.deleted_at = time(nullptr);
-        if (item.row.deleted_at <= 0 || getentropy(&item.row.deletion, sizeof item.row.deletion) || !item.row.deletion)
-            return EIO;
-        auto data = item.encode();
+        if (history) item.row.deletion = newest + 1;
+        else if (getentropy(&item.row.deletion, sizeof item.row.deletion)) return EIO;
+        if (item.row.deleted_at <= 0 || !item.row.deletion) return EIO;
+        auto data = item.encode(history);
         auto result = file.publish([&](FILE *out) {
             return fwrite(data.data(), 1, data.size(), out) == data.size();
         }, {}, task.message, [&](int fd, const std::string &) {
             Archive check;
-            if (!check.read(fd, free) || check.encode() != data) return false;
+            if (!check.read(fd, free, history) || check.encode(history) != data) return false;
             trash = check.row;
             return true;
         });
@@ -428,7 +450,7 @@ struct ImageViewerWindow::CollectionJournal {
 
     // Fixed-width LP64 fields, no paths, image data or struct padding.
     std::string encode() const {
-        std::string bytes(trash.deletion ? "SVJ2" : "SVJ1");
+        std::string bytes(history ? "SVJ3" : trash.deletion ? "SVJ2" : "SVJ1");
         auto put = [&](const auto &v) { bytes.append(reinterpret_cast<const char *>(&v), sizeof v); };
         put(slot); put(clear); put(payload_crc);
         for (auto v : {parent, base, prepared}) {
@@ -447,7 +469,8 @@ struct ImageViewerWindow::CollectionJournal {
         std::string bytes;
         if (!private_file(fd) || fversion(fd, &record) || !record.filesystem ||
             !load_bytes(fd, bytes)) return false;
-        trash.deletion = !bytes.compare(0, 4, "SVJ2");
+        history = !bytes.compare(0, 4, "SVJ3");
+        trash.deletion = history || !bytes.compare(0, 4, "SVJ2");
         if (bytes.size() != encode().size()) return false;
         size_t pos = 4;
         auto get = [&](auto &v) { memcpy(&v, bytes.data() + pos, sizeof v); pos += sizeof v; };
@@ -460,6 +483,7 @@ struct ImageViewerWindow::CollectionJournal {
             auto &v = trash.version;
             get(v.filesystem); get(v.inode); get(v.generation); get(v.changes);
             if (slot < 0 || trash.slot < 0 || trash.slot >= library_slots || !trash.deletion || !v.filesystem) return false;
+            if (history && (clear || trash.slot >= history_slots || !base.filesystem)) return false;
         }
         return slot >= -1 && slot < library_slots && clear <= 1 && parent.filesystem &&
                prepared.filesystem && !same(prepared, base) && bytes == encode();
@@ -468,9 +492,12 @@ struct ImageViewerWindow::CollectionJournal {
     bool valid(const std::string &bytes) const {
         std::string label, payload;
         Session decoded;
+        // Exclude the trailing CRC itself: a valid CRC-appended stream has
+        // a constant residue. The decoder checks the omitted field separately.
         if (bytes.size() < 4 || checksum(bytes, bytes.size() - 4) != payload_crc) return false;
         if (slot >= 0 && (!unwrap(bytes, label, payload) || label.empty() != bool(clear))) return false;
-        return decoded.decode(slot < 0 ? bytes : payload) && decoded.files.empty() == bool(clear);
+        return decoded.decode(slot < 0 ? bytes : payload) && decoded.files.empty() == bool(clear) &&
+               (!history || !decoded.damaged_edits);
     }
 
     // Refresh only the directory change counter and tree epoch. The original
@@ -526,14 +553,15 @@ struct ImageViewerWindow::CollectionJournal {
                 if (fversion(fd, &token)) return false;
                 if (!exact(token, trash.version)) { replaced = true; return true; }
                 Archive item;
-                return item.read(fd, trash.slot) && exact(item.row.version, trash.version) &&
-                       item.row.deletion == trash.deletion && (!clear || (item.source == slot && exact(item.version, base)));
+                return item.read(fd, trash.slot, history) && exact(item.row.version, trash.version) &&
+                       item.row.deletion == trash.deletion && ((!clear && !history) ||
+                       (item.source == slot && exact(item.version, base)));
             });
             archive_present = state == ProfileRead::Loaded && !replaced;
             // An installed restore may already have consumed its copy. Never
             // unlink a replacement. An unreadable entry can be transient.
             if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return EIO;
-            if (!archive_present && clear && exact(current, prepared)) return EIO;
+            if (!archive_present && (clear || history) && exact(current, prepared)) return EIO;
         }
         // Cancel an unpublished SVJ1 removal (no archive) or a lost archive
         // dependency. Leave the original slot intact and retire only the stage.
@@ -560,7 +588,7 @@ struct ImageViewerWindow::CollectionJournal {
         if (!sync_parent_directory(destination) || !observe() || !exact(current, winner)) return EIO;
         // A restore consumes the archive only after the destination barrier.
         // Keep the intent until this second namespace change is durable too.
-        if (installed && !clear && archive_present &&
+        if (installed && !clear && !history && archive_present &&
             (!change(archive_path, nullptr, trash.version) || !sync_parent_directory(archive_path))) return EIO;
         // A superseded stage is reusable even if guarded cleanup fails.
         if (!installed) change(root + "/" + stage + ".conf", nullptr, prepared);
@@ -589,6 +617,7 @@ struct ImageViewerWindow::CollectionJournal {
         int error = resolve(target);
         if (error) return error;
         trash = {};
+        history = false;
         // Reset ProfileFile's expected destination for a subsequent save.
         return guard.snapshot([](int, const std::string &) { return false; }) == ProfileRead::Missing ? 0 : EIO;
     }
@@ -599,12 +628,10 @@ struct ImageViewerWindow::CollectionJournal {
         base = original.token;
         auto &candidate = *task.candidate;
         if (candidate.bytes.size() < 4) return EINVAL;
+        history = task.operation == Library::Update;
         payload_crc = checksum(candidate.bytes, candidate.bytes.size() - 4);
         if (!valid(candidate.bytes)) return EINVAL;
         if (szpont_lversion(root.c_str(), &parent) || !parent.filesystem) return EIO;
-        if (slot >= 0 && clear) {
-            if (int error = archive(task, original)) return error;
-        }
         auto store = [&](File &file, const std::string &bytes, file_version_t &token) {
             return file.publish([&](FILE *out) {
                 return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
@@ -622,6 +649,12 @@ struct ImageViewerWindow::CollectionJournal {
             if (store(pending, candidate.bytes, prepared) != ProfileSave::Saved) return EIO;
         }
         candidate.token = prepared;
+        if (history || (slot >= 0 && clear)) {
+            if (int error = archive(task, original)) {
+                if (history) task.message = "Cannot archive previous version; collection unchanged";
+                return error;
+            }
+        }
         // Bind the pending decision to the prepared inode before an intent
         // can make it visible, including a crash inside store(guard, ...).
         if (task.original) {
@@ -730,7 +763,7 @@ int ImageViewerWindow::ProfileTask::scan() {
 int ImageViewerWindow::ProfileTask::run() {
     int result = execute();
     if (action == Action::Read || clear || operation == Library::Rename || operation == Library::Restore ||
-        operation == Library::Purge) return result;
+        operation == Library::Purge || session->historical) return result;
     if (result == EEXIST && !original && !recovery) recovery_error = persist(false);
     if (!result && recovery) {
         action = Action::Sync;
@@ -823,6 +856,18 @@ int ImageViewerWindow::ProfileTask::execute() {
     if (!unchanged()) return EEXIST;
     if (candidate->bytes.empty()) {
         std::string bytes;
+        // The original random SVW nonce identifies the named lineage across
+        // updates and renames. Revision checks still require the exact inode.
+        if (operation == Library::Update) {
+            Session previous;
+            std::string label, payload;
+            if (!unwrap(observed.bytes, label, payload) || label != target.name || label.empty() ||
+                !previous.decode(payload) || previous.files.empty() || previous.damaged_edits || !previous.lease) {
+                message = "Cannot verify previous collection and edits; save as a new collection";
+                return EINVAL;
+            }
+            session->lease = previous.lease;
+        } else if (operation == Library::Create) session->lease = 0;
         if (operation == Library::Rename) {
             std::string old;
             if (!unwrap(observed.bytes, old, bytes) || old.empty()) return EINVAL;
@@ -900,6 +945,20 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
     if (error == EAGAIN) {
         try { submit_profile(task); return; }
         catch (const std::bad_alloc &) { error = ENOMEM; }
+    }
+    if (task->session->historical) {
+        if (error) {
+            fail("Versions", task->action == Action::Sync || task->action == Action::Verify ?
+                "Restore not confirmed; reopen Collections to verify" : !task->message.empty() ? task->message :
+                error == EEXIST ? "Collection changed; review Versions again" : strerror(error));
+        } else {
+            auto &row = task->session->named;
+            row.version = task->candidate->token;
+            notice_ = "Restored: " + row.name;
+            if (current && !refresh_blocked() && task->session->edit_generation == edit_generation_)
+                open_reviewed(task->session);
+        }
+        return;
     }
     if (task->operation == Library::Restore || task->operation == Library::Purge) {
         if (closing_) return;
@@ -1228,6 +1287,8 @@ void ImageViewerWindow::read_profile(bool resume, bool startup) try {
     submit_profile(task);
 } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to read profile"); }
 
+#include "CollectionVersions.hpp"
+
 struct ImageViewerWindow::LibraryWindow : Window {
     // Row identity is the saved index, not the path (duplicates are legal).
     // Only the permutation is edited. Probing a copy keeps the approved file
@@ -1473,14 +1534,23 @@ struct ImageViewerWindow::LibraryWindow : Window {
             viewer.apply_layout(viewer.merge_undo_);
         });
         place(undo, 272, 354, 140);
-        auto paste = std::make_shared<Button>("Import clipboard files…  Ctrl+Shift+V");
+        auto paste = std::make_shared<Button>("Import clipboard files…");
         paste->on_click.connect([this] {
             if (!viewer.current_ || !viewer.current_->collection)
                 return hint->set_text("Open a collection first to append clipboard files.");
             close();
             viewer.paste_files();
         });
-        place(paste, 12, 398, 400);
+        place(paste, 12, 398, 248);
+        auto versions = std::make_shared<Button>("Versions…");
+        versions->on_click.connect([this] {
+            int i = list->selected();
+            if (i < 0 || size_t(i) >= rows.size() || !rows[i].count)
+                return hint->set_text("Select a readable collection first.");
+            close();
+            Versions::show_for(viewer, rows[i]);
+        });
+        place(versions, 268, 398, 144);
         place(switch_list, 420, 398, 108);
         auto pack = std::make_shared<Button>("Export project…");
         pack->on_click.connect([this] {
@@ -1855,6 +1925,33 @@ void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &sessio
             });
         return;
     }
+    if (session->restore_target) {
+        const auto &target = *session->restore_target;
+        bool replace = target.slot >= 0;
+        confirm_->present(replace ? "Replace current collection?" : "Restore as new collection?",
+            target.name + " · " + std::to_string(session->files.size()) + " images\n" +
+            (replace ? "The current version will be archived." : "The current collection will be kept.") +
+            (session->skipped.empty() ? "" : "\nSkipped paths stay saved for later review."),
+            replace ? "Update" : "Create", [this, session, replace] {
+                if (refresh_blocked() || profile_busy_ || pending_profile_ || !session_current(session->ticket) ||
+                    session->profile_generation != profile_generation_ || session->edit_generation != edit_generation_) return;
+                try {
+                    auto task = std::make_shared<ProfileTask>();
+                    task->operation = replace ? Library::Update : Library::Create;
+                    task->action = ProfileTask::Action::Save;
+                    task->ticket = session->ticket;
+                    task->revision = worker_revision();
+                    task->repair = true;
+                    session->named = *session->restore_target;
+                    session->named.count = session->files.size();
+                    session->named.position = session->active;
+                    session->restore_target.reset();
+                    task->session = session;
+                    submit_profile(task);
+                } catch (const std::bad_alloc &) { fail("Versions", "Not enough memory to restore"); }
+            });
+        return;
+    }
     if (!session->repaired || session->named.slot == temporary_selection) return open_reviewed(session);
     confirm_->present("Save repaired collection?", std::to_string(session->repaired) + " repaired · " +
         std::to_string(session->skipped.size()) + " skipped\nSkipped paths stay in the saved list.", "Save & open",
@@ -1934,7 +2031,8 @@ void ImageViewerWindow::open_reviewed(const std::shared_ptr<Session> &session) {
     }
     if (files->empty()) { status_ = session->report(); update(); return; }
     if (position == files->size()) position = 0;
-    start_open((*files)[position].path, files, position, OpenMode::Resume, files->size(), 0, {}, nullptr, true, session);
+    start_open((*files)[position].path, files, position, OpenMode::Resume, files->size(), 0, {}, nullptr,
+               !session->historical, session);
 }
 
 namespace {

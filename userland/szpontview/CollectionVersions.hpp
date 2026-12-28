@@ -1,0 +1,207 @@
+#pragma once
+
+// Included by Collection.cpp alongside the private catalog and session codecs.
+struct ImageViewerWindow::Versions : Window {
+    struct Request {
+        NamedList current, selected;
+        std::vector<NamedList> rows;
+        std::vector<ListEntry> entries;
+        std::shared_ptr<Session> saved;
+        unsigned unreadable{};
+        std::string summary;
+
+        // Match occurrences, not just distinct paths. Repeated images may
+        // have different positions, edit histories and active markers.
+        void compare(const Session &live) {
+            std::map<std::string, std::vector<size_t>> positions;
+            for (size_t i = live.files.size(); i; --i) positions[live.files[i - 1].path].push_back(i - 1);
+            std::vector<bool> matched(live.files.size());
+            size_t common = 0, moved = 0;
+            for (size_t i = 0; i < saved->files.size(); ++i) {
+                const auto &entry = saved->files[i];
+                auto &indices = positions[entry.path];
+                auto title = "#" + std::to_string(i + 1) + (saved->active == i ? " · Start" : "");
+                if (indices.empty()) title += " · Only in version";
+                else {
+                    size_t j = indices.back();
+                    indices.pop_back();
+                    matched[j] = true;
+                    ++common;
+                    moved += j != i;
+                    title += " · Current #" + std::to_string(j + 1) + (live.active == j ? " (start)" : "");
+                    const auto &other = live.files[j];
+                    if (!exact(entry.version, other.version) ||
+                        (!entry.version.filesystem && !entry.pinned.matches(other.pinned)))
+                        title += " · Different revision";
+                }
+                if (entry.edit) title += " · " + std::to_string(entry.edit->frames.size()) + " edit states";
+                if (!saved->probe(i, entry.path)) {
+                    saved->missing.insert(i);
+                    title += " · Missing";
+                } else if (!saved->changes.empty() && saved->changes.back().index == i) title += " · Review source";
+                entries.push_back({title, entry.path, {}});
+            }
+            for (size_t j = 0; j < live.files.size(); ++j) {
+                if (!matched[j]) entries.push_back({"Only in current #" + std::to_string(j + 1) +
+                    (live.active == j ? " · Start" : ""), live.files[j].path, {}});
+            }
+            summary = "Version only: " + std::to_string(saved->files.size() - common) + " · Current only: " +
+                std::to_string(live.files.size() - common) + " · Different position: " + std::to_string(moved);
+            saved->inspected = true;
+            saved->historical = true;
+            saved->named.slot = temporary_selection;
+        }
+
+        int read(const Session &live) {
+            CollectionJournal journal;
+            if (int error = journal.recover(true)) return error;
+            file_version_t token{};
+            auto path = journal.root + "/" + slot_name(current.slot) + ".conf";
+            if (szpont_lversion(path.c_str(), &token) || !exact(current.version, token)) return EEXIST;
+            journal.history = true;
+            for (int i = 0; i < history_slots; ++i) {
+                if (selected.deletion && i != selected.slot) continue;
+                CollectionJournal::File file(journal.bin(i));
+                CollectionJournal::Archive item;
+                auto state = file.open_locked(false);
+                if (state == ProfileRead::Loaded)
+                    state = file.snapshot([&](int fd, const std::string &) { return item.read(fd, i, true); });
+                if (state == ProfileRead::Missing) continue;
+                if (state != ProfileRead::Loaded) { ++unreadable; continue; }
+                // A crash before intent publication can leave a synced copy
+                // of the still-current revision. It is not a previous version.
+                if (item.source != current.slot || exact(item.version, current.version)) continue;
+                auto &row = item.row;
+                std::string payload;
+                auto snapshot = std::make_shared<Session>();
+                if (!unwrap(item.bytes, row.name, payload) || row.name.empty() || !snapshot->decode(payload) ||
+                    snapshot->files.empty() || snapshot->damaged_edits) { ++unreadable; continue; }
+                if (!live.lease || snapshot->lease != live.lease) continue;
+                if (selected.deletion) {
+                    if (!exact(selected.version, row.version) || selected.deletion != row.deletion) return EEXIST;
+                    saved = std::move(snapshot);
+                    return 0;
+                }
+                row.count = snapshot->files.size();
+                row.position = snapshot->active;
+                rows.push_back(std::move(row));
+            }
+            if (selected.deletion) return EEXIST;
+            std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.deletion > b.deletion; });
+            for (const auto &row : rows) {
+                time_t time = row.deleted_at;
+                struct tm local{};
+                char stamp[32]{};
+                if (localtime_r(&time, &local)) strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &local);
+                entries.push_back({"#" + std::to_string(row.deletion) + " · " + stamp + " · " + row.name,
+                    std::to_string(row.count) + " images · Start #" + std::to_string(row.position + 1), {}});
+            }
+            summary = rows.empty() ? "No previous versions for this collection." :
+                "Choose a version to compare with the current collection.";
+            if (unreadable) summary += " · Unreadable: " + std::to_string(unreadable);
+            return 0;
+        }
+
+        int load() {
+            ProfileTask task;
+            task.operation = Library::Open;
+            task.session->named = current;
+            if (int error = task.run()) return error;
+            if (int error = read(*task.session)) return error;
+            // Probe source files only after releasing the catalog lock.
+            if (saved) compare(*task.session);
+            return 0;
+        }
+    };
+
+    static void show_for(ImageViewerWindow &viewer, const NamedList &current, NamedList selected = {}) try {
+        viewer.stop_slides();
+        if (viewer.refresh_blocked() || viewer.profile_busy_ || !viewer.worker_available()) return;
+        if (viewer.pending_profile_) return viewer.resolve_profile(false);
+        auto request = std::make_shared<Request>();
+        request->current = current;
+        request->selected = selected;
+        auto ticket = viewer.worker_ticket(), revision = viewer.worker_revision();
+        viewer.dispatch([request] { return request->load(); }, [&viewer, request, ticket, revision](int error) {
+            viewer.profile_busy_ = false;
+            viewer.update();
+            if (!viewer.session_current(ticket) || revision != viewer.worker_revision() || viewer.refresh_blocked()) return;
+            if (error) {
+                viewer.fail("Versions", error == EEXIST ? "Collection or version changed; reopen Collections" :
+                            "Cannot verify collection history");
+                return;
+            }
+            viewer.library_window_ = std::make_shared<Versions>(viewer, request);
+            viewer.library_window_->show();
+        });
+        ++viewer.profile_generation_;
+        viewer.profile_busy_ = true;
+        viewer.update();
+    } catch (const std::bad_alloc &) { viewer.fail("Versions", "Not enough memory to load history"); }
+
+    ImageViewerWindow &viewer;
+    std::shared_ptr<Request> data;
+    std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
+    std::shared_ptr<Label> hint = std::make_shared<Label>("");
+    std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
+
+    Versions(ImageViewerWindow &owner, std::shared_ptr<Request> request)
+        : Window({ui_px(640), ui_px(448)}, "Versions · " + request->current.name), viewer(owner), data(request) {
+        set_app_id("szpontview");
+        auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int width, int height = 32) {
+            add_child(widget);
+            widget->set_bounds({ui_px(x), ui_px(y), ui_px(width), ui_px(height)});
+        };
+        auto button = [&](const char *title, int x, int width, auto action) {
+            auto control = std::make_shared<Button>(title);
+            control->on_click.connect(action);
+            place(control, x, 402, width);
+        };
+        list->set_entries(std::move(data->entries));
+        place(list, 12, 12, 616, 300);
+        hint->set_text(data->summary);
+        place(hint, 12, 318, 616);
+        button("Close", 530, 98, [this] { close(); });
+        if (!data->saved) {
+            place(std::make_shared<Label>("The account keeps the last " + std::to_string(history_slots) +
+                  " updates across all collections."), 12, 356, 616);
+            list->on_activated.connect([this](int) { select_version(); });
+            if (!data->rows.empty()) list->set_selected(0);
+            button("Compare…", 12, 150, [this] { select_version(); });
+            button("Collections", 170, 150, [this] { close(); viewer.browse_collections(); });
+        } else {
+            place(std::make_shared<Label>("#" + std::to_string(data->selected.deletion) + " · New name"), 12, 356, 180);
+            name->set_text(data->current.name + " copy");
+            place(name, 196, 356, 432);
+            button("Open", 12, 90, [this] { apply(Library::Open); });
+            button("Restore as…", 110, 148, [this] { apply(Library::Create); });
+            button("Update…", 266, 122, [this] { apply(Library::Update); });
+            button("Back", 396, 100, [this] { close(); show_for(viewer, data->current); });
+        }
+        set_focused_widget(list.get());
+    }
+
+    void on_key_down(KeyEvent &event) override { if (event.keysym() == XK_Escape) close(); }
+
+    void select_version() {
+        int i = list->selected();
+        if (i < 0 || size_t(i) >= data->rows.size()) return;
+        close();
+        show_for(viewer, data->current, data->rows[i]);
+    }
+
+    void apply(Library operation) {
+        auto session = data->saved;
+        if (operation == Library::Create) {
+            auto target = ProfileIO::trim(name->text());
+            if (!valid_name(target) || target == data->current.name)
+                return hint->set_text("Enter a different name of 1–80 bytes.");
+            session->restore_target = NamedList{-1, target};
+        } else if (operation == Library::Update) session->restore_target = data->current;
+        close();
+        session->ticket = viewer.worker_ticket();
+        session->profile_generation = viewer.profile_generation_;
+        session->edit_generation = viewer.edit_generation_;
+        viewer.review_collection(session);
+    }
+};
