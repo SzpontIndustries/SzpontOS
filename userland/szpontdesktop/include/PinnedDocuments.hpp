@@ -54,15 +54,15 @@ public:
         return e;
     }
 
-    // A null replacement refreshes the snapshot. Appending a search hit
-    // starts from the locked list even if the view was never opened before.
-    Save transact(std::optional<List> replacement, std::optional<Entry> add,
-                  const SzpontUI::BeforePublish &before = {}) {
+    // Append to the locked snapshot, including concurrent relabels and moves.
+    // A path already added by another writer keeps that writer's position and label.
+    Save transact(std::optional<List> replacement, const List &add,
+                  const SzpontUI::BeforePublish &before = {}, bool *full = nullptr) {
         using namespace SzpontUI;
         if (!replacement) entries.clear();
         if (!attached()) return Save::Failed;
         auto name = "launcher-pins-" + std::to_string(uid_);
-        if (!replacement && !add) {
+        if (!replacement && add.empty()) {
             ProfileRead state;
             auto list = ProfileIO::read_profile<List>(name, {}, load, &state);
             if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return Save::Failed;
@@ -71,21 +71,28 @@ public:
         }
         std::string error, data;
         return ProfileIO::update_profile(name, entries, load, [&](const List &current) {
-            if (add) {
+            if (!add.empty()) {
                 entries = current;
                 replacement = current;
-                auto old = std::find_if(current.begin(), current.end(), [&](const Entry &e) {
-                    return e.file.path == add->file.path;
-                });
-                if (old == current.end()) replacement->push_back(*add);
-                else if (!old->matches(*add)) return Save::Conflict;
+                for (const auto &item : add) {
+                    auto old = std::find_if(replacement->begin(), replacement->end(), [&](const Entry &e) {
+                        return e.file.path == item.file.path;
+                    });
+                    if (old == replacement->end()) replacement->push_back(item);
+                    else if (!old->matches(item)) return Save::Conflict;
+                }
             } else if (entries != current) {
                 entries = current;
                 return Save::Conflict;
             }
-            if (!attached() || replacement->size() > limit) return Save::Failed;
+            if (replacement->size() > limit) {
+                if (full) *full = true;
+                return Save::Failed;
+            }
+            if (!attached()) return Save::Failed;
             data = "pins-v1\n";
             for (const auto &e : *replacement) {
+                if (!valid_label(e.label)) return Save::Failed;
                 if (std::none_of(current.begin(), current.end(), [&](const Entry &old) { return old.matches(e); })) {
                     auto now = inspect(e.file.path);
                     if (!now || !now->matches(e)) return Save::Conflict;
