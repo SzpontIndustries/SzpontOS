@@ -16,7 +16,7 @@
 #include <tuple>
 #include <unistd.h>
 #include "../../../szpontdesktop/include/DocumentLaunch.hpp"
-#include "AppendDocument.hpp"
+#include "DiagnosticEncoding.hpp"
 
 namespace SzpontTerminal::DocumentOpen {
 
@@ -203,34 +203,48 @@ struct Diagnostic {
     const char *skip{};
 
     // Hard links and repeated hits share decoding work, never positions.
-    using Encodings = std::map<std::tuple<unsigned long, unsigned long, unsigned long, unsigned long>, std::string>;
+    using Encodings = std::map<std::tuple<unsigned long, unsigned long, unsigned long, unsigned long>, DiagnosticEncoding>;
 
-    const char *encoding(Encodings &cache, const std::atomic<bool> &cancelled) const {
+    auto key() const {
         const auto &v = source.version;
-        auto key = std::make_tuple(v.filesystem, v.inode, v.generation, v.changes);
-        if (auto it = cache.find(key); it != cache.end()) return it->second.c_str();
-        int fd = open(canonical.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-        if (fd < 0) return nullptr;
+        return std::make_tuple(v.filesystem, v.inode, v.generation, v.changes);
+    }
+
+    const char *read_document(DiagnosticEncoding &result, const std::atomic<bool> &cancelled) const {
+        const auto &v = source.version;
+        int fd = open(canonical.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+        if (fd < 0) return "Document unavailable";
         struct Guard { int fd; ~Guard() { close(fd); } } guard{fd};
         auto pinned = [&] {
             file_version_t actual{};
             return !fversion(fd, &actual) && Launch::same_object(actual, v) && actual.changes == v.changes;
         };
         struct stat st{};
-        if (!pinned() || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-            size_t(st.st_size) > SzpontUI::max_text_bytes) return nullptr;
+        if (!pinned() || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0)
+            return "Document changed or not a readable file";
+        if (size_t(st.st_size) > SzpontUI::max_text_bytes) return "File too large";
         std::string bytes(size_t(st.st_size), '\0');
         for (size_t pos = 0; pos < bytes.size();) {
-            if (cancelled) return nullptr;
+            if (cancelled) return "Cancelled";
             auto n = read(fd, bytes.data() + pos, std::min<size_t>(65536, bytes.size() - pos));
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return nullptr;
+            if (n <= 0) return "Document unavailable";
             pos += n;
         }
-        ExportFormat format;
-        if (!pinned() || AppendDocument{}.inspect(bytes, format, false, cancelled)) return nullptr;
-        auto name = format.encoding == ExportFormat::Utf8Bom ? "UTF-8" : format.name();
-        return cache.emplace(key, name).first->second.c_str();
+        if (!pinned()) return "Document or folder changed";
+        return result.decode(bytes, cancelled);
+    }
+
+    const char *check(Encodings &cache, const std::atomic<bool> &cancelled) const {
+        auto &result = cache[key()];
+        if (!result.name && !result.error) result.error = read_document(result, cancelled);
+        if (result.error) return result.error;
+        if (!Launch::position_encoding(result.name) || (!source.encoding.empty() && source.encoding != result.name))
+            return "Document encoding changed";
+        auto limit = result.columns.at(source.line);
+        if (!limit) return "Invalid line number";
+        if (!source.column || source.column > limit) return "Invalid column number";
+        return nullptr;
     }
 
     // Also used in the forked child: no allocations or UI state here.
@@ -245,7 +259,11 @@ struct Diagnostic {
                source.version.changes == file.changes;
     }
 
-    void inspect(Encodings &cache, const std::atomic<bool> &cancelled) {
+    void inspect(Encodings &cache) {
+        if (!source.line || !source.column || source.line > LONG_MAX || source.column > LONG_MAX) {
+            skip = "No valid line and column";
+            return;
+        }
         char resolved[PATH_MAX];
         if (!realpath(source.path.c_str(), resolved) || !printable(resolved)) {
             skip = "Document unavailable";
@@ -260,10 +278,7 @@ struct Diagnostic {
             return;
         }
         if (!current()) skip = "Document changed or not a readable file";
-        else if (auto name = encoding(cache, cancelled)) {
-            if (!source.encoding.empty() && source.encoding != name) skip = "Document encoding changed";
-            else source.encoding = name;
-        } else skip = "Unsupported or unreadable document";
+        else cache[key()].columns.emplace(source.line, 0);
     }
 };
 
@@ -291,11 +306,11 @@ struct Diagnostics {
     bool revalidate(const std::atomic<bool> &cancelled) const {
         if (!approved || !base_current()) return false;
         Diagnostic::Encodings cache;
+        for (const auto &item : items)
+            if (!item.skip) cache[item.key()].columns.emplace(item.source.line, 0);
         for (const auto &item : items) {
             if (item.skip) continue;
-            if (cancelled || !item.current()) return false;
-            auto name = item.encoding(cache, cancelled);
-            if (!name || item.source.encoding != name) return false;
+            if (cancelled || !item.current() || item.source.encoding.empty() || item.check(cache, cancelled)) return false;
         }
         return current();
     }
@@ -304,11 +319,23 @@ struct Diagnostics {
     const char *review(const std::atomic<bool> &cancelled) {
         if (!base_current()) return "Base folder changed; choose it again";
         Diagnostic::Encodings cache;
+        for (auto &item : items) {
+            if (cancelled) return "Cancelled";
+            item.inspect(cache);
+        }
+        size_t documents = 0;
         std::string stream(Launch::position_header);
         for (auto &item : items) {
             if (cancelled) return "Cancelled";
-            item.inspect(cache, cancelled);
             if (item.skip) continue;
+            item.skip = item.check(cache, cancelled);
+            if (item.skip) continue;
+            auto &result = cache.at(item.key());
+            item.source.encoding = result.name;
+            if (!result.approved) {
+                result.approved = true;
+                ++documents;
+            }
             const auto &file = item.source;
             const auto &v = file.version;
             stream.append(item.canonical).push_back('\0');
@@ -317,9 +344,10 @@ struct Diagnostics {
             stream.append(file.encoding).push_back(':');
             for (auto word : {v.filesystem, v.inode, v.generation, v.changes}) Launch::append_word(stream, word);
             stream.push_back('\0');
-            if (++eligible > max_records || stream.size() > max_bytes || cache.size() > 512)
+            if (++eligible > max_records || stream.size() > max_bytes || documents > 512)
                 return "Select fewer positions (512 tabs / 4096 records / 512 KiB)";
         }
+        if (cancelled) return "Cancelled";
         if (!current()) return "Source changed; press R to review again";
         if (eligible) approved = std::make_shared<const std::string>(std::move(stream));
         return nullptr;

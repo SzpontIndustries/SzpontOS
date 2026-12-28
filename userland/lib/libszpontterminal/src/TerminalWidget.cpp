@@ -3938,6 +3938,7 @@ struct TerminalWidget::LinkJob {
         if (exports) return exports->prepare(cancelled);
         if (diagnostics) {
             if (checking) return diagnostics->review(cancelled);
+            if (!diagnostics->revalidate(cancelled)) return cancelled ? "Cancelled" : "Document or folder changed";
             if (auto failure = diagnostics->stage(input)) return failure;
             args = {Launch::opener, "--app", "szpontedit", "--positions0-from=-"};
         } else {
@@ -4720,6 +4721,8 @@ void TerminalWidget::paint_documents(Painter &p) {
                                   r.pending->checking ? tr("Checking documents…") : tr("Opening in SzpontEdit…"));
         auto result = r.diagnostic(r.current);
         auto reason = result ? result->skip : entry.skip ? entry.skip : entry.unavailable;
+        if (reason == DocumentOpen::DiagnosticEncoding::ambiguous && WidgetLocale::polish())
+            reason = "Niejednoznaczne kodowanie: Windows-1250 lub ISO-8859-2";
         label(height() - 3*h, !r.message.empty() ? r.message.text() : reason ? std::string(tr("Skip: ")) + tr(reason) :
               !result ? std::string(tr("No approved positions; R to check again")) :
               result->source.encoding + " · " + tr("O Open in SzpontEdit · Enter Save positions · R Recheck"));
