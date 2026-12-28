@@ -183,6 +183,18 @@ static void detect_encoding(void) {
     src.encoding = valid ? UTF8 : WINDOWS1250;
 }
 
+/* A signature is not the first column of a report, even with --encoding. */
+static void document_encoding(int encoding) {
+    src.encoding = encoding;
+    if (encoding == UNKNOWN) detect_encoding();
+    if (src.first) return;
+    if (src.encoding == UTF8 && byte_at(0) == 0xef && byte_at(1) == 0xbb && byte_at(2) == 0xbf)
+        src.first = 3;
+    else if ((src.encoding == UTF16LE && byte_at(0) == 0xff && byte_at(1) == 0xfe) ||
+             (src.encoding == UTF16BE && byte_at(0) == 0xfe && byte_at(1) == 0xff))
+        src.first = 2;
+}
+
 static int unit_at(off_t pos) {
     int a = byte_at(pos);
     if (a < 0 || (src.encoding != UTF16LE && src.encoding != UTF16BE)) return a;
@@ -223,7 +235,7 @@ static bool decode(off_t pos, scalar_t *s) {
         return true;
     }
     mbstate_t state = {0};
-            if (src.encoding == UTF8 || src.encoding == WINDOWS1250 || src.encoding == LATIN2) {
+    if (src.encoding == UTF8) {
         for (size_t i = 0; i < sizeof s->bytes; ++i) {
             int b = byte_at(pos + i);
             if (b < 0) {
@@ -486,7 +498,7 @@ static void exec_editor(const char *name, position_t pos, bool positioned, bool 
     _exit(127);
 }
 
-static int run_editor(const char *name, position_t pos, bool positioned, bool graphical, const char **message) {
+static int run_editor(const char *name, position_t pos, results_t *list, bool graphical, const char **message) {
     if (leave()) return -1;
     /* Both the child taking the tty and the parent reclaiming it may be
      * background processes at the time of TIOCSPGRP. */
@@ -495,7 +507,10 @@ static int run_editor(const char *name, position_t pos, bool positioned, bool gr
     sigemptyset(&ignore.sa_mask);
     if (sigaction(SIGTTOU, &ignore, &old)) return -1;
     pid_t child = fork();
-    if (!child) exec_editor(name, pos, positioned, graphical);
+    if (!child) {
+        if (list && !result_current(list, &list->items[list->current], src.fd)) _exit(125);
+        exec_editor(name, pos, list != NULL, graphical);
+    }
     if (child < 0) *message = "Cannot start editor";
     int rc = 0;
     while (child > 0) {
@@ -525,22 +540,23 @@ static int run_editor(const char *name, position_t pos, bool positioned, bool gr
     return rc;
 }
 
-static int reload(const char *name, off_t *top, const result_t *item, bool graphical, const char **message) {
+enum { LIST = 0, NEXT, PREVIOUS, OUT_OF_RANGE, CHANGED };
+
+static int reload(const char *name, off_t *top, results_t *list, bool graphical, const char **message) {
+    result_t *item = list ? &list->items[list->current] : NULL;
     position_t pos = position(!item && match >= *top ? match : *top);
     if (src.error || exiting || suspend_job) return 0;
     struct stat before, after;
     if (fstat(src.fd, &before)) return -1;
-    if (item && (stat(name, &after) || !S_ISREG(after.st_mode) ||
-                 before.st_dev != after.st_dev || before.st_ino != after.st_ino || after.st_size != src.end)) {
-        *message = "File changed or unavailable; l list to reopen  ] next";
-        return 0;
-    }
-    if (run_editor(name, item ? item->pos : pos, item != NULL, graphical, message)) return -1;
+    if (item && !result_current(list, item, src.fd)) return CHANGED;
+    if (run_editor(name, item ? item->pos : pos, list, graphical, message)) return -1;
     if (exiting) return 0;
 
     /* A save can replace the inode, truncate it, or rewrite it at equal size.
      * Never reuse cached bytes, even after an unsuccessful editor exit. */
-    int fd = open(name, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+    char resolved[PATH_MAX];
+    int fd = item ? open_result(list, item, resolved, false, false) : open(name, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+    if (item && fd < 0) return CHANGED;
     if (fd < 0) return -1;
     if (fstat(fd, &after)) goto fail;
     if (!S_ISREG(after.st_mode) || after.st_size < 0) { errno = EINVAL; goto fail; }
@@ -555,14 +571,15 @@ static int reload(const char *name, off_t *top, const result_t *item, bool graph
     src.first = src.count = 0;
     src.block = -1;
     src.end = after.st_size;
-    src.encoding = UNKNOWN;
     src.pending = false;
     match = -1;
     if (enter()) return -1;
-    detect_encoding();
+    if (item) document_encoding(src.encoding);
+    else { src.encoding = UNKNOWN; detect_encoding(); }
     *top = locate(pos, false);
     if (item) {
         target = locate(item->pos, true);
+        if (!result_current(list, item, src.fd)) return CHANGED;
         if (target < 0) *message = "Position no longer available; ] next  l list";
     }
     return 0;
@@ -574,10 +591,8 @@ fail: {
     }
 }
 
-enum { LIST = 0, NEXT, PREVIOUS, OUT_OF_RANGE };
-
-static int page(int fd, const char *name, int encoding, const results_t *list, int action) {
-    const result_t *item = list ? &list->items[list->current] : NULL;
+static int page(int fd, const char *name, int encoding, results_t *list, int action) {
+    result_t *item = list ? &list->items[list->current] : NULL;
     memset(&src, 0, sizeof src);
     src.encoding = encoding;
     src.fd = fd;
@@ -595,6 +610,7 @@ static int page(int fd, const char *name, int encoding, const results_t *list, i
         }
     }
     if (item && !src.file) { errno = EINVAL; return -1; }
+    if (item) document_encoding(encoding);
     off_t top = src.first, scan = 0;
     off_t origins[QUERY];
     size_t cursor = 0;
@@ -626,6 +642,7 @@ static int page(int fd, const char *name, int encoding, const results_t *list, i
         if (jump) {
             target = locate(item->pos, true);
             if (suspend_job || exiting || src.error) continue;
+            if (!result_current(list, item, fd)) return CHANGED;
             if (target < 0) return OUT_OF_RANGE;
             top = rewind_rows(target, 0);
             jump = false;
@@ -670,6 +687,8 @@ static int page(int fd, const char *name, int encoding, const results_t *list, i
             continue;
         }
         if (dirty) {
+            stamp_t current;
+            if (item && (!stamp(fd, &current) || !same_document(&current, &item->document))) return CHANGED;
             src.pending = false;
             text("\033[H\033[2J");
             bottom = next = top;
@@ -793,13 +812,15 @@ static int page(int fd, const char *name, int encoding, const results_t *list, i
             mark_command = key;
             message = key == 'm' ? "Set mark (a-z)" : "Go to mark (a-z)";
             break;
-        case 'o': case 'v':
+        case 'o': case 'v': {
             if (key == 'o' && !item) { dirty = false; break; }
             if (!src.file || !name) { message = "Editing requires a named regular file"; break; }
             if (item && target < 0) { message = "Position no longer available; ] next  l list"; break; }
-            if (reload(name, &top, item, key == 'o', &message)) return -1;
+            int rc = reload(name, &top, list, key == 'o', &message);
+            if (rc) return rc;
             memset(marked, 0, sizeof marked);
             break;
+        }
         case '/': case '?':
             if (key == '?' && !src.file) { message = "Backward search unavailable on streams"; break; }
             editing = true;
@@ -855,7 +876,7 @@ static void draw_results(const results_t *list, const char *message) {
         if (i == list->current) text("\033[0m");
     }
     char info[160];
-    snprintf(info, sizeof info, "Results %d/%d  j/k move  Enter view  v edit  o GUI  q quit",
+    snprintf(info, sizeof info, "Results %d/%d  j/k move  Enter view  R reread  v edit  o GUI  q quit",
              list->current + 1, list->count);
     status(message ? message : info);
 }
@@ -896,9 +917,9 @@ static int browse(results_t *list, int encoding) {
             case 'b': list->current -= rows; break;
             case 'g': list->current = 0; break;
             case 'G': list->current = list->count - 1; break;
-            case '\n': case '\r': case 'v': case 'o':
+            case '\n': case '\r': case 'v': case 'o': case 'R':
                 menu = false;
-                action = key == 'v' || key == 'o' ? key : 0;
+                action = key;
                 break;
             }
             if (list->current < 0) list->current = 0;
@@ -906,9 +927,11 @@ static int browse(results_t *list, int encoding) {
             continue;
         }
 
-        const char *path = list->items[list->current].path;
-        int fd = open(path, O_RDONLY | O_NOCTTY | O_NONBLOCK);
-        int rc = fd < 0 ? -1 : page(fd, path, encoding, list, action);
+        char path[PATH_MAX];
+        result_t *item = &list->items[list->current];
+        int fd = open_result(list, item, path, false, action == 'R');
+        int open_error = fd < 0 ? errno : 0;
+        int rc = fd < 0 ? CHANGED : page(fd, path, encoding, list, action == 'v' || action == 'o' ? action : 0);
         if (fd >= 0) close(fd);
         action = 0;
         if (quit || exiting) break;
@@ -917,7 +940,11 @@ static int browse(results_t *list, int encoding) {
         src.error = 0;
         if (rc == NEXT && list->current + 1 < list->count) { ++list->current; continue; }
         if (rc == PREVIOUS && list->current) { --list->current; continue; }
-        if (rc < 0) message = "Cannot read document  j/k move  Enter retry  q quit";
+        if (open_error == ENOTDIR || open_error == ELOOP)
+            message = "Directory changed or symlink refused  Restore path or reopen report";
+        else if (rc == CHANGED) message = "Document changed or unavailable  R reread file  j/k move";
+        else if (rc < 0 && src.problem) message = "Invalid document encoding  j/k move  Enter retry";
+        else if (rc < 0) message = "Cannot read document  j/k move  Enter retry  q quit";
         else if (rc == OUT_OF_RANGE) message = "Position outside document  j/k move  Enter retry  q quit";
         menu = dirty = true;
     }
@@ -926,10 +953,19 @@ static int browse(results_t *list, int encoding) {
 
 int main(int argc, char **argv) {
     int first = 1, selected = UNKNOWN;
-    const char *positions = NULL;
+    const char *positions = NULL, *base = NULL;
     while (first < argc) {
         if (!strcmp(argv[first], "--")) { ++first; break; }
         const char option[] = "--positions0-from=";
+        const char directory[] = "--base-directory=";
+        if (!strncmp(argv[first], directory, sizeof directory - 1) || !strcmp(argv[first], "--base-directory")) {
+            if (base || !strchr(argv[first], '=') || !argv[first][sizeof directory - 1]) {
+                fprintf(stderr, "more: expected one --base-directory=DIR\n");
+                return 2;
+            }
+            base = argv[first++] + sizeof directory - 1;
+            continue;
+        }
         if (!strncmp(argv[first], option, sizeof option - 1)) {
             if (positions || !argv[first][sizeof option - 1]) {
                 fprintf(stderr, "more: expected one --positions0-from=FILE\n");
@@ -951,6 +987,10 @@ int main(int argc, char **argv) {
         } else break;
     }
     bool interactive = isatty(STDOUT_FILENO);
+    if (base && !positions) {
+        fprintf(stderr, "more: --base-directory requires --positions0-from=FILE\n");
+        return 2;
+    }
     results_t *list = NULL;
     if (positions) {
         if (first != argc || !interactive) {
@@ -959,7 +999,13 @@ int main(int argc, char **argv) {
         }
         list = calloc(1, sizeof *list);
         if (!list) { perror("more"); return 1; }
-        if (!read_results(list, positions)) { free(list); return 1; }
+        bool bound = bind_base(list, base);
+        if (!bound) perror("more: base directory");
+        if (!bound || !read_results(list, positions)) {
+            if (list->root >= 0) close(list->root);
+            free(list);
+            return 1;
+        }
     }
     if (interactive) {
         setlocale(LC_CTYPE, "C.UTF-8");
@@ -975,6 +1021,7 @@ int main(int argc, char **argv) {
     if (list) {
         int rc = browse(list, selected);
         if (leave() || rc) { perror("more: terminal"); result = 1; }
+        if (list->root >= 0) close(list->root);
         free(list);
         close(tty);
         return exiting ? 128 + exiting : result;
