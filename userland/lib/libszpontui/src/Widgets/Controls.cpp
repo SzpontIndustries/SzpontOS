@@ -986,6 +986,7 @@ struct CollectionIssue {
 #include "PickerClipboard.hpp"
 #include "PickerClipboardExport.hpp"
 #include "PickerDraftRecovery.hpp"
+#include "PickerDestination.hpp"
 #include "PickerCollectionExport.hpp"
 #include "PickerProjectScan.hpp"
 #include "PickerPositions.hpp"
@@ -1177,7 +1178,6 @@ struct DocumentPreview {
 #include "PickerCloseState.hpp"
 #include "PickerDirectoryTree.hpp"
 #include "PickerRenameJournal.hpp"
-#include "PickerDestination.hpp"
 
 struct PickerIO {
     using Rename = PickerRenameJournal;
@@ -5965,6 +5965,28 @@ struct FilePicker::Content : Widget {
         else inspect_destination();
     }
 
+    // A save can lose the last block or inode after a successful preview.
+    // Bind only the volume result to the visible name (Keep both may have
+    // checked a generated sibling). The next probe replaces this warning.
+    void capacity_failed(const PickerDestination &result) {
+        auto name = destination_path();
+        if (result.folder.empty() || parent_dir(name) != result.folder) {
+            status = result.space_error();
+            return;
+        }
+        status.clear();
+        inspected_path = std::move(name);
+        inspected_suffix = save_extension;
+        auto &failed = inspected.emplace();
+        static_cast<PickerCapacity &>(failed) = result;
+        failed.folder = result.folder;
+        failed.identity = result.identity;
+        failed.error = ENOSPC;
+        accessible_parent->set_visible(false);
+        inspection_ticks = 8;
+        update_buttons();
+    }
+
     // Like previews, advisory checks borrow the idle worker. Navigation,
     // filtering and explicit saves always supersede a pending inspection.
     bool inspect_destination() {
@@ -6006,6 +6028,7 @@ struct FilePicker::Content : Widget {
         if (!result.error && PickerIO::check_folder(result.folder, result.identity, true)) {
             result.error = EAGAIN;
             result.available.reset();
+            result.available_files.reset();
         }
         // Keep the original pin even after a failed probe of a typed path.
         if (result.error && job.parent.type) result.identity = job.parent;
@@ -6788,8 +6811,8 @@ struct FilePicker::Content : Widget {
                     resume_browsing();
                     cancel_replacement();
                     inspection_ticks = 8;
-                    status = job->error == EEXIST ? picker_text("Name taken. Choose another name.") :
-                             job->error == ENOSPC ? picker_text("Insufficient space.") :
+                    if (job->error == ENOSPC) capacity_failed(job->destination);
+                    else status = job->error == EEXIST ? picker_text("Name taken. Choose another name.") :
                              job->error == EROFS ? picker_text("Read-only file system.") :
                              job->error == EOVERFLOW ? picker_text("Space requirement too large.") :
                              job->error == EACCES || job->error == EPERM ? picker_text("Permission denied.") :
@@ -7078,7 +7101,10 @@ struct FilePicker::Content : Widget {
                 case EINVAL: status = job->action == Action::Create ? picker_text("Invalid relative folder path.") : picker_text("Choose a regular file."); break;
                 case EEXIST: status = picker_text("Name already in use."); break;
                 case ENAMETOOLONG: status = picker_text("Name or path too long."); break;
-                case ENOSPC: status = picker_text(job->destination.available.value_or(0) ? "Insufficient space." : "No space left on device."); break;
+                case ENOSPC:
+                    if (job->action == Action::Save) capacity_failed(job->destination);
+                    else status = picker_error(ENOSPC);
+                    break;
                 case EOVERFLOW: status = job->action == Action::Save ? picker_text("Space requirement too large.") : picker_error(job->error); break;
                 case EACCES: case EPERM: status = picker_text("Permission denied."); break;
                 case ENOENT: status = picker_text("File or folder not found."); break;
@@ -7535,7 +7561,8 @@ Signal<const std::string &, file_version_t> &FilePicker::choose_directory() {
 void FilePicker::set_save_requirements(SaveRequirements requirements) {
     if (!content_->save || content_->closing->phase != Content::Phase::Browsing) return;
     auto &current = content_->save_requirements;
-    if (current.minimum_bytes == requirements.minimum_bytes && current.workspace_bytes == requirements.workspace_bytes) return;
+    if (current.minimum_bytes == requirements.minimum_bytes && current.workspace_bytes == requirements.workspace_bytes &&
+        current.workspace_files == requirements.workspace_files) return;
     if (content_->busy && content_->active == Content::Action::Save) content_->invalidate_request();
     current = requirements;
     content_->reset_destination();

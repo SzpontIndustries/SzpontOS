@@ -12,6 +12,7 @@ struct PickerExportPlan {
     file_version_t catalogue{}, parent{}, destination{}, root{};
     std::vector<std::string> records;
     PickerCollectionImport source{};
+    PickerCapacity capacity;
     size_t report_bytes{};
     size_t count{};
     bool skip{}, writing{}, published{};
@@ -35,13 +36,15 @@ struct PickerExportPlan {
             if (dir >= 0) ::close(dir);
         }
 
-        int prepare(const PickerExportPlan &plan) {
+        int prepare(PickerExportPlan &plan) {
             auto folder = parent_dir(plan.target);
             dir = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (dir < 0) return errno;
             file_version_t held{};
             if (fversion(dir, &held)) return errno;
             if (!PickerIdentity::same(held, plan.parent)) return EAGAIN;
+            // Writing the journal may have consumed the last free inode.
+            if (int error = plan.capacity.probe(folder)) return error;
             // Never stage under the requested name, even for a hidden target.
             name = join_path(folder, plan.target[plan.target.rfind('/') + 1] == '.' ? "_fpXXXXXX" : ".fpXXXXXX");
             if (name.size() >= 256) return ENAMETOOLONG;
@@ -154,15 +157,14 @@ struct PickerExportPlan {
         }
         if (source.report) {
             if (int error = measure_report()) return error;
-            // The old destination stays allocated until the atomic rename.
-            if (phase == Planned) {
-                struct statvfs fs{};
-                if (!statvfs(parent_dir(target).c_str(), &fs)) {
-                    if (fs.f_flag & ST_RDONLY) return EROFS;
-                    uint64_t unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
-                    if (unit && fs.f_blocks && fs.f_bavail <= (report_bytes - 1) / unit) return ENOSPC;
-                }
-            }
+        }
+        // Recovery reuses an already allocated sibling once prepared.
+        if (phase == Planned && count) {
+            uint64_t bytes = source.report ? report_bytes : 0;
+            if (!source.report) for (const auto &record : records)
+                if (!record.empty()) bytes += record.size() + 1;
+            capacity.requirements = {bytes};
+            return capacity.probe(parent_dir(target));
         }
         return 0;
     }
@@ -283,6 +285,7 @@ struct PickerCollectionExport : Widget {
         } else if (error) {
             list->set_entries({});
             message = error == EAGAIN || error == EEXIST ? picker_text("Source or destination changed. Preview again or reload sets.") :
+                      error == ENOSPC ? plan.capacity.space_error() :
                       error == EXDEV ? picker_text("Choose a common folder without links or use absolute paths.") :
                       error == EFBIG && source.report ? picker_text("Empty or oversized positions0 report (512 KiB maximum).") :
                       error == EINVAL && source.report && !PickerCollectionImport::positions(plan.target) ?

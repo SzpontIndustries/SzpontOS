@@ -156,6 +156,9 @@ public:
     struct SaveRequirements {
         std::optional<uint64_t> minimum_bytes;
         uint64_t workspace_bytes{};
+        // Additional files live alongside the staged output. A nonempty
+        // workspace implies at least one; count empty scratch files too.
+        uint64_t workspace_files{};
     };
     void set_save_requirements(SaveRequirements requirements);
     Signal<const SaveTarget &> &on_save();
