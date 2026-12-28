@@ -331,24 +331,11 @@ static int finalize(Entry *e, int fd) {
     return verify(NULL, fd, e->copy);
 }
 
-/* Flush before reading back the entire logical file, including holes.
- * Reads on either volume may complete in different sized chunks. */
+#include "sparse_ranges.h"
+
 static int compare_bytes(int in, int out, off_t size) {
-    char a[16384], b[sizeof(a)];
     if (!opt.inspecting && RETRY(fsync(out))) return errno;
-    for (off_t pos = 0; pos < size;) {
-        size_t count = size - pos < (off_t)sizeof(a) ? (size_t)(size - pos) : sizeof(a);
-        ssize_t n = RETRY(pread(in, a, count, pos));
-        if (n <= 0) return n ? errno : EIO;
-        for (ssize_t done = 0; done < n;) {
-            ssize_t got = RETRY(pread(out, b + done, n - done, pos + done));
-            if (got <= 0) return got ? errno : EIO;
-            done += got;
-        }
-        if (memcmp(a, b, n)) return EIO;
-        pos += n;
-    }
-    return 0;
+    return sparse_compare(in, out, size);
 }
 
 static int write_data(Entry *e, int out, const char *data, size_t count) {
@@ -406,15 +393,13 @@ static int copy_stream(Entry *e, int in, int out, bool *skipped, uint64_t unit, 
      * --sparse=always. Even dense sources may contain whole zero pages. */
     size_t block = sparse_probe(e);
     bool sparse = block != 0;
+    SparseRange range = {.fd = in, .end = sparse ? 0 : size};
     uint64_t counted = 0;
     for (off_t pos = 0; pos < size;) {
-        size_t count = size - pos < (off_t)sizeof(buffer) ? (size_t)(size - pos) : sizeof(buffer);
-        /* Keep probes aligned even when the source returns short reads. */
-        for (size_t used = 0; used < count;) {
-            ssize_t n = RETRY(read(in, buffer + used, count - used));
-            if (n <= 0) return n ? errno : EAGAIN;
-            used += n;
-        }
+        size_t count;
+        int rc = sparse_window(&range, &pos, size, buffer, sizeof(buffer), &count);
+        if (rc) return rc;
+        if (!count) break;
         /* Batch adjacent data blocks. A gap stays pending across buffers
          * as the difference between the next data offset and written. */
         for (size_t i = 0; i < count;) {
@@ -457,7 +442,7 @@ static int copy_stream(Entry *e, int in, int out, bool *skipped, uint64_t unit, 
         }
         pos += count;
     }
-    ssize_t extra = RETRY(read(in, buffer, 1));
+    ssize_t extra = RETRY(pread(in, buffer, 1, size));
     if (extra) return extra < 0 ? errno : EAGAIN;
     if (out == REPLAY_PREFIX) {
         if (unit != (uint64_t)size) return EAGAIN;
@@ -1496,7 +1481,7 @@ static void update_peak(uint64_t *peak, uint64_t total, uint64_t released) {
 static int check_volume(Volume *v) {
     struct statvfs *s = &v->stats;
     uint64_t available = bytes(s->f_bavail, v->unit), free_bytes = bytes(s->f_bfree, v->unit);
-    bool probe = (s->f_blocks && v->logical > available) || (opt.dry_run && opt.sparse == SPARSE_ALWAYS);
+    bool probe = (s->f_blocks && v->logical > available) || opt.dry_run || opt.inspecting;
     TransferPeak total = {0}, peak = {0};
     uint64_t released = 0, removed = 0;
     for (Entry *e = v->first; e; e = e->space_next) {
