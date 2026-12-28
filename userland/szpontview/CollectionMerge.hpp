@@ -339,6 +339,7 @@ void ImageViewerWindow::apply_layout(std::shared_ptr<MergeLayout> layout) {
     current_->position = layout->active;
     finish_layout(*layout);
     checkpoint_collection();
+    if (!layout->retire_png.empty()) retire_png(layout->retire_png);
     update_title();
     layout_strip(true);
 }
@@ -358,6 +359,6 @@ void ImageViewerWindow::finish_layout(MergeLayout &layout) {
     invalidate_strip();
     full_audit_ = deferred_sync_ = true;
     status_.clear();
-    notice_ = merge_undo_ ? tr("Merged · Collections → Save new or Undo merge") : tr("Merge undone");
+    notice_ = layout.notice ? layout.notice : merge_undo_ ? tr("Merged · Collections → Save new or Undo merge") : tr("Merge undone");
     update();
 }

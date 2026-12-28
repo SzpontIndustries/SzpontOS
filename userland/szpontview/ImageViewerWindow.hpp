@@ -78,6 +78,7 @@ private:
         std::shared_ptr<PortableCollection> base{};
         std::shared_ptr<const SessionEdit> edit{};
         bool accepts(const Snapshot &named) const;
+        bool clipboard_image() const;
         enum State { Valid, Missing, Changed };
         State audit(Snapshot &named) const;
     };
@@ -277,6 +278,10 @@ private:
     struct MergePlan;
     struct MergeWindow;
     struct MergeLayout {
+        unsigned long selection_owner{};
+        Message notice;
+        std::string retire_png;
+        std::function<void()> proceed;
         std::shared_ptr<const Files> files;
         std::shared_ptr<MergeLayout> undo;
         size_t active{}, cursor{};
@@ -666,7 +671,12 @@ private:
     void submit_copy(const std::shared_ptr<Export> &job);
     bool finish_copy(const std::shared_ptr<Export> &job);
     void choose_wallpaper();
-    void paste_image();
+    void paste_image(bool append = false);
+    void append_png(unsigned long owner = 0, std::string bytes = {});
+    void remove_image();
+    void replace_png(const std::shared_ptr<Export> &output);
+    void retire_png(const std::string &path);
+    std::shared_ptr<MergeLayout> capture_layout() const;
     void cancel_paste();
     void confirm_discard(std::function<void()> proceed);
     bool open_selection(std::shared_ptr<const Files> files, OpenMode mode);

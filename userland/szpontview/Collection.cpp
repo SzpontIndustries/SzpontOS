@@ -3056,7 +3056,8 @@ int ImageViewerWindow::Checkpoint::encode_collection(std::string &bytes) {
             ++live;
         }
         if (pending) {
-            if (!merged.files.back().edit) return EINVAL;
+            // A private PNG is itself pending even before its first transform.
+            if (!merged.files.back().edit && !merged.files.back().clipboard_image()) return EINVAL;
             bytes[bitmap_offset + i / 8] |= 1u << (i % 8);
         }
     }
@@ -3093,7 +3094,10 @@ int ImageViewerWindow::Recovery::scan_collection(Session &session) {
         bool valid = true;
         for (size_t j = 0; j < max_files; ++j) {
             if (!(bytes[bitmap_offset + j / 8] & (1u << (j % 8)))) continue;
-            if (j >= candidate.files.size() || !candidate.files[j].edit) { valid = false; break; }
+            if (j >= candidate.files.size() || (!candidate.files[j].edit && !candidate.files[j].clipboard_image())) {
+                valid = false;
+                break;
+            }
             candidate.draft.pending.insert(j);
         }
         if (!valid || candidate.draft.pending.empty()) continue;

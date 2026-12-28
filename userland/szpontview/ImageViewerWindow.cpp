@@ -1378,6 +1378,9 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     recovery_button_ = controls_.back();
     button(tr("Wallpaper…"), [this] { choose_wallpaper(); });
     button(tr("Copy PNG"), [this] { copy_image(); });
+    button(tr("Add PNG"), [this] { paste_image(true); });
+    button(tr("Find PNGs"), [this] { append_png(); });
+    button(tr("Remove"), [this] { remove_image(); });
     button(tr("Copy files…"), [this] { choose_file_copy(); });
     button(tr("Open with…"), [this] { choose_transfer(false); });
     button(tr("Show in folder"), [this] { choose_transfer(true); });
@@ -5890,7 +5893,8 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed, std::shared
             return;
         }
     }
-    std::string name = current_->restored ? "Recovered" : current_->clipboard_owner ? "Clipboard" : current_file_;
+    std::string name = current_->restored ? "Recovered" : current_->clipboard_owner ||
+        (current_->collection && current_->collection->at(current_->position).clipboard_image()) ? "Clipboard" : current_file_;
     auto dot = name.rfind('.');
     if (dot != std::string::npos && dot > name.rfind('/') + 1) name.resize(dot);
     Message title = !layout ? tr("Save Copy as PNG") :
@@ -6077,6 +6081,8 @@ void ImageViewerWindow::review_files(const std::shared_ptr<Import> &list) {
     library_window_->show();
 }
 
+#include "ClipboardImages.hpp"
+
 void ImageViewerWindow::append_files(const std::shared_ptr<Import> &list) try {
     auto current = [this, list] {
         const auto *clip = list->clipboard.get();
@@ -6090,14 +6096,7 @@ void ImageViewerWindow::append_files(const std::shared_ptr<Import> &list) try {
     Message title = list->clipboard ? tr("Clipboard") : tr("collection");
     Message changed = list->clipboard ? tr("View or clipboard changed; import again") : tr("View changed; choose the list again");
     if (!current() || list->approved.empty()) return (void)fail(title, changed);
-    auto layout = std::make_shared<MergeLayout>();
-    layout->files = current_->collection;
-    layout->active = current_->position;
-    layout->cursor = collection_cursor_;
-    layout->pending = draft_.pending;
-    layout->exported = draft_.exported;
-    layout->problems = problems_;
-    layout->dirty = collection_dirty_;
+    auto layout = capture_layout();
     layout->undo = std::make_shared<MergeLayout>(*layout);
     layout->dirty = true;
     dispatch([layout, list] {
@@ -6133,21 +6132,23 @@ void ImageViewerWindow::append_files(const std::shared_ptr<Import> &list) try {
     update();
 } catch (const std::bad_alloc &) { fail(tr("collection"), tr("Not enough memory to append files")); }
 
-void ImageViewerWindow::paste_image() try {
+void ImageViewerWindow::paste_image(bool append) try {
     stop_slides();
     if (!worker_->started || worker_->stopping || exporting_ || loading_) return;
+    if (append && (refresh_blocked() || pending_sync_ || pending_profile_ || profile_busy_)) return;
     cancel_paste();
     status_.clear();
     notice_.clear();
     pasting_ = true;
     update();
-    X11Backend::instance().paste_data(backend_handle(), {X11Backend::png_format}, [this](auto data) {
+    X11Backend::instance().paste_data(backend_handle(), {X11Backend::png_format}, [this, append, ticket = worker_ticket()](auto data) {
         if (!pasting_) return;
         pasting_ = false;
-        if (!data || !X11Backend::instance().selection_current(data->owner)) {
+        if (!data || !session_current(ticket) || !X11Backend::instance().selection_current(data->owner)) {
             fail(tr("Clipboard"), tr("PNG unavailable, too large or selection changed"));
             return;
         }
+        if (append) return append_png(data->owner, std::move(data->bytes));
         start_open({}, nullptr, 0, OpenMode::Exact, 0, data->owner, std::move(data->bytes));
     }, this);
 } catch (const std::bad_alloc &) {
@@ -6593,6 +6594,13 @@ int ImageViewerWindow::Worker::save(Export &job) {
     const auto &path = job.target.path;
     job.folder = parent_path(path);
     const auto &folder = job.folder;
+    if (folder == clipboard_root()) return EACCES;
+    if (job.single && !job.comparison && !job.sheet && job.document && job.document->collection &&
+        job.document->collection->at(job.document->position).clipboard_image()) {
+        for (const auto &entry : *job.document->collection)
+            if (entry.path == path || (job.target.version && entry.pinned.matches_token(*job.target.version)))
+                return EACCES;
+    }
     if (job.target_changed()) {
         job.destination_changed = true;
         return EAGAIN;
@@ -6849,7 +6857,8 @@ void ImageViewerWindow::request_index() {
 }
 
 Message ImageViewerWindow::current_label() const {
-    if (current_ && current_->clipboard_owner) return tr("Clipboard");
+    if (current_ && (current_->clipboard_owner || (current_->collection &&
+        current_->collection->at(current_->position).clipboard_image()))) return tr("Clipboard");
     if (current_ && current_->restored && !current_->recovered_source) return tr("Recovered image");
     return filename_only(current_file_);
 }
@@ -8097,6 +8106,12 @@ void ImageViewerWindow::receive_render() try {
                     update_title();
                     notice_ = (output->comparison ? tr("Saved comparison: ") : tr("Saved contact sheet: ")) + filename_only(output->target.path);
                     succeeded = true;
+                } else if (output->outcome == Export::Published && current_->collection &&
+                           current_->collection->at(current_->position).clipboard_image() &&
+                           output->edit_generation == edit_generation_ && output->frame == painted_.frame()) {
+                    pending_sync_.reset();
+                    replace_png(output);
+                    succeeded = true;
                 } else {
                     pending_sync_.reset();
                     current_->recovered_unsaved = false;
@@ -8263,6 +8278,11 @@ void ImageViewerWindow::receive_render() try {
     // A view-only request, however, can always use the last good original.
     if (loading_ && doc.clipboard_owner && !job->error &&
         !X11Backend::instance().selection_current(doc.clipboard_owner)) job->error = tr("Clipboard changed");
+    if (loading_ && doc.layout && doc.layout->selection_owner &&
+        !X11Backend::instance().selection_current(doc.layout->selection_owner)) {
+        retire_png(doc.path);
+        job->error = tr("Clipboard changed");
+    }
     if (loading_ && !doc.detached() && !job->error && !doc.matches_path()) {
         job->conflict = true;
         job->error = tr("File changed before display");
@@ -8378,7 +8398,7 @@ void ImageViewerWindow::receive_render() try {
             missing_ = false;
             navigation_cursor_.clear();
             status_.clear();
-            if (auto layout = std::move(current_->layout)) finish_layout(*layout);
+            if (current_->layout) finish_layout(*current_->layout);
             update_title();
         } else if (edited) {
             if (current_->collection) {
@@ -8419,6 +8439,10 @@ void ImageViewerWindow::receive_render() try {
         if (slide) awaiting_paint_ = playback_ == Playback::Playing;
         if (edited) update_title();
         if (opened) {
+            if (auto layout = std::move(current_->layout)) {
+                if (!layout->retire_png.empty()) retire_png(layout->retire_png);
+                if (layout->proceed) { layout->proceed(); return; }
+            }
             auto saved = slot_views_.find(doc.position);
             if (!view_.local && doc.collection && saved != slot_views_.end() &&
                 saved->second.path == doc.path && ViewerProfile::exact(displayed_.token(), saved->second.version)) {
@@ -9545,8 +9569,8 @@ void ImageViewerWindow::cancel_transform() {
 }
 
 void ImageViewerWindow::update_title() {
-    set_title("SzpontView - " + (current_->restored ? tr("Recovered copy") :
-              current_->clipboard_owner ? tr("Clipboard") : filename_only(current_file_)) +
+    if (!current_) { set_title("SzpontView"); return; }
+    set_title("SzpontView - " + (current_->restored ? tr("Recovered copy") : current_label()) +
               (collection_dirty_ ? tr(" (unsaved list edits)") : unsaved_ ? tr(" (unsaved)") : "") + (!pending_sync_ ? "" : pending_sync_->outcome == Export::Unknown ?
               tr(" (PNG export unresolved)") : tr(" (PNG sync pending)")));
 }
@@ -10175,11 +10199,13 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     if (event.modifiers().ctrl && (sym == XK_v || sym == XK_V)) {
         if (loading_ || exporting_ || transforming() || (resize_options_ && resize_options_->is_visible())) return;
         cancel_paste();
+        if (event.modifiers().alt) return paste_image(true);
         if (event.modifiers().shift) return paste_files();
         if (needs_resolution() || collection_dirty_) confirm_discard([this] { paste_image(); });
         else paste_image();
         return;
     }
+    if (sym == XK_Delete) return remove_image();
     if (event.modifiers().ctrl && (sym == XK_s || sym == XK_S)) { if (!exporting_) choose_export(); return; }
     if (event.modifiers().ctrl && sym == XK_o) { choose_file(); return; }
     if (sym == XK_F5 && current_ && !current_->detached() && !loading_ && !pasting_ && !exporting_) {
