@@ -25,6 +25,8 @@ static bool recursive, force, interactive, verbose, directories, durable, trash;
 typedef struct entry {
     struct entry *parent, *next;
     file_version_t version;
+    const file_version_t *ancestors;
+    size_t base_length;
     bool directory, linked, keep;
     char path[PATH_CAP];
 } entry_t;
@@ -161,7 +163,40 @@ static int read_children(entry_t *e, entry_t **pending) {
     return error ? report("read directory", e->path, error) : 0;
 }
 
+static bool identity(file_version_t a, file_version_t b) {
+    a.changes = b.changes;
+    return same(&a, &b);
+}
+
+/* Project ancestors may gain or lose siblings during the batch. Check their
+ * identities, leaving the stricter change counter check to the direct parent.
+ * This also runs inside the epoch guarded by szpont_publish_tree. */
+static int verify_ancestors(const entry_t *src) {
+    char path[PATH_CAP];
+    strcpy(path, src->path);
+    const file_version_t *expected = src->ancestors;
+    char *base = path + src->base_length;
+    for (char *end = base; end;) {
+        char saved = *end;
+        *end = 0;
+        if (end == base) {
+            int error = check_prefixes(path);
+            if (error) return error;
+        }
+        file_version_t v;
+        if (szpont_lversion(path, &v)) return errno;
+        if (!identity(v, *expected++)) return EAGAIN;
+        *end = saved;
+        end = strchr(end + 1, '/');
+    }
+    return 0;
+}
+
 static int verify_chain(const entry_t *p) {
+    if (p->ancestors) {
+        int error = verify_ancestors(p);
+        if (error) return error;
+    }
     for (; p; p = p->parent) {
         int error = p->parent ? 0 : check_prefixes(p->path);
         if (!error) error = verify(p);
@@ -631,7 +666,10 @@ typedef struct {
     unsigned char shared, directory;
     /* Format 2 previously zero-filled these padding bytes. Keep the original
      * pair ID and journal layout; path is always the exact approved target. */
-    unsigned int restore_suffix;
+    union {
+        unsigned int restore_suffix;
+        unsigned int base_length; /* Format 4: absolute project prefix length. */
+    };
     unsigned long checksum;
 } intent_t;
 
@@ -643,11 +681,6 @@ typedef struct {
     entry_t src, parent, log, record, stage;
     char id[17], dst[PATH_CAP], original[PATH_CAP];
 } trash_move_t;
-
-static bool identity(file_version_t a, file_version_t b) {
-    a.changes = b.changes;
-    return same(&a, &b);
-}
 
 static int open_journal(journal_t *j, entry_t *src, bool create) {
     char state[PATH_CAP];
@@ -1713,7 +1746,7 @@ static int inspect_operand(const char *arg, entry_t *out, entry_t *dir) {
  * The immutable plan and a single replaceable intent share the Trash lock.
  * Advancing the intent commits the preceding prefix, after both barriers. */
 
-enum { BATCH_MAX = 4096, BATCH_BYTES = 512 * 1024, BATCH_FORMAT = 3 };
+enum { BATCH_MAX = 4096, BATCH_BYTES = 512 * 1024, BATCH_FORMAT = 3, PROJECT_FORMAT = 4 };
 
 typedef struct {
     unsigned long count, checksum;
@@ -1721,18 +1754,111 @@ typedef struct {
     intent_t items[];
 } batch_t;
 
+/* Format 4 appends one packed sequence of directory versions to the immutable
+ * plan, in record order, from the base through each immediate parent. The
+ * cursor stays the same size as older journals. */
+typedef struct {
+    entry_t base;
+    int fd;
+    file_version_t *dirs;
+    size_t count, capacity;
+} project_t;
+
+static size_t project_depth(const intent_t *in) {
+    if (in->format != PROJECT_FORMAT) return 0;
+    size_t depth = 1;
+    const char *p = in->path + in->base_length;
+    if (*p == '/') ++p;
+    for (; *p; ++p) if (*p == '/') ++depth;
+    return depth;
+}
+
+static const file_version_t *project_dirs(const batch_t *b) {
+    return (const file_version_t *)(b->items + b->count);
+}
+
+static unsigned long project_checksum(unsigned long sum, const file_version_t *dirs, size_t count) {
+    const unsigned char *data = (const unsigned char *)dirs;
+    for (size_t i = 0; i < count * sizeof(*dirs); ++i)
+        sum = (sum ^ data[i]) * 1099511628211UL;
+    return sum;
+}
+
+static int open_project(project_t *project, const char *arg) {
+    unsigned long epoch = szpont_tree_epoch();
+    int error = restore_folder(arg, &project->base);
+    if (!error) error = pin_directory(&project->base, &project->fd);
+    if (!error && (!epoch || epoch != szpont_tree_epoch())) error = EAGAIN;
+    return error;
+}
+
+static int inspect_project(project_t *project, const char *arg, entry_t *src, entry_t *parent) {
+    /* Accept find's leading ./, but never collapse an ambiguous component. */
+    if (!strncmp(arg, "./", 2)) arg += 2;
+    if (!*arg || *arg == '/' || strstr(arg, "//") || arg[strlen(arg) - 1] == '/') return EINVAL;
+    int error = join_path(src->path, project->base.path, arg);
+    if (error) return error;
+    if (!canonical(src->path)) return EINVAL;
+    strcpy(parent->path, src->path);
+    parent_path(parent->path);
+    src->parent = parent;
+    src->base_length = strlen(project->base.path);
+    if (project->count + MAX_DEPTH > project->capacity) {
+        size_t cap = project->capacity ? project->capacity * 2 : MAX_DEPTH;
+        file_version_t *dirs = realloc(project->dirs, cap * sizeof(*dirs));
+        if (!dirs) return ENOMEM;
+        project->dirs = dirs;
+        project->capacity = cap;
+    }
+    src->ancestors = project->dirs + project->count;
+    unsigned long epoch = szpont_tree_epoch();
+    int fd = project->fd;
+    char relative[PATH_CAP];
+    strcpy(relative, arg);
+    char *leaf = relative;
+    for (;;) {
+        if (fversion(fd, &parent->version)) { error = errno; break; }
+        if (fd == project->fd && !identity(parent->version, project->base.version)) {
+            error = EAGAIN;
+            break;
+        }
+        project->dirs[project->count++] = parent->version;
+        char *slash = strchr(leaf, '/');
+        if (!slash) break;
+        *slash = 0;
+        int next = openat(fd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (next < 0) { error = errno; break; }
+        if (fd != project->fd && close(fd)) error = errno;
+        fd = next;
+        if (error) break;
+        leaf = slash + 1;
+    }
+    struct stat st;
+    if (!error && fstatat(fd, leaf, &st, AT_SYMLINK_NOFOLLOW)) error = errno;
+    if (!error && S_ISLNK(st.st_mode)) error = ELOOP;
+    if (!error && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) error = EINVAL;
+    if (!error) error = verify_ancestors(src);
+    if (!error) error = inspect(src, st.st_ino);
+    if (!error && (!epoch || epoch != szpont_tree_epoch())) error = EAGAIN;
+    if (fd != project->fd && close(fd) && !error) error = errno;
+    return error;
+}
+
 static int batch_home(char *home) {
     char data[PATH_CAP];
     int error = xdg_path(data, "XDG_DATA_HOME", ".local/share");
     return error ? error : join_path(home, data, "Trash");
 }
 
-static int add_document(batch_t *b, entry_t *parents, const char *arg,
+static int add_document(batch_t *b, entry_t *parents, project_t *project, const char *arg,
                         const char *journal, const char *home) {
     if (b->count == BATCH_MAX) return E2BIG;
     if (!*arg || !strncmp(arg, "../", 3) || strstr(arg, "/../")) return EINVAL;
     entry_t src = {0}, *parent = &parents[b->count];
-    if (inspect_operand(arg, &src, parent)) return EINVAL;
+    if (project) {
+        int error = inspect_project(project, arg, &src, parent);
+        if (error) return error;
+    } else if (inspect_operand(arg, &src, parent)) return EINVAL;
     normalize(src.path);
     normalize(parent->path);
     int error = batch_paths(src.path, journal, home);
@@ -1747,16 +1873,18 @@ static int add_document(batch_t *b, entry_t *parents, const char *arg,
     for (size_t i = 0; i < b->count; ++i) {
         const char *other = b->items[i].path;
         if (inside(other, src.path) || inside(src.path, other)) return EINVAL;
+        if (project && identity(src.version, b->items[i].source)) return EINVAL;
     }
     intent_t *in = &b->items[b->count++];
-    in->format = BATCH_FORMAT;
+    in->format = project ? PROJECT_FORMAT : BATCH_FORMAT;
+    in->base_length = src.base_length;
     strcpy(in->path, src.path);
     in->source = src.version;
     in->directory = src.directory;
     return 0;
 }
 
-static int read_batch(batch_t *b, entry_t *parents, const char *file) {
+static int read_batch(batch_t *b, entry_t *parents, const char *file, project_t *project) {
     char state[PATH_CAP], journal[PATH_CAP], home[PATH_CAP];
     int error = xdg_path(state, "XDG_STATE_HOME", ".local/state");
     if (!error) error = join_path(journal, state, "szponter");
@@ -1787,7 +1915,7 @@ static int read_batch(batch_t *b, entry_t *parents, const char *file) {
             if (++total > BATCH_BYTES) error = E2BIG;
             else if (!buf[i]) {
                 path[len] = 0;
-                if (parents) error = add_document(b, parents, path, journal, home);
+                if (parents) error = add_document(b, parents, project, path, journal, home);
                 else if (b->count == BATCH_MAX) error = E2BIG;
                 else {
                     /* Keep malformed slots so preview can diagnose later records too. */
@@ -1810,8 +1938,14 @@ static int read_batch(batch_t *b, entry_t *parents, const char *file) {
 }
 
 static int verify_batch(batch_t *b, entry_t *parents) {
+    const file_version_t *dirs = project_dirs(b);
     for (size_t i = 0; i < b->count; ++i) {
         entry_t src = {.version = b->items[i].source, .parent = &parents[i]};
+        if (b->items[i].format == PROJECT_FORMAT) {
+            src.ancestors = dirs;
+            src.base_length = b->items[i].base_length;
+            dirs += project_depth(&b->items[i]);
+        }
         strcpy(src.path, b->items[i].path);
         int error = verify_chain(&src);
         if (error) return error;
@@ -1902,7 +2036,9 @@ static int save_batch(journal_t *j, trash_move_t *plan, batch_t *b) {
     int fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return errno;
     error = private_file(fd, 0);
-    if (!error) error = transfer_bytes(fd, b, sizeof(*b) + b->count * sizeof(intent_t), true);
+    size_t bytes = sizeof(*b) + b->count * sizeof(intent_t);
+    for (size_t i = 0; i < b->count; ++i) bytes += project_depth(&b->items[i]) * sizeof(file_version_t);
+    if (!error) error = transfer_bytes(fd, b, bytes, true);
     if (!error && fsync(fd)) error = errno;
     if (fversion(fd, &temp.version) && !error) error = errno;
     if (close(fd) && !error) error = errno;
@@ -1934,21 +2070,26 @@ static int load_batch(journal_t *j, const char *id, trash_move_t *plan, trash_mo
     struct stat st;
     if (lstat(plan->log.path, &st)) return errno;
     if (!S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(batch_t) ||
-        st.st_size > (off_t)(sizeof(batch_t) + BATCH_MAX * sizeof(intent_t))) return EINVAL;
+        st.st_size > (off_t)(sizeof(batch_t) + BATCH_MAX *
+                             (sizeof(intent_t) + MAX_DEPTH * sizeof(file_version_t)))) return EINVAL;
     batch_t *b = *result = malloc(st.st_size);
     if (!b) return ENOMEM;
     error = read_private(&plan->log, b, st.st_size);
     if (error) return error;
     if (!b->count || b->count > BATCH_MAX || memcmp(id, b->id, 17) ||
-        sizeof(*b) + b->count * sizeof(intent_t) != (size_t)st.st_size) return EINVAL;
+        sizeof(*b) + b->count * sizeof(intent_t) > (size_t)st.st_size) return EINVAL;
+    size_t extra = st.st_size - sizeof(*b) - b->count * sizeof(intent_t);
+    size_t ndirs = 0;
     char home[PATH_CAP];
     error = batch_home(home);
     if (error) return error;
-    bool restore = b->items[0].format == 2;
+    unsigned long format = b->items[0].format;
+    bool restore = format == 2;
+    if (!restore && format != BATCH_FORMAT && format != PROJECT_FORMAT) return EINVAL;
     unsigned long sum = restore ? strtoul(id, NULL, 16) : 0;
     for (size_t i = 0; i < b->count; ++i) {
         intent_t *in = &b->items[i];
-        if (in->format != (restore ? 2 : BATCH_FORMAT) || in->checksum != intent_checksum(in) ||
+        if (in->format != format || in->checksum != intent_checksum(in) ||
             (restore && in->restore_suffix > RESTORE_LIMIT) ||
             (restore ? in->id[16] || !valid_id(in->id) : memcmp(in->id, id, 17)) ||
             batch_paths(in->path, j->dir.path, home) || (*in->volume && !canonical(in->volume)) ||
@@ -1956,12 +2097,19 @@ static int load_batch(journal_t *j, const char *id, trash_move_t *plan, trash_mo
             (restore ? in->metadata.filesystem != in->source.filesystem : !!in->metadata.filesystem) ||
             !in->source.filesystem || in->source.filesystem != in->parent.filesystem ||
             in->directory > 1 || in->shared > 1) return EINVAL;
+        if (format == PROJECT_FORMAT) {
+            size_t len = in->base_length;
+            if (!len || len >= strlen(in->path) || (len > 1 && in->path[len] != '/') ||
+                len != b->items[0].base_length || memcmp(in->path, b->items[0].path, len)) return EINVAL;
+            ndirs += project_depth(in);
+        }
         if (restore)
             for (size_t k = 0; k < i; ++k)
                 if (restore_collision(in, &b->items[k])) return EINVAL;
         sum = (sum ^ in->checksum) * 1099511628211UL;
     }
-    if (sum != b->checksum) return EINVAL;
+    if (extra != ndirs * sizeof(file_version_t)) return EINVAL;
+    if (project_checksum(sum, project_dirs(b), ndirs) != b->checksum) return EINVAL;
     intent_t *cursor = &step->intent;
     error = read_private(&step->log, cursor, sizeof(*cursor));
     if (error) return error;
@@ -2020,7 +2168,10 @@ static int run_batch(journal_t *j, batch_t *b, trash_move_t *plan, trash_move_t 
     static const char *const labels[] = {"planned", "staged", "reserved", "moved", "restored", "removed"};
     int error = 0;
     if (action != LIST && fsync(j->fd)) return errno;
+    const file_version_t *dirs = project_dirs(b);
     for (size_t i = 0; i < b->count; ++i) {
+        const file_version_t *chain = dirs;
+        if (b->items[i].format == PROJECT_FORMAT) dirs += project_depth(&b->items[i]);
         if (i < index || (action == LIST && i > index)) {
             if (action == LIST && batch_line(b->id, i, i < index ? "completed" : "pending", b->items[i].path))
                 return EIO;
@@ -2047,6 +2198,11 @@ static int run_batch(journal_t *j, batch_t *b, trash_move_t *plan, trash_move_t 
         if (!error) error = verify(&step->log);
         if (error) return error;
         error = inspect_move(step, &state);
+        if (!error && step->intent.format == PROJECT_FORMAT && state < MOVED && action != ROLLBACK) {
+            step->src.ancestors = chain;
+            step->src.base_length = step->intent.base_length;
+            error = verify_ancestors(&step->src);
+        }
         if (!error && action != ROLLBACK && state < MOVED &&
             !same(&step->parent.version, &step->intent.parent)) error = EAGAIN;
         if (action == LIST || error) {
@@ -2263,7 +2419,7 @@ static int trash_restore_batch(const char *file, const char *destination, bool p
     batch_t *b = calloc(1, sizeof(*b) + BATCH_MAX * sizeof(intent_t));
     journal_t j = {.fd = -1};
     trash_move_t plan = {0}, step = {0};
-    int error = b ? read_batch(b, NULL, file) : ENOMEM;
+    int error = b ? read_batch(b, NULL, file, NULL) : ENOMEM;
     if (!error && b->count) {
         error = open_journal(&j, NULL, false);
         if (error == ENOENT && j.fd < 0) error = 0;
@@ -2296,12 +2452,33 @@ static int trash_restore_batch(const char *file, const char *destination, bool p
     return error || fflush(stdout) || ferror(stdout);
 }
 
-static int trash_batch(const char *file, bool preview) {
+static int trash_batch(const char *file, bool preview, const char *base) {
     batch_t *b = calloc(1, sizeof(*b) + BATCH_MAX * sizeof(intent_t));
     entry_t *parents = calloc(BATCH_MAX, sizeof(*parents));
     journal_t j = {.fd = -1};
     trash_move_t plan = {0}, step = {0};
-    int error = b && parents ? read_batch(b, parents, file) : ENOMEM;
+    project_t project = {.fd = -1};
+    int error = b && parents ? 0 : ENOMEM;
+    if (!error && base) {
+        error = open_project(&project, base);
+        if (error) report("pin project directory", base, error);
+    }
+    if (!error) error = read_batch(b, parents, file, base ? &project : NULL);
+    if (!error && project.count) {
+        size_t expected = 0;
+        for (size_t i = 0; i < b->count; ++i) expected += project_depth(&b->items[i]);
+        if (expected != project.count) error = EINVAL;
+    }
+    if (!error && project.count) {
+        size_t bytes = project.count * sizeof(file_version_t);
+        batch_t *packed = realloc(b, sizeof(*b) + b->count * sizeof(intent_t) + bytes);
+        if (!packed) error = ENOMEM;
+        else {
+            b = packed;
+            memcpy(b->items + b->count, project.dirs, bytes);
+        }
+    }
+    free(project.dirs);
     if (!error) error = verify_batch(b, parents);
     if (!error && preview) {
         for (size_t i = 0; !error && i < b->count; ++i)
@@ -2312,6 +2489,7 @@ static int trash_batch(const char *file, bool preview) {
         if (!error) {
             snprintf(b->id, sizeof(b->id), "%016lx", key);
             error = plan_batch(b, parents, &j);
+            if (!error && base) b->checksum = project_checksum(b->checksum, project_dirs(b), project.count);
         }
         if (!error) error = publish_batch(&j, b, &plan, &step);
         if (!error) {
@@ -2322,6 +2500,7 @@ static int trash_batch(const char *file, bool preview) {
             fprintf(stderr, "rm: --trash-resume %s or --trash-rollback %s\n", b->id, b->id);
     }
     if (j.fd >= 0 && close(j.fd) && !error) error = errno;
+    if (project.fd >= 0 && close(project.fd) && !error) error = errno;
     free(parents);
     free(b);
     if (error) report("process Trash list", file, error);
@@ -2397,7 +2576,8 @@ static int remove_operand(const char *arg) {
 
 static int usage(void) {
     fprintf(stderr, "Usage: rm [-fiRrdv] [--fsync] [--trash] [--] file...\n"
-                    "       rm --trash [--dry-run] [-v] --files0-from=FILE\n"
+                    "       rm --trash [--dry-run] [-v] [--base-directory=DIR] --files0-from=FILE\n"
+                    "       With DIR, use relative project paths only (no '..' or symbolic links).\n"
                     "       FILE: NUL-terminated paths (- for stdin), up to 4096 paths / 512 KiB\n"
                     "       rm --trash-list\n"
                     "       rm --trash-contents [--ids0]\n"
@@ -2452,7 +2632,7 @@ int main(int argc, char **argv) {
     }
     int count = 0, status = 0;
     bool options = true, preview = false;
-    const char *list = NULL;
+    const char *list = NULL, *base = NULL;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (!options || arg[0] != '-' || !arg[1]) {
@@ -2480,6 +2660,11 @@ int main(int argc, char **argv) {
             list = arg + 14;
             continue;
         }
+        if (!strncmp(arg, "--base-directory=", 17)) {
+            if (base || !arg[17]) return usage();
+            base = arg + 17;
+            continue;
+        }
         const char *flags = arg + 1;
         if (!strcmp(arg, "--recursive")) flags = "r";
         else if (!strcmp(arg, "--force")) flags = "f";
@@ -2499,9 +2684,9 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (list || preview) {
+    if (list || preview || base) {
         if (!list || !trash || count || interactive || force || recursive || directories) return usage();
-        return trash_batch(list, preview);
+        return trash_batch(list, preview, base);
     }
     if (!count && !force) {
         fprintf(stderr, "rm: missing operand\n");
