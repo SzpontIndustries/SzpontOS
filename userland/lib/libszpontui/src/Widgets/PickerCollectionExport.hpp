@@ -35,9 +35,10 @@ struct PickerExportPlan {
                 hit.encoding = point.encoding;
                 if (source.versioned) {
                     hit.expected = v;
-                    char token[66];
-                    snprintf(token, sizeof token, ":%016lx%016lx%016lx%016lx", v.filesystem, v.inode, v.generation, v.changes);
-                    hit.metadata = (point.automatic ? std::string{} : point.encoding) + token;
+                    if (!point.automatic) hit.declared = point.encoding;
+                    hit.metadata = hit.declared + ":";
+                    for (auto word : {v.filesystem, v.inode, v.generation, v.changes})
+                        SzpontDesktop::DocumentLaunch::append_word(hit.metadata, word);
                 }
             }
         }
@@ -68,7 +69,7 @@ struct PickerExportPlan {
             if (dir < 0) return errno;
             file_version_t held{};
             if (fversion(dir, &held)) return errno;
-            if (!PickerIdentity::same(held, plan.parent)) return EAGAIN;
+            if (!picker_revision(held, plan.parent)) return EAGAIN;
             // Writing the journal may have consumed the last free inode.
             if (int error = plan.capacity.probe(folder)) return error;
             // Never stage under the requested name, even for a hidden target.
@@ -76,6 +77,9 @@ struct PickerExportPlan {
             if (name.size() >= 256) return ENAMETOOLONG;
             fd = mkstemp(name.data());
             if (fd < 0) return errno;
+            // Pin our own directory mutation before writing the prepared journal.
+            if (fversion(dir, &plan.parent)) return errno;
+            if (PickerIdentity::same(plan.root, plan.parent)) plan.root = plan.parent;
             if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return errno;
             std::string bytes;
             if (plan.source.report) {
@@ -108,7 +112,7 @@ struct PickerExportPlan {
         if (int error = CollectionRelocation::directories(folder)) return error;
         file_version_t named{};
         if (szpont_lversion(folder.c_str(), &named)) return errno;
-        if (writing && !PickerIdentity::same(named, parent)) return EAGAIN;
+        if (writing && !(source.report ? picker_revision(named, parent) : PickerIdentity::same(named, parent))) return EAGAIN;
         parent = named;
         if (access(folder.c_str(), W_OK | X_OK)) return errno;
         if (folder == profile.directory || PickerIdentity::same(parent, profile.pinned)) return EPERM;
@@ -134,7 +138,7 @@ struct PickerExportPlan {
             if (!CollectionRelocation::safe(base)) return EINVAL;
             if (int rc = CollectionRelocation::directories(base)) return rc;
             if (access(base.c_str(), R_OK | X_OK) || szpont_lversion(base.c_str(), &named)) return errno;
-            if (writing && !PickerIdentity::same(named, root)) return EAGAIN;
+            if (writing && !(source.report ? picker_revision(named, root) : PickerIdentity::same(named, root))) return EAGAIN;
             root = named;
         }
         return 0;
@@ -152,6 +156,51 @@ struct PickerExportPlan {
             if (report_bytes > PickerCollectionImport::max_report_bytes) return EFBIG;
         }
         return 0;
+    }
+
+    // A recovered journal contains the wire declaration, not the decoder's
+    // result. Rebuild it from the pinned bytes, grouping hard links once.
+    int verify_hits(const PickerCollections::Documents &docs) {
+        using Import = PickerCollectionImport;
+        if (int error = measure_report()) return error;
+        Import::Index index;
+        std::vector<Import::Record> rows;
+        auto hits = source.export_hits;
+        std::set<size_t> explicit_rows;
+        bool decode = false;
+        for (auto &hit : hits) {
+            const auto &doc = docs[hit.document];
+            if (source.versioned && (!hit.parse_metadata() || !picker_revision(hit.expected, doc.approved.file.object))) return EAGAIN;
+            auto [it, fresh] = index.emplace(Import::identity(doc.approved.file), rows.size());
+            hit.document = it->second;
+            if (fresh) rows.push_back({doc.path, doc.path, doc.approved});
+            else if (!rows[hit.document].approved.file.same_revision(doc.approved.file)) return EAGAIN;
+            if (!hit.declared.empty()) explicit_rows.insert(hit.document);
+            decode |= hit.state != Import::Hit::Current;
+            hit.state = Import::Hit::Unchecked;
+        }
+        if (decode) source.verify_positions(rows, hits);
+        std::vector<std::string> codecs(rows.size());
+        for (size_t i = 0; i < hits.size(); ++i) {
+            auto &original = source.export_hits[i];
+            const auto &hit = hits[i];
+            if (decode && (hit.state != Import::Hit::Current ||
+                (!original.encoding.empty() && original.encoding != hit.encoding))) return EAGAIN;
+            auto &codec = codecs[hit.document];
+            if (hit.encoding.empty() || (!codec.empty() && codec != hit.encoding)) return EILSEQ;
+            codec = hit.encoding;
+            original.encoding = codec;
+            original.state = Import::Hit::Current;
+            if (decode) original.context = hit.context;
+            // SzpontEdit compares literal declarations per revision. Leave
+            // all-auto reports automatic; unify only mixed declarations.
+            if (hit.declared.empty() && explicit_rows.count(hit.document)) {
+                if (phase != Planned) return EAGAIN;
+                original.metadata.insert(0, codec);
+                original.declared = codec;
+            }
+        }
+        return measure_report();
     }
 
     template<class Verify>
@@ -188,15 +237,7 @@ struct PickerExportPlan {
             }
         }
         if (source.report) {
-            if (int error = measure_report()) return error;
-            std::map<PickerCollectionImport::Key, std::string> interpretations;
-            if (source.versioned) for (const auto &hit : source.export_hits) {
-                const auto &file = docs[hit.document].approved.file;
-                if (!picker_revision(hit.expected, file.object)) return EAGAIN;
-                if (hit.encoding.empty()) continue;
-                auto [it, fresh] = interpretations.emplace(PickerCollectionImport::identity(file), hit.encoding);
-                if (!fresh && it->second != hit.encoding) return EINVAL;
-            }
+            if (int error = verify_hits(docs)) return error;
         }
         // Recovery reuses an already allocated sibling once prepared.
         if (phase == Planned && count) {
@@ -306,7 +347,7 @@ struct PickerCollectionExport : Widget {
             std::vector<ListEntry> rows;
             for (const auto &hit : plan.source.export_hits) {
                 rows.push_back({std::to_string(rows.size() + 1) + ". " + display(plan.records[hit.document]),
-                                hit.line + ":" + hit.column + "  " + hit.encoding + "  " + hit.context, ":file"});
+                                hit.line + ":" + hit.column + "  " + hit.description() + "  " + hit.context, ":file"});
             }
             list->set_entries(std::move(rows), true);
         };
@@ -346,6 +387,7 @@ struct PickerCollectionExport : Widget {
             list->set_entries({});
             message = error == EAGAIN || error == EEXIST ? picker_text("Source or destination changed. Preview again or reload sets.") :
                       error == ENOSPC ? plan.capacity.space_error() :
+                      error == EILSEQ ? picker_text("Select one encoding per document.") :
                       error == EXDEV ? picker_text("Choose a common folder without links or use absolute paths.") :
                       error == EFBIG && source.report ? picker_text("Empty or oversized positions0 report (512 KiB maximum).") :
                       error == EINVAL && source.report && !PickerCollectionImport::positions(plan.target) ?

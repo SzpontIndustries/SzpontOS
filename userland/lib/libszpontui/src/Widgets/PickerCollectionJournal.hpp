@@ -13,6 +13,10 @@ struct PickerCollectionJournal : private PickerJournal {
     struct Stage {
         int fd;
         ~Stage() { if (fd >= 0) close(fd); }
+        bool matches_revision(const file_version_t &expected) const {
+            file_version_t held{};
+            return !fversion(fd, &held) && picker_revision(expected, held);
+        }
         bool finish() {
             int result = close(fd);
             fd = -1;
@@ -66,7 +70,8 @@ struct PickerCollectionJournal : private PickerJournal {
             Stage input{fd};
             PickerCollections next;
             bool ok = !fversion(fd, &next.version) && picker_revision(next.version, record.staged) &&
-                      PickerCollections::load(fd, next) && next.revision == record.epoch;
+                      PickerCollections::load(fd, next) && next.revision == record.epoch &&
+                      input.matches_revision(record.staged);
             if (!input.finish() || !ok) return ProfileSave::Conflict;
             size_t added = 0, removed = 0;
             for (const auto &item : next.sets) added += !current.sets.count(item.first);
@@ -121,7 +126,8 @@ struct PickerCollectionJournal : private PickerJournal {
         record.checksum = record.digest();
         PickerCollections check;
         ok = ok && known && valid_record() && lseek(fd, 0, SEEK_SET) == 0 &&
-             PickerCollections::load(fd, check, &bytes);
+             PickerCollections::load(fd, check, &bytes) && check.revision == next.revision &&
+             output.matches_revision(record.staged);
         if (!output.finish() || !ok) {
             if (known) change(temp, record.staged, false);
             return ProfileSave::Failed;

@@ -103,7 +103,8 @@ struct PickerCollectionMerge : Widget {
         std::string label = hit.included ? "[+] " : "[-] ";
         label += std::to_string(row->cursor + 1) + "/" + std::to_string(row->hit_indices.size()) + " · " +
                  hit.line.substr(hit.line.find_first_not_of('0')) + ":" + hit.column.substr(hit.column.find_first_not_of('0')) +
-                 "  " + hit.encoding + "  ";
+                 "  " + hit.description() + "  ";
+        if (hit.review) label += picker_text("Encoding conflict: ");
         switch (hit.state) {
         case Hit::Current: return label + hit.context;
         case Hit::Stale: return label + picker_text("Document revision differs from the report.");
@@ -225,6 +226,7 @@ struct PickerCollectionMerge : Widget {
             job->operation = edit.operation;
             job->inputs = edit.inputs;
             job->working_base = edit.working_base;
+            job->unavailable_targets = edit.unavailable_targets;
             job->name = edit.name;
             return job;
         }
@@ -314,7 +316,10 @@ struct PickerCollectionMerge : Widget {
                 copy->set_visible(true);
                 copy->set_enabled(edit.selected != 0);
                 copy->set_text(picker_text("Export positions"));
-                if (edit.error.empty()) message = picker_text("Sets merge distinct hits. Export keeps selected hits in report order.");
+                if (edit.error.empty()) message = picker_text("Sets keep repeated hits. Export keeps selected hits in report order.");
+                if (std::any_of(edit.import.reviewed_hits.begin(), edit.import.reviewed_hits.end(),
+                    [](const auto &hit) { return hit.review; }) && (edit.error.empty() || !edit.selected))
+                    message = picker_text("Select one encoding per document.");
                 if (edit.import.collisions && (edit.error.empty() || !edit.selected))
                     message = picker_text("Remap collisions are skipped by default. Include only if both paths mean the same document.");
             } else {
@@ -384,6 +389,8 @@ struct PickerCollectionMerge : Widget {
                 if (r.base < 0) info += picker_text(" new");
                 else if (!CollectionEdit::same(edit.base[r.base], source[i])) info += picker_text(" changed");
                 if (!valid[i]) info += picker_text(" stale");
+                if (!source[i].positions.empty()) info += " · " + source[i].positions.front().encoding + " · " +
+                    picker_text("Hits: ") + std::to_string(source[i].positions.size());
                 return info;
             };
             std::string detail = picker_text("Base ") + (r.base < 0 ? std::string("—") : "#" + std::to_string(r.base + 1)) +
@@ -417,6 +424,13 @@ struct PickerCollectionMerge : Widget {
                     auto &hits = edit.import.reviewed_hits;
                     auto &hit = hits[row.hit_indices[row.cursor]];
                     if (hit.state != PickerCollectionImport::Hit::Current) return;
+                    if (!hit.included && std::any_of(row.hit_indices.begin(), row.hit_indices.end(), [&](size_t index) {
+                        return hits[index].included && hits[index].encoding != hit.encoding;
+                    })) {
+                        message = picker_text("Select one encoding per document.");
+                        update();
+                        return;
+                    }
                     hit.included = !hit.included;
                     row.included = std::any_of(row.hit_indices.begin(), row.hit_indices.end(),
                         [&](size_t index) { return hits[index].included; });

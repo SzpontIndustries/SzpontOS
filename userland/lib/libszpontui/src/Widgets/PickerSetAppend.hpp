@@ -3,7 +3,7 @@
 // The first `prefix` entries are a snapshot of the working list. The rest
 // retain their saved approvals even when the user opts into a newer version.
 struct PickerSetAppend : Widget {
-    PickerCollections::Documents documents;
+    PickerCollections::Documents documents, proposed;
     std::vector<CollectionIssue> issues;
     std::vector<bool> included;
     size_t prefix{}, count{};
@@ -41,16 +41,19 @@ struct PickerSetAppend : Widget {
         for (size_t j = 0; j < prefix; ++j)
             if (documents[j].path == documents[i].path) return j;
         const auto &object = version(i).file.object;
-        for (size_t j = prefix; j < i; ++j) {
-            if (documents[j].path == documents[i].path || PickerIdentity::same(object, version(j).file.object)) return j;
-        }
         for (size_t j = 0; j < prefix; ++j)
-            if (PickerIdentity::same(object, documents[j].approved.file.object)) return j;
+            if (PickerIdentity::same(object, documents[j].approved.file.object) ||
+                PickerIdentity::same(object, version(j).file.object)) return j;
+        for (size_t j = prefix; j < i; ++j)
+            if (documents[j].path == documents[i].path || PickerIdentity::same(object, version(j).file.object)) return j;
         return documents.size();
     }
 
     bool selectable(size_t i) const {
-        return i >= prefix && i < issues.size() && (!issues[i].reason || issues[i].observed) && duplicate(i) >= prefix;
+        if (i < prefix || i >= issues.size() || (issues[i].reason && !issues[i].observed)) return false;
+        auto other = duplicate(i);
+        return other >= prefix || (!issues[other].reason && !issues[i].reason && !documents[i].positions.empty() &&
+            PickerCollectionImport::same_alias_revision(documents[other].approved.file, documents[i].approved.file));
     }
 
     void update_toggle() {
@@ -64,7 +67,7 @@ struct PickerSetAppend : Widget {
     void flip() {
         size_t i = list->selected();
         if (waiting || !selectable(i)) return;
-        if (!included[i]) {
+        if (!included[i] && (issues[i].reason || documents[i].positions.empty())) {
             const auto &identity = version(i).file.object;
             for (size_t j = prefix; j < documents.size(); ++j)
                 if (j != i && (documents[j].path == documents[i].path ||
@@ -92,17 +95,18 @@ struct PickerSetAppend : Widget {
 
     // Recheck against the exact proposal, including individually approved
     // replacements. Never silently commit a smaller subset after a race.
-    bool receive(std::vector<CollectionIssue> checked) {
+    bool receive(std::vector<CollectionIssue> checked, bool folders_changed) {
         waiting = false;
         auto previous = std::move(issues);
         issues = std::move(checked);
-        bool valid = applying;
+        bool valid = applying && !folders_changed;
         for (size_t i = prefix; i < documents.size(); ++i) {
             if (!applying) {
-                included[i] = !issues[i].reason && duplicate(i) == documents.size();
+                included[i] = !issues[i].reason && selectable(i) &&
+                    (duplicate(i) == documents.size() || !documents[i].positions.empty());
             } else if (included[i]) {
                 const auto &expected = previous[i].observed ? *previous[i].observed : documents[i].approved;
-                if (!selectable(i) || !expected.same_parent(version(i)) ||
+                if (!selectable(i) || !expected.parent.same_revision(version(i).parent) ||
                     !expected.file.same_revision(version(i).file)) {
                     included[i] = false;
                     valid = false;
@@ -121,6 +125,8 @@ struct PickerSetAppend : Widget {
         std::vector<ListEntry> rows;
         size_t duplicates = 0, changed = 0, unavailable = 0, fresh = 0;
         count = 0;
+        proposed.assign(documents.begin(), documents.begin() + prefix);
+        std::string error;
         for (size_t i = 0; i < documents.size(); ++i) {
             const auto &doc = documents[i];
             std::string label, detail;
@@ -140,7 +146,18 @@ struct PickerSetAppend : Widget {
                 }
                 if (issues[i].observed) ++changed;
                 else if (issues[i].reason) ++unavailable;
-                label = included[i] ? "+ #" + std::to_string(prefix + ++count) : selectable(i) ? " " : picker_text("Skip");
+                if (included[i]) {
+                    ++count;
+                    auto next = doc;
+                    if (!next.approved.file.same_revision(version(i).file)) next.positions.clear();
+                    next.approved = version(i);
+                    auto before = proposed.size();
+                    if (!CollectionEdit::combine(proposed, next, error)) label = picker_text("Encoding conflict: ") +
+                        (next.positions.empty() ? "" : next.positions.front().encoding);
+                    else label = before == proposed.size() ? picker_text("Apply merge") : "+ #" + std::to_string(proposed.size());
+                } else label = selectable(i) ? " " : picker_text("Skip");
+                if (!doc.positions.empty()) detail += " · " + doc.positions.front().encoding + " · " +
+                    picker_text("Hits: ") + std::to_string(doc.positions.size());
             }
             if (issues[i].reason) {
                 if (!detail.empty()) detail += " · ";
@@ -152,7 +169,7 @@ struct PickerSetAppend : Widget {
         list->set_entries(std::move(rows), true);
         list->set_selected(focus);
         update_toggle();
-        size_t total = prefix + count;
+        size_t total = proposed.size();
         bool over = total > FilePicker::collection_limit;
         summary = std::to_string(total) + "/" + std::to_string(FilePicker::collection_limit) + picker_text(" in list · ") +
                   std::to_string(fresh) + picker_text(" new · ") + std::to_string(duplicates) + picker_text(" duplicates · ") +
@@ -161,7 +178,8 @@ struct PickerSetAppend : Widget {
                   picker_text("Choose changed versions individually. Only the working list will change.");
         clear->set_enabled(count > 0);
         append->set_text(picker_text("Append ") + std::to_string(count));
-        append->set_enabled(count && !over);
+        if (!error.empty()) message = error;
+        append->set_enabled(count && !over && error.empty());
         update();
     }
 

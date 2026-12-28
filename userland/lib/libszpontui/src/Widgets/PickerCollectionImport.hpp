@@ -7,7 +7,7 @@ struct PickerCollectionImport {
     file_version_t version{};
     PickerIdentity source_parent{};
     bool report{}, versioned{}, from_collection{};
-    static constexpr std::string_view header{"\0SZPOS1\0", 8};
+    static constexpr auto header = SzpontDesktop::DocumentLaunch::position_header;
     size_t hit_count{}, unique_count{};
     std::string snapshot{};
     std::vector<std::string> invalid{};
@@ -46,7 +46,7 @@ struct PickerCollectionImport {
     // Imported paths never follow links. A saved target may be a symlink;
     // its own link token is checked independently by the collection worker.
     static bool same_alias_revision(PickerIdentity target, const PickerIdentity &imported) {
-        target.link = {};
+        target.link = imported.link;
         return target.same_revision(imported);
     }
 
@@ -92,31 +92,26 @@ struct PickerCollectionImport {
     struct Hit {
         size_t document{};
         std::string line, column;
-        std::string metadata{}, encoding{}, context{};
+        std::string metadata{}, declared{}, encoding{}, context{};
         file_version_t expected{};
         enum State { Unchecked, Current, Stale, InvalidText, Outside, Limit, Unreadable } state{Unchecked};
-        bool included{};
+        bool included{}, review{};
 
         bool parse_metadata() {
-            auto colon = metadata.find(':');
-            if (colon == metadata.npos || metadata.size() != colon + 65) return false;
-            encoding = metadata.substr(0, colon);
-            if (!encoding.empty() && !CollectedDocument::encoding(encoding)) return false;
-            size_t offset = colon + 1;
-            for (auto word : {&expected.filesystem, &expected.inode, &expected.generation, &expected.changes}) {
-                uint64_t value = 0;
-                for (unsigned i = 0; i < 16; ++i) {
-                    char c = metadata[offset++];
-                    unsigned digit;
-                    if (c >= '0' && c <= '9') digit = c - '0';
-                    else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-                    else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
-                    else return false;
-                    value = (value << 4) | digit;
-                }
-                *word = value;
-            }
-            return expected.filesystem != 0;
+            // The journal also parses on write. Never erase the decoder's
+            // result or rebind a reviewed hit to another source revision.
+            std::string_view hint;
+            file_version_t token{};
+            if (!SzpontDesktop::DocumentLaunch::position_metadata(metadata, hint, token) ||
+                (expected.filesystem && !picker_revision(expected, token))) return false;
+            declared.assign(hint);
+            expected = token;
+            return true;
+        }
+
+        std::string description() const {
+            if (!declared.empty()) return declared;
+            return std::string(picker_text("Automatic")) + (encoding.empty() ? "" : " → " + encoding);
         }
 
         bool operator==(const Hit &other) const {
@@ -125,7 +120,7 @@ struct PickerCollectionImport {
 
         FilePicker::OpenPosition position() const {
             return {strtoull(line.c_str(), nullptr, 10), strtoull(column.c_str(), nullptr, 10),
-                    encoding, !metadata.empty(), metadata.empty() || metadata.front() == ':'};
+                    encoding, !metadata.empty(), declared.empty()};
         }
     };
     std::vector<Hit> reviewed_hits{}, export_hits{};

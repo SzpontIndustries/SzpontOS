@@ -13,6 +13,7 @@
 #include "PickerTimeZone.hpp"
 #include "PickerBookmarkRepair.hpp"
 #include "../../../../szpontdesktop/include/LegacyText.hpp"
+#include "../../../../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../../../../szponter/RevealSelection.hpp"
 #include <sys/wait.h>
 #include <X11/keysym.h>
@@ -2520,7 +2521,7 @@ struct PickerIO {
                     return error;
                 job.issues[i].reason = document_error(error);
             } else if (!doc.approved.same_parent(current) || (job.export_plan && job.export_plan->source.report &&
-                       !job.export_plan->source.from_collection &&
+                       (!job.export_plan->source.from_collection || job.export_plan->writing) &&
                        (job.export_plan->phase == PickerExportPlan::Planned ||
                         !PickerIdentity::same(job.export_plan->parent, current.parent.object)) &&
                        !doc.approved.parent.same_revision(current.parent)))
@@ -2529,7 +2530,11 @@ struct PickerIO {
                 job.issues[i] = {picker_text("File replaced"), current};
             else if (!doc.approved.file.same_revision(current.file))
                 job.issues[i] = {picker_text("File changed"), current};
-            else job.paths.push_back({doc.path, current.file.object, current.parent.object, doc.positions});
+            else {
+                if (job.append_catalogue || (job.export_plan && job.export_plan->source.from_collection && !job.export_plan->writing))
+                    job.documents[i].approved.parent = current.parent;
+                job.paths.push_back({doc.path, current.file.object, current.parent.object, doc.positions});
+            }
         }
         if (job.project && (!PickerCollectionImport::check_folders(job.project->folders, [&] {
                 return generation != job.generation;
@@ -4308,7 +4313,7 @@ struct FilePicker::Content : Widget {
     void check_append(bool commit) {
         auto &panel = *append_review;
         if (!io || !panel.is_visible() || panel.waiting || (busy && active != Action::Refresh) ||
-            (commit && (!panel.count || panel.prefix + panel.count > collection_limit))) return;
+            (commit && (!panel.count || !panel.append->is_enabled() || panel.proposed.size() > collection_limit))) return;
         panel.checking(commit);
         auto job = std::make_unique<PickerIO::Job>();
         job->append_catalogue = saved_sets.version;
@@ -4328,6 +4333,7 @@ struct FilePicker::Content : Widget {
         picker.set_focused_widget(nullptr);
         panel.set_visible(false);
         panel.documents.clear();
+        panel.proposed.clear();
         panel.issues.clear();
         panel.included.clear();
         panel.list->set_entries({});
@@ -4349,18 +4355,24 @@ struct FilePicker::Content : Widget {
             update();
             return;
         }
-        if (!panel.receive(std::move(job.issues))) return;
-        std::vector<CollectedDocument> added;
-        for (size_t i = panel.prefix; i < panel.documents.size(); ++i)
-            if (panel.included[i]) {
-                added.push_back(panel.documents[i]);
-                if (!added.back().approved.file.same_revision(panel.version(i).file)) added.back().positions.clear();
-                added.back().approved = panel.version(i);
-            }
-        for (size_t i = 0; i < panel.prefix; ++i) collection[i].issue = panel.issues[i];
+        bool folders_changed = false;
+        for (size_t i = 0; i < panel.documents.size(); ++i) {
+            auto &parent = panel.documents[i].approved.parent;
+            const auto &now = job.documents[i].approved.parent;
+            if (i < panel.prefix || panel.included[i]) folders_changed |= !parent.same_revision(now);
+            parent = now;
+        }
+        if (!panel.receive(std::move(job.issues), folders_changed)) return;
+        auto added = std::move(panel.proposed);
+        for (size_t i = 0; i < panel.prefix; ++i) {
+            collection[i].issue = panel.issues[i];
+            collection[i].document.positions = std::move(added[i].positions);
+        }
+        added.erase(added.begin(), added.begin() + panel.prefix);
         dismiss_append();
-        append_documents(added);
-        status = unresolved() ? picker_text("Review marked documents before opening.") : picker_text("Added ") + std::to_string(added.size()) + picker_text(" documents.");
+        if (!added.empty()) append_documents(added);
+        else refresh_collection(collected->selected());
+        status = unresolved() ? picker_text("Review marked documents before opening.") : picker_text("Working list updated.");
         collected->set_focus();
         update();
     }
@@ -4695,8 +4707,16 @@ struct FilePicker::Content : Widget {
         } else {
             edit->base = panel.edit.disk;
             if (op == CollectionEdit::Update) {
-                for (const auto &row : panel.rows)
-                    if (row.included) edit->documents.push_back(*panel.candidate(row));
+                for (const auto &row : panel.rows) if (row.included) {
+                    auto include = [&](const CollectedDocument &doc) {
+                        edit->dependencies.push_back(doc);
+                        if (CollectionEdit::combine(edit->documents, doc, panel.message)) return true;
+                        panel.update();
+                        return false;
+                    };
+                    if (row.local >= 0 && panel.edit.local_valid[row.local] && !include(panel.edit.documents[row.local])) return;
+                    if (row.disk >= 0 && panel.edit.disk_valid[row.disk] && !include(panel.edit.disk[row.disk])) return;
+                }
                 if (edit->documents.empty() || edit->documents.size() > collection_limit) return;
                 if (edit->base.empty()) edit->operation = CollectionEdit::Create;
             }
@@ -7089,7 +7109,8 @@ struct FilePicker::Content : Widget {
         if (job->export_plan) {
             busy = false;
             pending_export = job->pending_export;
-            if (job->export_plan->request == PickerExportPlan::Review && !job->error)
+            if (!job->error && (job->export_plan->request == PickerExportPlan::Review ||
+                (job->export_plan->request == PickerExportPlan::Preview && job->export_plan->source.from_collection)))
                 exporter->documents = std::move(job->documents);
             exporter->receive(std::move(*job->export_plan), job->error, job->issues, pending_export);
             auto *focus = picker.focused_widget();
