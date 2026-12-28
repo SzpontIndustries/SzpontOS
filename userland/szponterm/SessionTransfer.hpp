@@ -68,15 +68,27 @@ struct ProjectFolders {
     }
 };
 
-Publication export_project(const FilePicker::SaveTarget &target, const ProjectFolders &project,
+Publication export_project(const FilePicker::SaveTarget &target, const ProjectFolders &project, int &error,
                            const std::function<bool()> &still_current) {
+    error = EINVAL;
     if (project.files0.empty() || !clean_path(target.path) || target.path == "/") return Publication::Failed;
+    error = EAGAIN;
+    if (!still_current()) return Publication::Conflict;
     Profile output(ProfileKind::Sets, target.path);
-    if (!output.pin() || !SzpontDesktop::DocumentLaunch::same_object(output.directory, target.parent))
+    file_version_t before{};
+    if (!output.pin() || szpont_lversion(output.parent.c_str(), &before) ||
+        !SzpontDesktop::DocumentLaunch::same_object(before, target.parent) || target.conflict())
         return Publication::Conflict;
+    if (int rc = ExportRecovery::capacity(output.parent, project.files0.size())) {
+        error = rc;
+        return Publication::Failed;
+    }
     std::string temp = output.parent + (output.parent == "/" ? "" : "/") + ".files0-XXXXXX";
     file_version_t staged{};
-    if (!stage_file(output, temp, project.files0, staged)) return Publication::Failed;
+    if (!stage_file(output, temp, project.files0, staged)) {
+        error = errno;
+        return Publication::Failed;
+    }
 
     // Include the source checks in the namespace epoch guarded by publication.
     // A retry must repeat them, even if only the destination directory changed.
@@ -85,11 +97,12 @@ Publication export_project(const FilePicker::SaveTarget &target, const ProjectFo
         auto epoch = szpont_tree_epoch();
         file_version_t parent{};
         if (!epoch || szpont_lversion(output.parent.c_str(), &parent) ||
-            !SzpontDesktop::DocumentLaunch::same_object(parent, target.parent) || !still_current()) break;
+            !SzpontDesktop::DocumentLaunch::same_object(parent, target.parent) ||
+            parent.changes != before.changes + 1 || !still_current()) break;
         if (!szpont_publish_sibling(temp.c_str(), target.path.c_str(), &staged,
                                     target.version ? &*target.version : nullptr, &parent, epoch))
             return sync_parent_directory(target.path) ? Publication::Saved : Publication::Unsynced;
-        if (errno != EAGAIN) { result = Publication::Failed; break; }
+        if (errno != EAGAIN) { error = errno; result = Publication::Failed; break; }
     }
     output.change(temp, nullptr, staged);
     return result;

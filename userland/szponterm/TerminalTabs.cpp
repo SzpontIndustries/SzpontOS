@@ -1,5 +1,6 @@
 #include "TerminalTabs.hpp"
 #include "DocumentSetImport.hpp"
+#include "../lib/libszpontterminal/src/ExportRecovery.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../szpontdesktop/include/NanoCompletion.hpp"
 #include <sys/wait.h>
@@ -731,14 +732,17 @@ bool stage_file(const Profile &profile, std::string &temp, const std::string &da
     while (offset < data.size()) {
         auto n = write(fd, data.data() + offset, data.size() - offset);
         if (n < 0 && errno == EINTR) continue;
+        if (!n) errno = EIO;
         if (n <= 0) break;
         offset += n;
     }
+    int failure = offset == data.size() ? 0 : (errno ? errno : EIO);
     bool known = !fversion(fd, &staged);
-    bool ok = known && offset == data.size() && !fsync(fd);
-    if (close(fd)) ok = false;
-    if (!ok && known) profile.change(temp, nullptr, staged);
-    return ok;
+    if (!failure && (!known || fsync(fd))) failure = errno;
+    if (close(fd) && !failure) failure = errno;
+    if (failure && known) profile.change(temp, nullptr, staged);
+    if (failure) errno = failure;
+    return !failure;
 }
 
 // SZJ1: profile tag, six mkstemp characters, three LE64 version tuples,
@@ -1703,6 +1707,7 @@ private:
 
 void TerminalTabs::browse_folders(FolderScope scope, Tab origin) {
     if (tabs_.empty() || closing_window_ || dialog_->is_visible()) return;
+    if (scope == FolderScope::Project && failed_project_) return recover_project();
     cancel_drag();
     hide_sessions();
     exporting_folders_ = scope == FolderScope::Project;
@@ -1795,31 +1800,73 @@ bool TerminalTabs::current_folder(const FolderSource &source) const {
            !access(dir.path.c_str(), R_OK | X_OK) && view->working_directory() == dir.path;
 }
 
+struct TerminalTabs::ProjectExport {
+    std::vector<FolderSource> sources;
+    ProjectFolders project;
+    FilePicker::SaveTarget target;
+    int error{};
+};
+
 void TerminalTabs::export_folders(std::vector<FolderSource> sources) {
     hide_sessions();
+    auto job = std::make_shared<ProjectExport>();
+    job->sources = std::move(sources);
+    for (const auto &source : job->sources) if (source.selected) job->project.add(source.directory);
+    pick_project_target(job);
+}
+
+void TerminalTabs::pick_project_target(std::shared_ptr<ProjectExport> job) {
     project_picker_ = std::make_shared<FilePicker>("Save project folders", true, home_directory(), &window_,
         std::vector<FilePicker::Filter>{{"Project folders", {"files0"}}});
     project_picker_->set_save_extension(".files0");
-    project_picker_->on_save().connect([weak = weak_from_this(), sources = std::move(sources)](const FilePicker::SaveTarget &target) {
+    project_picker_->set_save_requirements({job->project.files0.size()});
+    project_picker_->on_save().connect([weak = weak_from_this(), job](const FilePicker::SaveTarget &target) {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || self->closing_window_ || self->retired_) return;
-        ProjectFolders project;
-        for (const auto &source : sources) if (source.selected) project.add(source.directory);
-        auto result = export_project(target, project, [&] {
-            // Even duplicates represent approved live panes. Fail the whole
-            // selection rather than silently changing the reviewed collection.
-            for (const auto &source : sources)
-                if (source.selected && !self->current_folder(source)) return false;
-            return true;
+        job->target = target;
+        self->save_project(job);
+    });
+    project_picker_->on_close.connect([weak = weak_from_this()] {
+        Application::instance()->set_timeout(0, [weak] {
+            auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+            if (!self || !self->project_picker_ || self->project_picker_->is_visible()) return;
+            self->project_picker_.reset();
+            if (self->failed_project_ && !self->dialog_->is_visible()) self->recover_project();
         });
-        if (result == Publication::Conflict)
-            return self->session_notice("A session, folder or destination changed. Review project folders again.");
-        if (result == Publication::Unsynced)
-            return self->session_notice("Project saved, but directory sync failed.");
-        if (result != Publication::Saved) return self->session_notice("Cannot save project folders.");
-        self->session_notice("Saved " + std::to_string(project.identities.size()) + " unique folders to\n" + target.path);
     });
     project_picker_->show();
+}
+
+void TerminalTabs::save_project(std::shared_ptr<ProjectExport> job) {
+    bool stale = false;
+    auto result = export_project(job->target, job->project, job->error, [&] {
+        // Validate even duplicates: each represents a reviewed live pane.
+        for (const auto &source : job->sources) if (source.selected && !current_folder(source)) {
+            stale = true;
+            return false;
+        }
+        return true;
+    });
+    failed_project_.reset();
+    if (stale) return session_notice("A session or folder changed. Review project folders again.");
+    if (result == Publication::Unsynced) return session_notice("Project saved, but directory sync failed.");
+    if (result == Publication::Saved)
+        return session_notice("Saved " + std::to_string(job->project.identities.size()) + " unique folders to\n" + job->target.path);
+    failed_project_ = job;
+    recover_project();
+}
+
+void TerminalTabs::recover_project() {
+    auto job = failed_project_;
+    if (!job || closing_window_ || retired_ || (project_picker_ && project_picker_->is_visible())) return;
+    auto detail = "files0 · " + std::to_string(job->project.files0.size()) + " bytes\n" + job->target.path;
+    dialog_->present(ExportRecovery::reason(job->error), detail,
+        "Save elsewhere…", [this, job] { pick_project_target(job); },
+        "Retry / discard…", [this, job, detail] {
+            dialog_->present("Unsaved project folders", detail,
+                "Retry", [this, job] { save_project(job); },
+                "Discard export", [this] { failed_project_.reset(); });
+        });
 }
 
 void TerminalTabs::open_folders(std::vector<FolderSource> sources) {
@@ -5063,6 +5110,7 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
     bool whole_window = !target || std::all_of(panes.begin(), panes.end(), [&](const Tab &t) {
         return included(t) || t->closing();
     });
+    if (whole_window && failed_project_) return recover_project();
     if (whole_window && (pending_ || !restore_dirs_.empty() || !reopening_.empty())) {
         if (!target) close_after_spawn_ = true;
         // Do not remove the last live tab while its replacement is starting.

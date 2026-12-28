@@ -262,6 +262,11 @@ private:
     std::vector<FolderSource> folder_sources_;
     bool exporting_folders_{};
     std::shared_ptr<SzpontUI::FilePicker> project_picker_;
+    struct ProjectExport;
+    std::shared_ptr<ProjectExport> failed_project_;
+    void pick_project_target(std::shared_ptr<ProjectExport> job);
+    void save_project(std::shared_ptr<ProjectExport> job);
+    void recover_project();
     struct ProjectImport;
     uint64_t project_request_{};
     std::shared_ptr<ProjectImport> project_review_, project_launch_, project_retry_;

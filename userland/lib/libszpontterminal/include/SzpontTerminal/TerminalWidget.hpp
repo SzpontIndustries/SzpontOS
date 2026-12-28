@@ -119,6 +119,7 @@ private:
     void start_export(std::shared_ptr<ExportJob> job);
     void confirm_export();
     void review_export();
+    void retry_export(const std::shared_ptr<ExportJob> &job, bool relocate);
     void find_export(bool startup);
     std::string export_cursor_;
     void focus_input();
