@@ -29,22 +29,35 @@ std::string save_document(Target &target, const Sheet &sheet, bool &published, L
         });
 }
 
-// Export never adopts the published version as a worksheet or draft binding.
-inline std::string export_text(Target &dest, const Target &sheet, const std::vector<Record> &rows,
-                               bool tsv, bool &published, TextEncoding encoding = TextEncoding::Utf8,
-                               bool utf8_bom = false) {
-    published = false;
-    if (rows.empty()) return "Select calculations first.";
+// Protect both the original inode and the active name, even if the file or
+// its containing directory has since been replaced outside the calculator.
+inline std::string check_export_target(const Target &dest, const Target &sheet) {
     if (auto home = std::getenv("HOME"); home && *home == '/') {
         file_version_t recovery{};
         auto path = std::string(home) + "/.szpontcalc-recovery";
         if (!szpont_lversion(path.c_str(), &recovery) && same(recovery, dest.parent))
             return "Choose a destination outside the recovery folder.";
     }
-    if (sheet.version && (dest.path == sheet.path || (dest.version && same(*dest.version, *sheet.version)) ||
-        (same(dest.parent, sheet.parent) && dest.path.substr(dest.path.rfind('/') + 1) ==
-                                           sheet.path.substr(sheet.path.rfind('/') + 1))))
+    if (sheet.path.empty()) return {};
+    const auto leaf = [](const std::string &path) { return path.substr(path.rfind('/') + 1); };
+    file_version_t parent{}, file{};
+    bool active_name = leaf(dest.path) == leaf(sheet.path) &&
+        (same(dest.parent, sheet.parent) ||
+         (!szpont_lversion(folder(sheet.path).c_str(), &parent) && same(dest.parent, parent)));
+    bool active_inode = dest.version && ((sheet.version && same(*dest.version, *sheet.version)) ||
+        (!szpont_lversion(sheet.path.c_str(), &file) && same(*dest.version, file)));
+    if (dest.path == sheet.path || active_name || active_inode)
         return "Choose a destination other than the current worksheet.";
+    return {};
+}
+
+// Export never adopts the published version as a worksheet or draft binding.
+inline std::string export_text(Target &dest, const Target &sheet, const std::vector<Record> &rows,
+                               bool tsv, bool &published, TextEncoding encoding = TextEncoding::Utf8,
+                               bool utf8_bom = false) {
+    published = false;
+    if (rows.empty()) return "Select calculations first.";
+    if (auto error = check_export_target(dest, sheet); !error.empty()) return error;
     std::string bytes;
     auto error = encode_transfer(encode_text(rows, tsv), encoding, bytes, utf8_bom);
     if (!error.empty()) return error;

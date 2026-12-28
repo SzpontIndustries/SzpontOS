@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
+#include <spawn.h>
+#include <sys/wait.h>
 
 using namespace SzpontUI;
 
@@ -263,7 +265,7 @@ protected:
     }
 };
 
-class RowList final : public ListBox {
+class RowList : public ListBox {
 public:
     // ListBox exposes bulk selection through its filtered Select All action.
     // Keep it local so restoring marks never generates another checkpoint.
@@ -275,22 +277,23 @@ public:
         restoring_ = nullptr;
     }
     bool restoring() const { return restoring_ != nullptr; }
-private:
+protected:
     const std::vector<size_t> *restoring_{};
     bool can_mark(int i) const override {
         return !restoring_ || std::binary_search(restoring_->begin(), restoring_->end(), static_cast<size_t>(i));
     }
 };
 
-class ReviewList final : public ListBox {
+class ReviewList final : public RowList {
 public:
     std::optional<CalcDocument::TextTransfer> transfer;
     bool clipboard{};
     bool importing() const { return clipboard || transfer->source.version.has_value(); }
+    bool exporting_rows() const { return transfer && !transfer->rows.empty() && !importing(); }
 private:
     bool can_mark(int i) const override {
-        return !transfer || transfer->rows.empty() ||
-               (static_cast<size_t>(i) < transfer->rows.size() && !transfer->rows[i].result.empty());
+        return RowList::can_mark(i) && (!transfer || transfer->rows.empty() ||
+               (static_cast<size_t>(i) < transfer->rows.size() && !transfer->rows[i].result.empty()));
     }
 };
 
@@ -365,9 +368,10 @@ public:
                 "Working copy…", [this] { replace(true, true); }, "Text…", [this] { import_text(); });
         });
         tools_[6]->on_click.connect([this] {
+            if (review_->exporting_rows()) return export_worksheet();
             if (review_->is_visible()) return export_work();
-            dialog_->present("Export", "Working copies include unfinished input and undo/redo history.",
-                "Working copy…", [this] { export_work(); }, "Text…", [this] { select_export(); });
+            dialog_->present("Export", "Export rows as a worksheet, TXT or TSV.\nWorking copies also include input and history.",
+                "Working copy…", [this] { export_work(); }, "Select rows…", [this] { select_export(); });
         });
         tools_[7]->on_click.connect([this] { import_sheets(); });
         tools_[8]->on_click.connect([this] { recent(); });
@@ -423,7 +427,17 @@ public:
         refresh_title();
         startup_drafts_ = busy();
         if (!startup_drafts_) drafts(true);
-        auto monitor = Application::instance()->set_interval(200, [this] { check_disk(); });
+        auto monitor = Application::instance()->set_interval(200, [this] {
+            for (auto it = copies_.begin(); it != copies_.end();) {
+                int status = 0;
+                auto result = waitpid(*it, &status, WNOHANG);
+                if (result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 127)
+                    report("Cannot start another calculator. Open the exported file manually.");
+                if (result > 0 || (result < 0 && errno == ECHILD)) it = copies_.erase(it);
+                else ++it;
+            }
+            check_disk();
+        });
         auto timer = Application::instance()->set_interval(2000, [this] {
             if (busy() || review_->is_visible() || closed_) return;
             if (startup_drafts_) {
@@ -457,10 +471,10 @@ public:
         for (auto &button : actions_) button->set_visible(reviewing);
         if (reviewing) {
             history_->set_visible(false);
-            if (sheet_.review || stale_ || locating_ || comparing_) {
+            if (review_->exporting_rows() || sheet_.review || stale_ || locating_ || comparing_) {
                 tools_[6]->set_visible(true);
                 tools_[6]->set_bounds({width() - pad - ui_px(145), pad, ui_px(145), row});
-                tools_[6]->set_text("Working copy…");
+                tools_[6]->set_text(review_->exporting_rows() ? "Save worksheet…" : "Working copy…");
             }
             int cell = (width() - 2 * pad - 3 * gap) / 4;
             for (int i = 0; i < 4; ++i)
@@ -864,6 +878,7 @@ private:
     }
 
     void end_review() {
+        tools_[6]->set_enabled(!working_);
         versions_.clear();
         version_index_.reset();
         recent_.reset();
@@ -1697,15 +1712,17 @@ private:
 
     void transfer_heading() {
         auto count = review_->selected_indices().size();
-        heading_ = (review_->clipboard ? std::string("Clipboard") :
-                    std::string(review_->importing() ? "Import " : "Export ") +
-                    review_->transfer->format_name()) + " · " + std::to_string(count) + " selected";
+        heading_ = (review_->clipboard ? std::string("Clipboard") : review_->importing() ?
+                    std::string("Import ") + review_->transfer->format_name() : "Export") +
+                    " · " + std::to_string(count) + " selected";
+        if (review_->exporting_rows()) heading_ += std::string(" · TXT/TSV: ") + review_->transfer->format_name();
         const auto &data = *review_->transfer;
         if (data.invalid) heading_ += " · " + std::to_string(data.invalid) + " invalid";
         if (data.mismatches) heading_ += " · " + std::to_string(data.mismatches) + " recalculated";
         heading_ += " · Ctrl+A all valid";
         actions_[0]->set_enabled(count != 0);
         actions_[1]->set_enabled(count != 0);
+        if (review_->exporting_rows()) tools_[6]->set_enabled(count != 0 && !working_);
         update();
     }
 
@@ -1717,7 +1734,14 @@ private:
         review_->set_multiple(true);
         show_review(std::move(entries), {}, importing ? "Append" : "Export TXT…",
                     importing ? "Replace…" : "Export TSV…", "Clear selection");
-        if (!importing) review_->set_selected(static_cast<int>(selected_row().value_or(0)));
+        if (!importing) {
+            review_->set_selected(static_cast<int>(selected_row().value_or(0)));
+            std::vector<size_t> marks;
+            for (auto index : history_->selected_indices())
+                if (static_cast<size_t>(index) < sheet_.records.size()) marks.push_back(sheet_.records.size() - 1 - index);
+            std::sort(marks.begin(), marks.end());
+            if (marks.size() > 1) review_->restore_marks(marks);
+        }
         actions_[3]->set_text(clipboard ? "Cancel" : "Encoding…");
         transfer_heading();
     }
@@ -1875,8 +1899,7 @@ private:
         data.encoding = formats[index].encoding;
         data.utf8_bom = data.encoding == Encoding::Utf8 && formats[index].bom;
         if (!review_->importing()) {
-            for (const auto &row : sheet_.records) data.add(data.rows.size() + 1, row);
-            return show_transfer(std::move(data));
+            return show_export(std::move(data));
         }
         command([this, data = std::move(data)](CalcDocument::Draft &) mutable -> Action {
             auto error = CalcDocument::preview_text(data, [](const auto &text, auto &result) -> std::string {
@@ -1957,7 +1980,75 @@ private:
     void select_export() {
         if (busy() || review_->is_visible()) return;
         if (sheet_.records.empty()) return report("No calculations to export.");
-        choose_encoding();
+        CalcDocument::TextTransfer data;
+        data.encoding = Encoding::Utf8;
+        show_export(std::move(data));
+    }
+
+    void show_export(CalcDocument::TextTransfer data) {
+        for (const auto &row : sheet_.records) data.add(data.rows.size() + 1, row);
+        show_transfer(std::move(data));
+    }
+
+    void open_export(const CalcDocument::Target &dest) {
+        std::vector<std::string> args{"/usr/bin/szpontcalc", dest.path};
+        if (!CalcDocument::current(dest) ||
+            !SzpontDesktop::DocumentLaunch::attach(args, {{dest.path, *dest.version, dest.parent}}))
+            return report("Export changed or unavailable. Choose the file again.");
+        char *argv[]{args[0].data(), args[1].data(), args[2].data(), nullptr};
+        pid_t pid;
+        if (posix_spawn(&pid, argv[0], nullptr, nullptr, argv, environ))
+            return report("Cannot start another calculator. Open the exported file manually.");
+        copies_.push_back(pid);
+    }
+
+    void finish_export(CalcDocument::Target dest, size_t count, const std::string &error, bool published) {
+        if (!error.empty()) {
+            if (!published) return dialog_->present("Worksheet not saved", error + "\nChoose the destination again.", "OK", {});
+            // The rename already happened. Never repeat it to retry a directory sync.
+            return dialog_->present("Export not confirmed", "File published, but durability or identity is uncertain.\n" + dest.path,
+                "Retry sync", [this, dest, count] {
+                    command([this, dest, count](CalcDocument::Draft &) {
+                        auto problem = CalcDocument::confirm_sync(dest);
+                        return [this, dest, count, problem] { finish_export(dest, count, problem, true); };
+                    }, true);
+                });
+        }
+        end_review();
+        dialog_->present("Worksheet saved", std::to_string(count) + " calculations. Open in a new window?\n" + dest.path,
+                         "Open", [this, dest] { open_export(dest); }, "Stay here", {});
+    }
+
+    void write_export(CalcDocument::Target dest, std::string bytes, size_t count) {
+        command([this, dest, source = sheet_.target, bytes = std::move(bytes), count](CalcDocument::Draft &) mutable {
+            bool published = false;
+            auto error = CalcDocument::check_export_target(dest, source);
+            if (error.empty()) error = CalcDocument::save_sheet(dest, bytes, published);
+            return [this, dest, count, error, published] { finish_export(dest, count, error, published); };
+        }, true);
+    }
+
+    void export_worksheet() {
+        if (busy() || review_->selected_indices().empty()) return;
+        const auto &selected = review_->selected_indices();
+        Worksheet copy;
+        for (int index : selected) {
+            const auto &row = review_->transfer->rows[index];
+            if (!copy.append(row.expression, row.result))
+                return dialog_->present("Worksheet limit", "Select fewer calculations.", "OK", {});
+        }
+        picker_ = std::make_shared<FilePicker>("Save selected calculations as worksheet", true, "", window(),
+            std::vector<FilePicker::Filter>{{"SzpontCalc worksheet", {"txt"}}});
+        picker_->set_save_extension("txt");
+        picker_->on_save().connect([this, bytes = copy.serialize(), count = copy.records.size()](const auto &dest) {
+            if (!dest.version) return write_export(dest, bytes, count);
+            auto error = CalcDocument::check_export_target(dest, sheet_.target);
+            if (!error.empty()) return dialog_->present("Cannot replace worksheet", error, "OK", {});
+            // Carry the picker-approved identity through consent, never resolve a fresh target.
+            dialog_->present("Replace existing file?", "Replace all contents with the selected calculations?\n" + dest.path,
+                "Replace", [this, dest, bytes, count] { write_export(dest, bytes, count); });
+        });
+        picker_->show();
     }
 
     void export_selection(std::vector<CalcDocument::Record> rows, bool tsv) {
@@ -2394,6 +2485,7 @@ private:
     bool working_{}, switching_{}, checking_{}, closed_{}, close_requested_{};
     bool draft_failed_{}, checkpoint_pending_{}, changed_{}, stale_{}, startup_drafts_{};
     Worksheet sheet_;
+    std::vector<pid_t> copies_;
     std::string result_, error_;
     CalcDocument::Executor io_;
 };
