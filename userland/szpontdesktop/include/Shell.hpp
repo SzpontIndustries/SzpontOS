@@ -14,6 +14,7 @@
 
 namespace SzpontDesktop {
 struct PinnedDocumentImport;
+struct PinnedDocumentExport;
 
 class WindowManager;
 class ClipboardManager;
@@ -196,7 +197,9 @@ public:
     enum class HistoryStatus { Loading, Ready, Saving, Retrying, Unavailable };
     void set_recent(const std::vector<std::string> &ids, bool enabled, HistoryStatus status);
     void recover_searches(bool discard = false);
-    bool searches_pending() const { return searches_busy() || saved_->pending() || deferred_save_; }
+    bool pin_export_pending() const;
+    void resume_pin_export();
+    bool searches_pending() const { return searches_busy() || pin_export_pending() || saved_->pending() || deferred_save_; }
     bool searches_busy() const { return saved_job_ || export_job_ || pin_job_ || failure_job_; }
     const char *search_status() const;
     std::function<void()> on_search_status;
@@ -263,6 +266,12 @@ private:
     std::optional<PinnedDocuments::Entry> pin_preview_;
     std::optional<PinnedDocumentRelocation> relocation_;
     std::shared_ptr<PinnedDocumentImport> pin_batch_;
+    std::shared_ptr<PinnedDocumentExport> pin_export_;
+    std::shared_ptr<SzpontUI::Button> export_pins_;
+    void start_pin_export();
+    void show_pin_export(int index);
+    void mark_export(bool all);
+    void pick_pin_project(bool save);
     std::shared_ptr<SzpontUI::Button> paste_pins_;
     bool reading_pins_{};
     void read_pin_batch(bool apply);
@@ -284,7 +293,8 @@ private:
     enum class PinEdit { Rename, Remove, Up, Down, Bind };
     void edit_pin(PinEdit edit);
     void run_pins(int index, std::optional<PinnedDocuments::List> next = {},
-                  std::optional<PinnedDocuments::Entry> add = {}, bool apply = false);
+                  std::optional<PinnedDocuments::Entry> add = {}, bool apply = false,
+                  SzpontUI::FilePicker::SaveTarget target = {});
     void poll_pins();
     void run_saved(std::function<Save(SavedDocumentSearches &)> work, std::function<void(Save)> finish = {},
                    bool defer_on_failure = true);

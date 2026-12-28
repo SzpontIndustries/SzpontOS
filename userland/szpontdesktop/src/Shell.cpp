@@ -3,6 +3,7 @@
 #include "LauncherCollectionRecovery.hpp"
 #include "LauncherCollectionImport.hpp"
 #include "PinnedDocumentImport.hpp"
+#include "PinnedDocumentExport.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontSession/session_clock.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
@@ -1087,7 +1088,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     set_override_redirect(true);
     set_visible(false);
     add_child(search_);
-    for (auto *button : {&pins_button_, &pin_open_, &pin_up_, &pin_down_, &unpin_, &pin_rename_, &pin_bind_, &repair_pins_, &paste_pins_}) {
+    for (auto *button : {&pins_button_, &pin_open_, &pin_up_, &pin_down_, &unpin_, &pin_rename_, &pin_bind_, &repair_pins_, &paste_pins_, &export_pins_}) {
         *button = std::make_shared<Button>();
         add_child(*button);
     }
@@ -1096,22 +1097,40 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     add_child(pin_label_);
     add_child(pin_path_);
     pins_button_->on_click.connect([this] { toggle_pins(); });
-    repair_pins_->on_click.connect([this] { toggle_relocation(); });
+    export_pins_->on_click.connect([this] { start_pin_export(); });
+    repair_pins_->on_click.connect([this] { pin_batch_ ? pick_pin_project(false) : toggle_relocation(); });
     paste_pins_->on_click.connect([this] { read_pin_batch(false); });
     pin_open_->on_click.connect([this] {
+        if (pin_export_) return pick_pin_project(true);
         if (pin_batch_) return read_pin_batch(true);
         relocation_ ? preview_relocation(true) : check_pin(true);
     });
-    pin_up_->on_click.connect([this] { relocation_ ? mark_relocation(false) : edit_pin(PinEdit::Up); });
+    pin_up_->on_click.connect([this] {
+        if (pin_export_) return mark_export(false);
+        relocation_ ? mark_relocation(false) : edit_pin(PinEdit::Up);
+    });
     pin_down_->on_click.connect([this] {
+        if (pin_export_) return mark_export(true);
         if (!relocation_) return edit_pin(PinEdit::Down);
         for (auto &row : relocation_->rows)
             if (row.state == PinnedDocumentRelocation::State::Match) row.selected = true;
         show_relocation(list_->selected());
     });
-    unpin_->on_click.connect([this] { relocation_ ? mark_relocation(true) : edit_pin(PinEdit::Remove); });
-    pin_rename_->on_click.connect([this] { edit_pin(PinEdit::Rename); });
+    unpin_->on_click.connect([this] {
+        if (pin_export_) {
+            pin_export_.reset();
+            return run_pins(0);
+        }
+        relocation_ ? mark_relocation(true) : edit_pin(PinEdit::Remove);
+    });
+    pin_rename_->on_click.connect([this] {
+        if (!pin_export_) return edit_pin(PinEdit::Rename);
+        pin_export_->base.clear();
+        pin_export_->base_version = {};
+        run_pins(list_->selected());
+    });
     pin_bind_->on_click.connect([this] {
+        if (pin_export_) return pick_pin_project(false);
         if (pin_batch_) {
             bool select = !pin_batch_->count();
             for (auto &row : pin_batch_->rows) row.selected = select && row.target;
@@ -1126,7 +1145,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     pin_path_->on_return_pressed.connect([this](const std::string &) { relocation_ ? preview_relocation() : check_pin(false); });
     pin_path_->on_text_changed.connect([this](const std::string &) {
         pin_preview_.reset();
-        if (!browsing_pins_ || pin_batch_) return;
+        if (!browsing_pins_ || pin_batch_ || pin_export_) return;
         if (relocation_) return invalidate_relocation();
         pin_status_ = shell_text("Enter an absolute path and preview it", "Podaj ścieżkę bezwzględną i sprawdź ją");
         update_button();
@@ -1257,6 +1276,8 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
 }
 
 struct LauncherWindow::PinJob {
+    std::shared_ptr<PinnedDocumentExport> project;
+    FilePicker::SaveTarget target;
     PinnedDocuments profile;
     std::shared_ptr<PinnedDocumentImport> batch;
     std::atomic<bool> cancelled{};
@@ -1274,7 +1295,15 @@ struct LauncherWindow::PinJob {
 
     static void *run(void *arg) {
         auto &job = *static_cast<PinJob *>(arg);
-        if (job.batch && job.batch->source) {
+        if (job.project) {
+            try {
+                if (job.apply) job.project->result = job.project->save(job.target);
+                else job.project->preview();
+            } catch (const std::bad_alloc &) {
+                if (!job.apply) job.project->rows.clear();
+                job.project->result = SearchCollectionExport::Result::Failed;
+            }
+        } else if (job.batch && job.batch->source) {
             job.result = job.apply ? job.batch->apply_manifest(job.profile, job.cancelled)
                                    : job.batch->preview_manifest(job.profile, job.cancelled);
         } else if (job.batch) {
@@ -1301,10 +1330,14 @@ struct LauncherWindow::PinJob {
 };
 
 void LauncherWindow::run_pins(int index, std::optional<PinnedDocuments::List> next,
-                              std::optional<PinnedDocuments::Entry> add, bool apply) {
+                              std::optional<PinnedDocuments::Entry> add, bool apply, FilePicker::SaveTarget target) {
     if (pin_job_) return;
     auto job = std::make_shared<PinJob>();
     job->profile = pins_;
+    if (browsing_pins_ && pin_export_) {
+        job->project = std::make_shared<PinnedDocumentExport>(*pin_export_);
+        job->target = std::move(target);
+    }
     if (pin_batch_) job->batch = std::make_shared<PinnedDocumentImport>(*pin_batch_);
     job->relocation = relocation_;
     job->apply = apply;
@@ -1315,6 +1348,7 @@ void LauncherWindow::run_pins(int index, std::optional<PinnedDocuments::List> ne
     pin_job_ = job;
     if (pthread_create(&job->thread, nullptr, PinJob::run, job.get())) {
         pin_job_.reset();
+        if (job->project && !apply) pin_export_.reset();
         if (!apply) pin_batch_.reset();
         export_status_ = shell_text("Cannot start pin update", "Nie można zaktualizować przypięć");
         pin_status_ = export_status_;
@@ -1337,6 +1371,32 @@ void LauncherWindow::poll_pins() {
     pin_timer_ = 0;
     auto job = std::move(pin_job_);
     pthread_join(job->thread, nullptr);
+    if (job->project) {
+        using Result = SearchCollectionExport::Result;
+        auto result = job->project->result;
+        if (result == Result::Saved || result == Result::Unsynced) {
+            pin_export_.reset();
+            pin_status_ = result == Result::Saved ? shell_text("Project saved", "Zapisano projekt") :
+                shell_text("Published; disk sync unconfirmed", "Zapisano bez potwierdzenia synchronizacji");
+            if (browsing_pins_) {
+                std::vector<ListEntry> rows;
+                for (const auto &e : pins_.entries) rows.push_back({e.label, e.file.path, e.folder ? ":folder" : ":file"});
+                auto status = pin_status_;
+                list_->set_entries(std::move(rows));
+                list_->set_selected(job->index);
+                select_pin(job->index);
+                pin_status_ = status;
+            }
+        } else if (pin_export_) {
+            pin_export_ = std::move(job->project);
+            if (result != Result::Failed && result != Result::Conflict) pin_export_->frozen = false;
+            if (browsing_pins_) show_pin_export(job->index);
+        } else if (browsing_pins_) return run_pins(0);
+        update_button();
+        update();
+        if (on_search_status) on_search_status();
+        return;
+    }
     bool same_profile = pins_.entries == job->profile.entries;
     pins_ = std::move(job->profile);
     const char *message = nullptr;
@@ -1411,7 +1471,7 @@ void LauncherWindow::cancel_pin_batch() {
 }
 
 void LauncherWindow::read_pin_batch(bool apply) {
-    if (!browsing_pins_ || relocation_ || reading_pins_ || pin_job_ || apply != bool(pin_batch_)) return;
+    if (!browsing_pins_ || pin_export_ || relocation_ || reading_pins_ || pin_job_ || apply != bool(pin_batch_)) return;
     if (apply) {
         auto n = pin_batch_->count();
         if (!pin_batch_->ready() || !n || n + pins_.entries.size() > PinnedDocuments::limit) return;
@@ -1467,7 +1527,108 @@ void LauncherWindow::show_pin_batch(int index) {
     select_pin(index);
 }
 
+bool LauncherWindow::pin_export_pending() const { return pin_export_ && pin_export_->frozen; }
+
+void LauncherWindow::resume_pin_export() {
+    if (!pin_export_pending()) return;
+    browsing_pins_ = true;
+    show_pin_export(0);
+    list_->set_focus();
+}
+
+void LauncherWindow::start_pin_export() {
+    if (!browsing_pins_ || pin_export_ || pin_job_ || reading_pins_ || pin_batch_ || relocation_ || pins_.entries.empty()) return;
+    pin_export_ = std::make_shared<PinnedDocumentExport>();
+    pin_export_->profile = pins_;
+    run_pins(list_->selected());
+}
+
+void LauncherWindow::show_pin_export(int index) {
+    using State = PinnedDocumentExport::State;
+    using Result = SearchCollectionExport::Result;
+    const auto &draft = *pin_export_;
+    std::vector<ListEntry> items;
+    for (size_t i = 0; i < draft.rows.size(); ++i) {
+        const auto &pin = draft.profile.entries[i];
+        const auto &row = draft.rows[i];
+        std::string title = row.selected ? "[x] " : "[ ] ";
+        title += row.state == State::Missing ? shell_text("Missing or unreadable", "Brak lub niedostępny") :
+                 row.state == State::Replaced ? shell_text("Changed", "Zmieniony") :
+                 row.state == State::Outside ? shell_text("Outside base", "Poza bazą") :
+                 shell_text("Available", "Dostępny");
+        items.push_back({title + " · " + pin.label, row.path, pin.folder ? ":folder" : ":file"});
+    }
+    list_->set_entries(std::move(items), true);
+    list_->set_selected(index);
+    pin_label_->set_text(draft.base.empty() ? shell_text("Absolute paths", "Ścieżki bezwzględne") : draft.base);
+    select_pin(index);
+    pin_status_ = pin_job_ ? search_status() : draft.profile_changed ? shell_text("Pins changed; reload the list", "Przypięcia zmienione. Wczytaj ponownie") :
+        draft.result == Result::Conflict ? shell_text("Name conflict. Choose another destination.", "Konflikt nazwy. Wybierz inny cel.") :
+        draft.result == Result::Failed ? shell_text("Check free space and permissions. Retry.", "Sprawdź miejsce i uprawnienia. Ponów zapis.") :
+        draft.result == Result::BaseChanged ? shell_text("Base changed. Select again.", "Baza zmieniona. Wybierz ponownie.") :
+        draft.result == Result::Stale ? shell_text("Missing or changed item. Check selection.", "Brak lub zmiana obiektu. Sprawdź wybór.") :
+        draft.result == Result::Alias ? shell_text("Two pins refer to the same object", "Dwa przypięcia wskazują ten sam obiekt") :
+        draft.count() && !draft.ready() ? shell_text("Review unavailable or outside items", "Sprawdź niedostępne wpisy lub wpisy poza bazą") :
+        shell_text("Select files and folders in list order", "Wybierz pliki i katalogi w kolejności listy");
+    update_button();
+    update();
+}
+
+void LauncherWindow::mark_export(bool all) {
+    if (!pin_export_ || pin_job_ || pin_export_->frozen) return;
+    auto &rows = pin_export_->rows;
+    int i = list_->selected();
+    if (all) {
+        bool select = !pin_export_->count();
+        for (auto &row : rows) row.selected = select;
+    } else if (i >= 0 && size_t(i) < rows.size()) rows[i].selected = !rows[i].selected;
+    if (pin_export_->result == SearchCollectionExport::Result::Alias)
+        pin_export_->result = SearchCollectionExport::Result::Ready;
+    show_pin_export(i);
+}
+
+void LauncherWindow::pick_pin_project(bool save) {
+    if (project_timer_ || pin_job_ || !browsing_pins_ || !is_visible()) return;
+    if (save && (!pin_export_ || !pin_export_->ready())) return;
+    if (!suspend_launcher()) return;
+    if (save) {
+        project_picker_ = std::make_shared<FilePicker>(shell_text("Save pin project", "Zapisz projekt przypięć"), true, "pins.files0");
+        project_picker_->set_save_extension(".files0");
+        project_picker_->on_save().connect([this](const FilePicker::SaveTarget &target) {
+            pin_export_->frozen = true;
+            run_pins(list_->selected(), {}, {}, true, target);
+        });
+    } else {
+        std::string initial = pin_export_ ? pin_export_->base : pin_batch_->root;
+        if (initial.empty() && pin_export_) initial = pin_export_->common_parent();
+        project_picker_ = std::make_shared<FilePicker>(shell_text("Choose base folder", "Wybierz katalog bazowy"), false, initial);
+        project_picker_->choose_directory().connect([this](const std::string &path, file_version_t version) {
+            if (path.empty()) return;
+            if (pin_export_) {
+                pin_export_->base = path;
+                pin_export_->base_version = version;
+                run_pins(list_->selected());
+            } else {
+                auto batch = std::make_shared<PinnedDocumentImport>();
+                batch->source = pin_batch_->source;
+                batch->root = path;
+                batch->root_version = version;
+                pin_batch_ = std::move(batch);
+                run_pins(0);
+            }
+        });
+    }
+    show_export_dialog(*project_picker_);
+    project_timer_ = Application::instance()->set_interval(30, [this] { poll_project(); });
+}
+
 void LauncherWindow::toggle_pins() {
+    if (browsing_pins_ && pin_export_) {
+        if (pin_export_pending()) return dismiss();
+        if (pin_job_) return;
+        pin_export_.reset();
+        return run_pins(0);
+    }
     if (reading_pins_ || pin_batch_) {
         cancel_pin_batch();
         list_->set_entries({});
@@ -1490,6 +1651,11 @@ void LauncherWindow::toggle_pins() {
     browsing_pins_ = !browsing_pins_;
     pin_preview_.reset();
     if (browsing_pins_) {
+        if (pin_export_) {
+            show_pin_export(0);
+            list_->set_focus();
+            return;
+        }
         list_->set_entries({});
         pin_label_->set_text({});
         pin_path_->set_text({});
@@ -1588,6 +1754,11 @@ void LauncherWindow::mark_relocation(bool confirm) {
 }
 
 void LauncherWindow::select_pin(int index) {
+    if (pin_export_) {
+        pin_path_->set_text(index >= 0 && size_t(index) < pin_export_->rows.size() ? pin_export_->rows[index].path : "");
+        update_button();
+        return update();
+    }
     if (pin_batch_) {
         auto &batch = *pin_batch_;
         if (index < 0 || size_t(index) >= batch.rows.size()) return;
@@ -1630,6 +1801,7 @@ void LauncherWindow::select_pin(int index) {
 
 void LauncherWindow::check_pin(bool open) {
     if (reading_pins_) return;
+    if (pin_export_) return mark_export(false);
     if (pin_batch_) return edit_pin(PinEdit::Remove);
     if (relocation_) return mark_relocation(false);
     int index = list_->selected();
@@ -1916,6 +2088,8 @@ struct LauncherWindow::SavedJob {
 };
 
 const char *LauncherWindow::search_status() const {
+    if (pin_export_pending()) return pin_job_ ? shell_text("Saving pin project…", "Zapis projektu przypięć…") :
+        shell_text("Pin project not saved", "Nie zapisano projektu przypięć");
     if (failure_job_) return shell_text("Checking documents…", "Sprawdzanie dokumentów…");
     if (pin_job_) return shell_text("Updating pins…", "Aktualizacja przypięć…");
     if (export_job_) return shell_text("Saving document list…", "Zapisywanie listy dokumentów…");
@@ -2763,7 +2937,7 @@ private:
 
 void LauncherWindow::open_project() {
     if (project_timer_ || !is_visible()) return;
-    if (browsing_pins_ ? (pin_job_ || reading_pins_ || pin_batch_ || relocation_) : !on_collection_reports) return;
+    if (browsing_pins_ ? (pin_job_ || reading_pins_ || pin_batch_ || relocation_ || pin_export_) : !on_collection_reports) return;
     if (!suspend_launcher()) return;
     auto title = shell_text("Choose one project", "Wybierz jeden projekt");
     std::vector<std::string> formats{"files0"};
@@ -3508,9 +3682,10 @@ void LauncherWindow::update_button() {
     bool showing = reviewing_ || !action_app_.empty();
     reports_button_->set_visible(!files_ && !recent_ && !showing && !browsing_pins_ && bool(on_collection_reports));
     reports_button_->set_text(shell_text("Reports (F12)", "Raporty (F12)"));
-    project_button_->set_visible(reports_button_->is_visible() || (browsing_pins_ && !relocation_ && !pin_batch_));
+    bool plain_pins = browsing_pins_ && !relocation_ && !pin_batch_ && !pin_export_;
+    project_button_->set_visible(reports_button_->is_visible() || plain_pins);
     project_button_->set_enabled(!browsing_pins_ || (!pin_job_ && !reading_pins_));
-    project_button_->set_text(browsing_pins_ ? shell_text("Import files0 project… (F11)", "Importuj projekt files0… (F11)") :
+    project_button_->set_text(browsing_pins_ ? shell_text("Import files0… (F11)", "Importuj files0… (F11)") :
                               shell_text("Open project… (F11)", "Otwórz projekt… (F11)"));
     bool pinnable = files_ && !browsing_saved_ && !choosing_location_ && documents_ &&
                     index >= 0 && size_t(index) < documents_->results.size();
@@ -3525,18 +3700,42 @@ void LauncherWindow::update_button() {
     actions_->set_visible(!browsing_pins_);
     bool pins_idle = !pin_job_ && !reading_pins_;
     list_->set_enabled(!browsing_pins_ || pins_idle);
-    paste_pins_->set_visible(browsing_pins_ && !relocation_ && !pin_batch_);
+    export_pins_->set_visible(plain_pins);
+    export_pins_->set_enabled(pins_idle && !pins_.entries.empty());
+    export_pins_->set_text(shell_text("Export files0…", "Eksportuj files0…"));
+    paste_pins_->set_visible(plain_pins);
     paste_pins_->set_text(shell_text("From clipboard…", "Ze schowka…"));
     paste_pins_->set_enabled(pins_idle);
-    repair_pins_->set_visible(browsing_pins_ && !relocation_ && !pin_batch_);
-    repair_pins_->set_text(shell_text("Repair tree…", "Napraw drzewo…"));
-    repair_pins_->set_enabled(pins_idle && !pins_.entries.empty());
+    bool rebase = browsing_pins_ && pin_batch_ && pin_batch_->relative_paths;
+    repair_pins_->set_visible(plain_pins || rebase);
+    repair_pins_->set_text(rebase ? shell_text("New base…", "Nowa baza…") : shell_text("Repair tree…", "Napraw drzewo…"));
+    repair_pins_->set_enabled(pins_idle && (rebase || !pins_.entries.empty()));
     if (browsing_pins_) {
         history_->set_visible(false);
         pick_->set_visible(false);
         review_button_->set_visible(false);
         search_->set_visible(false);
         layout_controls();
+        if (pin_export_) {
+            const auto &draft = *pin_export_;
+            bool edit = pins_idle && !draft.frozen;
+            bool row = index >= 0 && size_t(index) < draft.rows.size();
+            pin_label_->set_enabled(false);
+            pin_path_->set_enabled(false);
+            pin_rename_->set_enabled(edit);
+            pin_rename_->set_text(draft.base.empty() ? shell_text("Refresh", "Odśwież") : shell_text("Absolute", "Bezwzględne"));
+            pin_bind_->set_enabled(edit);
+            pin_bind_->set_text(shell_text("Relative to…", "Względem…"));
+            pin_up_->set_enabled(edit && row);
+            pin_up_->set_text(row && draft.rows[index].selected ? shell_text("Deselect", "Odznacz") : shell_text("Select", "Zaznacz"));
+            pin_down_->set_enabled(edit);
+            pin_down_->set_text(draft.count() ? shell_text("Clear", "Wyczyść") : shell_text("All", "Wszystkie"));
+            unpin_->set_enabled(pins_idle);
+            unpin_->set_text(shell_text("Discard", "Odrzuć"));
+            pin_open_->set_enabled(pins_idle && draft.ready());
+            pin_open_->set_text(draft.frozen ? shell_text("Retry…", "Ponów…") : shell_text("Save (", "Zapisz (") + std::to_string(draft.count()) + ")");
+            return;
+        }
         if (pin_batch_) {
             auto &rows = pin_batch_->rows;
             bool active = pins_idle && pin_batch_->ready();
@@ -3929,6 +4128,7 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 
 void LauncherWindow::dismiss() {
     close_project();
+    if (!pin_export_pending()) pin_export_.reset();
     cancel_pin_batch();
     browsing_pins_ = false;
     relocation_.reset();
@@ -3994,7 +4194,9 @@ void LauncherWindow::layout_controls() {
         pin_rename_->set_bounds({width() - pad - tab, y, tab, row});
         int top = pad + row + gap;
         if (project_button_->is_visible()) {
-            project_button_->set_bounds({pad, top, full, row});
+            int half = (full - gap) / 2;
+            project_button_->set_bounds({pad, top, half, row});
+            export_pins_->set_bounds({pad + half + gap, top, half, row});
             top += row + gap;
         }
         list_->set_bounds({pad, top, full, std::max(0, y - top - row)});
@@ -4112,8 +4314,9 @@ void LauncherWindow::on_paint(Painter &painter) {
     painter.fill_rounded_rect(area, r, theme.surface());
     painter.draw_rounded_rect(area, r, theme.control_border(), 1);
     if (browsing_pins_) {
-        if (relocation_ || pin_batch_)
+        if (pin_export_ || relocation_ || (pin_batch_ && !pin_batch_->relative_paths))
             painter.draw_text({history_->bounds().x, ui_px(14), width() - history_->bounds().x - ui_px(14), mode_->height()},
+                              pin_export_ ? shell_text("Export pins · files0", "Eksport przypięć · files0") :
                               relocation_ ? shell_text("Repair pinned paths", "Napraw ścieżki przypięć") :
                               pin_batch_->source ? shell_text("Project pins · files0", "Przypięcia projektu · files0") :
                               shell_text("Clipboard pins", "Przypięcia ze schowka"),
@@ -4200,6 +4403,8 @@ void LauncherWindow::on_key_down(KeyEvent &event) {
     if (event.modifiers().ctrl && event.keysym() == XK_p) return toggle_pins();
     if (browsing_pins_) {
         if (event.keysym() == XK_Escape) toggle_pins();
+        else if (event.modifiers().ctrl && event.keysym() == XK_e) start_pin_export();
+        else if (pin_export_ && event.keysym() == XK_space) mark_export(false);
         else if (event.modifiers().ctrl && event.keysym() == XK_v && list_->is_focused()) read_pin_batch(false);
         else if (!pin_job_ && !reading_pins_ && event.keysym() == XK_Down) list_->move_selection(1);
         else if (!pin_job_ && !reading_pins_ && event.keysym() == XK_Up) list_->move_selection(-1);

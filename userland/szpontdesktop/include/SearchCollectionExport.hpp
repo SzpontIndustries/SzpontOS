@@ -45,6 +45,9 @@ struct SearchCollectionExport {
     pthread_t thread{};
     std::atomic<bool> done{};
     Result result{Result::Failed};
+    // A prepared pin list also contains directories and has its own profile
+    // and identity checks. Run them inside every namespace epoch attempt.
+    std::function<bool()> validate_pins;
 
     SearchCollectionExport(uint64_t revision, std::vector<DocumentLaunch::File> snapshot)
         : generation(revision), files(std::move(snapshot)) {}
@@ -207,7 +210,10 @@ private:
                 return Result::Conflict;
             // Repeat the entire check on a namespace race, never just the rename.
             if (!attached()) return Result::BaseChanged;
-            for (size_t i = 0; i < files.size(); ++i)
+            if (validate_pins) {
+                try { if (!validate_pins()) return Result::Stale; }
+                catch (const std::bad_alloc &) { return Result::Failed; }
+            } else for (size_t i = 0; i < files.size(); ++i)
                 if (entries[i].state == State::Included && !current(files[i])) return Result::Stale;
             if (!szpont_publish_sibling(temp, target.path.c_str(), &staged,
                     target.version ? &*target.version : nullptr, &held, epoch))

@@ -681,6 +681,8 @@ public:
                 logout_ = Logout::Saving;
                 schedule_review();
             } else if (logout_ == Logout::Idle && launcher_.searches_pending()) {
+                if (launcher_.pin_export_pending())
+                    return panel_.report("Retry project save in Pinned (Ctrl+P)", "Ponów zapis w Przypiętych (Ctrl+P)");
                 panel_.report("Check saved searches in Files (F11)", "Sprawdź zapisane wyszukiwania w Plikach (F11)");
             }
         };
@@ -2796,6 +2798,7 @@ private:
             });
         }
         auto title = document ? shell_text("Pending clipboard save", "Oczekujący zapis schowka") :
+            searches && launcher_.pin_export_pending() ? shell_text("Pending pin project", "Oczekujący projekt przypięć") :
             clipboard ? shell_text("Clipboard history setting unconfirmed", "Nie potwierdzono ustawienia historii schowka") :
             searches ? shell_text("Saved searches not confirmed", "Nie potwierdzono zapisu wyszukiwań") :
             history ? shell_text("Launch history not confirmed", "Nie potwierdzono historii uruchomień") :
@@ -2846,6 +2849,13 @@ private:
                 return;
             }
             if (searches && logout_ == Logout::SearchCancel) {
+                if (launcher_.pin_export_pending()) {
+                    cancel_logout();
+                    launcher_.open(workarea_, panel_.launcher_anchor_x());
+                    launcher_.resume_pin_export();
+                    panel_.set_launcher_active(true);
+                    return;
+                }
                 search_deadline_.reset();
                 logout_ = Logout::SavingSearches;
                 return;
@@ -2882,6 +2892,7 @@ private:
         auto message = std::string(clipboard ? clipboard_status() : searches ? launcher_.search_status() : history ? history_status() : pin_status()) + "\n" +
             (clipboard && clipboard_.enabling_history() ? shell_text("History may stay off unless you retry.", "Bez ponowienia historia może pozostać wyłączona.") :
              clipboard ? shell_text("History may be enabled at next login.", "Po zalogowaniu historia może być włączona.") :
+             searches && launcher_.pin_export_pending() ? shell_text("Leaving discards the prepared project.", "Wyjście odrzuci przygotowany projekt.") :
              searches ? shell_text("Edits may be lost or recovered next login.", "Zmiany mogą przepaść lub wrócić po logowaniu.") :
              history ? shell_text("History may remain enabled if you leave.", "Po wyjściu historia może pozostać włączona.") :
              shell_text("Leaving may lose changes to pinned apps.", "Zakończenie grozi utratą zmian przypięć."));
@@ -3003,9 +3014,9 @@ private:
                     decision_revision_ = wm_.client_revision();
                     if (!search_deadline_) {
                         search_deadline_ = now + std::chrono::seconds(2);
-                        if (!launcher_.searches_busy()) launcher_.recover_searches();
+                        if (!launcher_.searches_busy() && !launcher_.pin_export_pending()) launcher_.recover_searches();
                     }
-                    if (launcher_.searches_busy() && now < *search_deadline_) {
+                    if (launcher_.searches_busy() && (launcher_.pin_export_pending() || now < *search_deadline_)) {
                         logout_ = Logout::SavingSearches;
                         return schedule_review(25);
                     }

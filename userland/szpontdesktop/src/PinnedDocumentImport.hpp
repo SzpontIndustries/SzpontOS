@@ -9,6 +9,14 @@ namespace SzpontDesktop {
 struct PinnedDocumentImport : PinnedDocumentClipboard {
     std::optional<LauncherCollectionImport::Source> source;
     std::string bytes;
+    std::string root;
+    file_version_t root_version{};
+    bool relative_paths{};
+    bool attached() const {
+        if (root.empty()) return true;
+        file_version_t now{};
+        return !szpont_lversion(root.c_str(), &now) && DocumentLaunch::same_object(now, root_version);
+    }
     enum class Issue { Clear, Invalid, Changed, TooMany } issue{};
     std::map<std::string, std::string> problems;
     bool ready() const { return offer || (source && issue == Issue::Clear); }
@@ -30,7 +38,8 @@ struct PinnedDocumentImport : PinnedDocumentClipboard {
             issue = Issue::Clear;
             return Save::Failed;
         }
-        auto base = reader.parent();
+        auto directory_path = root.empty() ? reader.parent() : root;
+        auto base = directory_path;
         if (base != "/") base += '/';
         std::string_view input(bytes);
         while (!input.empty()) {
@@ -40,11 +49,12 @@ struct PinnedDocumentImport : PinnedDocumentClipboard {
             auto record = input.substr(0, end);
             input.remove_prefix(end + 1);
             bool relative = record.front() != '/';
+            relative_paths |= relative;
             while (record.substr(0, 2) == "./") record.remove_prefix(2);
             bool directory = record.empty() || record.back() == '/' || record == ".";
             while (!record.empty() && record.back() == '/') record.remove_suffix(1);
             auto &row = rows.emplace_back();
-            row.path = relative && (record.empty() || record == ".") ? reader.parent() :
+            row.path = relative && (record.empty() || record == ".") ? directory_path :
                        (relative ? base : "") + std::string(record);
             if (row.path.empty()) row.path = "/";
             if (!SzpontUI::Utf8::valid(row.path) || std::any_of(row.path.begin(), row.path.end(),
@@ -78,7 +88,7 @@ struct PinnedDocumentImport : PinnedDocumentClipboard {
             row.selected = true;
         }
         issue = Issue::Clear;
-        if (!reader.current()) {
+        if (!reader.current() || !attached()) {
             issue = Issue::Changed;
             return Save::Conflict;
         }
@@ -101,7 +111,7 @@ struct PinnedDocumentImport : PinnedDocumentClipboard {
                     valid = false;
                 }
             }
-            if (!reader.read_source()) issue = Issue::Changed;
+            if (!reader.read_source() || !attached()) issue = Issue::Changed;
             return valid && issue == Issue::Clear && !cancel;
         };
         if (!validate()) return Save::Conflict;
