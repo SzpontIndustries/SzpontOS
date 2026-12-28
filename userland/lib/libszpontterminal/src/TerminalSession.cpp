@@ -1,5 +1,7 @@
 #include <SzpontTerminal/TerminalSession.hpp>
-#include <SzpontSession/session_settings.h>
+#include <SzpontSession/active_profile.h>
+#undef CursorShape // Xlib macro conflicts with the terminal cursor enum.
+#include <SzpontUI/Theme/Theme.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/TextLimits.hpp>
@@ -99,11 +101,7 @@ int read_locked_region(const char *home, int dir, session_settings_t &region) {
     return 0;
 }
 
-int snapshot_region(session_settings_t &region) {
-    if (session_system_only()) {
-        region = session_system_settings();
-        return 0;
-    }
+int snapshot_standalone_region(session_settings_t &region) {
     if (getuid() != geteuid() || getgid() != getegid()) return EACCES;
     const char *home = getenv("HOME");
     int dir = session_lock_profile(home, LOCK_SH);
@@ -434,6 +432,24 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
     for (const auto &a : exec_args) argv.push_back(const_cast<char *>(a.c_str()));
     argv.push_back(nullptr);
 
+    // Freeze one revision for shells and direct commands alike. ThemeManager
+    // validates ActiveProfile in the desktop and reads committed settings for
+    // standalone windows. A missing desktop publication must never authorize
+    // a disk read: keep the last known (initially inherited) region instead.
+    const bool system_only = session_system_only();
+    const char *desktop = getenv(SzpontSession::activation_env);
+    SzpontUI::ThemeManager::Region region;
+    if (system_only) {
+        if (SzpontUI::Application::instance()) region = SzpontUI::ThemeManager::instance().region();
+    } else {
+        if (getuid() != geteuid() || getgid() != getegid()) {
+            errno = EACCES;
+            return false;
+        }
+        auto &themes = SzpontUI::ThemeManager::instance();
+        if (themes.profile_enabled() || (desktop && *desktop)) region = themes.region();
+    }
+
     int master = -1, slave = -1;
     // Inherit the line discipline and control characters of the fresh PTY.
     if (openpty(&master, &slave, nullptr, nullptr, &initial) < 0) {
@@ -549,21 +565,33 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
         if (sigemptyset(&empty) || sigprocmask(SIG_SETMASK, &empty, nullptr) < 0)
             fail(Stage::Signals, errno);
 
-        // Fork freezes this launch's credentials and HOME. Keep disk I/O and
-        // retries off the dispatcher, reserving time to report and exec.
-        session_settings_t region{};
-        const auto retry_until = spawn_deadline_ - std::chrono::milliseconds(500);
-        for (;;) {
-            int error = snapshot_region(region);
-            if (!error) break;
-            if (!temporary_error(error)) fail(Stage::Environment, error);
-            if (std::chrono::steady_clock::now() >= retry_until) fail(Stage::Environment, EBUSY);
-            if (usleep(25000) && errno != EINTR) fail(Stage::Environment, errno);
+        if (region) {
+            // Preserve explicit LC_MESSAGES/LC_ALL overrides just as the UI
+            // does. Only the child changes its environment, never the owner.
+            if (setenv("LANG", region->language.c_str(), 1) ||
+                setenv("TZ", region->timezone.c_str(), 1) ||
+                setenv("XKB_DEFAULT_LAYOUT", region->keyboard_layout.c_str(), 1))
+                fail(Stage::Environment, errno);
+        } else {
+            // Library clients without a profile monitor still need a locked
+            // snapshot. Keep retries off the dispatcher and leave time for exec.
+            session_settings_t settings{};
+            if (system_only) settings = session_system_settings();
+            else {
+                const auto retry_until = spawn_deadline_ - std::chrono::milliseconds(500);
+                for (;;) {
+                    int error = snapshot_standalone_region(settings);
+                    if (!error) break;
+                    if (!temporary_error(error)) fail(Stage::Environment, error);
+                    if (std::chrono::steady_clock::now() >= retry_until) fail(Stage::Environment, EBUSY);
+                    if (usleep(25000) && errno != EINTR) fail(Stage::Environment, errno);
+                }
+            }
+            if (export_session_settings(&settings)) fail(Stage::Environment, errno);
         }
         if (setenv("TERM", "xterm-256color", 1) || setenv("COLORTERM", "truecolor", 1) ||
             setenv("TERM_PROGRAM", "Szponterm", 1) ||
             (exec_args.empty() && !shell_path.empty() && setenv("SHELL", shell, 1)) ||
-            export_session_settings(&region) ||
             unsetenv("LINES") || unsetenv("COLUMNS")) fail(Stage::Environment, errno);
 
         // Distinguish death during preparation from CLOEXEC. This marker

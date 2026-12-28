@@ -5,6 +5,7 @@
 #include "TerminalTabs.hpp"
 #include "TerminalLocale.hpp"
 #include "../szpontdesktop/include/NanoCompletion.hpp"
+#include <SzpontSession/session_settings.h>
 #include <SzpontUI/SzpontUI.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -170,6 +171,12 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    // System mode disables the account monitor. Seed the UI before it takes
+    // its initial snapshot, even when launched from a customized shell.
+    if (session_system_only() && load_system_session_settings()) {
+        std::perror("szponterm: system locale");
+        return 1;
+    }
     Application app(argc, argv);
     auto &backend = X11Backend::instance();
     if (!backend.display()) {
@@ -187,7 +194,7 @@ int main(int argc, char *argv[]) {
     // Project shells can be saved as a named set. Automatic saving stays off.
     workspace.isolated = isolated && !folders;
     // One subscription for the whole workspace, including restored windows.
-    // TerminalSession independently reads the account at each PTY launch.
+    // Each new PTY captures themes.region() even for timezone/layout-only changes.
     auto previous = themes.region();
     SzponTerm::RegionSubscription connection([&](const ThemeManager::Region &region) {
         if (!region || region != themes.region() || region->revision <= previous->revision) return;
