@@ -11,7 +11,7 @@ TERMINAL_LIBS := $(TERMINAL_SDK) $(TERMINAL_RUNTIME) $(TERMINAL_LINKS)
 $(TERMINAL_OBJ_DIR)/%.o: $(TERMINAL_DIR)/src/%.cpp $(TERMINAL_DIR)/terminal.mk | $(TERMINAL_HEADERS) $(SESSION_HEADERS) $(UI_HEADERS) $(UI_DEPS)
 	@mkdir -p $(@D)
 	@echo "  [CXX-SZPONTTERMINAL] $<"
-	@$(CXX) $(filter-out -MMD,$(USER_CXXFLAGS)) -MD -c $< -o $@
+	@$(CXX) $(filter-out -MMD,$(USER_CXXFLAGS)) -iquote $(ROOT_DIR)/userland/szpontdesktop/include -MD -c $< -o $@
 
 $(TERMINAL_SDK): $(TERMINAL_OBJS) $(UI_OBJ_DIR)/Core/DsoHandle.o $(SYSROOT_DIR)/usr/lib/libszpontui.so $(LIBSTDCXX_SO) $(LIBC_SO) $(LIBM_SO)
 	@mkdir -p $(@D)

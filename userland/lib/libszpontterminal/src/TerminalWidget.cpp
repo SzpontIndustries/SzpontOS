@@ -1,6 +1,6 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include "TerminalWidgetLocale.hpp"
-#include "ExportSelection.hpp"
+#include "ExportCollection.hpp"
 #include "ExportRecovery.hpp"
 #include "AppendDocument.hpp"
 #include "SearchBookmarkMerge.hpp"
@@ -3812,8 +3812,7 @@ Link TerminalWidget::link_at(Point pos) const {
 namespace Launch = SzpontDesktop::DocumentLaunch;
 
 struct TerminalWidget::LinkJob {
-    std::shared_ptr<ExportSelection> exports;
-    bool review_launch{};
+    std::shared_ptr<ExportCollection> exports;
     std::shared_ptr<DocumentOpen::Diagnostics> diagnostics;
     std::weak_ptr<DocumentReview> review;
     bool checking{};
@@ -3965,10 +3964,6 @@ void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder, bo
                                OpenResult complete) try {
     auto job = std::make_shared<LinkJob>();
     job->target = {link.path, link.version, link.parent, link.line, link.column};
-    if (exact_name && complete) {
-        job->review_launch = true;
-        job->review = links_;
-    }
     // Inferred links may intentionally follow symlinks. An export approves
     // the actual directory entry that was published, not just its referent.
     if (exact_name) job->approved_parent = link.path.substr(0, std::max<size_t>(1, link.path.rfind('/')));
@@ -4002,7 +3997,7 @@ void TerminalWidget::start_open(std::shared_ptr<LinkJob> job, OpenResult complet
     job->timer = app->set_interval(50, [app, job, complete, weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
         bool active = self && !self->closing() && self->state_.session == session.lock();
-        if ((job->diagnostics || job->exports || (job->review_launch && job->running)) &&
+        if ((job->diagnostics || job->exports) &&
             (!active || !self->links_ || self->links_ != job->review.lock() ||
              (!job->diagnostics && (!self->window() || !self->is_visible()))))
             job->cancelled.store(true);
@@ -4034,7 +4029,7 @@ struct TerminalWidget::DocumentReview {
     struct Entry {
         Hyperlink link;
         size_t hits{};
-        bool selected{}, opened{};
+        bool selected{}, opened{}, revealed{}, unresolved{};
         const char *error{};
         const char *skip{};
         const char *unavailable{};
@@ -4043,7 +4038,7 @@ struct TerminalWidget::DocumentReview {
     using Key = std::tuple<std::string, size_t, size_t>;
     std::map<Key, Entry> index;
     std::vector<Entry *> rows;
-    std::vector<size_t> order, retry;
+    std::vector<size_t> order;
     // Map nodes are stable. Keep scan order independently of the grouped UI.
     std::vector<Entry *> occurrences, grouped;
     std::string records;
@@ -4154,7 +4149,8 @@ void TerminalWidget::review_exports(const ExportJob &job) {
         const auto &file = job.reviewed[i];
         auto &item = review->index[{file.path, i, 0}];
         item.link = export_link(file);
-        if (job.checks[i]) item.unavailable = job.checks[i] == ENOENT ? "Missing or moved" : "Changed or unavailable";
+        if (job.checks[i]) item.unavailable = job.checks[i] == ENOENT || job.checks[i] == ENOTDIR ?
+            "Missing or moved" : "Changed or unavailable";
         review->rows.push_back(&item);
     }
     review->message = "Space adds in order · A selects all · L locates the original";
@@ -4182,11 +4178,9 @@ void TerminalWidget::export_selection(uint32_t key, const FilePicker::OpenFile *
         select(r.current, !entry.selected);
         return update();
     }
-    if (key == XK_a || key == XK_n || key == XK_r) {
-        if (key == XK_r && r.retry.empty()) { r.message = "No failed launches"; return update(); }
+    if (key == XK_a || key == XK_n) {
         for (size_t i = 0; i < r.rows.size(); ++i) select(i, key == XK_a && !r.rows[i]->opened);
-        if (key != XK_r) return update();
-        for (auto i : r.retry) select(i, true);
+        return update();
     }
     if (key == XK_l && !located) {
         r.picker = std::make_shared<FilePicker>("Locate unchanged export", false, "", window());
@@ -4206,24 +4200,28 @@ void TerminalWidget::export_selection(uint32_t key, const FilePicker::OpenFile *
         r.picker->show();
         return;
     }
-    if (!located && key != XK_v && key != XK_c && key != XK_Return && key != XK_KP_Enter && key != XK_r) return;
+    if (!located && key != XK_v && key != XK_c && key != XK_Return && key != XK_KP_Enter &&
+        key != XK_o && key != XK_g && key != XK_r) return;
     if (state_.opening_link) { r.message = "Already checking a document"; return update(); }
     if (!located && r.order.empty()) {
+        if (key == XK_r) { r.message = "No failed launches"; return update(); }
         if (entry.opened) { r.message = "Already opened · Space to select again"; return update(); }
         select(r.current, true);
     }
     auto job = std::make_shared<LinkJob>();
     job->review = links_;
     job->checking = true;
-    job->exports = std::make_shared<ExportSelection>();
+    job->exports = std::make_shared<ExportCollection>();
     auto &batch = *job->exports;
     batch.action = located ? Action::Locate : key == XK_v ? Action::Check : key == XK_c ? Action::Copy : Action::Open;
-    if (batch.action == Action::Open) r.retry.reserve(r.order.size());
     if (located) batch.items.push_back({r.current, located->path, entry.link.version, located->parent});
     else for (auto i : r.order) {
+        if (key == XK_r && !r.rows[i]->unresolved) continue;
+        if (batch.action == Action::Open) batch.requests.push_back({key == XK_r ? r.rows[i]->revealed : key == XK_g});
         const auto &link = r.rows[i]->link;
         batch.items.push_back({i, link.path, link.version, link.parent});
     }
+    if (batch.items.empty()) { r.message = "No failed launches"; return update(); }
     static unsigned serial;
     if (batch.action == Action::Copy) batch.offer.transaction = (static_cast<unsigned long>(getpid()) << 32) | ++serial;
     r.pending = job;
@@ -4235,13 +4233,23 @@ void TerminalWidget::export_selection(uint32_t key, const FilePicker::OpenFile *
         auto &r = *links_;
         r.pending.reset();
         r.opening = false;
-        if (error) { r.message = error; return update(); }
         auto &batch = *job->exports;
+        if (error && batch.action != Action::Open) { r.message = error; return update(); }
         bool blocked = false;
-        for (auto &item : batch.items) {
+        for (size_t i = 0; i < batch.items.size(); ++i) {
+            auto &item = batch.items[i];
             auto &row = *r.rows[item.row];
             row.unavailable = item.problem;
-            if (item.problem) {
+            if (batch.action == Action::Open) {
+                row.opened = batch.requests[i].sent;
+                row.revealed = batch.requests[i].reveal;
+                row.unresolved = row.selected = !row.opened;
+                row.error = item.problem || row.opened ? nullptr : error ? error : "Cannot launch application";
+            } else if (item.problem || batch.action == Action::Locate) {
+                row.error = nullptr;
+                row.opened = false;
+            }
+            if (item.problem || (batch.action == Action::Open && row.error)) {
                 if (!blocked) r.current = item.row;
                 blocked = true;
             } else {
@@ -4249,13 +4257,16 @@ void TerminalWidget::export_selection(uint32_t key, const FilePicker::OpenFile *
                 if (batch.action == Action::Locate) row.link.path.swap(item.path);
             }
         }
-        if (blocked) r.message = Message(r.rows[r.current]->unavailable) + " · L Locate or Space skip";
-        else if (batch.action == Action::Open) {
-            r.retry.clear();
-            r.next = 0;
-            r.opening = true;
-            return open_next_document();
-        } else if (batch.action == Action::Copy) {
+        if (batch.action == Action::Open) {
+            r.order.erase(std::remove_if(r.order.begin(), r.order.end(), [&](size_t i) {
+                return !r.rows[i]->selected;
+            }), r.order.end());
+            if (blocked) {
+                auto &first = *r.rows[r.current];
+                r.message = Message(first.unavailable ? first.unavailable : first.error) + " · " + "R Retry";
+            }
+        } else if (blocked) r.message = Message(r.rows[r.current]->unavailable) + " · L Locate or Space skip";
+        else if (batch.action == Action::Copy) {
             // Timer dispatch may lag the worker. Never publish a partial offer.
             auto epoch = szpont_tree_epoch();
             for (const auto &item : batch.items) {
@@ -4337,10 +4348,8 @@ void TerminalWidget::scan_documents() try {
 
 void TerminalWidget::open_next_document() {
     auto &r = *links_;
-    while (r.next < (r.exports ? r.order.size() : r.rows.size())) {
-        size_t row = r.exports ? r.order[r.next] : r.next;
-        ++r.next;
-        auto *entry = r.rows[row];
+    while (r.next < r.rows.size()) {
+        auto *entry = r.rows[r.next++];
         if (!entry->selected) continue;
         Hyperlink target = entry->link;
         if (target.path.empty()) {
@@ -4353,14 +4362,13 @@ void TerminalWidget::open_next_document() {
         }
         entry->error = nullptr;
         entry->opened = false;
-        r.current = row;
+        r.current = r.next - 1;
         update();
-        return open_link(target, false, r.exports, [this, review = std::weak_ptr(links_), entry, row](const char *error) {
+        return open_link(target, false, false, [this, review = std::weak_ptr(links_), entry](const char *error) {
             if (!links_ || links_ != review.lock()) return;
             entry->error = error;
             entry->opened = !error;
             entry->selected = bool(error);
-            if (links_->exports && error) links_->retry.push_back(row);
             // Also yield after synchronous setup errors; do not recurse through a batch.
             Application::instance()->set_timeout(0, [weak = weak_from_this(), review] {
                 auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
@@ -4370,11 +4378,6 @@ void TerminalWidget::open_next_document() {
         });
     }
     r.opening = false;
-    if (r.exports) {
-        r.order = r.retry;
-        if (!r.retry.empty()) r.current = r.retry.front();
-        return update();
-    }
     for (size_t i = 0; i < r.rows.size(); ++i)
         if (r.rows[i]->error) { r.current = i; break; }
     update();
@@ -4576,29 +4579,36 @@ void TerminalWidget::paint_documents(Painter &p) {
     }
     if (w < ui_px(360) || height() < 7*h) return label(0, tr("Enlarge or Esc to close"));
     auto button = [&](int row, int slot, uint32_t key, const char *text) {
-        const int slots = row == 2 ? 6 : 5;
+        const int slots = row == 2 || r.exports ? 6 : 5;
         Rect box{pad + slot*w/slots, height() - row*h + 1, w/slots - 2, h - 2};
         r.buttons.emplace_back(box, key);
         p.fill_rounded_rect(box, ui_px(4), theme.background());
         p.draw_text(box, text, theme.caption_font(), theme.text_primary(),
                     TextAlignment::Center, VerticalAlignment::Center);
     };
-    button(1, 4, XK_Escape, r.opening ? tr("Esc Stop") : r.preview() ? tr("Esc Back") : tr("Esc Close"));
+    button(1, r.exports ? 5 : 4, XK_Escape, r.opening ? tr("Esc Stop") : r.preview() ? tr("Esc Back") : tr("Esc Close"));
     if (r.scanning) return label(0, tr("Scanning document links… ") + std::to_string(r.index.size()));
     if (r.rows.empty()) return label(0, r.message.text());
-    size_t selected = 0, failed = 0, opened = 0, skipped = 0;
+    size_t selected = 0, failed = 0, opened = 0, skipped = 0, missing = 0;
     for (auto *item : r.rows) {
         selected += item->selected;
         failed += item->error != nullptr;
         opened += item->opened;
         skipped += item->skip || item->unavailable;
+        if (r.exports && item->unavailable && !std::strcmp(item->unavailable, "Missing or moved")) ++missing;
     }
-    if (r.preview()) {
+    if (r.exports) {
+        label(0, std::string(tr("Exports ")) + std::to_string(r.current + 1) + "/" + std::to_string(r.rows.size()) +
+              tr(" · Selected ") + std::to_string(selected) + " · OK " + std::to_string(opened) +
+              (WidgetLocale::polish() ? " · Zmiany " : " · Changed ") + std::to_string(skipped - missing) +
+              (WidgetLocale::polish() ? " · Brak " : " · Missing ") + std::to_string(missing) +
+              tr(" · Failed ") + std::to_string(failed));
+    } else if (r.preview()) {
         size_t ready = r.diagnostics ? r.diagnostics->eligible : 0;
         label(0, (r.diagnostics ? tr("Edit ") + std::to_string(ready) : tr("Preview · Opened ") + std::to_string(opened)) +
               tr(" · Skip ") + std::to_string(skipped) + tr(" · Save ") + std::to_string(r.rows.size() - r.skipped) +
               " · " + std::to_string(r.records.size()) + tr(" bytes") + (r.limited ? tr(" (scan limit)") : ""));
-    } else label(0, std::string(r.exports ? tr("Exports ") : r.scan.range.active ? tr("Selection ") : tr("History ")) + std::to_string(r.current + 1) +
+    } else label(0, std::string(r.scan.range.active ? tr("Selection ") : tr("History ")) + std::to_string(r.current + 1) +
           "/" + std::to_string(r.rows.size()) + (r.limited ? tr(" (limit)") : "") + tr(" · Selected ") +
           std::to_string(selected) + tr(" · Opened ") + std::to_string(opened) + tr(" · Failed ") + std::to_string(failed));
     r.page = height()/h - 5;
@@ -4614,6 +4624,8 @@ void TerminalWidget::paint_documents(Painter &p) {
         if (r.exports && item.unavailable) row += std::string(tr(item.unavailable)) + " · ";
         if (r.preview()) row = item.skip || item.unavailable ? tr("Skip  ") : item.opened && !item.selected ? tr("Sent  ") :
                                r.diagnostics ? tr("Edit  ") : tr("Save  ");
+        else if (r.exports && item.error) row += std::string(tr(item.error)) + " · ";
+        else if (r.exports && item.opened) row += item.revealed ? "OK Szponter · " : "OK SzpontEdit · ";
         else if (item.error) row += "! ";
         else if (item.opened) row += "OK ";
         if (link.line) row += std::to_string(link.line) + ":" + std::to_string(link.column) + "  ";
@@ -4644,7 +4656,8 @@ void TerminalWidget::paint_documents(Painter &p) {
         if (!r.records.empty()) button(1, 3, XK_Return, r.skipped ? tr("Save valid…") : tr("Save…"));
         return;
     }
-    label(height() - 3*h, r.pending ? tr("Checking exports…") : r.opening ? tr("Opening…") : !r.message.empty() ? r.message.text() :
+    label(height() - 3*h, r.pending && r.pending->exports && r.pending->exports->action == ExportSelection::Action::Open ?
+          tr("Opening…") : r.pending ? tr("Checking exports…") : r.opening ? tr("Opening…") : !r.message.empty() ? r.message.text() :
           entry.unavailable ? tr(entry.unavailable) : entry.error ? tr(entry.error) :
           tr("↑ ↓ Move · ← → Path · Space Select · Enter Open selected or current"));
     if (r.opening) return;
@@ -4657,13 +4670,16 @@ void TerminalWidget::paint_documents(Painter &p) {
         button(2, 5, XK_v, tr("V Check"));
         button(1, 0, XK_l, tr("L Locate…"));
         button(1, 1, XK_c, tr("C Copy files"));
+        button(1, 2, XK_o, "O SzpontEdit");
+        button(1, 3, XK_g, "G Szponter");
+        button(1, 4, XK_r, tr("R Retry"));
     } else {
         button(2, 5, XK_e, tr("E Edit/save…"));
         button(1, 0, XK_b, tr("B Base…"));
         button(1, 1, XK_g, tr("G Source"));
+        button(1, 2, XK_Return, tr("Open"));
+        button(1, 3, XK_r, tr("R Retry"));
     }
-    button(1, 2, XK_Return, tr("Open"));
-    button(1, 3, XK_r, tr("R Retry"));
 }
 
 void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release, size_t repeat) {
