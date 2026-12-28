@@ -130,7 +130,7 @@ private:
     unsigned recovery_tick_{};
     void check_collection(bool notified);
     void apply_audit();
-    bool refresh_blocked() const;
+    bool refresh_blocked(bool allow_comparison = false) const;
     int watch_fd_{-1};
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
@@ -255,6 +255,14 @@ private:
     struct LibraryWindow;
     struct TrashSelection;
     struct Reconciliation;
+    struct SourceRename;
+    struct RenameWindow;
+    std::shared_ptr<ViewButton> rename_button_;
+    void rename_sources();
+    void review_rename(bool startup = false, RecoveryWindow separate = {});
+    bool capture_rename(Session &session);
+    static bool rename_parent(const std::string &path, Snapshot &parent);
+    void follow_rename(const Session &before, const Session &after);
     void inspect_trash(const NamedList &row);
     bool check_trash_source(const Entry &entry, uint64_t ticket, PngSize *decoded = nullptr);
     void preview_trash_merge(const NamedList &archive, std::shared_ptr<Session> incoming);

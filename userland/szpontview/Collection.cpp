@@ -2166,6 +2166,8 @@ template<class Byte> int transfer(int fd, Byte *data, size_t length) {
 }
 } // namespace
 
+#include "SourceRename.hpp"
+
 struct ImageViewerWindow::Project {
     static constexpr const char *manifest = "manifest.svproject";
     NamedList row;
@@ -3534,7 +3536,7 @@ void ImageViewerWindow::start_session(RecoveryWindow separate) {
     // Resolve collection intents even when image recovery takes precedence
     // or an explicit launch never requests automatic Resume.
     read_profile(false, true);
-    review_recovery(true, 0, std::move(separate));
+    review_rename(true, std::move(separate));
 }
 
 void ImageViewerWindow::review_recovery(bool startup, unsigned first, RecoveryWindow separate) try {

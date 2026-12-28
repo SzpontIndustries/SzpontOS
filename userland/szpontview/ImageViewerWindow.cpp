@@ -1258,7 +1258,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     set_app_id("szpontview");
     auto button = [this](Message name, std::function<void()> action) {
         auto control = std::make_shared<ViewButton>(name);
-        control->on_click.connect(std::move(action));
+        control->on_click.connect([this, action = std::move(action)] { if (!relocating_) action(); });
         controls_.push_back(control);
         add_child(control);
     };
@@ -1320,6 +1320,8 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button(tr("Presets…"), [this] { choose_presets(); });
     button(tr("Batch PNG"), [this] { choose_batch(); });
     button(tr("Originals…"), [this] { choose_batch({}, true); });
+    button(tr("Rename F2"), [this] { rename_sources(); });
+    rename_button_ = controls_.back();
     button(tr("Sheet PNG"), [this] { choose_sheet(); });
     button(tr("PNG log"), [this] {
         stop_slides();
@@ -1552,6 +1554,7 @@ void ImageViewerWindow::show_comparison(std::unique_ptr<Comparison> pair) {
     tile_pending_ = false;
     for (size_t i = 0; i < controls_.size(); ++i)
         controls_[i]->set_enabled((i >= 3 && i <= 6) || i >= compare_button_ + 3);
+    rename_button_->set_enabled(comparison_->exports.empty() && !comparison_->rebase);
     if (!comparison_->exports.empty()) {
         controls_[1]->set_enabled(comparison_->exports.size() > 1);
         controls_[2]->set_enabled(comparison_->exports.size() > 1);
@@ -7794,7 +7797,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
                                    unsigned long owner, std::string png, const Snapshot *required, bool approved,
                                    std::shared_ptr<Session> session, std::shared_ptr<Recovery> recovery) try {
     if (mode != OpenMode::Slide) stop_slides();
-    if (closing_ || comparison_) return false;
+    if (closing_ || comparison_ || relocating_) return false;
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, tr("Image worker unavailable"));
     if (!owner && mode != OpenMode::Paths && (input.empty() || input.find('\0') != std::string::npos))
         return fail(input, tr("Invalid path"));
@@ -8988,6 +8991,101 @@ void ImageViewerWindow::drain_events() try {
     drop_watch(); // polling will rebuild the instance
 }
 
+void ImageViewerWindow::rename_sources() {
+    stop_slides();
+    if (profile_busy_ || !worker_available() || closing_ || exporting_ || pending_sync_ ||
+        (batch_window_ && batch_window_->is_visible())) return;
+    if (pending_profile_) return resolve_profile(false);
+    if (!refresh_blocked(true)) review_rename();
+}
+
+bool ImageViewerWindow::rename_parent(const std::string &path, Snapshot &parent) {
+    return Relocation::clean(path) && Relocation::directory(parent_path(path), parent) && parent.version.filesystem;
+}
+
+bool ImageViewerWindow::capture_rename(Session &session) {
+    if (!current_ || current_->detached() || draft_.deferred || !profile_base_) return false;
+    session.named = opened_list_;
+    session.view = painted_;
+    if (current_->collection) {
+        session.files = *current_->collection;
+        session.active = current_->position;
+        session.files[session.active].pinned = displayed_;
+    } else {
+        session.files.push_back({{current_file_, displayed_.token(), current_->source_parent}, displayed_});
+        session.files.front().edit = collection_edit(painted_.history);
+    }
+    for (auto &file : session.files) if (!absolute(file.path)) return false;
+    return true;
+}
+
+void ImageViewerWindow::follow_rename(const Session &before, const Session &after) {
+    if (!current_ || current_->detached()) return;
+    std::map<std::string, size_t> moved;
+    for (size_t i = 0; i < before.files.size(); ++i)
+        if (before.files[i].path != after.files[i].path) moved.emplace(before.files[i].path, i);
+    auto follow = [&](Entry &entry) {
+        auto path = entry.path;
+        if (!absolute(path)) return false;
+        auto it = moved.find(path);
+        if (it == moved.end()) return false;
+        const auto &next = after.files[it->second];
+        if (entry.pinned.info.st_mode && !entry.pinned.matches(next.pinned)) return false;
+        if (entry.version.inode && (!next.pinned.matches_token(entry.version) ||
+            next.version.changes != entry.version.changes)) return false;
+        Snapshot parent;
+        parent.version = next.parent;
+        if (entry.parent.inode && !parent.matches_token(entry.parent)) return false;
+        auto edit = entry.edit;
+        entry = next;
+        entry.edit = std::move(edit);
+        return true;
+    };
+    if (current_->collection) {
+        auto files = std::make_shared<Files>(*current_->collection);
+        for (size_t i = 0; i < files->size(); ++i) {
+            auto &entry = (*files)[i];
+            if (!follow(entry)) continue;
+            problems_.erase(i);
+            auto view = slot_views_.find(i);
+            if (view != slot_views_.end()) view->second.path = entry.path;
+        }
+        current_->collection = files;
+        merge_undo_.reset();
+    }
+    Entry active{{current_file_, displayed_.token(), current_->source_parent}, displayed_};
+    if (follow(active)) {
+        current_file_ = current_->path = active.path;
+        current_->source_parent = active.parent;
+        current_->expected = displayed_ = observed_ = active.pinned;
+        current_->single_choice.reset();
+        directory_ = parent_path(active.path);
+        navigation_cursor_.clear();
+        missing_ = false;
+    }
+    if (comparison_ && comparison_->exports.empty() && comparison_->reference != current_) {
+        auto &reference = *comparison_->reference;
+        Entry other{{reference.path, reference.expected.token(), reference.source_parent}, reference.expected};
+        if (follow(other)) {
+            reference.path = other.path;
+            reference.expected = other.pinned;
+            reference.source_parent = other.parent;
+            if (reference.collection) {
+                reference.collection = std::make_shared<Files>(1, other);
+                comparison_->label = filename_only(other.path);
+            }
+        }
+    }
+    check_reference();
+    drop_watch();
+    invalidate_strip();
+    if (!current_->collection) request_index();
+    layout_strip(true);
+    synchronize(false);
+    if (current_->collection || unsaved_ || current_->recovery) checkpoint();
+    update_title();
+}
+
 void ImageViewerWindow::choose_tree(std::shared_ptr<Session> saved) try {
     stop_slides();
     if (refresh_blocked() || profile_busy_ || !worker_available()) return;
@@ -9168,10 +9266,11 @@ void ImageViewerWindow::check_collection(bool notified) {
     pthread_mutex_unlock(&worker_->mutex);
 }
 
-bool ImageViewerWindow::refresh_blocked() const {
+bool ImageViewerWindow::refresh_blocked(bool allow_comparison) const {
     if (relocating_) return true;
     if (project_ || writing_list_ || transfer_busy_ || (transfer_window_ && transfer_window_->is_visible())) return true;
-    return comparison_ || closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
+    if (comparison_ && (!allow_comparison || comparison_->rebase || !comparison_->exports.empty() || !comparison_->ready)) return true;
+    return closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
            (sheet_window_ && sheet_window_->is_visible()) || (library_window_ && library_window_->is_visible()) ||
            (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible());
 }
@@ -9972,7 +10071,8 @@ void ImageViewerWindow::on_mouse_move(MouseEvent &event) {
 
 void ImageViewerWindow::on_key_down(KeyEvent &event) {
     uint32_t sym = event.keysym();
-    if (confirm_->is_visible()) return;
+    if (confirm_->is_visible() || relocating_) return;
+    if (sym == XK_F2) { rename_sources(); return; }
     if (sym == XK_Escape && writing_list_) { writing_list_->cancel(); return; }
     if (sym == XK_Escape && project_) { cancel_project(); return; }
     if (comparison_) {
