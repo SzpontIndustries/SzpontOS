@@ -150,6 +150,9 @@ public:
         std::vector<OpenPosition> positions{};
     };
     Signal<const std::vector<OpenFile> &> on_paths;
+    // Open mode: pin one selected document and choose a new sibling name
+    // or another folder. Completion follows the normal single-file open path.
+    bool begin_working_copy();
     struct SaveTarget {
         std::string path;
         file_version_t parent{};

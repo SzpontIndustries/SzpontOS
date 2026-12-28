@@ -2,26 +2,36 @@
 
 // One account-wide writer. The marker revision is also the authority for a
 // decision made while the worker lock was released for user interaction.
-struct PickerExportRecovery : private PickerJournal {
+struct PickerExportRecovery : protected PickerJournal {
     using Plan = PickerExportPlan;
     using Documents = PickerCollections::Documents;
     // Up to 4096 distinct approvals (including aliases) plus the hit stream.
     static constexpr size_t max_journal = 3 * PickerCollections::max_bytes;
-    explicit PickerExportRecovery(const PickerViewProfile &p)
-        : PickerJournal(p, "file-picker-export-" + std::to_string(p.account)) {}
+    const bool copy;
+    bool streaming{};
+    explicit PickerExportRecovery(const PickerViewProfile &p, bool working_copy = false)
+        : PickerJournal(p, (working_copy ? "file-picker-copy-" : "file-picker-export-") + std::to_string(p.account)),
+          copy(working_copy) {}
 
     bool pending() const { return profile.attached() && !matches(marker, {}); }
 
-    bool process(PickerCollections::Codec &c, Plan &p, Documents &docs) const {
+    std::string stage_prefix(const Plan &p) const {
+        auto leaf = p.target.rfind('/') + 1;
+        if (copy) return p.target.compare(leaf, 3, ".wc") ? ".wc" : ".wp";
+        return p.target[leaf] == '.' ? "_fp" : ".fp";
+    }
+
+    bool process(PickerCollections::Codec &c, Plan &p, Documents &docs) {
         constexpr uint64_t files = 0x315850454b505a53ULL, positions = 0x325850454b505a53ULL;
         constexpr uint64_t versioned = 0x335850454b505a53ULL;
         constexpr uint64_t extended = 0x345850454b505a53ULL;
-        uint64_t tag = p.source.from_collection || p.portable ? extended :
+        constexpr uint64_t document = 0x315950434b505a53ULL;
+        uint64_t tag = copy ? document : p.source.from_collection || p.portable ? extended :
                        p.source.versioned ? versioned : p.source.report ? positions : files;
         uint64_t uid = profile.account, phase = p.phase, relative = !p.base.empty();
         uint64_t skip = p.skip, n = docs.size();
         auto home = profile.pinned;
-        if (!c.number(tag) || (tag != files && tag != positions && tag != versioned && tag != extended) || !c.number(uid) || uid != profile.account ||
+        if (!c.number(tag) || (copy ? tag != document : tag != files && tag != positions && tag != versioned && tag != extended) || !c.number(uid) || uid != profile.account ||
             !c.version(home) || !PickerIdentity::same(home, profile.pinned) ||
             !c.number(phase) || phase > Plan::Installed || !c.text(p.target, 255, true) ||
             !CollectionRelocation::safe(p.target) || p.target == "/" || !c.version(p.parent) ||
@@ -30,7 +40,13 @@ struct PickerExportRecovery : private PickerJournal {
             (relative && (!c.text(p.base, 255, true) || !CollectionRelocation::safe(p.base) || !c.version(p.root))) ||
             !c.number(skip) || skip > 1 || !c.number(n) || !n ||
             n > (tag != files ? PickerCollectionImport::max_hits : FilePicker::collection_limit)) return false;
-        p.source.report = tag != files;
+        if (copy) {
+            uint64_t partial = streaming;
+            if (n != 1 || relative || skip || p.destination.filesystem || p.catalogue.filesystem ||
+                !c.number(partial) || partial > 1 || (partial && phase != Plan::Prepared)) return false;
+            streaming = partial;
+        }
+        p.source.report = !copy && tag != files;
         if (tag == extended) {
             uint64_t flags = p.source.from_collection | (p.source.versioned << 1) | (p.portable << 2);
             if (!c.number(flags) || flags > 7 || (!(flags & 1) && flags != 6) ||
@@ -44,7 +60,7 @@ struct PickerExportRecovery : private PickerJournal {
         if (phase != Plan::Planned) {
             if (!c.version(p.staged) || p.staged.filesystem != p.parent.filesystem ||
                 PickerIdentity::same(p.destination, p.staged) || !c.text(p.temporary, 255, true)) return false;
-            auto prefix = join_path(parent_dir(p.target), p.target[p.target.rfind('/') + 1] == '.' ? "_fp" : ".fp");
+            auto prefix = join_path(parent_dir(p.target), stage_prefix(p));
             if (p.temporary.size() != prefix.size() + 6 || p.temporary.compare(0, prefix.size(), prefix) ||
                 !CollectionRelocation::safe(p.temporary) || parent_dir(p.temporary) != parent_dir(p.target)) return false;
         }
@@ -59,6 +75,8 @@ struct PickerExportRecovery : private PickerJournal {
                 doc.path == p.target || !c.identity(doc.approved.file, S_IFREG) ||
                 !c.identity(doc.approved.parent, S_IFDIR) || !c.number(included) || included > 1 ||
                 (!included && !skip)) return false;
+            if (copy && (!doc.approved.file.object.filesystem || !doc.approved.parent.object.filesystem ||
+                doc.path == p.temporary || p.temporary == p.target || PickerIdentity::same(doc.approved.file.object, p.staged))) return false;
             if (!included) continue;
             if (relative && !CollectionRelocation::below(doc.path, p.base)) return false;
             auto record = relative ? doc.path.substr(p.base.size() + (p.base != "/")) : doc.path;

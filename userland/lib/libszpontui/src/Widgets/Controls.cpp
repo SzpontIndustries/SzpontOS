@@ -983,6 +983,7 @@ struct CollectionIssue {
 #include "PickerDraftRecovery.hpp"
 #include "PickerDestination.hpp"
 #include "PickerCollectionExport.hpp"
+#include "PickerWorkingCopy.hpp"
 #include "PickerProjectScan.hpp"
 #include "PickerCollectionMerge.hpp"
 #include "PickerSetAppend.hpp"
@@ -1177,7 +1178,7 @@ struct DocumentPreview {
 struct PickerIO {
     using Rename = PickerRenameJournal;
     enum class Action { Initial, Browse, Open, Save, Refresh, Create, Rename, Filter, Search, SortSearch, Recent,
-                        Collect, VerifyCollection, Preview, Paste, InspectDestination, CheckDirectory };
+                        Collect, VerifyCollection, Preview, Paste, InspectDestination, CheckDirectory, WorkingCopy };
     enum class DropMode { Open, Save, Directory };
     enum class Publication { Unpublished, Uncertain, Published, SyncFailed };
     using Tree = PickerDirectoryTree;
@@ -1214,7 +1215,7 @@ struct PickerIO {
         std::optional<PickerClipboardExport> clipboard_export;
         std::vector<std::string> dropped;
         DropMode drop_mode{DropMode::Open};
-        bool pasted_open{};
+        bool verified_open{}; // revalidate a single approval at the close fence
         std::optional<PickerProjectScan> project;
         std::vector<ListEntry> skipped_files;
         bool cut{};
@@ -1225,6 +1226,9 @@ struct PickerIO {
         std::vector<FilePicker::OpenFile> paths;
         std::vector<CollectionIssue> issues;
         std::optional<PickerExportPlan> export_plan;
+        std::optional<PickerExportPlan> working_copy;
+        std::shared_ptr<std::atomic<bool>> copy_cancel;
+        bool pending_copy{};
         bool pending_export{};
         std::optional<file_version_t> append_catalogue;
         std::optional<size_t> filter_from;
@@ -2695,6 +2699,7 @@ struct PickerIO {
     int execute(Job &job) {
         if (job.action == Action::Initial && !temporary) {
             job.pending_export = PickerExportRecovery(profile).pending();
+            job.pending_copy = PickerWorkingCopy(profile).pending();
             Rename journal(profile);
             Rename::Intent item;
             if (journal.load(item) == ProfileRead::Loaded) {
@@ -2714,6 +2719,25 @@ struct PickerIO {
         if (job.action == Action::Rename) return rename_entry(job);
         if (job.action == Action::Preview) return job.review_only ? validate(job) : read_preview(job);
         if (job.action == Action::Recent) return load_recent(job);
+        if (job.working_copy) {
+            PickerWorkingCopy journal(profile);
+            auto &plan = *job.working_copy;
+            int rc = journal.run(plan, job.documents, [&] {
+                return generation != job.generation || job.copy_cancel->load();
+            }, job.preview.thumbnail, job.thumbnail_box);
+            job.pending_copy = journal.pending();
+            if (rc || !plan.published) return rc;
+            DocumentVersion approved;
+            if (int error = read_document(plan.target, approved, false)) return error;
+            if (!picker_revision(plan.staged, approved.file.object) || approved.file.multiple ||
+                !PickerIdentity::same(approved.parent.object, plan.parent)) return EAGAIN;
+            job.target = plan.target;
+            job.parent = approved.parent;
+            job.checked = approved.file;
+            job.action = Action::Open;
+            job.verified_open = true;
+            return 0;
+        }
         if (job.export_plan) {
             PickerExportRecovery journal(profile);
             int error = journal.run(*job.export_plan, job.documents, job.issues, [&] {
@@ -3151,6 +3175,9 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<PickerCollectionMerge> set_review{std::make_shared<PickerCollectionMerge>()};
     std::shared_ptr<PickerSetAppend> append_review{std::make_shared<PickerSetAppend>()};
     std::shared_ptr<PickerCollectionExport> exporter{std::make_shared<PickerCollectionExport>()};
+    std::shared_ptr<WorkingCopyPanel> copy_panel{std::make_shared<WorkingCopyPanel>()};
+    std::shared_ptr<Button> working_copy{std::make_shared<Button>(picker_text("Working copy…"))};
+    bool pending_copy{};
     bool pending_export{};
     std::shared_ptr<Button> recover_export{std::make_shared<Button>(picker_text("Recover export…"))};
     std::shared_ptr<Button> export_set{std::make_shared<Button>(picker_text("Export set…"))};
@@ -3502,6 +3529,9 @@ struct FilePicker::Content : Widget {
         add_child(new_name);
         new_name->set_visible(false);
         add_child(rename_button);
+        add_child(working_copy);
+        working_copy->set_visible(!save);
+        working_copy->on_click.connect([this] { picker.begin_working_copy(); });
         rename_button->on_click.connect([this] {
             if (renaming) commit_rename();
             else if (!pending_rename && can_undo_folder()) make_folder(true);
@@ -3765,6 +3795,31 @@ struct FilePicker::Content : Widget {
         append_review->cancel->on_click.connect([this] { dismiss_append(); });
         append_review->append->on_click.connect([this] { check_append(true); });
         add_child(exporter);
+        add_child(copy_panel);
+        copy_panel->back->on_click.connect([this] { dismiss_working_copy(); });
+        copy_panel->browse->on_click.connect([this] {
+            if (locator && locator->is_visible()) return;
+            locator = std::make_shared<FilePicker>("Choose target folder", false, copy_panel->folder, &picker);
+            std::weak_ptr<WorkingCopyPanel> weak = copy_panel;
+            locator->choose_directory().connect([weak](const std::string &folder, file_version_t id) {
+                if (auto panel = weak.lock(); panel && panel->is_visible() && !panel->cancel && !panel->recovery) {
+                    panel->folder = folder;
+                    panel->plan.parent = id;
+                    panel->invalidate_preview();
+                }
+            });
+            locator->show();
+        });
+        copy_panel->check->on_click.connect([this] {
+            submit_working_copy(copy_panel->recovery ? PickerExportPlan::Review : PickerExportPlan::Preview);
+        });
+        copy_panel->name->on_return_pressed.connect([this](const std::string &) { submit_working_copy(PickerExportPlan::Preview); });
+        copy_panel->open_copy->on_click.connect([this] { submit_working_copy(PickerExportPlan::Publish); });
+        copy_panel->discard->on_click.connect([this] {
+            if (std::exchange(copy_panel->confirming, true)) return submit_working_copy(PickerExportPlan::Discard);
+            copy_panel->message = picker_text("Discard recovery? The destination will not be deleted.");
+            copy_panel->controls();
+        });
         export_list->on_click.connect([this] { begin_export(false); });
         export_set->on_click.connect([this] { begin_export(true); });
         import_list->on_click.connect([this] {
@@ -4390,6 +4445,102 @@ struct FilePicker::Content : Widget {
         update();
     }
 
+    void submit_working_copy(PickerExportPlan::Request request) {
+        using Plan = PickerExportPlan;
+        auto &panel = *copy_panel;
+        if (!io || panel.cancel || !panel.is_visible() || (request == Plan::Publish && !panel.ready)) return;
+        if (request == Plan::Preview) {
+            auto leaf = panel.name->text();
+            if (panel.recovery || !PickerCollections::valid_text(leaf, 127) || leaf.find('/') != leaf.npos ||
+                leaf == "." || leaf == "..") {
+                panel.message = picker_text("Choose a new filename without slashes.");
+                return panel.update();
+            }
+            panel.plan.target = join_path(panel.folder, leaf);
+        }
+        auto job = std::make_unique<PickerIO::Job>();
+        job->action = active = Action::WorkingCopy;
+        job->working_copy = panel.plan;
+        job->working_copy->request = request;
+        job->documents.push_back(panel.source);
+        job->thumbnail_box = {width() - ui_px(32), height() - ui_px(380)};
+        job->copy_cancel = panel.cancel = std::make_shared<std::atomic<bool>>(false);
+        panel.confirming = false;
+        panel.message = picker_text(request == Plan::Publish ? "Creating working copy…" : "Checking documents and destination…");
+        panel.controls();
+        panel.back->set_focus();
+        busy = true;
+        io->request(std::move(job));
+    }
+
+    void dismiss_working_copy() {
+        if (copy_panel->cancel) {
+            copy_panel->cancel->store(true);
+            return;
+        }
+        if (locator && locator->is_visible()) { locator->close(); return; }
+        picker.set_focus_scope(nullptr);
+        picker.set_focused_widget(nullptr);
+        copy_panel->set_visible(false);
+        copy_panel->image.reset();
+        files->set_focus();
+        dirty = true;
+        update();
+    }
+
+    void receive_working_copy(PickerIO::Job &job) {
+        using Plan = PickerExportPlan;
+        auto &panel = *copy_panel;
+        auto &p = *job.working_copy;
+        busy = false;
+        bool cancelled = panel.cancel->load();
+        panel.cancel.reset();
+        pending_copy = job.pending_copy;
+        working_copy->set_text(picker_text(pending_copy ? "Recover copy…" : "Working copy…"));
+        if (!job.error && p.published) {
+            dismiss_working_copy();
+            return accept(job);
+        }
+        if (cancelled || (!job.error && p.request == Plan::Discard)) {
+            dismiss_working_copy();
+            status = picker_text(pending_copy ? "Recover copy…" : "Cancelled");
+            return update();
+        }
+        panel.ready = false;
+        panel.recovery = pending_copy;
+        if (job.error) {
+            auto parent = panel.plan.parent;
+            panel.plan = {};
+            panel.plan.parent = parent;
+            panel.message = p.published ? picker_text("Published, but directory sync or verification failed. Check the destination.") :
+                job.error == EEXIST ? picker_text("Name taken. Choose another name.") :
+                job.error == ENOSPC ? p.capacity.space_error() :
+                job.error == EAGAIN ? picker_text("Source or folder changed. Select again.") :
+                job.error == EINVAL ? picker_text("Choose a versioned folder and file without symbolic links.") : picker_error(job.error);
+            if (pending_copy) panel.message += std::string(" ") + picker_text("Recover copy…");
+        } else if (p.request == Plan::Review) {
+            panel.source = job.documents.front();
+            panel.folder = parent_dir(p.target);
+            panel.name->set_text(p.target.substr(p.target.rfind('/') + 1));
+            panel.image.reset();
+            panel.plan = p;
+            panel.ready = !p.conflict;
+            panel.message = picker_text(p.conflict ? "Incomplete copy or conflict. Check the stage before discarding." :
+                p.phase == Plan::Installed ? "Copy published. Sync and open it without rewriting." :
+                "Copy staged. Verify the source and publish it?");
+        } else {
+            panel.plan = p;
+            panel.image = std::move(job.preview.thumbnail);
+            panel.ready = true;
+            PickerDestination dest;
+            static_cast<PickerCapacity &>(dest) = p.capacity;
+            panel.message = dest.message();
+        }
+        panel.controls();
+        if (panel.name->is_enabled()) panel.name->set_focus();
+        else panel.check->set_focus();
+    }
+
     void begin_export(bool saved, CollectionEdit *positions = nullptr) {
         if (!io || sets_busy || relocation || exporter->is_visible()) return;
         if (!positions && (filter_pending || (busy && active != Action::Refresh) ||
@@ -4947,7 +5098,7 @@ struct FilePicker::Content : Widget {
     bool begin_paste(const std::vector<std::string> *drop = nullptr) {
         if (reveal->batch) return false;
         if (!io || closing->phase != Phase::Browsing || (locator && locator->is_visible()) ||
-            exporter->is_visible() || draft_review->is_visible() || rename_review->is_visible() ||
+            copy_panel->is_visible() || exporter->is_visible() || draft_review->is_visible() || rename_review->is_visible() ||
             set_review->is_visible() || append_review->is_visible() || bookmark_review->is_visible()) return false;
         if (!drop && (save || !on_directory.is_empty() || !paste->is_visible() || clipboard->is_visible())) return false;
         if (drop && clipboard->is_visible()) dismiss_paste();
@@ -5080,7 +5231,7 @@ struct FilePicker::Content : Widget {
         const auto &doc = clipboard->documents[index];
         auto job = std::make_unique<PickerIO::Job>();
         job->action = active = Action::Open;
-        job->pasted_open = true;
+        job->verified_open = true;
         job->project.swap(paste_project);
         if (job->project) job->documents.push_back(doc);
         job->target = doc.path;
@@ -5454,7 +5605,7 @@ struct FilePicker::Content : Widget {
     }
 
     void project_current(bool background = false) {
-        if (!io || clipboard->is_visible() || closing->phase != Phase::Browsing || !files->snapshot.rows) return;
+        if (!io || copy_panel->is_visible() || clipboard->is_visible() || closing->phase != Phase::Browsing || !files->snapshot.rows) return;
         cancel_rename();
         if (showing_recent) return project_recent(std::make_unique<PickerIO::Job>());
         // Keep the cursor through periodic reconciliations of the same search.
@@ -5584,7 +5735,7 @@ struct FilePicker::Content : Widget {
             status = folder_summary = folder_plan->summary();
         for (auto *text : {&status, &search_info, &view_error, &recent_error, &draft_error, &bookmark_error,
                            &preview.format, &closing->settings, &closing->history, &clipboard->message,
-                           &exporter->title, &exporter->message, &append_review->summary, &append_review->message,
+                           &copy_panel->message, &exporter->title, &exporter->message, &append_review->summary, &append_review->message,
                            &set_review->summary, &set_review->diagnostics, &set_review->message})
             *text = picker_message(*text);
         for (auto &entry : collection) entry.issue.reason = picker_literal(entry.issue.reason);
@@ -6067,7 +6218,7 @@ struct FilePicker::Content : Widget {
             return;
         }
         if (clipboard->is_visible()) { current_paste(); return; }
-        if (draft_review->is_visible() || exporter->is_visible() || rename_review->is_visible() || append_review->is_visible()) return;
+        if (copy_panel->is_visible() || draft_review->is_visible() || exporter->is_visible() || rename_review->is_visible() || append_review->is_visible()) return;
         if (bookmark_review->is_visible() || (locator && locator->is_visible() && locator->content_->locating_bookmark)) return;
         if (!bookmark_busy && ++bookmark_ticks >= 12) change_bookmarks(Operation::Load);
         if (showing_recent) {
@@ -6107,6 +6258,10 @@ struct FilePicker::Content : Widget {
     }
 
     bool request_close() {
+        if (copy_panel->is_visible()) {
+            dismiss_working_copy();
+            return false;
+        }
         reveal->dismiss();
         dismiss_paste();
         if (append_review->is_visible()) {
@@ -6279,7 +6434,7 @@ struct FilePicker::Content : Widget {
                  bool open_after_collect = false, std::optional<file_version_t> bookmark = {},
                  Tree::Operation operation = Tree::Operation::Review, SaveChoice choice = SaveChoice::Inspect,
                  std::optional<PickerIdentity> ancestor = {}) {
-        if (!io || clipboard->is_visible() || append_review->is_visible() || closing->phase != Phase::Browsing ||
+        if (!io || copy_panel->is_visible() || clipboard->is_visible() || append_review->is_visible() || closing->phase != Phase::Browsing ||
             (busy && active == Action::Create)) return;
         if (action == Action::Save && stale_location()) {
             // Enter can still navigate to an explicitly typed directory, but
@@ -6526,7 +6681,7 @@ struct FilePicker::Content : Widget {
             if (job.checked) pos.focus = PickerPosition::cursor(*job.checked, job.target.substr(job.target.rfind('/') + 1));
             accepted_position = std::move(pos);
         }
-        if (multiple || job.pasted_open) {
+        if (multiple || job.verified_open) {
             final_check = std::make_unique<PickerIO::Job>();
             final_check->action = Action::VerifyCollection;
             final_check->project = job.project;
@@ -6546,8 +6701,8 @@ struct FilePicker::Content : Widget {
                 final_check->parent = job.parent;
                 final_check->checked = job.checked;
             }
-            deliver = [this, target = std::move(target), saving = job.action == Action::Save, pasted = job.pasted_open]() mutable {
-                if (pasted && !picker.on_paths.is_empty()) {
+            deliver = [this, target = std::move(target), saving = job.action == Action::Save, verified = job.verified_open]() mutable {
+                if (verified && !picker.on_paths.is_empty()) {
                     picker.on_paths({{target.path, *target.version, target.parent}});
                     return;
                 }
@@ -6854,6 +7009,7 @@ struct FilePicker::Content : Widget {
             io->retire(std::move(job));
             return;
         }
+        if (job->working_copy) return receive_working_copy(*job);
         if (job->clipboard_export) {
             receive_copy(*job);
             io->retire(std::move(job));
@@ -6890,6 +7046,8 @@ struct FilePicker::Content : Widget {
         }
         if (job->action == Action::Initial) {
             pending_export = job->pending_export;
+            pending_copy = job->pending_copy;
+            working_copy->set_text(picker_text(pending_copy ? "Recover copy…" : "Working copy…"));
             update_collection_buttons();
         }
         if (job->action == Action::Initial && job->pending_rename) {
@@ -7283,6 +7441,7 @@ struct FilePicker::Content : Widget {
         set_review->arrange({0, 0, width(), height()});
         append_review->arrange({0, 0, width(), height()});
         exporter->arrange({0, 0, width(), height()});
+        copy_panel->arrange({0, 0, width(), height()});
         draft_review->arrange({0, 0, width(), height()});
         clipboard->arrange({0, 0, width(), height()});
         int gap = ui_px(12);
@@ -7299,7 +7458,9 @@ struct FilePicker::Content : Widget {
         remove->set_bounds({x, gap, width() - x - gap, row});
         int paste_width = !save && paste->is_visible() ? ui_px(116) + gap : 0;
         int reveal_width = show_files->is_visible() ? ui_px(180) : 0;
-        path->set_bounds({gap, row + gap * 2, width() - gap * 2 - paste_width - (reveal_width ? reveal_width + gap : 0), row});
+        int copy_width = working_copy->is_visible() ? ui_px(156) + gap : 0;
+        path->set_bounds({gap, row + gap * 2, width() - gap * 2 - paste_width - copy_width - (reveal_width ? reveal_width + gap : 0), row});
+        working_copy->set_bounds({width() - paste_width - copy_width, row + gap * 2, ui_px(156), row});
         show_files->set_bounds({path->bounds().right() + gap, row + gap * 2, reveal_width, row});
         paste->set_bounds({width() - paste_width, row + gap * 2, ui_px(116), row});
         int toolbar = row * 2 + gap * 3;
@@ -7569,6 +7730,7 @@ FilePicker::~FilePicker() { content_->stop(); }
 Signal<const FilePicker::SaveTarget &> &FilePicker::on_save() { return content_->on_save; }
 
 Signal<const std::string &, file_version_t> &FilePicker::choose_directory() {
+    content_->working_copy->set_visible(false);
     content_->dismiss_paste();
     content_->show_files->set_visible(false);
     content_->paste->set_visible(false);
@@ -7635,6 +7797,46 @@ void FilePicker::set_multiple(bool enabled) {
     content_->show_collection(false);
 }
 
+bool FilePicker::begin_working_copy() {
+    auto &c = *content_;
+    if (c.save || !c.on_directory.is_empty() || !c.io || c.closing->phase != Content::Phase::Browsing ||
+        c.repair_source || c.renaming || c.relocation || c.reselect_index >= 0 || c.sets_busy ||
+        c.filter_pending || c.searching || (c.busy && c.active != PickerIO::Action::Refresh) ||
+        c.copy_panel->is_visible() || c.collected->is_visible() || c.clipboard->is_visible() ||
+        c.exporter->is_visible() || (c.locator && c.locator->is_visible())) return false;
+    auto &panel = *c.copy_panel;
+    panel.plan = {};
+    panel.source = {};
+    panel.folder.clear();
+    panel.ready = panel.confirming = false;
+    panel.recovery = c.pending_copy;
+    std::string leaf;
+    if (!c.pending_copy) {
+        auto row = c.files->choice(c.files->selected());
+        if (!row || !S_ISREG(row->identity.type) || row->changed || c.files->marks_.size() > 1 ||
+            (!c.files->marks_.empty() && !c.files->marks_.count(c.files->selected()))) {
+            c.status = picker_text("Choose a regular file.");
+            c.update();
+            return false;
+        }
+        panel.source = {row->location ? row->location->path : join_path(c.directory, row->entry.title),
+                        {row->identity, row->location ? row->location->parent : c.files->snapshot.folder}};
+        panel.folder = parent_dir(panel.source.path);
+        panel.plan.parent = panel.source.approved.parent.object;
+        leaf = panel.source.path.substr(panel.source.path.rfind('/') + 1);
+        auto dot = leaf.rfind('.');
+        leaf.insert(dot && dot != leaf.npos ? dot : leaf.size(), " (1)");
+    }
+    c.retry.reset();
+    c.clear_preview();
+    panel.name->set_text(leaf);
+    panel.invalidate_preview();
+    panel.set_visible(true);
+    set_focus_scope(&panel);
+    c.submit_working_copy(c.pending_copy ? PickerExportPlan::Review : PickerExportPlan::Preview);
+    return true;
+}
+
 bool FilePicker::begin_rename() {
     auto &c = *content_;
     if (c.closing->phase != Content::Phase::Browsing) return false;
@@ -7676,6 +7878,11 @@ bool FilePicker::drop_files(const std::vector<std::string> &paths) {
 }
 
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (content_->copy_panel->is_visible()) {
+        if (event.keysym() == XK_Escape) content_->dismiss_working_copy();
+        event.accept();
+        return;
+    }
     if (content_->reveal->batch) {
         if (event.keysym() == XK_Escape) content_->back_from_reveal();
         if (event.keysym() == XK_F5) content_->retry_reveal();
