@@ -384,7 +384,7 @@ private:
     bool editing_name() const { return name_edit_ != NameEdit::Inactive; }
     void end_name_edit();
     void prompt_delete_selected();
-    void confirm_trash_selection(bool restore);
+    void confirm_trash_selection(bool restore, bool choose_base = false);
     void prompt_trash_action(bool empty);
     void run_trash_action(FileOperations::Request request);
     void undo_last();
@@ -469,7 +469,7 @@ private:
     std::optional<ViewProject> menu_project_;
     std::shared_ptr<ToolButton> back_, forward_, up_, refresh_, recursive_btn_, contents_btn_, case_btn_, reveal_btn_,
         new_folder_btn_, new_document_btn_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, trash_btn_, undo_btn_,
-        restore_btn_, empty_btn_, mode_, sort_btn_, direction_btn_, more_, pin_, unpin_;
+        restore_btn_, restore_to_btn_, empty_btn_, mode_, sort_btn_, direction_btn_, more_, pin_, unpin_;
     std::vector<LocalButton *> overflow_;
     std::vector<SzpontUI::Rect> dividers_;
     SzpontUI::Rect places_title_;

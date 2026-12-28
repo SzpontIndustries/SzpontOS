@@ -2193,6 +2193,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     trash_btn_ = tool(tr("Move to trash  Delete", "Do kosza  Delete"), icons::trash);
     undo_btn_ = tool(tr("Undo  Ctrl+Z", "Cofnij  Ctrl+Z"), icons::undo);
     restore_btn_ = tool(tr("Restore selection", "Przywróć zaznaczone"), icons::restore);
+    restore_to_btn_ = tool(tr("Restore to folder…", "Przywróć do katalogu…"), icons::folder);
     empty_btn_ = tool(tr("Empty trash", "Opróżnij kosz"), icons::empty);
     mode_ = tool(tr("List view", "Lista"), icons::list);
     sort_btn_ = tool(tr("Sort: Name", "Sortuj: nazwa"), icons::sort);
@@ -2202,7 +2203,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     unpin_ = tool(tr("Unpin bookmark  Delete", "Odepnij zakładkę  Delete"), icons::unpin);
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, refresh_, path_, search_, recursive_btn_, new_folder_btn_, new_document_btn_,
-             contents_btn_, case_btn_, reveal_btn_, restore_btn_, empty_btn_, copy_btn_, cut_btn_, paste_btn_,
+             contents_btn_, case_btn_, reveal_btn_, restore_btn_, restore_to_btn_, empty_btn_, copy_btn_, cut_btn_, paste_btn_,
              rename_btn_, trash_btn_, undo_btn_, mode_, sort_btn_, direction_btn_, more_, new_folder_name_,
              create_folder_btn_, cancel_folder_btn_, folder_mode_, link_mode_, link_preview_, template_list_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
              locations_panel_, searches_, occurrences_, dialog_, chooser_, report_, documents_, properties_, session_panel_}) add_child(widget);
@@ -2582,6 +2583,10 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     trash_btn_->on_click.connect([this] { prompt_delete_selected(); });
     undo_btn_->on_click.connect([this] { undo_last(); });
     restore_btn_->on_click.connect([this] { prompt_trash_action(false); });
+    restore_to_btn_->on_click.connect([this] {
+        if (in_trash() && !unavailable_ && !dialog_->is_visible() && !executor_.active() && !waiting_ && !request_)
+            confirm_trash_selection(true, true);
+    });
     empty_btn_->on_click.connect([this] { prompt_trash_action(true); });
     open_with_btn_->on_click.connect([this]() { open_selection(true); });
     compare_action_.on_click.connect([this]() { open_selection(false, true); });
@@ -8031,7 +8036,7 @@ void SzponterWindow::confirm_duplicates() {
     });
 }
 
-void SzponterWindow::confirm_trash_selection(bool restore) {
+void SzponterWindow::confirm_trash_selection(bool restore, bool choose_base) {
     if (recursive_) return;
     if (selected_.empty()) return paste_status(tr("Select files or folders first.", "Najpierw wybierz pliki lub katalogi."));
     if (editing_name()) end_name_edit();
@@ -8043,6 +8048,32 @@ void SzponterWindow::confirm_trash_selection(bool restore) {
         if (selected != selected_.end()) batch.items.push_back({{item.full_path, selected->second}, item.restore});
     }
     if (batch.items.size() != selected_.size()) return refresh_operation(tr("Selection changed. Please select again.", "Zaznaczenie zmienione. Wybierz ponownie."));
+    if (choose_base) {
+        auto prefix = FileOperations::restore_prefix(batch.items);
+        if (prefix.empty()) return paste_status(tr("Missing or invalid Trash metadata.", "Brak lub błędne metadane Kosza."));
+        auto choose = [this, batch = std::move(batch), nav = navigation_]() mutable {
+            manifest_picker_ = std::make_shared<LocalPicker>(tr("Restore under…", "Przywróć w…"), false, home_dir_, this);
+            manifest_picker_->choose_directory().connect([this, batch = std::move(batch), nav](const std::string &path, file_version_t version) mutable {
+                if (closing_ || request_ || nav != navigation_ || executor_.active() || !in_trash()) return;
+                if (path.empty() || protected_path(path)) return paste_status(tr("Choose a folder outside Trash.", "Wybierz katalog poza Koszem."));
+                batch.restore_base = {path, version};
+                batch.preview_restore = true;
+                start_operation(std::move(batch), [this](auto result, auto, bool current) {
+                    if (!current || closing_) return;
+                    if (!result.review) return paste_status(result.detail);
+                    auto request = std::move(*result.review);
+                    result.review.reset();
+                    show_report(std::move(result), std::move(request));
+                });
+            });
+            manifest_picker_->show();
+        };
+        if (prefix == "/") return dialog_->present(tr("Use / as the common base?", "Użyć / jako wspólnej bazy?"),
+            tr("Keep all top-level folders under the new destination, or cancel and select one project.",
+               "Zachowaj katalogi najwyższego poziomu w nowym miejscu albo anuluj i wybierz jeden projekt."),
+            tr("Keep full paths", "Zachowaj pełne ścieżki"), std::move(choose));
+        return choose();
+    }
     auto count = std::to_string(batch.items.size());
     auto message = message_text(restore
         ? tr("Restore %1 selected items to original locations?\nMissing folders will be created.",
@@ -8160,6 +8191,8 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     if (result.trash_recovery && !report_->recheck) resume = tr("Retry pending", "Ponów oczekujące");
     report_->retry->set_text(recovery ? resume : history ? tr("Undo selected", "Cofnij zaznaczone") : preview ? tr("Rename", "Zmień nazwy") : transfer || undo ? tr("Retry remaining", "Ponów pozostałe") : tr("Retry failed", "Ponów nieudane"));
     report_->retry->set_visible(recovery || history || transfer || undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
+    if (report_->pending.operation == Operation::Restore && !report_->pending.restore_base.path.empty())
+        report_->retry->set_text(tr("Restore here", "Przywróć tutaj"));
     if (tree) {
         report_->retry->set_text(result.ok ? tr("Create and open", "Utwórz i otwórz") : tr("Resume", "Wznów"));
         report_->retry->set_visible(!report_->pending.levels.empty());
@@ -8490,7 +8523,7 @@ void SzponterWindow::selection_state() {
     bool ready = !unavailable_ && !current_path_.empty() && !editing_name();
     bool selected = ready && !selected_.empty();
     bool idle = !executor_.active();
-    for (auto &button : {rename_btn_, trash_btn_, restore_btn_}) button->set_enabled(selected && idle);
+    for (auto &button : {rename_btn_, trash_btn_, restore_btn_, restore_to_btn_}) button->set_enabled(selected && idle);
     for (auto &button : {new_folder_btn_, new_document_btn_}) button->set_enabled(ready && idle);
     empty_btn_->set_enabled(ready && idle && !files_.empty());
     copy_btn_->set_enabled(selected);
@@ -8543,7 +8576,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
             add(open_with_btn_.get());
             add(&terminal_tabs_);
             if (selected_.size() == 2) add(&compare_action_);
-        } else if (context) add(restore_btn_.get());
+        } else if (context) { add(restore_btn_.get()); add(restore_to_btn_.get()); }
         if (context) {
             add(copy_btn_.get());
             if (writable_view || (recursive_ && !collection_)) add(cut_btn_.get());
@@ -8680,7 +8713,7 @@ void SzponterWindow::layout_controls() {
         }
     };
     group(normal, {new_folder_btn_, new_document_btn_});
-    group(trash, {restore_btn_, empty_btn_});
+    group(trash, {restore_btn_, restore_to_btn_, empty_btn_});
     group(recursive_ && !collection_, {contents_btn_, case_btn_});
     group(recursive_, {reveal_btn_});
     group(true, {copy_btn_});

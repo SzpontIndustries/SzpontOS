@@ -1011,6 +1011,7 @@ struct TransferPlan {
 namespace { struct UndoJournal; }
 
 struct TransferLog {
+    Source sidecar{}, restore_base{}; // Runtime fences supplied by the enclosing Trash intent.
     using CopyKey = std::pair<unsigned long, VersionKey>;
     struct Copy { Entry *entry; std::string path; };
     std::map<CopyKey, std::vector<Copy>> copies;
@@ -2512,13 +2513,16 @@ Result relocate(Progress &progress, const Request &req, const GuardedPath &info,
     return fail(EAGAIN, tr("filesystem busy", "system plików zajęty"));
 }
 
-enum class TrashPhase : unsigned { Planned, Reserving, Ready, Done };
+enum class TrashPhase : unsigned { Planned, Reserving, Ready, Done, Skipped };
 struct TrashStep {
     TrashItem item;
     std::string root, destination;
     file_version_t parent{}, metadata{};
     TrashPhase phase{};
     Receipt removal{};
+    std::shared_ptr<TransferLog> transfer{};
+    Source staging{};
+    std::string publishing{};
 };
 struct TrashBatch {
     UndoJournal &journal;
@@ -2527,6 +2531,7 @@ struct TrashBatch {
     DuplicateKeepers compared{};
     Result prepare(const Trash &, const std::string &, file_version_t, file_version_t);
     Result remember(const Source &folder);
+    Result create_parent(Progress &, const Source &, Source &);
 };
 
 // Never expose a .trashinfo until its exact version is durable in the log.
@@ -2679,6 +2684,8 @@ Decision ask_conflict(Progress &p, Conflict conflict = {}) {
     return p.decision.load();
 }
 
+Result mapped_transfer(Progress &, TrashBatch &, const Trash &, const Source &);
+
 Result restore(Progress &progress, const Request &req, const Trash &trash, TrashBatch &batch) {
     const auto &target = batch.step->item.target;
     if (batch.step->item.info.filesystem && !same_object(batch.step->item.info, trash.info.version))
@@ -2691,12 +2698,13 @@ Result restore(Progress &progress, const Request &req, const Trash &trash, Trash
         return fail(EAGAIN, tr("Trash metadata changed", "metadane kosza zmienione"));
     if (reserved_trash_path(original) || inside(original, trash.root) || inside(trash.root, original))
         return fail(EINVAL, tr("invalid restore location", "błędna lokalizacja przywracania"));
+    if (!target.mapped.empty()) original = target.mapped;
     auto folder = parent_of(original);
     GuardedPath parent;
     r = directories(target.ancestor.path.empty() ? folder : target.ancestor.path, parent);
     if (!r.ok) return r;
     if (!same_object(target.ancestor.version, parent.version)) return fail(EAGAIN, tr("restore location changed", "lokalizacja przywracania zmieniona"));
-    if (parent.version.filesystem != req.version.filesystem) return fail(EXDEV, tr("restore location", "lokalizacja przywracania"));
+    if (target.mapped.empty() && parent.version.filesystem != req.version.filesystem) return fail(EXDEV, tr("restore location", "lokalizacja przywracania"));
     while (r.ok && parent.path != folder) {
         if (progress.cancelled()) { r = cancelled(); break; }
         auto end = folder.find('/', parent.path.size() + 1);
@@ -2710,6 +2718,11 @@ Result restore(Progress &progress, const Request &req, const Trash &trash, Trash
             if (r.ok && !same_object(known->second, parent.version)) r = fail(EAGAIN, tr("recreated folder replaced", "odtworzony katalog podmieniony"));
             continue;
         }
+        if (!target.mapped.empty()) {
+            r = batch.create_parent(progress, parent, child);
+            parent = child;
+            continue;
+        }
         if (szpont_stage(child.path.c_str(), nullptr, &child.version)) {
             r = fail(errno, tr("recreate original folder", "odtworzenie pierwotnego katalogu"));
             break;
@@ -2720,6 +2733,7 @@ Result restore(Progress &progress, const Request &req, const Trash &trash, Trash
         if (r.ok) r = batch.remember(child);
         parent = child;
     }
+    if (r.ok && !target.mapped.empty()) return mapped_transfer(progress, batch, trash, parent);
     auto destination = original;
     for (unsigned suffix = 0; r.ok; ++suffix) {
         if (progress.stop) { r = cancelled(); break; }
@@ -3013,6 +3027,17 @@ RestoreTarget restore_target(const std::string &root, const std::string &name, u
     return target;
 }
 
+std::string restore_prefix(const std::vector<TrashItem> &items) {
+    std::string base;
+    for (const auto &item : items) {
+        const auto &path = item.target.original;
+        if (!fits(path) || !item.target.metadata.filesystem) return {};
+        if (base.empty()) base = parent_of(path);
+        while (base != "/" && !inside(parent_of(path), base)) base = parent_of(base);
+    }
+    return base;
+}
+
 namespace {
 // Never refresh an expired receipt from the current paths.
 bool expired(const TrashItem &item) {
@@ -3156,7 +3181,8 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
             if (retry([&] { return lstat(source.path.c_str(), &incoming); })) return fail(errno, tr("inspect source", "kontrola źródła"));
             // A changed destination cannot turn an already staged branch
             // into a new subtree of merge steps under its old plan.
-            const bool can_merge = !changed && (request.operation == Operation::Copy || request.operation == Operation::Move);
+            const bool can_merge = !changed && request.restore_base.path.empty() &&
+                (request.operation == Operation::Copy || request.operation == Operation::Move);
             const bool folders = can_merge && S_ISDIR(existing.st_mode) &&
                 S_ISDIR(incoming.st_mode) && !inside(source.path, target) && !inside(target, source.path);
             conflict.existing.file.path = destination;
@@ -5499,6 +5525,7 @@ struct Archive {
 bool archive_transfer(Archive &, TransferLog &);
 
 struct TrashLog {
+    Source base{};
     unsigned long id{}, revision{}, cookie{};
     unsigned restoring{};
     std::vector<TrashStep> steps;
@@ -5606,7 +5633,8 @@ struct UndoJournal {
 
     bool decode(std::string &data) {
         unsigned long sum;
-        const bool has_trash = !data.compare(0, 4, "SZU4") || !data.compare(0, 4, "SZU7");
+        const bool mapped = !data.compare(0, 4, "SZU8");
+        const bool has_trash = mapped || !data.compare(0, 4, "SZU4") || !data.compare(0, 4, "SZU7");
         const bool legacy_sync = !data.compare(0, 4, "SZU5");
         const bool syncing = legacy_sync || !data.compare(0, 4, "SZU6");
         const bool latest = syncing || !data.compare(0, 4, "SZU3");
@@ -5616,7 +5644,7 @@ struct UndoJournal {
         data.resize(data.size() - sizeof(sum));
         if (sum != checksum(data)) return false;
         Archive in{data, true};
-        in.mutation_intents = latest;
+        in.mutation_intents = latest || mapped;
         size_t n{};
         if (!in.number(n) || n > group_limit) return false;
         std::set<unsigned long> ids;
@@ -5696,7 +5724,7 @@ struct UndoJournal {
             records.push_back(std::move(record));
         }
         groups.erase(groups.begin(), groups.end() - records.size());
-        std::string bytes = comparison ? "SZU6" : trash.id ? "SZU7" : active.id ? "SZU3" : "SZU1";
+        std::string bytes = comparison ? "SZU6" : trash.id ? (trash.base.path.empty() ? "SZU7" : "SZU8") : active.id ? "SZU3" : "SZU1";
         bytes.reserve(size);
         Archive out{bytes, false};
         size_t count = groups.size();
@@ -5903,6 +5931,13 @@ Result manifest_roots(const ManifestTransfer &m, bool reviewing) {
 }
 
 Result manifest_fence(const TransferLog &log) {
+    if (!log.sidecar.path.empty()) {
+        Source base;
+        auto r = directories(log.restore_base.path, base);
+        if (!r.ok) return r;
+        if (!same_object(base.version, log.restore_base.version)) return fail(EAGAIN, tr("Restore base replaced", "Podmieniono bazę przywracania"));
+        return check(log.sidecar.path, log.sidecar.version);
+    }
     if (!log.manifest) return ok();
     auto &m = *log.manifest;
     auto r = manifest_roots(m, false);
@@ -6007,16 +6042,16 @@ Source manifest_parent(const ManifestTransfer &m, const std::string &target) {
 
 // Checkpoint an empty sibling before publishing it. A restart can then
 // distinguish our own directory from an unrelated arrival at the same name.
-Result publish_manifest_folder(Progress &p, TransferLog &log, const std::string &path,
-                               const Source &parent, file_version_t &version) {
-    auto &m = *log.manifest;
-    auto &temp = m.staging;
-    if (m.publishing.empty()) {
+template<class Save>
+Result publish_planned_folder(Progress &p, const ManifestTransfer &roots, const std::string &path,
+                              const Source &parent, file_version_t &version, Source &temp,
+                              std::string &publishing, Save save) {
+    if (publishing.empty()) {
         unsigned long nonce{};
         if (getentropy(&nonce, sizeof(nonce))) return fail(errno, tr("collection staging name", "tymczasowa nazwa kolekcji"));
         DirectoryLevel level{".sz-dir-" + std::to_string(nonce)};
-        temp.path = parent.path + (parent.path == "/" ? "" : "/") + level.name;
-        if (!fits(temp.path) || temp.path == path) return fail(ENAMETOOLONG, tr("collection staging name", "tymczasowa nazwa kolekcji"));
+        auto name = parent.path + (parent.path == "/" ? "" : "/") + level.name;
+        if (!fits(name) || name == path) return fail(ENAMETOOLONG, tr("collection staging name", "tymczasowa nazwa kolekcji"));
         Request root{Operation::DirectoryTree, {}, parent.path, {}, parent.version};
         int fd = -1;
         file_version_t before{};
@@ -6025,15 +6060,15 @@ Result publish_manifest_folder(Progress &p, TransferLog &log, const std::string 
         if (r.ok) r = tree_level(p, fd, before, level, false);
         if (fd >= 0) finish(fd, r);
         if (!r.ok) return r;
-        temp.version = level.identity;
-        m.publishing = path;
-        r = checkpoint(log);
+        temp = {name, level.identity};
+        publishing = path;
+        r = save();
         if (!r.ok) return r;
     }
-    if (m.publishing != path || parent_of(temp.path) != parent.path) return fail(EAGAIN, tr("collection intent changed", "plan kolekcji zmieniony"));
+    if (publishing != path || parent_of(temp.path) != parent.path) return fail(EAGAIN, tr("collection intent changed", "plan kolekcji zmieniony"));
     for (int pass = 0;; ++pass) {
         auto epoch = szpont_tree_epoch();
-        auto r = manifest_roots(m, false);
+        auto r = manifest_roots(roots, false);
         Source current;
         if (r.ok) r = pin_parent(path, current, parent.version);
         if (!r.ok) return r;
@@ -6054,7 +6089,15 @@ Result publish_manifest_folder(Progress &p, TransferLog &log, const std::string 
     if (!r.ok) return r;
     version = temp.version;
     temp = {};
-    m.publishing.clear();
+    publishing.clear();
+    return ok();
+}
+
+Result publish_manifest_folder(Progress &p, TransferLog &log, const std::string &path,
+                               const Source &parent, file_version_t &version) {
+    auto &m = *log.manifest;
+    auto r = publish_planned_folder(p, m, path, parent, version, m.staging, m.publishing, [&] { return checkpoint(log); });
+    if (!r.ok) return r;
     return checkpoint(log);
 }
 
@@ -6428,6 +6471,7 @@ Result guard_boot(TransferLog &log, bool creating) {
 Result checkpoint(TransferLog &log) {
     if (log.error) return fail(log.error, tr("transfer journal stopped", "dziennik transferu zatrzymany"));
     ++log.revision;
+    if (log.owner->trash.id) ++log.owner->trash.revision;
     auto r = log.owner->save();
     if (!r.ok) log.error = r.error;
     return r;
@@ -8273,6 +8317,12 @@ bool TrashLog::archive(Archive &a) {
     if (!a.number(id) || !id || !a.number(revision) || !revision || !a.number(cookie) ||
         !a.number(restoring) || restoring > 1 || !a.number(n) || !n || n > 32768) return false;
     if (a.reading) steps.resize(n);
+    const bool mapped = !a.bytes.compare(0, 4, "SZU8");
+    if (mapped) {
+        std::string checked;
+        if (!restoring || !a.text(base.path) || !a.version(base.version) ||
+            (base.path != "/" && !decode_path(encode_path(base.path), checked))) return false;
+    }
     // SZU7 stores the representatives once per contiguous group, even for
     // large batches. A zero count denotes a normal (non-duplicate) move.
     const bool legacy = a.reading && !a.bytes.compare(0, 4, "SZU4");
@@ -8280,7 +8330,7 @@ bool TrashLog::archive(Archive &a) {
     for (auto &s : steps) {
         auto &i = s.item;
         auto &t = i.target;
-        if (!a.number(s.phase) || s.phase > TrashPhase::Done || !a.path(s.root) ||
+        if (!a.number(s.phase) || s.phase > (mapped ? TrashPhase::Skipped : TrashPhase::Done) || !a.path(s.root) ||
             !a.path(i.source.path) || !a.version(i.source.version) || !a.version(i.source_parent)) return false;
         if (legacy) {
             Source keeper;
@@ -8302,14 +8352,36 @@ bool TrashLog::archive(Archive &a) {
             previous = i.keepers;
         }
         if ((restoring && i.keepers) || !a.version(i.files, true) || !a.version(i.info, true)) return false;
-        const bool planned = s.phase == TrashPhase::Planned;
+        const bool planned = s.phase == TrashPhase::Planned || s.phase == TrashPhase::Skipped;
+        if (mapped && (!a.path(t.mapped) || !below_base(t.mapped, base.path) || reserved_trash_path(t.mapped) ||
+            inside(t.mapped, s.root) || inside(s.root, t.mapped) || s.phase == TrashPhase::Reserving)) return false;
+        const auto &target = mapped ? t.mapped : t.original;
         if (restoring && (!a.path(t.original, planned) || !a.version(t.metadata, planned) || !a.text(t.ancestor.path) ||
-            !a.version(t.ancestor.version, planned) || (!t.ancestor.path.empty() && t.ancestor.path != "/" && !inside(t.original, t.ancestor.path)) ||
+            !a.version(t.ancestor.version, planned) || (!t.ancestor.path.empty() && t.ancestor.path != "/" && !inside(target, t.ancestor.path)) ||
             parent_of(i.source.path) != s.root + "/files")) return false;
+        if (mapped && (!t.metadata.filesystem || !t.ancestor.version.filesystem ||
+            (t.ancestor.path != base.path && !below_base(t.ancestor.path, base.path)) || !below_base(target, t.ancestor.path))) return false;
+        if (mapped && s.phase == TrashPhase::Planned) {
+            if (!a.path(s.publishing, true)) return false;
+            if (!s.publishing.empty() && (!a.path(s.staging.path) || !a.version(s.staging.version) ||
+                parent_of(s.staging.path) != t.ancestor.path || parent_of(s.publishing) != t.ancestor.path ||
+                !below_base(target, s.publishing) || s.staging.path == s.publishing ||
+                s.staging.path.compare(s.staging.path.rfind('/') + 1, 8, ".sz-dir-"))) return false;
+        }
         if (planned) continue;
         if (!a.path(s.destination) || !a.version(s.parent) || !i.files.filesystem || !i.info.filesystem ||
             !a.version(s.metadata, s.phase == TrashPhase::Reserving) ||
-            parent_of(s.destination) != (restoring ? parent_of(t.original) : s.root + "/files")) return false;
+            parent_of(s.destination) != (restoring ? parent_of(target) : s.root + "/files")) return false;
+        if (mapped && s.phase == TrashPhase::Ready) {
+            if (a.reading) s.transfer = std::make_shared<TransferLog>();
+            if (!s.transfer || !archive_transfer(a, *s.transfer) || s.transfer->operation != Operation::Move ||
+                s.transfer->batch || s.transfer->items.size() != 1 || !same(s.metadata, t.metadata)) return false;
+            const auto &move = s.transfer->items.front();
+            if (move.source.path != i.source.path || !same(move.source.version, i.source.version) ||
+                move.target != target || !same_object(move.plan->source_parent.version, i.files) ||
+                !same_object(move.plan->destination_parent.version, s.parent) || move.plan->steps.size() > 1 ||
+                (!move.plan->steps.empty() && move.plan->steps.front().folder.filesystem)) return false;
+        }
     }
     return true;
 }
@@ -8334,6 +8406,21 @@ Result TrashBatch::prepare(const Trash &trash, const std::string &destination,
     return save_trash(journal);
 }
 
+Result TrashBatch::create_parent(Progress &p, const Source &parent, Source &child) {
+    // A sibling may own the interrupted publication of this shared prefix.
+    auto &steps = journal.trash.steps;
+    auto it = std::find_if(steps.begin(), steps.end(), [&](const auto &s) { return s.publishing == child.path; });
+    auto &owner = it == steps.end() ? *step : *it;
+    ManifestTransfer roots;
+    roots.base = {parent_of(step->item.source.path), step->item.files};
+    roots.destination = journal.trash.base;
+    auto r = publish_planned_folder(p, roots, child.path, parent, child.version, owner.staging, owner.publishing,
+                                    [&] { return save_trash(journal); });
+    if (!r.ok) return r;
+    p.gate = Gate::Open;
+    return remember(child);
+}
+
 Result TrashBatch::remember(const Source &folder) {
     // Persist the new ancestor for every sibling still waiting for it. Never
     // adopt a pre-existing directory merely because its name now matches.
@@ -8342,13 +8429,14 @@ Result TrashBatch::remember(const Source &folder) {
         auto &t = s.item.target;
         if (s.phase == TrashPhase::Planned && t.ancestor.path == parent_of(folder.path) &&
             same_object(t.ancestor.version, previous) &&
-            t.original != folder.path && inside(t.original, folder.path)) t.ancestor = folder;
+            below_base(t.mapped.empty() ? t.original : t.mapped, folder.path)) t.ancestor = folder;
     }
     return save_trash(journal);
 }
 
 bool volatile_step(const TrashStep &s) {
     return !persistent_volume(s.item.source.version) ||
+           (!s.item.target.mapped.empty() && !persistent_volume(s.item.target.ancestor.version)) ||
            (s.item.keepers && std::any_of(s.item.keepers->begin(), s.item.keepers->end(),
                [](const Source &k) { return !persistent_volume(k.version); }));
 }
@@ -8356,7 +8444,7 @@ bool volatile_step(const TrashStep &s) {
 Result trash_session(TrashLog &log, bool creating) {
     TransferLog guard;
     for (auto &s : log.steps) {
-        if (s.phase == TrashPhase::Done || !volatile_step(s)) continue;
+        if (s.phase == TrashPhase::Done || s.phase == TrashPhase::Skipped || !volatile_step(s)) continue;
         guard.items.emplace_back();
         break;
     }
@@ -8403,11 +8491,131 @@ Result trash_slot(const std::string &path, file_version_t expected, bool &presen
     return same(actual, expected) ? ok() : fail(EAGAIN, tr("occupied or replaced", "zajęte lub podmienione"));
 }
 
+// No lookup of the original volume: only the authenticated sidecar supplies
+// the spelling. Freeze the deepest existing destination for each row.
+Result preview_restore(Progress &p, Request &req) {
+    auto prefix = restore_prefix(req.items);
+    auto &base = req.restore_base;
+    if (prefix.empty() || !base.version.filesystem || reserved_trash_path(base.path) || inside(base.path, req.destination))
+        return fail(EINVAL, tr("Invalid restore base", "Błędna baza przywracania"));
+    Source now;
+    auto r = directories(base.path, now);
+    if (!r.ok) return r;
+    Trash trash{req.destination};
+    r = trash.open(false, req.directory.filesystem);
+    if (!r.ok) return r;
+    if (!same_object(base.version, now.version) || !same_object(trash.files.version, req.directory))
+        return fail(EAGAIN, tr("Folder replaced", "Podmieniono katalog"));
+    for (auto &item : req.items) {
+        if (p.stop) return cancelled();
+        auto &t = item.target;
+        auto relative = t.original.substr(prefix == "/" ? 1 : prefix.size() + 1);
+        t.mapped = (base.path == "/" ? "" : base.path) + "/" + relative;
+        if (!fits(t.mapped) || reserved_trash_path(t.mapped) || inside(t.mapped, trash.root) || inside(trash.root, t.mapped) ||
+            parent_of(item.source.path) != trash.files.path) return fail(EINVAL, encode_path(t.mapped));
+        r = directories(parent_of(t.mapped), t.ancestor, {}, false, true);
+        if (!r.ok) return r;
+        if (t.ancestor.version.filesystem != base.version.filesystem) return fail(EXDEV, encode_path(t.mapped));
+        item.files = trash.files.version;
+        item.info = trash.info.version;
+    }
+    r.detail = tr("Restore under: ", "Przywróć w: ") + encode_path(base.path);
+    r.report.push_back(r.detail);
+    r.report.push_back(tr("Original base: ", "Pierwotna baza: ") + encode_path(prefix));
+    for (const auto &item : req.items)
+        r.report.push_back(encode_path(item.target.original) + " → " + encode_path(item.target.mapped.substr(base.path == "/" ? 1 : base.path.size() + 1)));
+    req.preview_restore = false;
+    r.review = std::make_shared<Request>(std::move(req));
+    return r;
+}
+
+Result mapped_transfer(Progress &p, TrashBatch &batch, const Trash &trash, const Source &parent) {
+    auto &s = *batch.step;
+    auto &outer = batch.journal.trash;
+    auto &i = s.item;
+    Request move{Operation::Move, i.source.path, i.target.mapped, i.source.version, parent.version};
+    move.restore_base = outer.base;
+    const bool fresh = !s.transfer;
+    if (fresh) {
+        s.destination = move.destination;
+        s.parent = parent.version;
+        s.metadata = i.target.metadata;
+        s.transfer = std::make_shared<TransferLog>();
+        s.phase = TrashPhase::Ready;
+    }
+    auto &log = *s.transfer;
+    log.owner = &batch.journal;
+    log.restore_base = outer.base;
+    log.sidecar = {trash.metadata(i.source.path), s.metadata};
+    auto r = fresh ? begin_transfer(p, move, log) : guard_boot(log, false);
+    if (!r.ok) {
+        if (log.error) outer.error = log.error;
+        else if (fresh) { s.transfer.reset(); s.phase = TrashPhase::Planned; }
+        return r;
+    }
+    auto &item = log.items.front();
+    if (!fresh && !item.skipped) {
+        r = reconcile_links(log);
+        if (r.ok) r = reconcile(p, log, item);
+        if (!r.ok) return r;
+    }
+    if (pending_item(log, item)) {
+        r = manifest_fence(log);
+        if (!r.ok) return r;
+        p.log = &log;
+        if (needs_removal(log, item)) r = resume_removal(p, log, item);
+        else r = execute(p, move);
+        p.log = nullptr;
+        if (log.error) outer.error = log.error;
+        if (!r.ok || log.error || r.cleanup_failed || r.sync_failed) return r;
+    }
+    if (item.skipped) { r.skipped = true; return r; }
+    if (pending_item(log, item) || item.plan->steps.empty() || !item.plan->steps.front().done || item.plan->steps.front().sync_failed)
+        return fail(EAGAIN, tr("Restore incomplete", "Przywracanie nieukończone"));
+    s.destination = branch_path(item, item.plan->steps.front());
+    // Bind the entire verified publication and vacant payload slot to the
+    // sidecar unlink. ENOENT is valid after a crash following that unlink.
+    for (unsigned pass = 0;; ++pass) {
+        auto epoch = szpont_tree_epoch();
+        r = reconcile(p, log, item);
+        Source current;
+        if (r.ok) r = pin_parent(log.sidecar.path, current, i.info);
+        if (r.ok) r = directories(outer.base.path, current);
+        if (!r.ok) return r;
+        if (!same_object(current.version, outer.base.version)) return fail(EAGAIN, tr("Restore base changed", "Baza przywracania zmieniona"));
+        bool present{};
+        r = trash_slot(log.sidecar.path, s.metadata, present);
+        if (!r.ok) return r;
+        if (!present || (epoch && !szpont_publish_tree(log.sidecar.path.c_str(), nullptr, &s.metadata, nullptr, epoch))) break;
+        int error = epoch ? errno : EAGAIN;
+        if (pass == 7 || error != EAGAIN || epoch == szpont_tree_epoch())
+            return fail(error, tr("Remove Trash metadata", "Usuwanie metadanych Kosza"));
+    }
+    r = sync_folder(trash.info.path, i.info);
+    r.published = true;
+    return r;
+}
+
 Result trash_step(Progress &p, TrashBatch &batch, bool resume, bool stop) {
     auto &s = *batch.step;
     auto &i = s.item;
     const bool restoring = batch.journal.trash.restoring;
     const auto &src = i.source;
+    if (!i.target.mapped.empty()) {
+        if (!resume) return ok();
+        Source base;
+        auto r = directories(batch.journal.trash.base.path, base);
+        if (!r.ok) return r;
+        if (!same_object(base.version, batch.journal.trash.base.version)) return fail(EAGAIN, tr("Restore base changed", "Baza przywracania zmieniona"));
+        if (s.transfer) {
+            Trash trash{s.root};
+            r = trash.open(false, src.version.filesystem);
+            if (!r.ok) return r;
+            if (!same_object(i.files, trash.files.version) || !same_object(i.info, trash.info.version))
+                return fail(EAGAIN, tr("Trash replaced", "Podmieniono Kosz"));
+            return mapped_transfer(p, batch, trash, {parent_of(s.destination), s.parent});
+        }
+    }
     if (restoring && (i.target.original.empty() || !i.target.metadata.filesystem || !i.target.ancestor.version.filesystem))
         return fail(EINVAL, tr("unverified restore target; select again after repair", "cel przywracania niezweryfikowany; wybierz ponownie po naprawie"));
     Source from;
@@ -8547,9 +8755,14 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
         if (getentropy(&log.id, sizeof(log.id)) || !log.id || std::any_of(journal.groups.begin(), journal.groups.end(),
             [&](const auto &g) { return g.id == log.id; })) return fail(EIO, tr("Trash identifier", "identyfikator kosza"));
         log.restoring = op != Operation::Trash;
+        if (op == Operation::Restore) log.base = req.restore_base;
         for (auto &item : req.items) {
+            const auto &mapped = item.target.mapped;
+            if (mapped.empty() != log.base.path.empty() || (!mapped.empty() &&
+                (inside(journal.dir, mapped) || inside(mapped, journal.dir))))
+                return fail(EACCES, tr("Invalid restore destination", "Błędny cel przywracania"));
             if (inside(journal.dir, item.source.path) || parent_of(item.source.path) == journal.dir ||
-                (log.restoring && !item.target.original.empty() &&
+                (log.restoring && mapped.empty() && !item.target.original.empty() &&
                  (inside(journal.dir, item.target.original) || parent_of(item.target.original) == journal.dir)))
                 return fail(EACCES, tr("cannot relocate active state directory", "nie można przenieść aktywnego katalogu stanu"));
             auto &s = log.steps.emplace_back();
@@ -8570,7 +8783,7 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
     }
     TrashBatch batch{journal, {}, {}};
     p.count = log.steps.size();
-    size_t done = 0;
+    size_t done = 0, skipped = 0;
     const auto session = summary;
     DuplicateKeepers blocked;
     for (auto &s : log.steps) {
@@ -8578,7 +8791,7 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
         batch.step = &s;
         auto label = encode_path(s.item.source.path);
         auto r = ok();
-        if (s.phase != TrashPhase::Done) {
+        if (s.phase != TrashPhase::Done && s.phase != TrashPhase::Skipped) {
             p.phase = Phase::Verifying;
             p.gate = Gate::Open;
             if (p.stop) r = cancelled();
@@ -8586,13 +8799,27 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
             else if (!session.ok && volatile_step(s)) r = session;
             else if (blocked && blocked == s.item.keepers) r = fail(EAGAIN, tr("Duplicate group paused", "Wstrzymano grupę duplikatów"));
             else r = trash_step(p, batch, !inspect && !stop, stop);
+            if (r.capacity.state == SpaceState::Shortage) summary.capacity = r.capacity;
+            if (!r.ok && s.transfer && !s.transfer->items.empty() && s.transfer->items.front().plan->has_publications()) r.published = true;
             summary.published |= r.published;
-            if (r.ok && r.published) {
+            if (r.ok && r.skipped && !log.base.path.empty()) {
+                s.phase = TrashPhase::Skipped;
+                s.transfer.reset();
+                r = save_trash(journal);
+            } else if (r.ok && r.published && !log.error && !r.sync_failed && !r.cleanup_failed) {
                 record_trash(journal, s);
+                s.transfer.reset();
                 r = save_trash(journal);
             }
         }
         if (!s.destination.empty()) label += " → " + encode_path(s.destination);
+        else if (!s.item.target.mapped.empty()) label += " → " + encode_path(s.item.target.mapped);
+        if (s.phase == TrashPhase::Skipped) {
+            ++skipped;
+            summary.report.push_back(tr("Skipped: ", "Pominięto: ") + label);
+            if (!r.ok) summary.error = r.error;
+            continue;
+        }
         const bool complete = s.phase == TrashPhase::Done;
         if (complete && s.item.keepers) summary.completed_duplicates.push_back(s.item.source);
         if (complete && log.restoring) batch.created.emplace(s.destination, s.item.source.version);
@@ -8604,9 +8831,10 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
         }
         summary.report.push_back((complete ? tr("Completed: ", "Ukończono: ") : r.published ? tr("Published; pending sync: ", "Opublikowano, oczekuje na synchronizację: ") : tr("Pending: ", "Oczekuje: ")) + label);
     }
-    auto pending = log.steps.size() - done;
+    auto pending = log.steps.size() - done - skipped;
     summary.detail = Message(log.restoring ? tr("Restored: ", "Przywrócono: ") : tr("Trashed: ", "W koszu: ")) + std::to_string(done) +
                      tr(", pending: ", ", oczekuje: ") + std::to_string(pending);
+    if (skipped) summary.detail += tr(", skipped: ", ", pominięto: ") + std::to_string(skipped);
     summary.partial = done && pending;
     // Return untouched duplicate choices to the preview for editing. A
     // reservation or uncertain publication still belongs to recovery.
@@ -8981,6 +9209,7 @@ Result review_comparison(UndoJournal &);
 
 Result journaled(Progress &p, Request &request) {
     const auto op = request.operation;
+    if (op == Operation::Restore && request.preview_restore) return preview_restore(p, request);
     if (op == Operation::FindLinks) return HardLinkScan{p, request}.run();
     if (op == Operation::PreviewLinks) return LinkScan{p, request}.run();
     const bool transfer = op == Operation::Copy || op == Operation::Move || op == Operation::Duplicate;

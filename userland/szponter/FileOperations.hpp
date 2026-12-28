@@ -141,6 +141,7 @@ struct RestoreTarget {
     std::string original;
     file_version_t metadata{};
     Source ancestor{};
+    std::string mapped{};
 };
 
 struct TrashItem {
@@ -152,6 +153,8 @@ struct TrashItem {
     file_version_t source_parent{};
     DuplicateKeepers keepers{};
 };
+
+std::string restore_prefix(const std::vector<TrashItem> &items);
 
 struct Receipt;
 using Receipts = std::vector<std::shared_ptr<Receipt>>;
@@ -358,6 +361,8 @@ struct Request {
     std::shared_ptr<ManifestTransfer> manifest{};
     std::vector<PendingTransfer> pending_transfers{};
     RecoveryAction recovery_action{RecoveryAction::Resume};
+    Source restore_base{};
+    bool preview_restore{};
     std::shared_ptr<DiskUsage> usage{};
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||
                                   operation == Operation::CreateDocument || operation == Operation::CreateLink ||
