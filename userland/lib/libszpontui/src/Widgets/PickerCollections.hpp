@@ -152,6 +152,8 @@ struct CollectionEdit {
         std::string original{}; // Before any folder remapping.
 
         std::string locations{};
+        size_t hits{};
+        bool collision{};
 
         int check(Reader read_version) const {
             DocumentVersion now;
@@ -164,7 +166,7 @@ struct CollectionEdit {
     uint64_t expected_revision{};
     file_version_t expected_version{};
     bool preview{};
-    size_t selected{}, duplicates{}, unavailable{}, conflicts{};
+    size_t selected{}, selected_hits{}, duplicates{}, unavailable{}, conflicts{};
     bool transfer() const { return operation == Merge || operation == Move || operation == Import; }
 
     // The destination prefix is immutable. Keep original approvals even when
@@ -172,7 +174,7 @@ struct CollectionEdit {
     void plan() {
         documents.clear();
         base.clear(); // remainder of the single move source
-        selected = duplicates = unavailable = conflicts = 0;
+        selected = selected_hits = duplicates = unavailable = conflicts = 0;
         std::map<std::string, size_t> positions;
         PickerCollectionImport::Index target;
         for (auto &row : inputs) {
@@ -187,6 +189,7 @@ struct CollectionEdit {
                 continue;
             }
             selected += working() || row.set != name;
+            selected_hits += row.hits;
             auto [it, added] = positions.emplace(row.doc.path, documents.size());
             bool alias = false;
             if (added && import.report && !row.issue) {
@@ -282,11 +285,14 @@ struct CollectionEdit {
                 if (preview) {
                     inputs.push_back({{}, {std::move(record.resolved), record.approved}});
                     auto &row = inputs.back();
-                    if (record.hits) row.locations = picker_text("Hits: ") + std::to_string(record.hits) + " · " + record.first;
+                    row.hits = record.hits;
+                    row.collision = record.collision;
+                    if (record.hits) row.locations = picker_text("Hits: ") + std::to_string(record.hits) + " · " + record.first +
+                        (record.hits > 3 ? ", …" : "");
                     if (record.alias_count) row.locations += picker_text(" · Aliases: ") + std::to_string(record.alias_count);
                     row.original = std::move(record.original);
                     row.issue = record.issue;
-                    row.included = !row.issue;
+                    row.included = !row.issue && !row.collision;
                 } else if (index >= inputs.size() || !inputs[index].set.empty() ||
                            inputs[index].doc.path != record.resolved || (inputs[index].included && inputs[index].issue)) return false;
                 ++index;

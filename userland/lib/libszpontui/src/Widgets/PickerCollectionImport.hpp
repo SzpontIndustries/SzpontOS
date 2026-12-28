@@ -5,8 +5,12 @@
 struct PickerCollectionImport {
     std::string source, base, from, to;
     file_version_t version{};
+    PickerIdentity source_parent{};
     bool report{};
     size_t hit_count{}, unique_count{};
+    std::string snapshot{};
+    std::vector<std::string> invalid{};
+    size_t remapped{}, collisions{};
     struct Alias { size_t document; DocumentVersion approved; };
     std::map<std::string, Alias> aliases{};
 
@@ -25,15 +29,19 @@ struct PickerCollectionImport {
     }
 
     bool current() const {
-        return version.filesystem && !CollectionRelocation::directories(parent_dir(source)) &&
-               PickerJournal::matches(source, version);
+        auto epoch = szpont_tree_epoch();
+        PickerIdentity parent;
+        auto directory = parent_dir(source);
+        return version.filesystem && !CollectionRelocation::directories(directory) &&
+               !parent.read(directory, -1, false) && parent == source_parent &&
+               PickerJournal::matches(source, version) && epoch == szpont_tree_epoch();
     }
 
     // Match grep --positions0, independently of the document set limit.
     static constexpr size_t max_report_bytes = 512 * 1024, max_hits = 4096;
 
     static bool positions(const std::string &file) {
-        return file.size() >= 11 && !file.compare(file.size() - 11, 11, ".positions0");
+        return file.size() >= 11 && picker_key(std::string_view(file).substr(file.size() - 11)) == ".positions0";
     }
 
     struct Record {
@@ -43,6 +51,7 @@ struct PickerCollectionImport {
         size_t alias_count{};
         size_t hits{};
         std::string first{};
+        bool collision{};
     };
     struct Hit { size_t document; std::string line, column; };
 
@@ -62,87 +71,101 @@ struct PickerCollectionImport {
             ((!from.empty() || !to.empty()) && (!Move::safe(from) || !Move::safe(to) || from == to))) return false;
 
         error = picker_text("Cannot read list. Choose a regular file without symbolic links.");
-        PickerIdentity named;
-        if (Move::directories(parent_dir(source)) || named.read(source, -1, false) || !S_ISREG(named.type)) return false;
+        auto epoch = szpont_tree_epoch();
+        PickerIdentity named, parent;
+        const auto directory = parent_dir(source);
+        if (Move::directories(directory) || parent.read(directory, -1, false) ||
+            named.read(source, -1, false) || !S_ISREG(named.type)) return false;
         PickerCollectionJournal::Stage file{open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
         if (file.fd < 0) return false;
         struct stat st{};
         file_version_t held{};
         if (fstat(file.fd, &st) || !S_ISREG(st.st_mode) || fversion(file.fd, &held) || !held.filesystem) return false;
         error = picker_text("List changed. Go back and preview again.");
-        if (!picker_revision(named.object, held) || (version.filesystem && !picker_revision(version, held))) return false;
+        if (epoch != szpont_tree_epoch() || !picker_revision(named.object, held) ||
+            (version.filesystem && (!(source_parent == parent) || !picker_revision(version, held)))) return false;
+        source_parent = parent;
         version = held;
 
         const size_t limit = report ? max_report_bytes : FilePicker::collection_limit * 256;
         error = picker_text("Empty or oversized list. Limit: ") + std::to_string(FilePicker::collection_limit) + picker_text(" paths.");
         if (report) error = picker_text("Empty or oversized positions0 report (512 KiB maximum).");
         if (st.st_size <= 0 || uint64_t(st.st_size) > limit) return false;
-        std::string record, line;
-        std::map<std::string, size_t> groups;
-        size_t field = 0, document = 0;
-        size_t total = 0;
-        char buffer[4096];
-        for (;;) {
-            auto n = read(file.fd, buffer, sizeof(buffer));
+        std::string bytes(size_t(st.st_size), '\0');
+        error = picker_text("Incomplete list or read error. Every path must end with NUL.");
+        for (size_t total = 0; total < bytes.size();) {
+            auto n = read(file.fd, bytes.data() + total, bytes.size() - total);
             if (n < 0 && errno == EINTR) continue;
-            error = picker_text("Incomplete list or read error. Every path must end with NUL.");
-            if (n < 0 || total + size_t(n) > size_t(st.st_size)) return false;
-            if (!n) break;
+            if (n <= 0) return false;
             total += n;
-            for (ssize_t i = 0; i < n; ++i) {
-                if (buffer[i]) {
-                    if (!field && record.size() == 255) {
-                        error = picker_text("List record exceeds 255 bytes.");
-                        return false;
-                    }
-                    record += buffer[i];
-                    continue;
-                }
-                if (field) {
-                    if (!coordinate(record)) {
-                        error = picker_text("Invalid or overflowing line or column at hit ") + std::to_string(hits.size() + 1);
-                        return false;
-                    }
-                    if (field == 1) {
-                        line.swap(record);
-                        field = 2;
-                    } else {
-                        hits.push_back({document, std::move(line), std::move(record)});
-                        field = 0;
-                    }
-                    record.clear();
-                    continue;
-                }
-                if (hits.size() == max_hits || (!report && paths.size() == FilePicker::collection_limit)) {
-                    error = picker_text("Too many records in the list.");
-                    return false;
-                }
-                error = picker_text("Invalid or oversized path at record ") + std::to_string((report ? hits.size() : paths.size()) + 1);
-                if (record.empty()) return false;
-                auto path = record.front() == '/' ? record : join_path(base.empty() ? parent_dir(source) : base, record);
-                record.clear();
-                if (!Move::safe(path) || path == "/") return false;
-                auto original = path;
-                if (!from.empty() && Move::below(path, from)) {
-                    path = join_path(to, path.substr(from.size() + (from != "/")));
-                    if (!Move::safe(path)) return false;
-                }
-                if (report) {
-                    auto [it, fresh] = groups.emplace(path, paths.size());
-                    document = it->second;
-                    field = 1;
-                    if (!fresh) continue;
-                }
-                paths.push_back({std::move(original), std::move(path)});
-            }
         }
-        if (report && (field || !record.empty())) {
-            error = picker_text("Incomplete positions0 record: expected path, line and column ending in NUL.");
-            return false;
-        }
-        if (total != size_t(st.st_size) || !record.empty() || paths.empty()) return false;
         error = picker_text("List changed. Preview again.");
-        if (fversion(file.fd, &held) || !picker_revision(version, held) || !file.finish() || !current()) return false;
+        if (fversion(file.fd, &held) || !picker_revision(version, held) || !file.finish() || !current() ||
+            (!snapshot.empty() && snapshot != bytes)) return false;
+        snapshot = std::move(bytes);
+        invalid.clear();
+        remapped = collisions = 0;
+        const auto &root = base.empty() ? directory : base;
+        std::map<std::string, size_t> groups;
+        size_t offset = 0;
+        auto field = [&](std::string &value) {
+            auto end = snapshot.find('\0', offset);
+            if (end == snapshot.npos) return false;
+            value.assign(snapshot, offset, end - offset);
+            offset = end + 1;
+            return true;
+        };
+        for (size_t number = 1; offset < snapshot.size(); ++number) {
+            if (number > (report ? max_hits : FilePicker::collection_limit)) {
+                error = picker_text("Too many records in the list.");
+                return false;
+            }
+            // Consume the entire tuple before resolving anything. Only a fully
+            // framed invalid record can be skipped without losing alignment.
+            std::string record, line, column;
+            if (!field(record) || (report && (!field(line) || !field(column)))) {
+                error = report ? picker_text("Incomplete positions0 record: expected path, line and column ending in NUL.")
+                               : picker_text("Incomplete list or read error. Every path must end with NUL.");
+                return false;
+            }
+            if (report && (!coordinate(line) || !coordinate(column))) {
+                invalid.push_back(picker_text("Invalid or overflowing line or column at hit ") + std::to_string(number));
+                continue;
+            }
+            auto original = record.empty() || record.front() == '/' ? record : join_path(root, record);
+            auto path = original;
+            bool safe = Move::safe(original) && original != "/";
+            if (safe && !from.empty() && Move::below(original, from)) {
+                path = join_path(to, original.substr(from.size() + (from != "/")));
+                safe = Move::safe(path);
+            }
+            if (!safe) {
+                error = picker_text("Invalid or oversized path at record ") + std::to_string(number);
+                if (!report) return false;
+                invalid.push_back(error);
+                continue;
+            }
+            if (report) {
+                auto [it, fresh] = groups.emplace(path, paths.size());
+                hits.push_back({it->second, std::move(line), std::move(column)});
+                if (!fresh) {
+                    auto &prior = paths[it->second];
+                    // A mapped and an unmapped operand may now name one file.
+                    // Require explicit inclusion, regardless of encounter order.
+                    if (prior.original != original && !prior.collision) {
+                        prior.collision = true;
+                        ++collisions;
+                        if (original != path) {
+                            prior.original = std::move(original);
+                            ++remapped;
+                        }
+                    }
+                    continue;
+                }
+                remapped += original != path;
+            }
+            paths.push_back({std::move(original), std::move(path)});
+        }
         error.clear();
         return true;
     }
@@ -180,6 +203,7 @@ struct PickerCollectionImport {
                             return false;
                         }
                         aliases.emplace(path.resolved, Alias{index, path.approved});
+                        rows[index].collision |= path.collision;
                         ++rows[index].alias_count;
                     }
                 }

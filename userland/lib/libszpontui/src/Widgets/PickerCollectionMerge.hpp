@@ -15,7 +15,7 @@ struct PickerCollectionMerge : Widget {
     std::shared_ptr<Button> format{std::make_shared<Button>()};
     std::vector<std::string> names;
     std::vector<Row> rows;
-    std::string summary, message;
+    std::string summary, diagnostics, message;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> name{std::make_shared<TextBox>()};
     std::shared_ptr<TextBox> output{std::make_shared<TextBox>()};
@@ -106,7 +106,7 @@ struct PickerCollectionMerge : Widget {
 
     void repair_folder() {
         int i = list->selected();
-        if (!previewed || i < 0) return;
+        if (!previewed || i < 0 || size_t(i) >= edit.inputs.size()) return;
         if (!edit.inputs[i].set.empty()) {
             message = picker_text("Select an imported file, not a target entry.");
             update();
@@ -202,6 +202,7 @@ struct PickerCollectionMerge : Widget {
             std::string detail;
             if (r.conflict) detail = picker_text("Revision conflict · ");
             if (r.duplicate) detail = picker_text("Duplicate · ");
+            if (r.collision) detail += picker_text("Remap collision · ");
             if (r.issue) detail += r.issue == EAGAIN ? picker_text("Changed · ") : picker_text("Missing or unreadable · ");
             if (!r.locations.empty()) detail += r.locations + " · ";
             if (!r.original.empty() && r.original != r.doc.path)
@@ -209,6 +210,9 @@ struct PickerCollectionMerge : Widget {
             else detail += r.set.empty() ? (positions() ? "positions0" : "files0") : r.set;
             entries.push_back({"[" + label + "] " + PickerCollectionExport::display(r.doc.path), detail, ":file"});
         }
+        // Diagnostics are not selectable documents and never enter the job.
+        for (const auto &reason : edit.import.invalid)
+            entries.push_back({reason, picker_text("Skip"), ":file"});
         list->set_entries(std::move(entries), true);
         list->set_selected(focus);
         summary = std::to_string(edit.documents.size()) + picker_text(" in target · ") + std::to_string(edit.duplicates) +
@@ -234,15 +238,21 @@ struct PickerCollectionMerge : Widget {
             if (edit.working()) merge->set_text(picker_text("Add to list"));
             if (edit.error.empty()) message = picker_text("Unavailable imports are skipped. Select a file to remap its folder.");
             if (positions()) {
-                summary = picker_text("Hits: ") + std::to_string(edit.import.hit_count) + " · " +
+                summary = picker_text("Hits: ") + std::to_string(edit.selected_hits) + "/" + std::to_string(edit.import.hit_count) + " · " +
                     picker_text("Unique documents: ") + std::to_string(edit.import.unique_count) + " · " +
                     std::to_string(edit.selected) + picker_text(" selected · ") +
+                    picker_text("Remapped: ") + std::to_string(edit.import.remapped);
+                diagnostics = picker_text("Invalid: ") + std::to_string(edit.import.invalid.size()) + " · " +
+                    std::to_string(edit.unavailable) + picker_text(" unavailable · ") +
                     std::to_string(edit.duplicates) + picker_text(" duplicates · ") +
-                    std::to_string(edit.unavailable) + picker_text(" unavailable");
+                    std::to_string(edit.conflicts) + picker_text(" conflicts") + " · " +
+                    picker_text("Remap collisions: ") + std::to_string(edit.import.collisions);
                 copy->set_visible(true);
                 copy->set_enabled(edit.selected != 0);
                 copy->set_text(picker_text("Export positions"));
                 if (edit.error.empty()) message = picker_text("Sets store documents only. Export positions uses the original hits for included files, in order.");
+                if (edit.import.collisions && (edit.error.empty() || !edit.selected))
+                    message = picker_text("Remap collisions are skipped by default. Include only if both paths mean the same document.");
             }
         }
         merge->set_enabled(edit.error.empty());
@@ -324,6 +334,7 @@ struct PickerCollectionMerge : Widget {
         int i = list->selected();
         if (organizing && i >= 0) {
             if (previewed) {
+                if (size_t(i) >= edit.inputs.size()) return;
                 auto &row = edit.inputs[i];
                 if ((!edit.working() && row.set == edit.name) || (importing() && row.issue)) return;
                 row.included = !row.included;
@@ -382,7 +393,7 @@ struct PickerCollectionMerge : Widget {
         toggle->set_bounds({gap, y, 2 * w + gap, h});
         up->set_bounds({3 * gap + 2 * w, y, w, h});
         down->set_bounds({4 * gap + 3 * w, y, w, h});
-        int top = ui_px(124);
+        int top = ui_px(124) + (previewed && positions() ? ui_px(26) : 0);
         format->set_visible(importing() && !previewed);
         for (auto &field : {source_file, relative_to, old_folder, new_folder}) field->set_visible(importing() && !previewed);
         if (importing() && !previewed) {
@@ -410,7 +421,13 @@ struct PickerCollectionMerge : Widget {
                     theme.title_font(), theme.text_primary());
         p.draw_text({ui_px(12), ui_px(42), width() - ui_px(24), ui_px(26)}, summary,
                     theme.default_font(), theme.text_primary());
-        draw_message(p, {ui_px(12), ui_px(68), width() - ui_px(24), ui_px(48)}, message,
+        int y = ui_px(68);
+        if (previewed && positions()) {
+            p.draw_text({ui_px(12), y, width() - ui_px(24), ui_px(26)}, diagnostics,
+                        theme.default_font(), theme.text_primary());
+            y += ui_px(26);
+        }
+        draw_message(p, {ui_px(12), y, width() - ui_px(24), ui_px(48)}, message,
                      theme.default_font(), theme.text_secondary(), 2);
     }
 };
