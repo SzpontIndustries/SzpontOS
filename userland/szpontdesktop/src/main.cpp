@@ -26,6 +26,7 @@
 #include <SzpontSession/login_session.h>
 #include <SzpontSession/session_settings.h>
 #include <SzpontSession/active_profile.h>
+#include "DisplayRecoveryStatus.hpp"
 #include <X11/extensions/dpms.h>
 #include <X11/extensions/randr.h>
 #include <X11/keysym.h>
@@ -610,6 +611,9 @@ public:
         backend_.on_display_change = [this] { display_changed(); };
         region_atom_ = XInternAtom(backend_.display(), X11Backend::session_settings_atom, False);
         open_activation();
+        recovery_atom_ = XInternAtom(backend_.display(), DisplayRecoveryStatus::name, False);
+        confirm_atom_ = XInternAtom(backend_.display(), DisplayRecoveryStatus::confirm, False);
+        publish_recovery(backend_.display_modes());
         wm_.on_windows_changed = [this]() {
             refresh_panel();
             if (logout_ != Logout::Idle) schedule_review();
@@ -844,6 +848,11 @@ public:
         backend_.set_raw_event_filter([this](const void *native) {
             const auto &event = *static_cast<const XEvent *>(native);
             if (clipboard_.handle_event(event)) return true;
+            if (event.type == ClientMessage && event.xclient.window == backend_.root_window() &&
+                event.xclient.message_type == confirm_atom_ && event.xclient.format == 32) {
+                confirm_layout(event.xclient);
+                return true;
+            }
             if (event.type == ClientMessage && event.xclient.window == backend_.root_window() &&
                 event.xclient.message_type == display_atom_ && event.xclient.format == 32) {
                 display_request(event.xclient);
@@ -1449,8 +1458,10 @@ private:
     void close_activation() {
         if (!activation_.owner) return;
         auto *d = backend_.display();
-        if (XGetSelectionOwner(d, activation_atom_) == activation_.owner)
+        if (XGetSelectionOwner(d, activation_atom_) == activation_.owner) {
             XDeleteProperty(d, backend_.root_window(), activation_atom_);
+            XDeleteProperty(d, backend_.root_window(), recovery_atom_);
+        }
         XDestroyWindow(d, std::exchange(activation_.owner, 0));
     }
 
@@ -1934,6 +1945,7 @@ private:
         if (!trial_owner_ && logout_ == Logout::Idle) {
             std::vector<DisplayMode> modes;
             recovered = backend_.recover_display(recovery_, &modes);
+            publish_recovery(modes);
             if (rejected_profile_ && (!same_active(modes) || !rejected_profile_->unchanged())) stale_review();
             if (recovery_.snapshot_valid && !recovery_.pending) load_display(std::move(modes));
             else settling_modes_.clear();
@@ -1969,6 +1981,71 @@ private:
                 return client.get();
         }
         return nullptr;
+    }
+
+    void publish_recovery(const Modes &modes) {
+        if (!activation_.owner || logout_ != Logout::Idle) return;
+        auto layout = DisplayRecoveryStatus::fingerprint(modes);
+        bool busy = trial_owner_ || recovery_.pending;
+        auto &s = recovery_status_;
+        if (s.sequence && s.layout == layout && s.safe == safe_display_ && s.busy == busy) return;
+        auto *d = backend_.display();
+        if (XGetSelectionOwner(d, activation_atom_) != activation_.owner) return;
+        s.uid = activation_.uid;
+        s.owner = activation_.owner;
+        s.session = activation_.session;
+        s.layout = layout;
+        s.safe = safe_display_;
+        s.busy = busy;
+        if (!++s.sequence) ++s.sequence;
+        XChangeProperty(d, backend_.root_window(), recovery_atom_, recovery_atom_, 8, PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(&s), sizeof(s));
+        XFlush(d);
+    }
+
+    DisplayReply repair_layout(DisplayProfile &profile, const Modes &modes, const std::function<bool()> &valid) {
+        if (!valid()) return DisplayReply::Rejected;
+        auto result = profile.commit_layout(modes, valid);
+        if (result != DisplayReply::Kept) return result;
+        if (!valid()) return DisplayReply::Rejected;
+        if (!profile.unchanged()) return DisplayReply::ProfileConflict;
+        topology_ = topology(modes);
+        safe_display_ = false;
+        return DisplayReply::Kept;
+    }
+
+    void confirm_layout(const XClientMessageEvent &msg) {
+        Window_X11 owner = uint32_t(msg.data.l[0]);
+        unsigned serial = uint32_t(msg.data.l[1]);
+        if (!serial || !display_owner(owner) || (owner == trial_owner_ && serial == trial_serial_)) return;
+        auto modes = backend_.display_modes();
+        auto &s = recovery_status_;
+        auto result = [&]() -> DisplayReply {
+            if (!safe_display_ || trial_owner_ || recovery_.pending || logout_ != Logout::Idle ||
+                !s.safe || s.busy || !s.layout || s.layout != DisplayRecoveryStatus::fingerprint(modes) ||
+                uint32_t(msg.data.l[2]) != s.sequence || uint32_t(msg.data.l[3]) != uint32_t(s.session) ||
+                uint32_t(msg.data.l[4]) != uint32_t(s.session >> 32)) return DisplayReply::Rejected;
+            LayoutApproval request{};
+            if (!DisplayRecoveryStatus::read(backend_.display(), owner, confirm_atom_, request) ||
+                request.serial != serial || memcmp(&request.reviewed, &s, sizeof(s))) return DisplayReply::Rejected;
+            DisplayProfile profile;
+            auto captured = profile.capture();
+            if (captured != DisplayReply::Kept) return captured;
+            if (!session_same_object(&profile.directory(), &request.directory) ||
+                !session_same_version(&profile.version(), &request.profile)) return DisplayReply::ProfileConflict;
+            auto active = active_modes(modes);
+            if (active.empty()) return DisplayReply::Rejected;
+            auto valid = [&] {
+                LayoutApproval live{};
+                return safe_display_ && logout_ == Logout::Idle && !trial_owner_ && s.current(backend_) &&
+                       snapshot_valid(modes) && root_size() == active.front().framebuffer && display_owner(owner) &&
+                       DisplayRecoveryStatus::read(backend_.display(), owner, confirm_atom_, live) &&
+                       !memcmp(&request, &live, sizeof(live));
+            };
+            return repair_layout(profile, modes, valid);
+        }();
+        publish_recovery(backend_.display_modes());
+        if (display_owner(owner)) reply(owner, serial, result);
     }
 
     void display_request(const XClientMessageEvent &msg) {
@@ -2018,6 +2095,7 @@ private:
             trial_size_ = m.framebuffer;
             refresh_geometry();
             wm_.activate_window(client);
+            publish_recovery(trial_modes_);
             return reply(owner, serial, DisplayReply::Preview);
         }
         reply(owner, serial, DisplayReply::Rejected);
@@ -2039,11 +2117,7 @@ private:
             else if (safe_display_) {
                 // Replace stale routes for this topology together. Other docks
                 // retain their profiles; only a durable save ends safe mode.
-                result = trial_profile_->commit_layout(trial_modes_, valid);
-                if (result == DisplayReply::Kept) {
-                    topology_ = topology(trial_modes_);
-                    safe_display_ = false;
-                }
+                result = repair_layout(*trial_profile_, trial_modes_, valid);
             } else result = trial_profile_->commit(trial_change_.target, trial_modes_, valid);
         }
         if (result != DisplayReply::Kept && !restore_display(trial_change_)) {
@@ -2054,8 +2128,9 @@ private:
                           "Poprzedni tryb ekranu jest niedostępny");
         }
         refresh_geometry();
-        reply(trial_owner_, trial_serial_, result);
-        trial_owner_ = None;
+        auto owner = std::exchange(trial_owner_, None);
+        publish_recovery(backend_.display_modes());
+        reply(owner, trial_serial_, result);
         trial_profile_.reset();
         trial_change_ = {};
         trial_modes_.clear();
@@ -3309,6 +3384,8 @@ private:
     std::shared_ptr<SessionProfile> session_job_;
     bool refresh_pending_{};
     Atom display_atom_{};
+    Atom recovery_atom_{}, confirm_atom_{};
+    DisplayRecoveryStatus recovery_status_{};
     DisplayRecovery recovery_{};
     std::set<decltype(std::declval<DisplayProfile>().revision({}))> reviewed_;
     std::unique_ptr<DisplayProfile> rejected_profile_;

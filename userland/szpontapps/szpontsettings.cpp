@@ -67,6 +67,7 @@
 #undef Status
 #undef Always
 #include "settings_effective_session.hpp"
+#include "DisplayRecoveryStatus.hpp"
 
 namespace Keys = SzpontDesktop::Shortcuts;
 namespace Bindings = SettingsTransfer::Bindings;
@@ -1732,6 +1733,10 @@ public:
                 finish_keyboard(false);
                 return false;
             }
+            if (confirming_layout_) {
+                display_reply(serial_, DisplayReply::Rejected);
+                return false;
+            }
             if (pending_mode_ && decision_ == Decision::Pending) {
                 cancel_preview();
             } else if (!pending_mode_ && transaction_ && (transaction_->importing() || !transaction_->draft.mode.empty()) &&
@@ -1787,6 +1792,12 @@ public:
         if (!window_.is_visible() || saving_ || pending_mode_ || keyboard_trial_ || mode_dialog_->is_visible()) return;
         check_activation();
         if (active_tab_ == privacy_tab_) return refresh_clipboard();
+        if (active_tab_ == display_tab_) {
+            auto state = recovery_state();
+            if (state.sequence != approval_.reviewed.sequence || (state.safe && !approval_.directory.filesystem))
+                refresh_modes();
+            return;
+        }
         if (active_tab_ == effective_tab_ && checking_terminal_) {
             checking_terminal_ = false;
             bool ok = TerminalProfiles::instance().current() == observed_terminal_;
@@ -2026,6 +2037,7 @@ private:
         if (active_tab_ == apps_tab_ && idx != apps_tab_) clear_trial();
         if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
+        if (idx == display_tab_) refresh_modes();
         checking_terminal_ = false;
         if (idx == effective_tab_) read_effective();
         if (idx == privacy_tab_) refresh_clipboard();
@@ -2445,8 +2457,100 @@ private:
         });
     }
 
+    using RecoveryStatus = SzpontDesktop::DisplayRecoveryStatus;
+    SzpontDesktop::LayoutApproval approval_{};
+    bool confirming_layout_{};
+    std::shared_ptr<SectionCard> display_recovery_card_;
+    std::shared_ptr<Button> confirm_layout_;
+
+    static RecoveryStatus recovery_state() {
+        auto &backend = X11Backend::instance();
+        auto *d = backend.display();
+        RecoveryStatus state{};
+        if (!RecoveryStatus::read(d, backend.root_window(), XInternAtom(d, RecoveryStatus::name, False), state) ||
+            !state.current(backend)) return {};
+        return state;
+    }
+
+    static std::string live_mode(const DisplayMode &mode) {
+        return mode_label(mode) + " @ " + std::to_string(mode.origin.x) + "," + std::to_string(mode.origin.y);
+    }
+
+    void refresh_display_recovery() {
+        if (!display_recovery_card_ || confirming_layout_) return;
+        approval_ = {};
+        approval_.reviewed = recovery_state();
+        const auto &state = approval_.reviewed;
+        bool visible = state.safe;
+        bool relayout = visible || display_recovery_card_->is_visible();
+        display_recovery_card_->set_visible(visible);
+        if (visible) {
+            bool ready = state.layout && !state.busy && state.layout == RecoveryStatus::fingerprint(modes_);
+            SzpontDesktop::DisplayProfile profile;
+            bool captured = ready && profile.capture() == DisplayReply::Kept;
+            std::vector<StorageRow> rows;
+            for (auto &mode : modes_) {
+                if (!mode.current) continue;
+                std::string missing;
+                auto saved = captured ? profile.preferred(modes_, mode, &missing) : nullptr;
+                auto value = !captured ? tr("Unavailable") : saved ? mode_label(*saved) :
+                    missing.empty() ? tr("No matching display profile") : missing + " · " + tr("Unavailable");
+                rows.push_back({tr("Current") + " · " + live_mode(mode), tr("Saved (inactive)") + " · " + value});
+            }
+            if (captured && profile.unchanged()) {
+                approval_.directory = profile.directory();
+                approval_.profile = profile.version();
+            } else rows.push_back({"Display recovery", ready ? "Cannot read display profile." : "Waiting for a stable layout…"});
+            display_recovery_card_->replace_storage(rows);
+            confirm_layout_->set_enabled(approval_.directory.filesystem && !pending_mode_ && mode_key_.empty());
+        }
+        if (relayout && active_tab_ == display_tab_ && size_t(display_tab_) < pages_.size())
+            scroll_->set_content_height(pages_[display_tab_]->layout_cards(scroll_->viewport_width()));
+    }
+
+    void confirm_layout() {
+        if (saving_ || pending_mode_ || transaction_ || !mode_key_.empty() || !approval_.directory.filesystem ||
+            recovering() || keyboard_trial_ || mode_dialog_->is_visible()) return;
+        auto &backend = X11Backend::instance();
+        auto *owner = static_cast<X11WindowData *>(window_.backend_handle());
+        auto state = recovery_state();
+        if (!owner || !state.safe || state.busy || state.sequence != approval_.reviewed.sequence ||
+            state.layout != RecoveryStatus::fingerprint(backend.display_modes())) {
+            refresh_modes();
+            return set_status(tr("Layout not confirmed. Review the current displays."), true);
+        }
+        if (!serial_ && getentropy(&serial_, sizeof(serial_))) serial_ = 0;
+        if (!++serial_) ++serial_;
+        approval_.serial = serial_;
+        confirming_layout_ = pending_mode_ = true;
+        decision_ = Decision::Keep;
+        save_error_.clear();
+        mode_wait_->set_visible(true);
+        window_.set_focused_widget(nullptr);
+        window_.set_focus_scope(mode_wait_.get());
+        set_status(tr("Waiting for display confirmation…"));
+        XEvent event{};
+        auto &msg = event.xclient;
+        msg.type = ClientMessage;
+        msg.window = backend.root_window();
+        msg.message_type = XInternAtom(backend.display(), RecoveryStatus::confirm, False);
+        msg.format = 32;
+        msg.data.l[0] = owner->x_win;
+        msg.data.l[1] = serial_;
+        msg.data.l[2] = state.sequence;
+        msg.data.l[3] = uint32_t(state.session);
+        msg.data.l[4] = state.session >> 32;
+        XChangeProperty(backend.display(), owner->x_win, msg.message_type, msg.message_type, 8, PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(&approval_), sizeof(approval_));
+        if (!XSendEvent(backend.display(), msg.window, False, SubstructureRedirectMask, &event))
+            return display_reply(serial_, DisplayReply::Rejected);
+        XFlush(backend.display());
+        watch_mode(5000);
+    }
+
     void refresh_modes() {
         modes_ = X11Backend::instance().display_modes();
+        refresh_display_recovery();
         std::vector<ListEntry> entries;
         int selected = -1;
         for (auto &m : modes_) {
@@ -2506,6 +2610,18 @@ private:
         mode_dialog_->dismiss();
         mode_wait_->set_visible(saving_);
         window_.set_focus_scope(saving_ ? mode_wait_.get() : nullptr);
+        bool repair = confirming_layout_;
+        if (repair) {
+            confirming_layout_ = false;
+            auto &backend = X11Backend::instance();
+            auto *owner = static_cast<X11WindowData *>(window_.backend_handle());
+            if (owner) XDeleteProperty(backend.display(), owner->x_win, XInternAtom(backend.display(), RecoveryStatus::confirm, False));
+            auto state = recovery_state();
+            if (result == DisplayReply::Kept && (!owner || state.safe || state.busy || !state.sequence ||
+                state.session != approval_.reviewed.session || state.owner != approval_.reviewed.owner ||
+                state.layout != approval_.reviewed.layout || state.layout != RecoveryStatus::fingerprint(backend.display_modes())))
+                result = DisplayReply::Rejected;
+        }
         bool kept = result == DisplayReply::Kept && decision_ == Decision::Keep && save_error_.empty();
         refresh_modes();
         update(header_rect_);
@@ -2513,10 +2629,10 @@ private:
             if (transaction_ && transaction_serial_ == serial && transaction_->phase == Phase::Published) {
                 transaction_->mode_kept = true;
                 transaction_->resume(Phase::Committing);
-            } else set_status(tr("Display saved."));
+            } else set_status(tr(repair ? "Layout saved. Automatic display selection restored." : "Display saved."));
             return;
         }
-        const char *message = "Mode unavailable or preview expired.";
+        const char *message = repair ? "Layout not confirmed. Review the current displays." : "Mode unavailable or preview expired.";
         switch (result) {
             case DisplayReply::Reverted: message = "Display restored."; break;
             case DisplayReply::SaveFailed: message = "Cannot save display profile."; break;
@@ -2536,7 +2652,7 @@ private:
     void watch_mode(int milliseconds) {
         mode_response_timer_ = Application::instance()->set_timeout(milliseconds, [this, serial = serial_] {
             if (!pending_mode_ || serial_ != serial) return;
-            X11Backend::instance().decide_mode(window_.backend_handle(), serial, false);
+            if (!confirming_layout_) X11Backend::instance().decide_mode(window_.backend_handle(), serial, false);
             display_reply(serial, DisplayReply::Rejected);
         });
     }
@@ -2579,6 +2695,12 @@ private:
         auto page = std::make_shared<TabPage>("DisplayPage");
         auto &backend = X11Backend::instance();
 
+        display_recovery_card_ = std::make_shared<SectionCard>("Display recovery", "Safe login paused automatic display selection.");
+        confirm_layout_ = button("Save current layout");
+        confirm_layout_->on_click.connect([this] { confirm_layout(); });
+        display_recovery_card_->add_row("Resume automatic selection", "Use the active modes at login", confirm_layout_);
+        page->add_card(display_recovery_card_);
+
         auto disp_card = std::make_shared<SectionCard>("Display & Graphics Pipeline", "Active X11 and DRM/KMS hardware status");
         disp_card->add_full_widget(mode_list_, 136);
         disp_card->add_row("Resolution", "15-second preview", mode_apply_);
@@ -2600,6 +2722,7 @@ private:
             imported_screen_ = std::move(selection);
             mode_key_ = imported_screen_ ? imported_screen_->target.key : std::string{};
             mode_apply_->set_enabled(!mode_key_.empty());
+            confirm_layout_->set_enabled(mode_key_.empty() && approval_.directory.filesystem);
             mark_dirty(false);
         });
         mode_apply_->on_click.connect([this] { apply_sections(Screen, false); });
@@ -5621,22 +5744,27 @@ private:
 
         refresh_modes();
         const auto &modes = modes_;
+        bool safe = approval_.reviewed.safe;
+        if (safe) rows.push_back({tr("Display recovery"), tr("Saved (inactive)"), tr("Safe login"), {},
+                                 tr("Safe login paused automatic display selection.")});
         SzpontDesktop::DisplayProfile profile;
         bool captured = profile.capture() == DisplayReply::Kept;
         auto first = rows.size();
         bool draft_shown = false;
         for (auto &mode : modes) {
             if (!mode.current) continue;
-            auto preferred = captured ? profile.preferred(modes, mode) : nullptr;
+            std::string missing;
+            auto preferred = captured ? profile.preferred(modes, mode, &missing) : nullptr;
             auto proposal = preferred && !preferred->current ? screen_selection(*preferred) : std::optional<ScreenImport>{};
             bool staged = imported_screen_ && imported_screen_->target.monitor_id == mode.monitor_id;
             draft_shown |= staged;
             bool valid = captured && profile.unchanged();
             bool allow = valid && proposal && mode_key_.empty();
-            auto placement = std::to_string(mode.origin.x) + "," + std::to_string(mode.origin.y);
             auto topology = tr("Topology") + " " + mode.topology_id;
-            rows.push_back({tr("Resolution") + " · " + mode.name, !valid ? unavailable : preferred ? mode_label(*preferred) : tr("No matching display profile"),
-                mode_label(mode) + " @ " + placement + " · " + topology, staged ? mode_label(imported_screen_->target) : "", !valid ? unavailable : !preferred ? tr("No matching display profile") :
+            rows.push_back({tr("Resolution") + " · " + mode.name, !valid ? unavailable : preferred ? mode_label(*preferred) :
+                missing.empty() ? tr("No matching display profile") : missing + " · " + unavailable,
+                live_mode(mode) + " · " + topology, staged ? mode_label(imported_screen_->target) : "", !valid ? unavailable :
+                safe ? tr("Safe login paused automatic display selection.") : !preferred ? tr("No matching display profile") :
                 preferred->current ? active : !mode_key_.empty() ? tr("Display draft already pending") : mismatch,
                 allow ? LiveAction::Display : LiveAction::None, std::move(proposal)});
         }

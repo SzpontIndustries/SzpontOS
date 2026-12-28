@@ -334,6 +334,8 @@ public:
         return nullptr;
     }
     bool unchanged() const { return matches({{leaf, before_}, {pending, {}}, {confirmed, {}}}); }
+    const file_version_t &directory() const { return parent_; }
+    const file_version_t &version() const { return before_; }
 
     DisplayReply commit_layout(const std::vector<DisplayMode> &snapshot, const std::function<bool()> &valid) {
         if (snapshot.empty() || snapshot.front().topology_id.empty()) return DisplayReply::Rejected;
@@ -350,7 +352,9 @@ public:
         // Never evict a different dock's preferences to make room for a repair.
         if (next.size() > limit) return DisplayReply::SaveFailed;
         entries_.swap(next);
-        auto result = save(valid);
+        // Even an identical safe-login approval needs a durable receipt: a
+        // previous writer may have left the visible name unsynchronized.
+        auto result = save(valid, true);
         if (result != DisplayReply::Kept) entries_.swap(next);
         return result;
     }
@@ -455,12 +459,12 @@ private:
         return result;
     }
 
-    DisplayReply save(const std::function<bool()> &valid) {
+    DisplayReply save(const std::function<bool()> &valid, bool force_write = false) {
         Lock lock(dir_);
         if (lock.fd < 0 || !unchanged()) return DisplayReply::ProfileConflict;
         std::string data = header;
         for (auto &entry : entries_) data += entry.topology + "\t" + entry.id + "\t" + entry.key + "\n";
-        if (data == original_) {
+        if (!force_write && data == original_) {
             if (!valid()) return DisplayReply::Rejected;
             return unchanged() ? DisplayReply::Kept : DisplayReply::ProfileConflict;
         }
