@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <ctime>
+#include <chrono>
 #include <vector>
 #include <string>
 #include <memory>
@@ -208,6 +209,7 @@ static bool authenticate_user(const std::string &username, const std::string &pa
 enum { RetryProfile = 10, SystemProfile = 11, RepairedProfile = 12, ProfileLanguageChanged = 32 };
 
 #include "ProfileRepair.hpp"
+#include "ConflictReview.hpp"
 
 // The helper returns only a validated pair of indices, never arbitrary environment text.
 static constexpr std::array<const char *, 3> languages{"en_US.UTF-8", "pl_PL.UTF-8", "C.UTF-8"};
@@ -333,6 +335,7 @@ static int profile_choice(int argc, char **argv) {
     int choice = 0;
     std::shared_ptr<SzpontUI::Window> window;
     std::shared_ptr<ProfileRepairWindow> repair;
+    std::shared_ptr<ConflictReview> conflict;
     std::shared_ptr<DialogPanel> dialog;
     std::shared_ptr<RegionPanel> region;
     if (regional) {
@@ -342,6 +345,10 @@ static int profile_choice(int argc, char **argv) {
     } else if (failure == SETTINGS_BAD_PROFILE) {
         repair = std::make_shared<ProfileRepairWindow>(backend.screen_size(), tr(reason), tr, choice);
         window = repair;
+    } else if (failure == SETTINGS_CONFLICT) {
+        window = std::make_shared<SzpontUI::Window>(backend.screen_size(), tr(reason));
+        conflict = std::make_shared<ConflictReview>(tr, choice);
+        window->set_root_widget(conflict);
     } else {
         window = std::make_shared<SzpontUI::Window>(backend.screen_size(), tr(reason));
         dialog = std::make_shared<DialogPanel>();
@@ -351,6 +358,7 @@ static int profile_choice(int argc, char **argv) {
     auto translate = [&] {
         window->set_title(tr(reason));
         if (repair) return repair->translate(tr);
+        if (conflict) return conflict->translate(tr);
         translate_cancel(*dialog, tr);
         dialog->present(tr(reason), tr("Retry recovery or use system settings\nfor this session only, without saving changes.\nF5: Language",
                                       "Ponów odzyskiwanie lub użyj ustawień\nsystemowych tylko na czas tej sesji.\nF5: Język"),
@@ -367,15 +375,28 @@ static int profile_choice(int argc, char **argv) {
     if (!handle) return 1;
     XSetInputFocus(backend.display(), handle->x_win, RevertToPointerRoot, CurrentTime);
     XFlush(backend.display());
+    constexpr int timeout_ms = 120000;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     backend.set_raw_event_filter([&](const void *native) {
         const auto &event = *static_cast<const XEvent *>(native);
         if (region) return event.type == KeyPress && region->shortcut(event.xkey);
+        if (conflict) {
+            // X events are drained before timers, including queued clicks after quit().
+            if (conflict->finished()) return true;
+            if (std::chrono::steady_clock::now() >= deadline ||
+                (event.type == KeyPress && event.xkey.keycode == XKeysymToKeycode(backend.display(), XK_Escape))) {
+                conflict->dismiss();
+                return true;
+            }
+            if (event.xany.send_event && (event.type == KeyPress || event.type == KeyRelease ||
+                event.type == ButtonPress || event.type == ButtonRelease)) return true;
+        }
         if (!language_key(event)) return false;
         tr.polish = !tr.polish;
         translate();
         return true;
     });
-    app.set_timeout(120000, [&] { app.quit(); });
+    app.set_timeout(timeout_ms, [&] { app.quit(); });
     app.exec();
     backend.set_raw_event_filter({});
     // Carry the UI choice across recovery retries only, never into the profile.
@@ -428,7 +449,8 @@ static int recover_profile(const std::string &home, session_update_t &activated,
             language.polish = !language.polish;
             choice &= ~ProfileLanguageChanged;
         }
-        if (result == SETTINGS_BAD_PROFILE && choice == RepairedProfile) continue;
+        // Replay the published decisions under a fresh lock before activating the account.
+        if ((result == SETTINGS_BAD_PROFILE || result == SETTINGS_CONFLICT) && choice == RepairedProfile) continue;
         if (choice != RetryProfile) return -1;
     }
 }

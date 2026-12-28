@@ -23,7 +23,7 @@ $(BUILD_DIR)/userland/szpontlogin:
 
 $(TARGET_BIN): $(ROOTFS_DIR)/usr/lib/libszpontui.so $(ROOTFS_DIR)/usr/lib/libX11.so
 
-$(BUILD_OBJ): main.cpp ProfileRepair.hpp Makefile | $(SDK_HEADERS) $(SYSROOT_STAMP) $(BUILD_DIR)/userland/szpontlogin
+$(BUILD_OBJ): main.cpp ProfileRepair.hpp ConflictReview.hpp Makefile | $(SDK_HEADERS) $(SYSROOT_STAMP) $(BUILD_DIR)/userland/szpontlogin
 	@mkdir -p $(BUILD_DIR)/userland/szpontlogin
 	@echo "  [CXX-SZPONTLOGIN] $<"
 	@$(CXX) $(CXXFLAGS_LOGIN) -MD -MP -MF $(BUILD_DIR)/userland/szpontlogin/main.d -c $< -o $@
