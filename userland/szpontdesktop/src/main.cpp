@@ -25,6 +25,7 @@
 #include <SzpontSession/desktop_ready.h>
 #include <SzpontSession/login_session.h>
 #include <SzpontSession/session_settings.h>
+#include <SzpontSession/active_profile.h>
 #include <X11/extensions/dpms.h>
 #include <X11/extensions/randr.h>
 #include <X11/keysym.h>
@@ -92,11 +93,12 @@ struct SessionProfile {
                 return;
             }
             session_update_t update;
-            if (!session_begin_profile(home.c_str(), directory, &update, &settings)) {
+            int status = session_begin_profile(home.c_str(), directory, &update, &settings);
+            parent = update.parent;
+            version = update.base;
+            if (!status) {
                 account = update.base.filesystem != 0;
                 if (account) {
-                    parent = update.parent;
-                    version = update.base;
                     return;
                 }
                 error = ENOENT;
@@ -201,7 +203,6 @@ public:
     enum class Result { Applied, Unsupported, Failed, RestoreFailed };
 
     Result apply(Display *display, int minutes) {
-        if (minutes == applied_) return Result::Applied;
         if (!captured_) {
             int event, error;
             if (!DPMSQueryExtension(display, &event, &error) || !DPMSCapable(display))
@@ -211,6 +212,8 @@ public:
         }
         Policy before = original_;
         if (applied_ >= 0 && !before.read(display)) return Result::Failed;
+        if (minutes == applied_ && before.enabled == (minutes != 0) && before.off == minutes * 60 &&
+            !before.timeout && !before.interval && !before.standby && !before.suspend) return Result::Applied;
         Policy desired = original_;
         // Prevent the independent core saver from blanking earlier (or at
         // all for Never). Schedule only Off, without intermediate stages.
@@ -563,6 +566,7 @@ public:
           panel_(wm_), launcher_(apps_), session_(clipboard_), remaining_(wm_) {}
 
     ~DesktopSession() {
+        close_activation();
         close_ready();
         cancel_clipboard_files();
         if (collection_job_) app_.unwatch_fd(collection_job_->fd);
@@ -604,6 +608,7 @@ public:
         if (size_.width <= 0 || size_.height <= 0) size_ = backend_.screen_size();
         backend_.on_display_change = [this] { display_changed(); };
         region_atom_ = XInternAtom(backend_.display(), X11Backend::session_settings_atom, False);
+        open_activation();
         wm_.on_windows_changed = [this]() {
             refresh_panel();
             if (logout_ != Logout::Idle) schedule_review();
@@ -844,6 +849,12 @@ public:
                                 (event.type == UnmapNotify && event.xunmap.window == trial_owner_)))
                 end_trial(false);
             if (event.type == ClientMessage && event.xclient.window == backend_.root_window() &&
+                event.xclient.message_type == retry_atom_ && activation_.requested(event.xclient)) {
+                retry_sequence_ = activation_.sequence;
+                invalidate_session();
+                return true;
+            }
+            if (event.type == ClientMessage && event.xclient.window == backend_.root_window() &&
                 event.xclient.message_type == region_atom_ && event.xclient.format == 32) {
                 // The event is only an invalidation: never trust settings from another X client.
                 if (!system_only_) invalidate_session();
@@ -995,6 +1006,7 @@ public:
             }
             drain(30);
         }
+        close_activation();
         if (!apply_input(session_system_settings()))
             fputs("[szpontdesktop] Cannot reset X11 input on logout.\n", stderr);
         power_.restore(backend_.display());
@@ -1412,6 +1424,48 @@ private:
         app_.watch_fd(session_job_->fd, [this] { complete_session(); });
     }
 
+    using Activation = SzpontSession::Activation;
+
+    void open_activation() {
+        unsetenv(SzpontSession::activation_env);
+        if (system_only_) return;
+        auto &a = activation_;
+        if (getrandom(&a.session, sizeof(a.session), 0) != sizeof(a.session) || !a.session) return;
+        char id[24];
+        snprintf(id, sizeof(id), "%lu", (unsigned long)a.session);
+        if (setenv(SzpontSession::activation_env, id, 1)) return;
+        auto *d = backend_.display();
+        activation_atom_ = XInternAtom(d, SzpontSession::activation_atom, False);
+        retry_atom_ = XInternAtom(d, SzpontSession::retry_atom, False);
+        a.uid = geteuid();
+        a.owner = XCreateSimpleWindow(d, backend_.root_window(), 0, 0, 1, 1, 0, 0, 0);
+        XSetSelectionOwner(d, activation_atom_, a.owner, CurrentTime);
+    }
+
+    void close_activation() {
+        if (!activation_.owner) return;
+        auto *d = backend_.display();
+        if (XGetSelectionOwner(d, activation_atom_) == activation_.owner)
+            XDeleteProperty(d, backend_.root_window(), activation_atom_);
+        XDestroyWindow(d, std::exchange(activation_.owner, 0));
+    }
+
+    void publish_activation(const SessionProfile &job, Activation result) {
+        auto &a = activation_;
+        a.parent = job.parent;
+        a.attempted = job.version;
+        a.result = result;
+        if (a.applied()) a.active = job.version;
+        a.known = result != Activation::RestoreFailed && active_known_;
+        a.values = a.known ? active_ : session_settings_t{};
+        if (!++a.sequence) ++a.sequence;
+        auto *d = backend_.display();
+        if (!a.owner || logout_ != Logout::Idle || XGetSelectionOwner(d, activation_atom_) != a.owner) return;
+        XChangeProperty(d, backend_.root_window(), activation_atom_, activation_atom_, 8, PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(&a), sizeof(a));
+        XFlush(d);
+    }
+
     void complete_session() {
         if (!session_job_ || !session_job_->done) return;
         auto job = std::move(session_job_);
@@ -1429,9 +1483,18 @@ private:
 
         // A missing account record is not a committed reset. At login the
         // baseline environment still needs its first X11 activation.
-        if (!session_applied_ || (!job->rejected && (job->account || !account_active_))) {
-            if (!session_applied_ || session_difference(&active_, &job->settings)) apply_session(*job);
-            else account_active_ = job->account;
+        bool same = activation_.sequence && (activation_.matches(job->parent, job->version) ||
+            (!job->parent.filesystem && !activation_.parent.filesystem && !job->account));
+        bool retry = std::exchange(retry_sequence_, 0) == activation_.sequence && same && job->account;
+        bool rejected = job->rejected || (!job->account && account_active_);
+        // Periodic scans must not silently retry a failed transaction or turn
+        // a rollback into success just because its values happen to match.
+        if (rejected && session_applied_) {
+            if (!same || activation_.result != Activation::Rejected) publish_activation(*job, Activation::Rejected);
+        } else if (retry || !same || (!rejected && activation_.result == Activation::Rejected) ||
+                   (!job->account && activation_.applied() && session_difference(&active_, &job->settings))) {
+            auto result = apply_session(*job);
+            publish_activation(*job, result);
         }
         // Only this event-loop callback can acknowledge the initial activation.
         // Release LOCK_SH explicitly: the worker may still own its shared_ptr
@@ -1449,7 +1512,7 @@ private:
         if (!scan_timer_ && (!menu_ready_ || retry_scan_)) start_scan();
     }
 
-    void apply_session(const SessionProfile &candidate) {
+    Activation apply_session(const SessionProfile &candidate) {
         stop_startup();
         const auto &profile = candidate.settings;
         bool input = apply_input(profile);
@@ -1461,7 +1524,8 @@ private:
             // server is therefore not a snapshot of our last committed profile.
             bool restored = apply_input(active_);
             if (input && activate_session_settings(&active_)) restored = false;
-            if (!restored || power == Result::RestoreFailed)
+            active_known_ = active_known_ && restored && power != Result::RestoreFailed;
+            if (!active_known_)
                 panel_.report("Cannot restore session settings. Sign in again.",
                               "Nie udało się przywrócić ustawień sesji. Zaloguj się ponownie.");
             else if (!input)
@@ -1473,11 +1537,12 @@ private:
             else
                 panel_.report("X11 power change failed. Previous session settings restored.",
                               "Błąd zasilania ekranu X11. Przywrócono poprzednie ustawienia sesji.");
-            return;
+            return active_known_ ? Activation::Restored : Activation::RestoreFailed;
         }
 
         bool language_changed = strcmp(active_.lang, profile.lang) != 0;
         active_ = profile;
+        active_known_ = true;
         session_applied_ = true;
         account_active_ = candidate.account;
         if (set_shell_language(getenv("LANG"))) {
@@ -1493,6 +1558,8 @@ private:
         else if (power == Result::Unsupported)
             panel_.report("Screen power control unavailable: X11 lacks DPMS support.",
                           "Brak obsługi DPMS w X11. Sterowanie zasilaniem ekranu niedostępne.");
+        if (candidate.rejected) return Activation::Rejected;
+        return power == Result::Unsupported ? Activation::NoDPMS : Activation::Applied;
     }
 
     Size root_size() const {
@@ -3207,8 +3274,11 @@ private:
     std::vector<pid_t> openers_;
     ScreenPower power_;
     Atom region_atom_{};
+    Atom activation_atom_{}, retry_atom_{};
+    SzpontSession::ActiveProfile activation_{};
+    uint32_t retry_sequence_{};
     const bool system_only_{session_system_only() != 0};
-    bool session_applied_{}, account_active_{};
+    bool session_applied_{}, account_active_{}, active_known_{true};
     int session_fd_{-1};
     unsigned session_ticks_{};
     uint64_t session_generation_{};

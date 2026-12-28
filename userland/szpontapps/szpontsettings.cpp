@@ -14,7 +14,6 @@
 #include "settings_mime_trial.hpp"
 #include "settings_preset_mime.hpp"
 #include "settings_startup_repair.hpp"
-#include "settings_effective_session.hpp"
 // The backup codec embeds the same localized collection fragments as FilePicker.
 #include "../lib/libszpontui/src/Widgets/FilePickerLocale.hpp"
 #include "settings_backup_journal.hpp"
@@ -67,6 +66,7 @@
 #undef None
 #undef Status
 #undef Always
+#include "settings_effective_session.hpp"
 
 namespace Keys = SzpontDesktop::Shortcuts;
 namespace Bindings = SettingsTransfer::Bindings;
@@ -1785,6 +1785,7 @@ public:
         }), trial_children_.end());
         if (trial_launching_) return;
         if (!window_.is_visible() || saving_ || pending_mode_ || keyboard_trial_ || mode_dialog_->is_visible()) return;
+        check_activation();
         if (active_tab_ == privacy_tab_) return refresh_clipboard();
         if (active_tab_ == effective_tab_ && checking_terminal_) {
             checking_terminal_ = false;
@@ -5390,12 +5391,12 @@ private:
     std::optional<ScreenImport> imported_screen_;
     std::optional<ScreenImport> interrupted_screen_;
 
-    enum class LiveAction { None, Layout, Repeat, Speed, Threshold, Display, Terminal, Regional };
+    enum class LiveAction { None, Layout, Repeat, Speed, Threshold, Display, Terminal, Regional, Activate };
     struct EffectiveRow {
         std::string name, saved, live, draft, status;
         LiveAction action{LiveAction::None};
         std::optional<ScreenImport> screen{};
-        std::string inherited{}, previous{};
+        std::string inherited{}, previous{}, desktop{};
     };
     int effective_tab_{-1};
     std::shared_ptr<ListBox> effective_list_{std::make_shared<ListBox>()};
@@ -5408,6 +5409,56 @@ private:
     EffectiveSession::Keyboard observed_keyboard_;
     file_version_t observed_region_{};
     session_settings_t observed_settings_{};
+    EffectiveSession::Desktop desktop_;
+    std::optional<SzpontSession::ActiveProfile> observed_activation_;
+    struct PendingActivation {
+        file_version_t parent, version;
+        uint32_t sequence;
+        std::string message;
+        int polls{5};
+    };
+    std::optional<PendingActivation> activation_wait_;
+
+    static std::string activation_status(SzpontSession::Activation result) {
+        using Result = SzpontSession::Activation;
+        switch (result) {
+        case Result::Applied: return tr("Profile active on desktop. Open apps may need a restart.");
+        case Result::NoDPMS: return tr("Desktop profile active except for screen power (DPMS unavailable).");
+        case Result::Rejected: return tr("Desktop rejected the saved profile.");
+        case Result::Restored: return tr("Activation failed. Desktop restored previous settings.");
+        case Result::RestoreFailed: return tr("Desktop rollback failed. Active settings unknown.");
+        }
+        return tr("Unavailable");
+    }
+
+    void await_activation(file_version_t parent, file_version_t version, uint32_t sequence = 0) {
+        activation_wait_ = PendingActivation{parent, version, sequence, tr("Saved. Waiting for desktop confirmation…")};
+        set_status(activation_wait_->message);
+    }
+
+    void check_activation() {
+        if (!activation_wait_) return;
+        auto &wait = *activation_wait_;
+        if (status_ != wait.message) return activation_wait_.reset(); // preserve newer warnings
+        EffectiveSession::Profile profile;
+        if (profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), false)) {
+            if (!session_same_object(&wait.parent, &profile.file.parent) ||
+                !session_same_version(&wait.version, &profile.file.base)) {
+                activation_wait_.reset();
+                return set_status(tr(profile_changed), true);
+            }
+            auto report = desktop_.read(wait.parent);
+            if (report && report->sequence > wait.sequence && report->matches(wait.parent, wait.version) &&
+                (!report->applied() || !session_difference(&report->values, &profile.values))) {
+                activation_wait_.reset();
+                return set_status(activation_status(report->result), !report->applied());
+            }
+        }
+        if (!--wait.polls) {
+            activation_wait_.reset();
+            set_status(tr("Saved. Desktop activation unconfirmed. Check Active session."), true);
+        }
+    }
 
     void build_effective_tab() {
         effective_tab_ = int(pages_.size());
@@ -5425,10 +5476,12 @@ private:
         if (i < int(effective_core_) || effective_rows_.size() > effective_core_ + 1) effective_selection_ = row.name;
         apply_btn_->set_enabled(row.action != LiveAction::None);
         std::vector<StorageRow> details{{row.name, row.status}, {"Saved", row.saved}};
+        if (!row.desktop.empty()) details.push_back({"Desktop", row.desktop});
         if (!row.inherited.empty()) details.push_back({"Inherited", row.inherited});
         details.push_back({"Current", row.live});
         if (!row.previous.empty()) details.push_back({"Changed elsewhere · previous value", row.previous});
         details.push_back({"Draft", row.draft.empty() ? tr("No pending edit") : row.draft});
+        if (row.action == LiveAction::Activate) details.push_back({"Reapply", tr("Reapply saved profile")});
         effective_card_->replace_storage(details);
         scroll_->set_content_height(pages_[effective_tab_]->layout_cards(scroll_->viewport_width()));
     }
@@ -5506,22 +5559,33 @@ private:
             observed_region_ = profile.file.base;
             observed_settings_ = profile.values;
             saved = readable && observed_region_.filesystem;
+            observed_activation_ = desktop_.read(profile.file.parent);
         }
+        const auto &report = observed_activation_;
+        bool confirmed = report && session_same_version(&report->attempted, &observed_region_) &&
+            (!report->applied() || (readable && !session_difference(&report->values, &observed_settings_)));
+        bool retry = saved && confirmed && !activation_wait_;
+        auto outcome = confirmed ? activation_status(report->result) : tr("Desktop activation unconfirmed");
+        bool known_desktop = report && report->known;
         auto account = [&](const std::string &value) {
             return !readable ? unavailable : saved ? value : tr("Inherited") + ": " + value;
         };
         auto edit = [](std::string base, std::string local) { return base == local ? std::string{} : local; };
-        auto environment = [&](const char *name, const char *disk, const char *base, const char *local, const char *initial) {
+        auto environment = [&](const char *name, const char *disk, const char *base, const char *local, const char *initial,
+                               const char *desktop) {
             auto current = getenv(name);
             std::string live = current ? current : unavailable;
-            rows.push_back({name, account(disk), tr("This process") + ": " + live, edit(base, local), !readable ? unavailable :
-                live != disk ? tr("Sign in again") : strcmp(initial, disk) ? tr("Active here; sign in again for open apps") : active});
+            rows.push_back({name, account(disk), tr("This process") + ": " + live, edit(base, local), outcome,
+                            retry ? LiveAction::Activate : LiveAction::None});
+            rows.back().desktop = desktop ? desktop : unavailable;
             rows.back().inherited = initial;
             if (readable && strcmp(base, disk)) rows.back().previous = base;
         };
         const auto &disk = observed_settings_;
-        environment("LANG", disk.lang + 5, saved_region_.lang + 5, pending_region_.lang + 5, inherited_region_.lang + 5);
-        environment("TZ", disk.zone + 3, saved_region_.zone + 3, pending_region_.zone + 3, inherited_region_.zone + 3);
+        environment("LANG", disk.lang + 5, saved_region_.lang + 5, pending_region_.lang + 5, inherited_region_.lang + 5,
+                    known_desktop ? report->values.lang + 5 : nullptr);
+        environment("TZ", disk.zone + 3, saved_region_.zone + 3, pending_region_.zone + 3, inherited_region_.zone + 3,
+                    known_desktop ? report->values.zone + 3 : nullptr);
         auto &backend = X11Backend::instance();
         observed_keyboard_.layout = backend.keyboard_layout();
         bool controls = backend.input_controls(observed_keyboard_.controls);
@@ -5534,6 +5598,13 @@ private:
                 !known || !readable ? unavailable : value == live ? active : !draft.empty() ? tr("Apply or discard the pending edit first.") :
                 allow ? mismatch : tr("Sign in again"), allow ? action : LiveAction::None});
             rows.back().inherited = format(inherited_region_);
+            rows.back().desktop = known_desktop ? format(report->values) : unavailable;
+            if (!confirmed || !report->applied()) {
+                rows.back().status = outcome;
+                rows.back().action = retry ? LiveAction::Activate : LiveAction::None;
+            } else if (action == LiveAction::Layout && retry && value == live) {
+                rows.back().action = LiveAction::Activate;
+            }
             if (readable && base != value) rows.back().previous = base;
         };
         const auto &input = observed_keyboard_.controls;
@@ -5611,6 +5682,18 @@ private:
         if (saving_ || pending_mode_ || keyboard_trial_ || mode_dialog_->is_visible() || index < 0 || size_t(index) >= effective_rows_.size()) return;
         const auto &row = effective_rows_[index];
         if (effective_account_ != SettingsCatalog::environment()) return set_status(tr(profile_changed), true);
+        if (row.action == LiveAction::Activate) {
+            if (activation_wait_ || !observed_activation_) return;
+            EffectiveSession::Profile profile;
+            if (!profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), false) ||
+                !observed_activation_->matches(profile.file.parent, profile.file.base) ||
+                session_difference(&observed_settings_, &profile.values)) return set_status(tr(profile_changed), true);
+            auto current = desktop_.read(profile.file.parent);
+            if (!current || current->sequence != observed_activation_->sequence || !desktop_.retry(*current))
+                return set_status(tr(profile_changed), true);
+            apply_btn_->set_enabled(false);
+            return await_activation(profile.file.parent, profile.file.base, current->sequence);
+        }
         if (row.action == LiveAction::Display && row.screen) {
             // A mode-only transaction must not include a pending DPMS edit.
             applying_ = 0;
@@ -12404,7 +12487,8 @@ private:
             refresh_history();
             preview_preset();
         }
-        set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
+        if (tx.draft.session) await_activation(tx.session_update_.parent, tx.session_update_.published);
+        else set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         if (!flush_draft()) close_after_save_ = false;
         update();
         if (tx.keys_uncertain || tx.journal.error || tx.history_warning || tx.workspace_failed || tx.workspace_unsynced || tx.rules_failed || tx.rules_unsynced ||
