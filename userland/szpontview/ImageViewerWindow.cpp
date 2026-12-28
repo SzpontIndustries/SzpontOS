@@ -1,5 +1,6 @@
 #include "ImageViewerWindow.hpp"
 #include "CollectionInput.hpp"
+#include "ProjectImageScan.hpp"
 #include "DocumentHandoff.hpp"
 #include "WallpaperHandoff.hpp"
 #include "ViewerPreferencesJournal.hpp"
@@ -12,6 +13,7 @@
 #include <sys/inotify.h>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -801,7 +803,22 @@ struct ImageViewerWindow::Relocation {
 
 struct ImageViewerWindow::Import {
     CollectionInput input;
+    ProjectImageScan scan;
+    bool expanded{}, read{}, committing{};
+    std::shared_ptr<const Files> original;
+    uint64_t ticket{}, revision{}, profile{};
+    std::map<size_t, BitmapSurface> previews;
+    using Origin = std::pair<size_t, std::string>;
+    struct Previous { Entry entry; BitmapSurface preview; bool selected; size_t rank; };
+    std::map<Origin, Previous> previous;
+    std::set<size_t> selected;
     std::optional<FilePicker::OpenFile> source;
+    bool source_current() const {
+        Snapshot named;
+        if (!source) return true;
+        File file(source->path, O_NOFOLLOW);
+        return named.capture(file.fd) && S_ISREG(named.info.st_mode) && named.matches_choice(*source);
+    }
     Files approved;
     std::map<size_t, Entry> verified;
     std::set<size_t> retryable;
@@ -817,11 +834,9 @@ struct ImageViewerWindow::Import {
 
     struct Clipboard {
         X11Backend::SelectionData data;
-        std::shared_ptr<const Files> original;
         std::vector<file_version_t> versions;
         std::set<Audit::Identity> identities;
         std::set<std::string> paths;
-        uint64_t ticket{}, revision{}, profile{};
         bool cut{};
     };
     std::unique_ptr<Clipboard> clipboard;
@@ -870,7 +885,7 @@ struct ImageViewerWindow::Import {
         }
         if (records.empty()) return tr("Empty clipboard file list");
         std::string().swap(data.bytes);
-        for (const auto &entry : *clip.original) {
+        for (const auto &entry : *original) {
             auto path = entry.path;
             if (!absolute(path) || per_file + path.size() > remaining) return tr("Collection exceeds save limits");
             remaining -= per_file + path.size();
@@ -4454,7 +4469,8 @@ void ImageViewerWindow::choose_list_import() {
             auto list = std::make_shared<Import>();
             list->input.base = std::move(base);
             list->source = source;
-            if (!current_ && !loading_) return (void)check_import(list);
+            if (!current_ || (current_->collection && !draft_.deferred && !profile_busy_ && !pending_sync_ && !pending_profile_))
+                return (void)check_import(list);
             // Keep the current canvas, selection and unsaved edit history intact.
             auto &windows = result_windows_;
             windows.erase(std::remove_if(windows.begin(), windows.end(), [](const auto &w) { return !w->is_visible(); }), windows.end());
@@ -5939,10 +5955,9 @@ void ImageViewerWindow::paste_files() try {
         return (void)fail(tr("Clipboard"), tr("Collection busy; finish the current operation first"));
     auto list = std::make_shared<Import>();
     list->clipboard = std::make_unique<Import::Clipboard>();
-    auto &clip = *list->clipboard;
-    clip.original = current_->collection;
-    clip.profile = profile_generation_;
-    clip.ticket = worker_ticket();
+    list->original = current_->collection;
+    list->profile = profile_generation_;
+    list->ticket = worker_ticket();
     status_.clear();
     notice_.clear();
     receiving_files_ = pasting_ = true;
@@ -5954,8 +5969,8 @@ void ImageViewerWindow::paste_files() try {
             auto &clip = *list->clipboard;
             if (!data || !X11Backend::instance().selection_current(data->owner))
                 return (void)fail(tr("Clipboard"), tr("File list unavailable, too large or selection changed"));
-            if (!session_current(clip.ticket) || !current_ || current_->collection != clip.original ||
-                clip.profile != profile_generation_ || refresh_blocked() || profile_busy_ || pending_profile_ || pending_sync_)
+            if (!session_current(list->ticket) || !current_ || current_->collection != list->original ||
+                list->profile != profile_generation_ || refresh_blocked() || profile_busy_ || pending_profile_ || pending_sync_)
                 return (void)fail(tr("Clipboard"), tr("View changed; import again"));
             clip.data = std::move(*data);
             check_import(list);
@@ -6005,22 +6020,27 @@ void ImageViewerWindow::review_files(const std::shared_ptr<Import> &list) {
     auto &clip = *list->clipboard;
     if (!X11Backend::instance().selection_current(clip.data.owner))
         return (void)fail(tr("Clipboard"), tr("Clipboard changed; import again"));
-    if (!current_ || current_->collection != clip.original || clip.profile != profile_generation_ || refresh_blocked())
+    if (!current_ || current_->collection != list->original || list->profile != profile_generation_ || refresh_blocked())
         return (void)fail(tr("Clipboard"), tr("View changed; import again"));
-    clip.ticket = worker_ticket();
-    clip.revision = worker_revision();
+    list->ticket = worker_ticket();
+    list->revision = worker_revision();
     library_window_ = std::make_shared<ClipboardReview>(*this, list);
     library_window_->show();
 }
 
 void ImageViewerWindow::append_files(const std::shared_ptr<Import> &list) try {
     auto current = [this, list] {
-        const auto &clip = *list->clipboard;
-        return session_current(clip.ticket) && worker_revision() == clip.revision && profile_generation_ == clip.profile &&
-               current_ && current_->collection == clip.original && !draft_.deferred && !refresh_blocked() &&
-               !profile_busy_ && !pending_profile_ && !pending_sync_ && X11Backend::instance().selection_current(clip.data.owner);
+        const auto *clip = list->clipboard.get();
+        return session_current(list->ticket) && worker_revision() == list->revision &&
+               profile_generation_ == list->profile && current_ &&
+               current_->collection == list->original && !draft_.deferred && !refresh_blocked() &&
+               !profile_busy_ && !pending_profile_ && !pending_sync_ &&
+               (!clip || X11Backend::instance().selection_current(clip->data.owner)) &&
+               (!list->input.base || list->input.base->current());
     };
-    if (!current() || list->approved.empty()) return (void)fail(tr("Clipboard"), tr("View or clipboard changed; import again"));
+    const char *title = list->clipboard ? tr("Clipboard") : tr("collection");
+    const char *changed = list->clipboard ? tr("View or clipboard changed; import again") : tr("View changed; choose the list again");
+    if (!current() || list->approved.empty()) return (void)fail(title, changed);
     auto layout = std::make_shared<MergeLayout>();
     layout->files = current_->collection;
     layout->active = current_->position;
@@ -6032,6 +6052,7 @@ void ImageViewerWindow::append_files(const std::shared_ptr<Import> &list) try {
     layout->undo = std::make_shared<MergeLayout>(*layout);
     layout->dirty = true;
     dispatch([layout, list] {
+        if (!list->source_current()) return EAGAIN;
         auto files = std::make_shared<Files>(*layout->files);
         for (const auto &entry : list->approved) {
             Snapshot named;
@@ -6042,12 +6063,13 @@ void ImageViewerWindow::append_files(const std::shared_ptr<Import> &list) try {
         check.active = layout->active;
         std::string bytes;
         if (!check.encode(bytes, files.get())) return EFBIG;
+        if (!list->source_current()) return EAGAIN;
         layout->files = std::move(files);
         return 0;
-    }, [this, layout, current](int error) {
+    }, [this, layout, current, title, changed](int error) {
         profile_busy_ = false;
-        if (!current()) return (void)fail(tr("Clipboard"), tr("View or clipboard changed; import again"));
-        if (error) return (void)fail(tr("Clipboard"), error == EAGAIN ? tr("Source changed; review files again") :
+        if (!current()) return (void)fail(title, changed);
+        if (error) return (void)fail(title, error == EAGAIN ? tr("Source changed; review files again") :
             error == EFBIG ? tr("Cannot save combined collection within limits") : viewer_error(error));
         // The prefix is unchanged. Never reopen the canvas, even if its
         // backing file has since disappeared or been replaced.
@@ -6059,7 +6081,7 @@ void ImageViewerWindow::append_files(const std::shared_ptr<Import> &list) try {
     });
     profile_busy_ = true;
     update();
-} catch (const std::bad_alloc &) { fail(tr("Clipboard"), tr("Not enough memory to append files")); }
+} catch (const std::bad_alloc &) { fail(tr("collection"), tr("Not enough memory to append files")); }
 
 void ImageViewerWindow::paste_image() try {
     stop_slides();
@@ -6969,10 +6991,11 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     if (!base && !S_ISREG(st.st_mode)) return approved ? changed() : fail(S_ISDIR(st.st_mode) ? tr("Directory, not an image") : tr("Not a regular file"));
     const bool report_png = job.report && doc.position == 1;
     File file(path, report_png ? O_NOFOLLOW : 0, base.get());
+    if (file.fd < 0 && (errno == EACCES || errno == EPERM)) return fail(viewer_error(errno));
     if (base && file.fd < 0) return fail(base->current() ? tr("Missing, inaccessible or linked image") : tr(PortableCollection::changed));
     Snapshot before, after, named;
     Snapshot parent;
-    if (!job.thumbnail) {
+    if (!job.thumbnail || job.probe) {
         doc.source_parent = {};
         if (parent.lookup(parent_path(path), true)) doc.source_parent = parent.token();
     }
@@ -7055,7 +7078,7 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     std::unique_ptr<unsigned char, decltype(&stbi_image_free)> data(
         stbi_load_from_memory(bytes, size, &decoded_w, &decoded_h, &channels, 4), stbi_image_free);
     if (!data || decoded_w != w || decoded_h != h) return fail(tr("Corrupt image or decoder memory limit"));
-    if (job.probe) return true;
+    if (job.probe && !job.thumbnail) return true;
     std::string().swap(encoded);
     if (obsolete(job)) return false;
     // Normalize once during the decoder-to-document copy. View geometry and
@@ -7179,7 +7202,20 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
     }
     const auto &base = list.input.base;
     if (base && !base->current()) { job.error = tr(PortableCollection::changed); return; }
-    if (list.source) {
+    if (list.read && !list.source_current()) { job.error = tr("List changed or unavailable; select it again"); return; }
+    if (list.committing) {
+        for (const auto &entry : list.approved) {
+            if (stale(job)) return;
+            Snapshot named;
+            if (entry.audit(named) != Entry::Valid) { job.error = tr("Source changed; review files again"); return; }
+        }
+        Session check;
+        std::string bytes;
+        if (!check.encode(bytes, &list.approved)) job.error = tr("Cannot save combined collection within limits");
+        else if (!list.source_current()) job.error = tr("List changed or unavailable; select it again");
+        return;
+    }
+    if (list.source && !list.read) {
         const auto &source = *list.source;
         File file(source.path, O_NOFOLLOW);
         Snapshot before, after, named;
@@ -7193,7 +7229,16 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
             job.error = tr("List changed while reading; select it again");
             return;
         }
-        list.source.reset();
+        list.read = true;
+    }
+    if (!clip && !list.expanded) {
+        if (!list.scan.expand(list.input, [&] { return obsolete(job); }, [](const std::string &name) {
+            auto dot = name.rfind('.');
+            if (dot == name.npos) return false;
+            for (auto ext : image_extensions) if (!strcasecmp(name.c_str() + dot, ext)) return true;
+            return false;
+        })) return;
+        list.expanded = true;
     }
     list.approved.reserve(records.size());
     for (; list.cursor < records.size(); ++list.cursor) {
@@ -7202,22 +7247,28 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
         auto &record = records[list.cursor];
         if (clip && record.error.empty()) {
             if (clip->paths.count(record.path)) record.error = tr("Duplicate path");
-            else if (clip->original->size() + list.approved.size() >= CollectionInput::max_records)
+            else if (list.original->size() + list.approved.size() >= CollectionInput::max_records)
                 record.error = tr("Collection full");
         }
-        auto cached = list.verified.find(list.cursor);
-        if (cached != list.verified.end()) {
-            Snapshot named;
-            if (cached->second.audit(named) == Entry::Valid) {
-                list.approved.push_back(cached->second);
-                continue;
+        if (record.retry) list.retryable.insert(list.cursor);
+        if (!clip && record.error.empty() && !list.previous.empty()) {
+            auto old = list.previous.find({record.source, record.path});
+            if (old != list.previous.end()) {
+                Snapshot named;
+                if (old->second.entry.audit(named) == Entry::Valid) {
+                    list.verified.emplace(list.cursor, old->second.entry);
+                    list.previews.emplace(list.cursor, std::move(old->second.preview));
+                    continue;
+                }
+                record.error = tr("Previously verified image changed or unavailable");
             }
-            record.error = tr("Previously verified image changed or unavailable");
         }
         if (record.error.empty()) {
             Job probe;
             probe.generation = job.generation;
             probe.probe = true;
+            probe.thumbnail = !clip;
+            probe.canvas = {0, 0, 40, 32};
             probe.probe_base = base;
             probe.document = std::make_shared<Document>();
             auto &doc = *probe.document;
@@ -7231,7 +7282,11 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
             } else {
                 FilePicker::OpenFile file{doc.path, doc.expected.token(), doc.source_parent};
                 const size_t cost = Import::per_file + doc.path.size();
-                if (clip && !clip->versions.empty() &&
+                if (record.folder && (Audit::key(record.parent) != Audit::key(file.parent) ||
+                    Audit::key(record.image) != Audit::key(file.version) || record.image.changes != file.version.changes)) {
+                    record.error = tr("Selected image changed");
+                    list.retryable.insert(list.cursor);
+                } else if (clip && !clip->versions.empty() &&
                     (!doc.expected.matches_token(clip->versions[list.cursor]) ||
                      doc.expected.version.changes != clip->versions[list.cursor].changes)) {
                     record.error = tr("Changed since copied");
@@ -7240,25 +7295,28 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
                 } else if (!file.parent.inode || !file.version.inode || !doc.expected.matches_choice(file)) {
                     record.error = tr("Cannot verify image or parent folder");
                     list.retryable.insert(list.cursor);
-                } else if (cost > list.remaining) record.error = tr("Saved collection exceeds 512 KiB");
+                } else if (!probe.thumbnail && cost > list.remaining) record.error = tr("Saved collection exceeds 512 KiB");
                 else {
                     if (clip) {
                         clip->paths.insert(file.path);
                         clip->identities.insert(Audit::key(file.version));
                     }
-                    list.approved.push_back({std::move(file), doc.expected, base});
-                    list.verified.emplace(list.cursor, list.approved.back());
-                    list.remaining -= cost;
+                    Entry entry{std::move(file), doc.expected, base};
+                    if (!clip) list.verified.emplace(list.cursor, entry);
+                    if (probe.thumbnail) list.previews.emplace(list.cursor, std::move(probe.surface));
+                    else {
+                        list.approved.push_back(std::move(entry));
+                        list.remaining -= cost;
+                    }
                     continue;
                 }
             }
         }
-        if (cached != list.verified.end()) list.retryable.insert(list.cursor);
         list.issues.push_back(list.cursor);
         if (clip) continue;
         const auto label = record.display_path();
         std::fprintf(stderr, tr("SzpontView: --files0-from: record %zu: %s%s%s\n"),
-                     list.cursor + 1, record.error.c_str(), label.empty() ? "" : ": ", label.c_str());
+                     record.source + 1, record.error.c_str(), label.empty() ? "" : ": ", label.c_str());
     }
 }
 
@@ -7433,7 +7491,13 @@ bool ImageViewerWindow::open_files0(CollectionInput input) try {
 
 bool ImageViewerWindow::check_import(std::shared_ptr<Import> list) try {
     if (!worker_available()) return fail(tr("collection"), tr("Image worker unavailable"));
-    if (closing_ || (current_ && !list->clipboard) || loading_) return false;
+    if (closing_ || loading_) return false;
+    if (!list->clipboard && current_) {
+        if (!current_->collection || draft_.deferred || profile_busy_ || pending_sync_ || pending_profile_)
+            return fail(tr("collection"), tr("Collection busy; finish the current operation first"));
+        list->original = current_->collection;
+        list->profile = profile_generation_;
+    }
     auto doc = std::make_shared<Document>();
     doc->path = list->clipboard ? "Clipboard" : list->source ? list->source->path : "--files0-from";
     doc->importing = std::move(list);
@@ -7445,36 +7509,198 @@ bool ImageViewerWindow::check_import(std::shared_ptr<Import> list) try {
     return fail(tr("collection"), tr("Not enough memory to check image list"));
 }
 
-void ImageViewerWindow::review_import(const std::shared_ptr<Import> &list, size_t issue) {
+struct ImageViewerWindow::ProjectReview final : Window {
+    ImageViewerWindow &viewer;
+    std::shared_ptr<Import> list;
+    std::shared_ptr<ListBox> rows = std::make_shared<ListBox>();
+    std::shared_ptr<Label> summary = std::make_shared<Label>("");
+    std::shared_ptr<Button> toggle = std::make_shared<Button>(tr("Include"));
+    std::shared_ptr<Button> open = std::make_shared<Button>(tr("Open"));
+    std::shared_ptr<Button> append = std::make_shared<Button>(tr("Append images"));
+    std::vector<size_t> order;
+    std::set<size_t> repeats;
+
+    void focus(int i) {
+        toggle->set_enabled(i >= 0 && size_t(i) < order.size() && list->verified.count(order[i]));
+        toggle->set_text(i >= 0 && size_t(i) < order.size() && list->selected.count(order[i]) ? tr("Skip") : tr("Include"));
+        update();
+    }
+
+    void refresh(int index) {
+        std::vector<ListEntry> items;
+        size_t bytes = Import::header;
+        for (auto i : order) {
+            const auto &row = list->input.records[i];
+            bool chosen = list->selected.count(i);
+            if (chosen) bytes += Import::per_file + list->verified.at(i).path.size();
+            std::string label = row.error.empty() ? (chosen ? "[+] " : "[ ] ") : "[!] " + row.error + " · ";
+            if (repeats.count(i)) label += std::string(tr("Duplicate image")) + " · ";
+            label += viewer.filename_only(row.display_path());
+            auto detail = "#" + std::to_string(row.source + 1) + " · " + (row.folder ? tr("Folder") : tr("Direct")) + " · " + row.display_path();
+            items.push_back({std::move(label), std::move(detail), {}});
+        }
+        rows->set_entries(std::move(items), true);
+        rows->set_selected(index);
+        focus(index);
+        auto count = list->selected.size();
+        bool fits = count <= CollectionInput::max_records && bytes <= CollectionInput::max_bytes;
+        summary->set_text(fits ? tr("Selected: ") + std::to_string(count) + " / " + std::to_string(list->verified.size()) +
+            "   ·   " + std::to_string(list->issues.size()) + " [!]" : tr("Selection too large; select fewer files."));
+        open->set_enabled(count && fits);
+        append->set_enabled(count && fits && list->original && count + list->original->size() <= CollectionInput::max_records);
+    }
+
+    bool current() {
+        if (viewer.session_current(list->ticket) && viewer.worker_revision() == list->revision &&
+            (!list->original || (viewer.current_ && viewer.current_->collection == list->original &&
+                                 list->profile == viewer.profile_generation_))) return true;
+        return viewer.fail(tr("collection"), tr("View changed; choose the list again"));
+    }
+
+    void accept(bool add) {
+        if (!current() || list->selected.empty()) return;
+        list->approved.clear();
+        for (auto i : order) if (list->selected.count(i)) list->approved.push_back(list->verified.at(i));
+        close();
+        if (add) return viewer.append_files(list);
+        list->committing = true;
+        if (!viewer.current_) { viewer.check_import(list); return; }
+        auto &windows = viewer.result_windows_;
+        windows.erase(std::remove_if(windows.begin(), windows.end(), [](const auto &w) { return !w->is_visible(); }), windows.end());
+        auto window = std::make_shared<ImageViewerWindow>();
+        windows.push_back(window);
+        window->show();
+        window->check_import(list);
+    }
+
+    void retry() {
+        if (!current()) return;
+        auto next = std::make_shared<Import>();
+        next->source = list->source;
+        next->read = list->read;
+        next->input.base = list->input.base;
+        next->scan.sources = std::move(list->scan.sources);
+        std::set<size_t> failed;
+        for (auto i : list->retryable) failed.insert(list->input.records[i].source);
+        size_t rank = 0;
+        for (auto i : order) {
+            auto entry = list->verified.find(i);
+            if (entry == list->verified.end()) continue;
+            auto &row = list->input.records[i];
+            next->previous.emplace(Import::Origin{row.source, row.path}, Import::Previous{
+                std::move(entry->second), std::move(list->previews.at(i)), bool(list->selected.count(i)), rank++});
+        }
+        for (auto &row : list->input.records)
+            if (!failed.count(row.source)) next->scan.retained[row.source].push_back(std::move(row));
+        close();
+        viewer.check_import(next);
+    }
+
+    ProjectReview(ImageViewerWindow &owner, std::shared_ptr<Import> input)
+        : Window({ui_px(724), ui_px(474)}, tr("Import NUL path list")), viewer(owner), list(std::move(input)) {
+        set_app_id("szpontview");
+        auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
+            add_child(widget);
+            widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
+        };
+        std::set<Audit::Identity> seen;
+        std::vector<size_t> ranks(list->input.records.size(), size_t(-1));
+        if (list->original) for (const auto &entry : *list->original) seen.insert(Audit::key(entry.version));
+        for (size_t i = 0; i < list->input.records.size(); ++i) {
+            order.push_back(i);
+            auto entry = list->verified.find(i);
+            if (entry == list->verified.end()) continue;
+            if (!seen.insert(Audit::key(entry->second.version)).second) repeats.insert(i);
+            const auto &row = list->input.records[i];
+            auto old = list->previous.find({row.source, row.path});
+            if (old != list->previous.end()) ranks[i] = old->second.rank;
+            if (old == list->previous.end() ? !repeats.count(i) : old->second.selected) list->selected.insert(i);
+        }
+        if (!list->previous.empty()) {
+            // Restore the relative order of surviving images, leaving newly
+            // discovered rows in their original manifest positions.
+            std::vector<size_t> saved;
+            for (auto i : order) if (ranks[i] != size_t(-1)) saved.push_back(i);
+            std::sort(saved.begin(), saved.end(), [&](size_t a, size_t b) { return ranks[a] < ranks[b]; });
+            size_t pos = 0;
+            for (auto &i : order) if (ranks[i] != size_t(-1)) i = saved[pos++];
+        }
+        list->previous.clear();
+        on_close.connect([this] {
+            list->previews.clear();
+            list->verified.clear();
+            list->input.records.clear();
+            list->scan.sources.clear();
+            rows->set_entries({});
+        });
+        place(summary, 80, 10, 630);
+        place(rows, 12, 52, 700, 322);
+        auto change = [this](int i) {
+            if (i < 0 || size_t(i) >= order.size() || !list->verified.count(order[i])) return;
+            if (!list->selected.erase(order[i])) list->selected.insert(order[i]);
+            refresh(i);
+        };
+        rows->on_selected.connect([this](int i) { focus(i); });
+        rows->on_activated.connect(change);
+        toggle->on_click.connect([this, change] { change(rows->selected()); });
+        place(toggle, 12, 382, 126);
+        auto button = [&](const char *text, int x, int y, int width, std::function<void()> action) {
+            auto b = std::make_shared<Button>(text);
+            b->on_click.connect(std::move(action));
+            place(b, x, y, width);
+            return b;
+        };
+        button(tr("Include all"), 144, 382, 192, [this] {
+            for (auto &item : list->verified) list->selected.insert(item.first);
+            refresh(rows->selected());
+        });
+        button(tr("Clear"), 342, 382, 108, [this] { list->selected.clear(); refresh(rows->selected()); });
+        for (int delta : {-1, 1}) button(delta < 0 ? "↑" : "↓", delta < 0 ? 456 : 512, 382, 50, [this, delta] {
+            int i = rows->selected();
+            if (i < 0 || size_t(i + delta) >= order.size()) return;
+            std::swap(order[i], order[i + delta]);
+            refresh(i + delta);
+        });
+        button(tr("Retry"), 568, 382, 144, [this] { retry(); })->set_enabled(!list->retryable.empty());
+        if (list->original) place(append, 222, 428, 184);
+        place(open, 412, 428, 150);
+        button(tr("Cancel"), 568, 428, 144, [this] { close(); });
+        append->on_click.connect([this] { accept(true); });
+        open->on_click.connect([this] { accept(false); });
+        refresh(order.empty() ? -1 : 0);
+        set_focused_widget(rows.get());
+    }
+    void on_paint(Painter &painter) override {
+        Window::on_paint(painter);
+        int i = rows->selected();
+        if (i < 0 || size_t(i) >= order.size()) return;
+        auto preview = list->previews.find(order[i]);
+        if (preview != list->previews.end()) painter.draw_bitmap({ui_px(14), ui_px(8)}, preview->second);
+    }
+    void on_key_down(KeyEvent &event) override { if (event.keysym() == XK_Escape) close(); }
+};
+
+void ImageViewerWindow::review_import(const std::shared_ptr<Import> &list) {
     if (closing_ || confirm_->is_visible()) return;
     if (list->input.base && !list->input.base->current()) return (void)fail(tr("collection"), tr(PortableCollection::changed));
-    auto accept = [this, list, ticket = worker_ticket()] {
-        if (!session_current(ticket) || list->approved.empty()) return;
-        if (list->input.base && !list->input.base->current()) return (void)fail(tr("collection"), tr(PortableCollection::changed));
+    // Keep the direct, error-free CLI handoff automatic. Oversized lists can
+    // still be trimmed in the same review as expanded folders.
+    if (!list->committing && !list->scan.folders && !list->source && !list->original &&
+        list->issues.empty() && list->previous.empty()) {
+        size_t cost = Import::header;
+        for (const auto &item : list->verified) cost += Import::per_file + item.second.path.size();
+        if (cost <= CollectionInput::max_bytes)
+            for (const auto &item : list->verified) list->approved.push_back(item.second);
+    }
+    if (!list->approved.empty()) {
         auto files = std::make_shared<Files>(std::move(list->approved));
         start_open(files->front().path, files, 0, OpenMode::Next, files->size());
-    };
-    if (list->issues.empty()) return accept();
-    const size_t index = list->issues[issue];
-    const auto &record = list->input.records[index];
-    std::function<void()> next;
-    bool retry = issue + 1 == list->issues.size() && !list->retryable.empty();
-    if (retry) next = [this, list, ticket = worker_ticket()] {
-        if (!session_current(ticket)) return;
-        for (auto i : list->retryable) list->input.records[i].error.clear();
-        list->retryable.clear();
-        list->approved.clear();
-        list->issues.clear();
-        list->cursor = 0;
-        check_import(list);
-    };
-    else if (list->issues.size() > 1) next = [this, list, issue] {
-        review_import(list, (issue + 1) % list->issues.size());
-    };
-    confirm_->present(std::to_string(list->approved.size()) + tr(" valid · Issue ") + std::to_string(issue + 1) +
-                      "/" + std::to_string(list->issues.size()),
-                      "#" + std::to_string(index + 1) + ": " + record.error + "\n" + record.display_path(),
-                      list->approved.empty() ? tr("Close") : tr("Open valid"), accept, retry ? tr("Retry") : tr("Next issue"), next);
+        return;
+    }
+    list->ticket = worker_ticket();
+    list->revision = worker_revision();
+    library_window_ = std::make_shared<ProjectReview>(*this, list);
+    library_window_->show();
 }
 
 bool ImageViewerWindow::open_comparison(const Collection &files) try {
@@ -7527,7 +7753,7 @@ bool ImageViewerWindow::open_selection(std::shared_ptr<const Files> files, OpenM
 
 void ImageViewerWindow::cancel_open() {
     if (!loading_) return;
-    const bool merging = bool(loading_->layout);
+    const bool merging = loading_->layout || loading_->importing;
     ++worker_->generation;
     notice_ = loading_->clipboard_owner ? tr("Paste cancelled") : tr("Open cancelled");
     loading_.reset();

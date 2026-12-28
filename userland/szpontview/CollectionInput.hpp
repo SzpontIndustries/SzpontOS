@@ -19,6 +19,10 @@ struct CollectionInput {
     static constexpr size_t max_records = 4096, max_path = 4095, max_bytes = 512 * 1024;
     struct Record {
         std::string path, error;
+        // Expanded rows retain the manifest slot, even for repeated folders.
+        size_t source{};
+        bool folder{}, retry{};
+        file_version_t parent{}, image{};
 
         // Keep a single report line per record without splitting UTF-8 sequences.
         std::string display_path() const {
