@@ -4447,10 +4447,11 @@ void edit_range(FileJob &job) {
     if (!reader.valid() || source.inspect().change != DiskChange::Unchanged) job.error = stale_preview;
 }
 
-// Reproduce the stream for read-back verification rather than retaining the
-// output or trusting a checksum. Both passes use the same pinned source.
-bool stream_range(PageReader &reader, RangeExport &range, int fd, bool verify,
+// Count, publish and verify with identical clipping, BOM and encoding rules.
+enum class RangePass { Measure, Write, Verify };
+bool stream_range(PageReader &reader, RangeExport &range, int fd, RangePass pass,
                   size_t &total, std::string &error) {
+    const bool verify = pass == RangePass::Verify;
     PageMark at;
     for (const auto &mark : reader.pages.index) {
         if (position(mark) > range.first) break;
@@ -4477,7 +4478,8 @@ bool stream_range(PageReader &reader, RangeExport &range, int fd, bool verify,
                 page.encoding = Encoding::Utf8Bom;
             std::string bytes;
             if (!page.text.empty() && !page.serialize(bytes, error, nullptr, total != 0)) return false;
-            for (size_t done = 0; done < bytes.size();) {
+            if (pass == RangePass::Measure) total += bytes.size();
+            else for (size_t done = 0; done < bytes.size();) {
                 char check[8192];
                 size_t left = bytes.size() - done;
                 auto n = verify ? pread(fd, check, std::min(left, sizeof(check)), total) :
@@ -4547,7 +4549,7 @@ StoreResult export_range(FileJob &job) {
             return false;
         }
         size_t written, verified;
-        if (!stream_range(reader, range, fd, false, written, error)) return false;
+        if (!stream_range(reader, range, fd, RangePass::Write, written, error)) return false;
         struct stat st{};
         if (target.version) {
             if (fstat(fd, &st) || !same_ownership(st, original) || st.st_nlink != 1) {
@@ -4564,7 +4566,7 @@ StoreResult export_range(FileJob &job) {
             error = "Export size, ownership or permissions changed. Destination kept.";
             return false;
         }
-        if (!stream_range(reader, range, fd, true, verified, error)) return false;
+        if (!stream_range(reader, range, fd, RangePass::Verify, verified, error)) return false;
         if (written != verified) { error = "Export size mismatch."; return false; }
         return true;
     };
@@ -5538,7 +5540,9 @@ void SaveBatch::preflight() {
         const auto intent = copy ? nullptr : doc.unresolved;
         std::string path = e.selection ? e.selection->path : intent ? intent->target.path : doc.path;
         std::string bytes;
+        e.output_bytes.reset();
         if (!e.draft->buffer.serialize(bytes, e.problem)) continue;
+        e.output_bytes = bytes.size();
         if (path.empty() || (copy && !e.selection)) {
             e.problem = copy ? "Choose a new name for the copy." : "Choose a filename before saving.";
             continue;
@@ -6530,6 +6534,23 @@ void FileJob::run() {
         }
     };
     switch (op) {
+    case Operation::MeasureSave: {
+        if (range) {
+            document = *base;
+            PageReader reader(document);
+            if (!reader.valid() || base->inspect().change != DiskChange::Unchanged) error = stale_preview;
+            else if (stream_range(reader, *range, -1, RangePass::Measure, output_bytes, error) &&
+                     (!reader.valid() || base->inspect().change != DiskChange::Unchanged)) error = stale_preview;
+            break;
+        }
+        if (const auto &attempt = base->unresolved)
+            different_prepared = attempt->submitted.text != buffer.text || attempt->submitted.metadata() != buffer.metadata();
+        std::string bytes;
+        bool unsupported;
+        if (buffer.serialize(bytes, error, &unsupported)) output_bytes = bytes.size();
+        else if (unsupported) result = StoreResult::Unrepresentable;
+        break;
+    }
     case Operation::CheckSpace:
         error = issue.capacity();
         break;

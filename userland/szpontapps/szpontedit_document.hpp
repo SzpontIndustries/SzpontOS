@@ -517,7 +517,7 @@ struct MoveRequest {
     bool keep{};
     std::shared_ptr<Document> rebound;
 };
-enum class Operation { CheckSpace, RetryManifest, StageNano, ReadNano, CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, CheckRescue, PublishRescue,
+enum class Operation { MeasureSave, CheckSpace, RetryManifest, StageNano, ReadNano, CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, CheckRescue, PublishRescue,
                        Page, EditRange, Export, Collection, Reveal, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument, PreviewPatch, ExportPatch,
@@ -548,6 +548,8 @@ struct FileJob {
     SzpontUI::TextArea::MatchIndex find;
     std::shared_ptr<std::atomic_bool> cancelled;
     std::shared_ptr<RangeExport> range;
+    size_t output_bytes{};
+    bool different_prepared{};
     MoveRequest move;
     std::unique_ptr<CollectionExport> collection;
     std::unique_ptr<RevealRequest> reveal;

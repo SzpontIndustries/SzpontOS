@@ -1164,8 +1164,13 @@ class BatchReview final : public Widget {
         if (live) {
             if (!e.base || e.choice == Choice::Keep || e.choice == Choice::Review) return;
             if (choice == Choice::Copy || (choice == Choice::Resume && e.base->path.empty() && !e.base->unresolved)) {
+                if (!e.output_bytes) {
+                    if (e.problem.empty()) e.problem = "Recheck the draft before choosing a destination.";
+                    return refresh();
+                }
                 picker = std::make_shared<FilePicker>(choice == Choice::Copy ? "Choose a new copy name" : "Name document",
                                                       true, "", window);
+                picker->set_save_requirements({e.output_bytes});
                 picker->on_save().connect([this, i, choice](const FilePicker::SaveTarget &target) {
                     auto &entry = plan->entries[i];
                     entry.selection = target;
@@ -1388,7 +1393,21 @@ public:
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<Button> apply{std::make_shared<Button>("Apply choices")}, cancel{std::make_shared<Button>("Cancel")};
     std::shared_ptr<FilePicker> picker;
-    bool picking() const { return picker && picker->is_visible(); }
+    Signal<size_t> measure_copy;
+    bool picking() const { return measuring || (picker && picker->is_visible()); }
+    std::optional<std::pair<size_t, Row>> measuring;
+
+    void pick_copy(size_t i, size_t bytes) {
+        picker = std::make_shared<FilePicker>("Save independent copy under a new name", true, "", window());
+        picker->set_save_requirements({bytes});
+        picker->on_save().connect([this, i, expected = rows[i]](const FilePicker::SaveTarget &target) {
+            if (i >= rows.size() || !rows[i].matches(expected)) return;
+            rows[i].target = target;
+            rows[i].action = Copy;
+            refresh();
+        });
+        picker->show();
+    }
 
     DiskReview() : Widget("DiskReview") {
         add_child(list);
@@ -1466,16 +1485,7 @@ private:
         size_t i = list->selected();
         if (picking() || i >= rows.size() || !rows[i].allows(a)) return;
         auto &r = rows[i];
-        if (a == Copy) {
-            picker = std::make_shared<FilePicker>("Save independent copy under a new name", true, "", window());
-            picker->on_save().connect([this, i, expected = r](const FilePicker::SaveTarget &target) {
-                if (i >= rows.size() || !rows[i].matches(expected)) return;
-                rows[i].target = target;
-                rows[i].action = Copy;
-                refresh();
-            });
-            return picker->show();
-        }
+        if (a == Copy) return measure_copy.emit(i);
         r.action = a;
         r.target.reset();
         refresh();
@@ -1705,6 +1715,12 @@ class Editor final : public Widget {
     friend class EditorTabs;
     enum class Transition { Idle, Close, Window, Batch, Nano };
     enum class PickerMode { Open, Insert, Save, Move, Copy, SpaceCopy, Compare, Patch, Locate, LocateRecent };
+    struct SavePrompt {
+        PickerMode mode;
+        Transition after;
+        unsigned long generation, space_serial;
+    };
+    std::optional<SavePrompt> measuring_;
     struct PendingTransition {
         Transition action{Transition::Idle};
         unsigned long revision{0};
@@ -2900,6 +2916,8 @@ private:
             });
         }
         switch (job->op) {
+        case Operation::MeasureSave:
+            return measured(std::move(job));
         case Operation::StageNano:
             if (!job->error.empty()) {
                 if (dirty()) schedule_recovery();
@@ -3990,8 +4008,11 @@ private:
                                   (polish() ? "Porównywanie z bazą…" : "Comparing with baseline…"), true);
             return io_.submit(std::move(job));
         }
+        if (!current(*selection) || !(selection->inspection == review->inspection))
+            return review_->patch_status("Review expired. Compare again (F7).");
         picker_ = std::make_shared<FilePicker>(polish() ? "Zapisz łatę" : "Save unified diff", true,
                                                document_->path + ".patch", &window_);
+        picker_->set_save_requirements({selection->patch_bytes->size()});
         picker_->on_save().connect([this, bytes = review_->preview()->patch_bytes](const FilePicker::SaveTarget &target) {
             auto save = [this, bytes, target]() {
                 const auto *preview = review_->preview();
@@ -4220,6 +4241,46 @@ private:
         });
     }
 
+    static void nano_copy_format(Buffer &value) {
+        value.encoding = value.text.compare(0, 3, "\xef\xbb\xbf") ? Encoding::Utf8 : Encoding::Utf8Bom;
+    }
+
+    void offer_utf8(std::shared_ptr<FileJob> job) {
+        status(job->error + " Choose UTF-8 to save without loss.", true);
+        if (!job->automatic && current(*job) && is_visible() && !modal() && !closing_) {
+            dialog_->present("File not saved", job->error + "\nSwitch to UTF-8, then save again?", "Use UTF-8",
+                [this, job]() {
+                    if (current(*job)) set_encoding(buffer_.text.compare(0, 3, "\xef\xbb\xbf") == 0 ?
+                                                    Encoding::Utf8Bom : Encoding::Utf8);
+                });
+        }
+    }
+
+    void measured(std::shared_ptr<FileJob> job) {
+        if (job->range && exporting_ == job->range) exporting_.reset();
+        if (!measuring_ || measuring_->generation != job->generation) return;
+        auto prompt = *measuring_;
+        measuring_.reset();
+        auto show = [this, job, prompt](bool prepared) {
+            if (!current(*job) || window_.editor != this || saving_ || closing_ || modal() ||
+                (prompt.mode == PickerMode::SpaceCopy && (!paused_save_ || prompt.space_serial != space_serial_)))
+                return status("Document changed. Choose the file again.", true);
+            if (job->range && job->range->state == RangeExport::Cancelled) return status("Export cancelled.");
+            if (!prepared && !job->error.empty()) {
+                if (job->result == StoreResult::Unrepresentable) return offer_utf8(job);
+                return status(job->error, true);
+            }
+            auto bytes = prepared ? job->base->unresolved->contents.size() : job->output_bytes;
+            status(std::to_string(bytes) + (polish() ? " B do zapisu" : " bytes to save"));
+            show_file(prompt.mode, prepared ? Transition::Idle : prompt.after, job->range, {}, 0, bytes, prepared);
+        };
+        if (job->different_prepared && prompt.mode == PickerMode::Copy && prompt.after != Transition::Batch && prompt.after != Transition::Nano &&
+            current(*job) && window_.editor == this && !saving_ && !closing_ && !modal())
+            return dialog_->present("Which revision should be copied?", "The current buffer differs from the interrupted save.",
+                "Current", [show]() { show(false); }, "Prepared", [show]() { show(true); });
+        show(false);
+    }
+
     void choose_file(PickerMode mode, Transition after = Transition::Idle, std::shared_ptr<RangeExport> range = {},
                      std::optional<RecentEntry> recent = {}, unsigned long observed = 0) {
         if (saving_ || closing_ || modal()) return;
@@ -4227,6 +4288,27 @@ private:
         if (mode == PickerMode::Insert && document_->unresolved) return pending_notice();
         cancel_page();
         ++generation_;
+        if (measuring_) cancel_export();
+        measuring_.reset();
+        if (mode == PickerMode::Save || mode == PickerMode::Copy || mode == PickerMode::SpaceCopy) {
+            if (document_->preview && !range) return status("Select a range to export.", true);
+            auto job = request(Operation::MeasureSave);
+            if (range) job->range = exporting_ = range;
+            else {
+                job->buffer = buffer_;
+                if (mode == PickerMode::Copy && after == Transition::Nano) nano_copy_format(job->buffer);
+            }
+            measuring_ = SavePrompt{mode, after, generation_, space_serial_};
+            interactive_ = {generation_, job->op};
+            status(range ? "Measuring export · Esc to cancel" : "Checking save size…");
+            return io_.submit(std::move(job));
+        }
+        show_file(mode, after, {}, recent, observed);
+    }
+
+    void show_file(PickerMode mode, Transition after, std::shared_ptr<RangeExport> range,
+                   std::optional<RecentEntry> recent, unsigned long observed,
+                   std::optional<uint64_t> bytes = {}, bool prepared = false) {
         const bool copy = mode == PickerMode::Copy || mode == PickerMode::SpaceCopy;
         const bool save = mode == PickerMode::Save || mode == PickerMode::Move || copy;
         const char *caption = mode == PickerMode::LocateRecent ? "Locate recent document" :
@@ -4281,8 +4363,10 @@ private:
                 compare_document(0, &files.front());
             });
         } else {
-            picker_->on_save().connect([this, mode, after, copy, range, revision = revision_, generation = generation_, serial = space_serial_](const FilePicker::SaveTarget &selected) {
-                if (revision != revision_ || generation != generation_)
+            if (bytes) picker_->set_save_requirements({bytes});
+            picker_->on_save().connect([this, mode, after, copy, range, prepared, base = std::weak_ptr(document_),
+                                        revision = revision_, generation = generation_, serial = space_serial_](const FilePicker::SaveTarget &selected) {
+                if (revision != revision_ || generation != generation_ || base.lock() != document_ || saving_ || closing_ || window_.editor != this)
                     return status("Document changed. Choose the file again.", true);
                 if (mode == PickerMode::SpaceCopy) {
                     if (!paused_save_ || serial != space_serial_ || window_.editor != this || saving_ || closing_ ||
@@ -4301,12 +4385,17 @@ private:
                 if (mode == PickerMode::Move) {
                     if (selected.version || selected.path == document_->path)
                         return status("Move requires an unused name. No file replaced.", true);
+                    // A rename allocates no data file. Only a cross-volume move stages the saved disk image.
+                    if (selected.parent.filesystem != document_->parent.filesystem && selected.available_bytes &&
+                        *selected.available_bytes < document_->saved.size())
+                        return status("Not enough space to move the file. Choose another volume.", true);
                     return submit_move({}, selected);
                 }
                 if (document_->preview) {
                     if (!range || saving_) return;
-                    auto start = [this, range, selected, generation]() {
-                        if (generation != generation_ || saving_ || closing_) return;
+                    auto start = [this, range, selected, generation, revision, base]() {
+                        if (generation != generation_ || revision != revision_ || base.lock() != document_ || saving_ || closing_) return;
+                        range->scanned = range->bytes = 0;
                         auto job = request(Operation::Export);
                         job->selection = selected;
                         job->range = exporting_ = range;
@@ -4333,7 +4422,7 @@ private:
                         (document_->unresolved && selected.path == document_->unresolved->target.path))
                         return status("Choose a new filename for the UTF-8 copy.", true);
                     Buffer fragment = buffer_;
-                    fragment.encoding = fragment.text.compare(0, 3, "\xef\xbb\xbf") ? Encoding::Utf8 : Encoding::Utf8Bom;
+                    nano_copy_format(fragment);
                     auto view = text_->view_state();
                     tabs_.add(std::move(fragment));
                     auto *tab = window_.editor;
@@ -4341,18 +4430,7 @@ private:
                     tab->text_->restore_view(view);
                     return tab->save_to(selected.path, after, false, &selected);
                 }
-                if (const auto &attempt = document_->unresolved; after != Transition::Batch && attempt &&
-                    (attempt->submitted.text != buffer_.text || attempt->submitted.metadata() != buffer_.metadata())) {
-                    auto export_revision = [this, selected, revision, generation](bool prepared) {
-                        if (revision != revision_ || generation != generation_ || !document_->unresolved)
-                            return status("Document changed. Choose the file again.", true);
-                        save_to(selected.path, Transition::Idle, true, &selected, false, prepared);
-                    };
-                    return dialog_->present("Which revision should be copied?", "The current buffer differs from the interrupted save.",
-                        "Current", [export_revision]() { export_revision(false); },
-                        "Prepared", [export_revision]() { export_revision(true); });
-                }
-                save_to(selected.path, after, copy, &selected);
+                save_to(selected.path, after, copy, &selected, false, prepared);
             });
         }
         picker_->show();
@@ -4548,6 +4626,7 @@ private:
         if (document_->preview) {
             if (!choose) return status("Read-only preview. Use Export (Ctrl+Shift+S) for a range.");
             if (saving_) return;
+            if (measuring_) cancel_export();
             cancel_page();
             auto view = text_->view_state();
             auto first = mark_ ? mark_->position : preview_position(view.anchor);
@@ -4644,17 +4723,7 @@ private:
             tabs_.save_result(*job);
             pending = {};
         } else if (pending.revision != revision_) pending = {};
-        if (job->result == StoreResult::Unrepresentable) {
-            status(job->error + " Choose UTF-8 to save without loss.", true);
-            if (!job->automatic && current(*job) && is_visible() && !modal() && !closing_) {
-                dialog_->present("File not saved", job->error + "\nSwitch to UTF-8, then save again?", "Use UTF-8",
-                    [this, job]() {
-                        if (current(*job)) set_encoding(buffer_.text.compare(0, 3, "\xef\xbb\xbf") == 0 ?
-                                                        Encoding::Utf8Bom : Encoding::Utf8);
-                    });
-            }
-            return;
-        }
+        if (job->result == StoreResult::Unrepresentable) return offer_utf8(job);
         if (job->confirm) {
             if (!current(*job)) return status("Document changed. Save again.", true);
             awaiting_replace_ = true;
@@ -5515,6 +5584,16 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
     disk_button_->on_click.connect(window_.review_disk);
     disk_->cancel->on_click.connect([this]() { finish_disk(false); });
     disk_->apply->on_click.connect([this]() { finish_disk(true); });
+    disk_->measure_copy.connect([this](size_t i) {
+        const auto &row = disk_->rows[i];
+        auto *tab = source(row.owner);
+        if (!tab || !row.matches(disk_row(*tab))) return refresh_disk();
+        auto job = tab->request(Operation::MeasureSave);
+        job->external = row.disk;
+        job->buffer = tab->buffer_;
+        disk_->measuring.emplace(i, row);
+        io_.submit(std::move(job));
+    });
     clipboard_button_->on_click.connect([this]() { open_clipboard(); });
     clipboard_->cancel->on_click.connect([this]() { close_clipboard(false); });
     clipboard_->open->on_click.connect([this]() { close_clipboard(true); });
@@ -5616,6 +5695,17 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
     Application::instance()->watch_fd(io_.fd(), [this]() {
         for (auto &job : io_.take()) {
             if (window_.closed) return;
+            if (job->op == Operation::MeasureSave && job->external) {
+                auto pending = std::exchange(disk_->measuring, {});
+                if (!pending || !reviewing_disk()) continue;
+                auto &[i, expected] = *pending;
+                auto *tab = source(job->owner);
+                if (!tab || i >= disk_->rows.size() || !expected.matches(disk_->rows[i]) ||
+                    !expected.matches(disk_row(*tab))) refresh_disk();
+                else if (!job->error.empty()) window_.editor->status(job->error, true);
+                else disk_->pick_copy(i, job->output_bytes);
+                continue;
+            }
             if (job->op == Operation::CheckRescue || job->op == Operation::PublishRescue) {
                 auto &panel = *batch_review_;
                 if (job->batch != panel.plan) continue;
@@ -6752,6 +6842,14 @@ void EditorTabs::pick_collection(bool save) {
             check_collection();
         });
     } else {
+        uint64_t bytes = 0;
+        for (auto owner : panel.plan.order) {
+            auto &tabs = panel.plan.tabs;
+            auto it = std::find_if(tabs.begin(), tabs.end(), [owner](const auto &entry) { return entry.owner == owner; });
+            if (it == tabs.end() || it->record.empty()) return panel.refresh("Refresh the preview before exporting.");
+            bytes += it->record.size() + 1; // Each files0 record includes its NUL terminator.
+        }
+        panel.picker->set_save_requirements({bytes});
         panel.picker->on_save().connect([this](const FilePicker::SaveTarget &target) {
             if (!target.version) return submit_collection(target);
             collection_->confirm->present("Replace existing file?", display_path(target.path) +
@@ -7680,6 +7778,7 @@ void EditorTabs::finish_saves(bool closing) {
         if (found == tabs_.end()) continue;
         auto &tab = **found;
         if (tab.space_after_.action == Editor::Transition::Batch) tab.clear_space();
+        if (tab.measuring_ && tab.measuring_->after == Editor::Transition::Batch) tab.measuring_.reset();
         if (closing && tab.pending_.action == Editor::Transition::Batch) tab.pending_ = {};
         if (tab.dirty()) {
             if (!unsaved) target = found - tabs_.begin();
@@ -7726,7 +7825,11 @@ void EditorTabs::resume_saves(bool skip) {
         }
         // Only explicit Resume on the affected tab may adopt a merged
         // revision or a new destination selected during resolution.
-        if (!skip) item = {tab.id_, tab.generation_, tab.revision_, tab.document_, 0, false, item.index, item.copy};
+        if (!skip) {
+            if (plan_ && (item.revision != tab.revision_ || item.base.lock() != tab.document_))
+                plan_->entries.at(item.index).selection.reset();
+            item = {tab.id_, tab.generation_, tab.revision_, tab.document_, 0, false, item.index, item.copy};
+        }
         break;
     }
     if (skip) skip_save();
@@ -7761,7 +7864,7 @@ void EditorTabs::advance_saves() {
             continue;
         }
         auto &tab = **found;
-        if (tab.saving_) return; // The worker completion calls dispatch().
+        if (tab.saving_ || (tab.measuring_ && tab.measuring_->after == Editor::Transition::Batch)) return;
         if (stopping_) return finish_saves();
         if (window_.editor->saving_) return retry_dispatch();
         if (item.needs_review && tab.dirty()) batch_ = Batch::Attention;

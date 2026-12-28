@@ -38,6 +38,7 @@ struct SaveBatch {
     struct Entry {
         Record record{};
         size_t cost{}; // In memory only; recomputed on recovery.
+        std::optional<uint64_t> output_bytes; // Serialized size of the pinned draft, not its journal image.
         std::string path;
         // The two rolling recovery slots can both advance while another
         // tab is being saved. Keep the accepted revision independently.
