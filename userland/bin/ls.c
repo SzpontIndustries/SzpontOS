@@ -30,11 +30,23 @@ static enum { SORT_NAME, SORT_TIME, SORT_SIZE, SORT_EXTENSION, SORT_NONE } sort_
 static enum { TIME_MTIME, TIME_ATIME, TIME_CTIME } time_field;
 static bool reverse;
 
+static struct {
+    const char *requested, *source;
+    char root[PATH_MAX];
+    size_t length, record;
+    int fd;
+    struct stat identity;
+#ifdef __szpontos__
+    file_version_t version;
+#endif
+} project = {.fd = -1};
+
 typedef struct {
     const char *name; /* Leaf within label for directory entries. */
     char *label;      /* Owned output string. */
     struct stat st;
     size_t cells;
+    size_t record;    /* Retained across sorting and recursive descent. */
 } Entry;
 
 typedef struct {
@@ -49,11 +61,14 @@ static void usage(FILE *stream) {
                     "       -r reverse order, including input order with --sort=none\n"
                     "       --time=mtime|atime|ctime  timestamp for -t and -l (default: mtime)\n"
                     "       --files0-from=FILE  literal NUL-terminated paths (- reads stdin)\n"
+                    "       --base-directory=DIR  resolve relative --files0-from records inside DIR\n"
                     "       Files precede directory contents; -d lists directories as entries.\n"
                     "       -C columns, -1 one per line, -l long format\n"
                     "       -0, --zero  NUL-separated names only (paths with -R or multiple operands)\n"
                     "       --full-path      prefix entries with their directory operand\n"
-                    "       --absolute-path  anchor relative paths at the current directory\n"
+                    "       --absolute-path  anchor paths at DIR or the current directory\n"
+                    "       find --base-directory=docs -type f -fprint0 list.nul\n"
+                    "       ls -d0 --base-directory=moved --files0-from=list.nul --absolute-path | xdg-open --files0-from=-\n"
                     "       ls --numeric-stat path  (uid gid octal-mode bytes path)\n"
                     "       ls --inode-stat path    (inode links path)\n");
 }
@@ -146,6 +161,10 @@ static void print_path(FILE *out, const char *parent, const char *name, bool ter
 
 static void diagnostic(const char *parent, const char *name, const char *message) {
     fputs("ls: ", stderr);
+    if (project.record) {
+        render(stderr, project.source, error_tty);
+        fprintf(stderr, ": record %zu: ", project.record);
+    }
     print_path(stderr, parent, name, error_tty);
     fprintf(stderr, ": %s\n", message);
     status = 1;
@@ -176,6 +195,54 @@ static char *join_path(const char *parent, const char *name) {
     return path;
 }
 
+static void check_project(void) {
+    char resolved[PATH_MAX];
+    if (realpath(project.requested, resolved) && !strcmp(resolved, project.root)) {
+#ifdef __szpontos__
+        file_version_t named;
+        if (!szpont_lversion(resolved, &named) && named.filesystem == project.version.filesystem &&
+            named.inode == project.version.inode && named.generation == project.version.generation) return;
+#else
+        struct stat named;
+        if (!lstat(resolved, &named) && named.st_dev == project.identity.st_dev &&
+            named.st_ino == project.identity.st_ino && S_ISDIR(named.st_mode)) return;
+#endif
+    }
+    diagnostic(NULL, project.requested, "base directory changed");
+    exit(1);
+}
+
+static void open_project(const char *source) {
+    project.source = source;
+    if (!realpath(project.requested, project.root)) goto failed;
+    project.length = strlen(project.root);
+    project.fd = open(project.root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (project.fd < 0 || fstat(project.fd, &project.identity)) goto failed;
+#ifdef __szpontos__
+    if (fversion(project.fd, &project.version)) goto failed;
+#endif
+    check_project();
+    return;
+failed:
+    report(NULL, project.requested);
+    exit(1);
+}
+
+/* Accept find's ./ spelling without normalizing away a parent component. */
+static bool relative_record(const char *part) {
+    for (;;) {
+        size_t n = strcspn(part, "/");
+        if (!n || n > NAME_MAX || (n == 2 && !memcmp(part, "..", 2))) return false;
+        if (!part[n]) return n != 1 || *part != '.';
+        part += n + 1;
+    }
+}
+
+/* Absolute labels still refer to the held directory for *at operations. */
+static const char *relative_name(const char *label) {
+    return *label == '/' ? label + project.length + (project.length > 1) : label;
+}
+
 static bool unchanged(const char *path, const struct stat *expected) {
     struct stat st;
     if (lstat(path, &st) < 0) report(NULL, path);
@@ -184,6 +251,32 @@ static bool unchanged(const char *path, const struct stat *expected) {
         diagnostic(NULL, path, "entry changed during traversal");
     else return true;
     return false;
+}
+
+/* Check the exported spelling as well as the descriptor lookup. In particular,
+   a link may be listed with -l but must not take a consumer outside the tree. */
+static bool valid_entry(const char *parent, const char *label, const struct stat *expected) {
+    if (project.fd < 0) return !full_path || unchanged(label, expected);
+    check_project();
+    char *child = parent ? join_path(parent, label) : NULL;
+    if (parent && !child) return false;
+    const char *name = child ? child : label;
+    char *joined = *name == '/' ? NULL : join_path(project.root, name);
+    const char *path = *name == '/' ? name : joined;
+    char resolved[PATH_MAX];
+    bool ok = false;
+    if (path) {
+        const char *leaf = strrchr(name, '/');
+        bool up = !strcmp(leaf ? leaf + 1 : name, ".."); /* synthetic -a entry */
+        if (!realpath(path, resolved)) report(NULL, name);
+        else if (strncmp(resolved, project.root, project.length) ||
+                 (!resolved[project.length] ? !up : project.length > 1 && resolved[project.length] != '/'))
+            diagnostic(NULL, name, "path outside base directory");
+        else ok = unchanged(path, expected);
+    }
+    free(joined);
+    free(child);
+    return ok;
 }
 
 static void push(List *list, Entry entry) {
@@ -203,7 +296,7 @@ static void append(List *list, const char *parent, const char *name, const struc
     if (!label) return;
     /* Sort and perform descriptor-relative lookups by the original leaf. */
     char *leaf = parent ? label + strlen(label) - strlen(name) : label;
-    push(list, (Entry){.name = leaf, .label = label, .st = *st});
+    push(list, (Entry){.name = leaf, .label = label, .st = *st, .record = project.record});
 }
 
 static const struct timespec *timestamp(const struct stat *st) {
@@ -340,7 +433,7 @@ static void print_target(int fd, const char *parent, const char *name) {
     for (size_t cap = 128; ; cap *= 2) {
         char *target = malloc(cap + 1);
         if (!target) no_memory();
-        ssize_t n = parent ? readlinkat(fd, name, target, cap) : readlink(name, target, cap);
+        ssize_t n = parent || project.fd >= 0 ? readlinkat(fd, name, target, cap) : readlink(name, target, cap);
         if (n < 0) report(parent, name);
         else if ((size_t)n < cap) {
             target[n] = 0;
@@ -388,7 +481,8 @@ static void display(List *list, int fd, const char *parent, List *pending) {
     size_t stride = 0, per_row = layout(list, &stride);
     for (size_t i = 0; i < list->count; ++i) {
         Entry *e = &list->items[i];
-        if (full_path && !unchanged(e->label, &e->st)) {
+        project.record = e->record;
+        if (!valid_entry(e->label == e->name ? parent : NULL, e->label, &e->st)) {
             free(e->label);
             e->label = NULL;
             continue;
@@ -433,7 +527,10 @@ static void display(List *list, int fd, const char *parent, List *pending) {
 
 static void list_directory(const Entry *entry, bool header, List *pending) {
     const char *path = entry->label;
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    project.record = entry->record;
+    if (project.fd >= 0 && !valid_entry(NULL, path, &entry->st)) return;
+    int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+    int fd = project.fd >= 0 ? openat(project.fd, relative_name(path), flags) : open(path, flags);
     if (fd < 0) {
         report(NULL, path);
         return;
@@ -484,7 +581,7 @@ static void list_directory(const Entry *entry, bool header, List *pending) {
         if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) report(path, name);
         else append(&entries, prefix, name, &st);
     }
-    if (full_path && !unchanged(path, &actual)) {
+    if (!valid_entry(NULL, path, &actual)) {
         while (entries.count) free(entries.items[--entries.count].label);
         free(entries.items);
     } else display(&entries, fd, path, pending);
@@ -509,6 +606,26 @@ static void add_operand(Operands *ops, const char *path) {
         return;
     }
     struct stat st;
+    if (project.fd >= 0) {
+        check_project();
+        if (!relative_record(path)) {
+            diagnostic(NULL, path, "expected a relative path inside the base directory (no ..)");
+            return;
+        }
+        if (strlen(path) + project.length + (project.length > 1) >= PATH_MAX) {
+            diagnostic(NULL, path, strerror(ENAMETOOLONG));
+            return;
+        }
+        if (fstatat(project.fd, path, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+            report(NULL, path);
+            return;
+        }
+        char *label = absolute_path ? join_path(project.root, path) : strdup(path);
+        if (!label) no_memory();
+        List *list = !directory && S_ISDIR(st.st_mode) ? &ops->dirs : &ops->files;
+        push(list, (Entry){.name = relative_name(label), .label = label, .st = st, .record = project.record});
+        return;
+    }
     if (lstat(path, &st) < 0) {
         report(NULL, path);
         return;
@@ -569,7 +686,9 @@ static void read_collection(Operands *ops, const char *source) {
             else if (used == sizeof(path)) record_error(source, number, "path too long");
             else {
                 path[used] = 0;
+                if (project.fd >= 0) project.record = number;
                 add_operand(ops, path);
+                project.record = 0;
             }
             used = 0;
             ++number;
@@ -635,6 +754,15 @@ int main(int argc, char *argv[]) {
             collection = source;
             continue;
         }
+        if (!strncmp(arg, "--base-directory=", 17) || !strcmp(arg, "--base-directory")) {
+            const char *base = arg[16] ? arg + 17 : argv[++i];
+            if (project.requested || !base || !*base) {
+                fputs("ls: specify one nonempty --base-directory=DIR\n", stderr);
+                return 1;
+            }
+            project.requested = base;
+            continue;
+        }
         if (!strncmp(arg, "--sort=", 7)) {
             const char *key = arg + 7;
             if (!strcmp(key, "name")) sort_key = SORT_NAME;
@@ -693,10 +821,17 @@ int main(int argc, char *argv[]) {
         fputs("ls: cannot combine --files0-from with file operands\n", stderr);
         return 1;
     }
+    if (project.requested) {
+        if (!collection) {
+            fputs("ls: --base-directory requires --files0-from\n", stderr);
+            return 1;
+        }
+        open_project(collection);
+    }
     if (collection) read_collection(&ops, collection);
     else if (!count) add_operand(&ops, ".");
     else for (int i = 0; i < count; ++i) add_operand(&ops, argv[i]);
-    display(&ops.files, AT_FDCWD, NULL, NULL);
+    display(&ops.files, project.fd >= 0 ? project.fd : AT_FDCWD, NULL, NULL);
     sort_list(&ops.dirs);
     List pending = {0};
     for (size_t i = 0; i < ops.dirs.count; ++i) {
@@ -710,5 +845,10 @@ int main(int argc, char *argv[]) {
     }
     free(pending.items);
     free(ops.dirs.items);
+    if (project.fd >= 0) {
+        check_project();
+        project.record = 0;
+        if (close(project.fd) < 0) report(NULL, project.requested);
+    }
     return output_status();
 }
