@@ -31,7 +31,7 @@ struct DocumentSetImport {
     // change how the editor interprets the entire file.
     static constexpr size_t document_limit = 16 * 1024 * 1024;
     size_t read_budget = 64 * 1024 * 1024;
-    enum class Result { Unattempted, Opened, Failed, Conflict };
+    enum class Result { Unattempted, Opened, Failed, Conflict, Resolved };
     struct Row {
         std::string source, path, position, error;
         std::string directory, encoding, context;
@@ -42,8 +42,8 @@ struct DocumentSetImport {
         bool selected{}, duplicate{}, another_position{}, verified{};
         Result result{Result::Unattempted};
         bool selectable(bool report) const {
-            return verified && !duplicate && (report ? result == Result::Failed :
-                                              error.empty() && result == Result::Unattempted);
+            return verified && !duplicate && (result == Result::Resolved ||
+                (report ? result == Result::Failed : error.empty() && result == Result::Unattempted));
         }
         const char *nano_barrier(bool utf8_locale) const {
             if (!verified || bom || encoding != "UTF-8") return "Preserve encoding";
@@ -71,6 +71,13 @@ struct DocumentSetImport {
     std::atomic<bool> cancelled{}, done{};
     pthread_t worker{};
     std::string problem;
+
+    // A review owns its scan results. Only explicit acceptance replaces a row
+    // in the original import, whose dispatch queues and receipts stay intact.
+    std::shared_ptr<DocumentSetImport> original;
+    size_t record{};
+    int return_index{};
+    std::string replacement;
 
     bool current_base() const {
         char resolved[PATH_MAX];
@@ -170,29 +177,53 @@ struct DocumentSetImport {
                 continue;
             }
             if (name.front() != '/') row.source = base.path + (base.path == "/" ? "" : "/") + row.source;
-            char resolved[PATH_MAX];
-            if (!realpath(row.source.c_str(), resolved)) {
-                row.error = "Unavailable";
-                continue;
-            }
-            row.path = resolved;
-            row.directory = row.path.substr(0, std::max<size_t>(1, row.path.rfind('/')));
-            file_version_t current{};
-            // A symlink can introduce controls even when the record itself is clean.
-            if (!SzpontUI::Utf8::valid(row.path) || std::any_of(row.path.begin(), row.path.end(),
-                    [](unsigned char c) { return c < 32 || c == 127; })) row.error = "Invalid path";
-            else if (rooted && base.path != "/" && row.path.find(base.path + "/") != 0)
-                row.error = "Outside base directory";
-            else if (szpont_lversion(row.directory.c_str(), &row.parent) || !row.parent.filesystem ||
-                     !row.parent.generation) row.error = "Cannot verify parent folder";
-            else if (!inspect(row.path, current)) row.error = "Not a readable file";
-            else if (encoded && (!Launch::same_object(current, row.version) || current.changes != row.version.changes)) {
-                row.error = "File changed or unavailable";
-                row.result = Result::Conflict;
-            }
-            else row.version = current;
+            resolve(row, rooted, encoded);
         }
         return rows.empty() ? "Empty document list." : "";
+    }
+
+    void resolve(Row &row, bool confined, bool encoded) const {
+        char resolved[PATH_MAX];
+        if (!realpath(row.source.c_str(), resolved)) {
+            row.error = "Unavailable";
+            return;
+        }
+        row.path = resolved;
+        row.directory = row.path.substr(0, std::max<size_t>(1, row.path.rfind('/')));
+        file_version_t current{};
+        // A symlink can introduce controls even when the record itself is clean.
+        if (!SzpontUI::Utf8::valid(row.path) || std::any_of(row.path.begin(), row.path.end(),
+                [](unsigned char c) { return c < 32 || c == 127; })) row.error = "Invalid path";
+        else if (confined && base.path != "/" && row.path.find(base.path + "/") != 0)
+            row.error = "Outside base directory";
+        else if (szpont_lversion(row.directory.c_str(), &row.parent) || !row.parent.filesystem ||
+                 !row.parent.generation) row.error = "Cannot verify parent folder";
+        else if (!inspect(row.path, current)) row.error = "Not a readable file";
+        else if (encoded && (!SzpontDesktop::DocumentLaunch::same_object(current, row.version) ||
+                             current.changes != row.version.changes)) {
+            row.error = "File changed or unavailable";
+            row.result = Result::Conflict;
+        } else row.version = current;
+    }
+
+    void prepare_review() {
+        const auto &old = original->rows[record];
+        // Probe the beginning and the requested coordinate in one bounded pass.
+        // Never infer the new encoding from metadata for another version.
+        auto &start = rows.emplace_back();
+        start.source = replacement;
+        start.line = start.column = 1;
+        start.position = "+1,1";
+        resolve(start, rooted, false);
+        if (start.error.empty() && SzpontDesktop::DocumentLaunch::same_object(start.version, old.version) &&
+            start.version.changes == old.version.changes) start.encoding = old.encoding;
+        if (original->positioned && (old.line != 1 || old.column != 1)) {
+            Row hit = start;
+            hit.line = old.line;
+            hit.column = old.column;
+            hit.position = old.position;
+            rows.push_back(std::move(hit));
+        }
     }
 
     // Keep only the preceding 16 scalars and a short suffix per hit, even

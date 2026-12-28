@@ -134,6 +134,10 @@ private:
     void load_documents(DocumentTarget target, const std::string &path, bool positions,
                         const std::string &base, const std::string &title, file_version_t expected);
     void insert_documents(const DocumentSetImport &draft);
+    void scan_documents(std::shared_ptr<DocumentSetImport> draft);
+    void scan_conflict(std::shared_ptr<DocumentSetImport> original, size_t record, int index, std::string path);
+    void review_conflict(int index);
+    void select_conflict(int index);
     void open_editor_batch(DocumentSetImport &draft);
     void review_documents(int index = 0);
     void select_document(int index);
