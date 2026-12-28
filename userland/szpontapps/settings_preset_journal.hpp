@@ -1,10 +1,12 @@
 #pragma once
 
 #include <SzpontSession/SettingsJournal.hpp>
+#include "settings_mime_transfer.hpp"
 
 namespace SettingsPresets {
 using SzpontSession::FileSnapshot;
 inline constexpr size_t limit = 8192;
+inline constexpr size_t named_limit = limit + SettingsTransfer::Mime::limit;
 inline bool valid_name(const std::string &name) {
     if (name.empty() || name.size() > 64 || name.front() == '.' || name.front() == ' ' || name.back() == ' ') return false;
     for (unsigned char c : name) if (c < 32 || c == 127 || c == '/') return false;
@@ -13,20 +15,38 @@ inline bool valid_name(const std::string &name) {
 
 // Reference checks need the wire format even if a shell, theme or zone
 // named by a saved draft is no longer installed.
-inline bool parse_fields(const std::string &bytes, std::vector<std::string> &lines) {
-    if (bytes.size() > limit || bytes.empty() || bytes.back() != '\n') return false;
-    for (size_t p = 0; p < bytes.size();) {
+inline bool parse_fields(const std::string &bytes, std::vector<std::string> &lines,
+                         SettingsTransfer::Mime::Registry::Choices *mime = nullptr) {
+    namespace Mime = SettingsTransfer::Mime;
+    lines.clear();
+    if (mime) mime->clear();
+    if (bytes.size() > named_limit || bytes.size() < 2 || bytes.back() != '\n') return false;
+    size_t payload = bytes.rfind('\n', bytes.size() - 2) + 1;
+    if (!payload || bytes.substr(payload) != std::to_string(settings_hash(bytes.data(), payload)) + '\n') return false;
+    // v3 keeps the v1 indices and optional seven display fields. The
+    // nested SzpontMime record has its own checksum and size budget.
+    size_t fields_end = payload;
+    if (bytes.rfind("SzpontPreset/3\n", 0) == 0) {
+        fields_end = bytes.rfind(Mime::header, payload);
+        if (fields_end == bytes.npos || !fields_end || bytes[fields_end - 1] != '\n') return false;
+    }
+    if (fields_end + bytes.size() - payload > limit) return false;
+    for (size_t p = 0; p < fields_end;) {
         auto end = bytes.find('\n', p);
-        if (lines.size() >= 37 || end - p > 1024) return false;
+        if (lines.size() >= 36 || end - p > 1024) return false;
         auto line = bytes.substr(p, end - p);
         for (unsigned char c : line) if (c < 32 || c == 127) return false;
         lines.push_back(std::move(line));
         p = end + 1;
     }
-    if (!((lines.size() == 30 && lines.front() == "SzpontPreset/1") ||
-          (lines.size() == 37 && lines.front() == "SzpontPreset/2"))) return false;
-    size_t payload = bytes.size() - lines.back().size() - 1;
-    if (lines.back() != std::to_string(settings_hash(bytes.data(), payload))) return false;
+    lines.push_back(bytes.substr(payload, bytes.size() - payload - 1));
+    if (fields_end == payload) return (lines.size() == 30 && lines.front() == "SzpontPreset/1") ||
+                                      (lines.size() == 37 && lines.front() == "SzpontPreset/2");
+    if (lines.size() != 30 && lines.size() != 37) return false;
+    auto data = std::string_view(bytes).substr(fields_end, payload - fields_end);
+    Mime::Registry::Choices choices;
+    if (!Mime::decode(data, choices) || Mime::encode(choices) != data) return false;
+    if (mime) *mime = std::move(choices);
     return true;
 }
 
@@ -72,11 +92,11 @@ class Store {
             to = body.substr(a + 1, b - a - 1);
             bytes = body.substr(b + 1);
             return (!from.empty() || !to.empty()) && (from.empty() || valid_name(from)) && (to.empty() || valid_name(to)) &&
-                   bool(version.filesystem) == !from.empty() && bytes.size() <= limit && encode(directory) == data;
+                   bool(version.filesystem) == !from.empty() && bytes.size() <= named_limit && encode(directory) == data;
         }
     };
 
-    static bool capture(const std::string &path, FileSnapshot &file, size_t bound = limit) {
+    static bool capture(const std::string &path, FileSnapshot &file, size_t bound = named_limit) {
         return file.capture(path, bound) && (!file.base.filesystem ||
                (file.original.st_uid == geteuid() && !(file.original.st_mode & 0077) && file.original.st_nlink == 1));
     }
@@ -124,7 +144,7 @@ class Store {
 
     bool recover(const file_version_t &locked) const {
         FileSnapshot pending, done;
-        constexpr size_t log_limit = limit + 256;
+        constexpr size_t log_limit = named_limit + 256;
         if (!capture(active, pending, log_limit) || !capture(committed, done, log_limit) ||
             (pending.base.filesystem && done.base.filesystem)) return false;
         const auto &log = done.base.filesystem ? done : pending;
@@ -204,7 +224,7 @@ public:
 
     Result create(const std::string &name, const std::string &bytes, const file_version_t &expected) const {
         std::vector<std::string> names;
-        if (!valid_name(name) || bytes.size() > limit || !list(names) || names.size() >= 256) return Result::Rejected;
+        if (!valid_name(name) || bytes.size() > named_limit || !list(names) || names.size() >= 256) return Result::Rejected;
         return publish({{}, name, bytes}, expected);
     }
 
@@ -221,7 +241,7 @@ public:
     Result update(const std::string &name, const FileSnapshot &source, const std::string &bytes,
                   const file_version_t &expected) const {
         FileSnapshot fresh;
-        if (bytes.size() > limit || !read(name, fresh) || fresh.path != source.path ||
+        if (bytes.size() > named_limit || !read(name, fresh) || fresh.path != source.path ||
             !fresh.matches(source.base) || fresh.data != source.data) return Result::Rejected;
         return publish({name, name, bytes, fresh.base}, expected);
     }

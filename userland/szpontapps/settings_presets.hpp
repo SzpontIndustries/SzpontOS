@@ -72,6 +72,7 @@ struct Draft {
     SzpontUI::Appearance look;
     SzpontTerminal::TerminalProfile term;
     std::optional<PresetDisplay> display{};
+    SettingsTransfer::Mime::Registry::Choices mime{};
 
     // The ordered v1 schema also drives the preview. No system settings,
     // environment blocks or application commands are copied from disk.
@@ -99,12 +100,17 @@ struct Draft {
 
     std::string encode() const {
         // Keep the fixed v1 field indices for recovery and portable backups.
-        std::string bytes = display ? "SzpontPreset/2\n" : "SzpontPreset/1\n";
+        std::string bytes = !mime.empty() ? "SzpontPreset/3\n" : display ? "SzpontPreset/2\n" : "SzpontPreset/1\n";
         for (const auto &f : fields()) bytes += f.value + '\n';
         if (display) {
             const auto &m = display->mode;
             bytes += m.connector + '\n' + std::to_string(m.width) + '\n' + std::to_string(m.height) + '\n' +
                      std::to_string(m.millihertz) + '\n' + display->monitor + '\n' + display->topology + '\n' + display->key + '\n';
+        }
+        if (!mime.empty()) {
+            auto section = SettingsTransfer::Mime::encode(mime);
+            if (section.empty() || section.size() > SettingsTransfer::Mime::limit) return {};
+            bytes += section;
         }
         return bytes + std::to_string(settings_hash(bytes.data(), bytes.size())) + '\n';
     }
@@ -112,9 +118,9 @@ struct Draft {
     const char *decode(const std::string &bytes) {
         using SzpontUI::ProfileIO::integer;
         std::vector<std::string> lines;
-        if (!parse_fields(bytes, lines)) return invalid;
+        if (!parse_fields(bytes, lines, &mime)) return invalid;
         display.reset();
-        if (lines.front() == "SzpontPreset/2" && !display.emplace().decode(lines)) return invalid;
+        if (lines.size() == 37 && !display.emplace().decode(lines)) return invalid;
         if (!session_setting(&session, "TZ", lines[3].c_str())) return "Time zone unavailable";
         std::string record = "LANG=" + lines[1] + "\nXKB_DEFAULT_LAYOUT=" + lines[2] + "\nTZ=" + lines[3] +
             "\nKEYBOARD_REPEAT=" + lines[4] + "\nKEYBOARD_DELAY_MS=" + lines[5] + "\nKEYBOARD_RATE_HZ=" + lines[6] +

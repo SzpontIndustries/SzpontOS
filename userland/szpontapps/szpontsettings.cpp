@@ -12,6 +12,7 @@
 #include "szpontsettings_locale.hpp"
 #include "settings_catalog.hpp"
 #include "settings_mime_trial.hpp"
+#include "settings_preset_mime.hpp"
 #include "settings_startup_repair.hpp"
 #include "settings_effective_session.hpp"
 // The backup codec embeds the same localized collection fragments as FilePicker.
@@ -3755,6 +3756,7 @@ private:
     // A parent preference can affect every subtype and an open import preview.
     void reload_associations() {
         clear_trial();
+        reviewed_handlers_.clear();
         if (active_tab_ == apps_tab_) load_mime_history();
         if (!mime_preview_.rows.empty()) {
             XdgRegistry::Choices choices;
@@ -5708,6 +5710,10 @@ private:
     std::shared_ptr<Switch> include_screen_{std::make_shared<Switch>("", false)};
     std::shared_ptr<ListBox> screen_comparison_{std::make_shared<ListBox>()};
     SettingsTransfer::Mime::Preview mime_preview_;
+    std::map<std::string, SettingsPresets::MimeHandler> reviewed_handlers_;
+    SettingsPresets::MimeSelection preset_mime_;
+    std::shared_ptr<ListBox> save_types_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> update_types_{button("Update preset associations")};
     using StartupImports = std::map<std::string, SettingsTransfer::Startup::Guard>;
     StartupImports imported_startup_;
     SettingsTransfer::Startup::Choices backup_startup_;
@@ -5970,6 +5976,10 @@ private:
         }
         set_screen_source(std::move(screen));
         mime_preview_ = std::move(preview);
+        reviewed_handlers_.clear();
+        preset_mime_ = {};
+        show_save_types(0);
+        update_types_->set_enabled(false);
         pin_preview_ = std::move(pins);
         local_pins_.reset();
         // Preserve the source's effective order when account defaults differ.
@@ -6732,9 +6742,20 @@ private:
         bool ready = !name.empty() && store && store->current(preset_generation_) && store->read(name, preset_file_);
         if (!ready) preset_file_ = {};
         SettingsPresets::Draft source;
-        if (ready && preset_file_.data.rfind("SzpontPreset/2\n", 0) == 0 && !source.decode(preset_file_.data))
-            set_screen_source({}, std::move(source.display));
-        else set_screen_source({});
+        bool decoded = ready && !source.decode(preset_file_.data);
+        set_screen_source({}, decoded ? source.display : std::nullopt);
+        reviewed_handlers_.clear();
+        mime_comparison_->set_selected(-1, false);
+        preset_mime_ = {};
+        if (decoded) {
+            preset_mime_.values = std::move(source.mime);
+            if (!mime_preview_.read(preset_mime_.values)) {
+                mime_preview_ = {};
+                set_status(tr("Cannot read account associations."), true);
+            }
+        }
+        show_save_types(0);
+        update_types_->set_enabled(decoded);
         rename_preset_->set_enabled(ready);
         delete_preset_->set_enabled(ready);
         preview_preset();
@@ -6785,6 +6806,54 @@ private:
         return target && target->current == captured.current && same_mode(*target, captured);
     }
 
+    void show_save_types(int index) {
+        std::vector<ListEntry> rows;
+        for (const auto &type : XdgRegistry::document_types()) {
+            auto it = preset_mime_.values.find(type);
+            auto detail = it == preset_mime_.values.end() ? tr("Excluded") :
+                          it->second.empty() ? tr("Restore inheritance") : it->second + ".desktop";
+            rows.push_back({type, detail, {}});
+        }
+        save_types_->set_entries(std::move(rows));
+        save_types_->set_selected(index, false);
+    }
+
+    enum class TypeAction { Capture, Inherit, Exclude };
+    void edit_save_type(TypeAction action) {
+        int i = save_types_->selected();
+        const auto &types = XdgRegistry::document_types();
+        if (i < 0 || size_t(i) >= types.size()) return;
+        const auto &type = types[i];
+        if (action == TypeAction::Capture) {
+            if (auto error = preset_mime_.capture(type, app_drafts_, app_base_))
+                return set_status(type + ": " + tr(error), true);
+        } else {
+            preset_mime_.sampled.erase(type);
+            if (action == TypeAction::Inherit) preset_mime_.values[type].clear();
+            else preset_mime_.values.erase(type);
+        }
+        show_save_types(i);
+        set_status({});
+    }
+
+    void update_preset_types() {
+        using namespace SettingsPresets;
+        Draft draft, checked;
+        if (portable_ || draft.decode(preset_file_.data)) return set_status(tr(invalid), true);
+        draft.mime = preset_mime_.values;
+        auto bytes = draft.encode();
+        if (checked.decode(bytes)) return set_status(tr(invalid), true);
+        if (!preset_mime_.current(app_drafts_)) return set_status(tr(Trial::conflict), true);
+        auto name = selected_preset();
+        Result result;
+        {
+            Store store;
+            if (!store.open(false)) return set_status(tr(io_error), true);
+            result = store.update(name, preset_file_, bytes, preset_generation_);
+        }
+        finish_preset(result, name);
+    }
+
     void save_preset(bool rename) {
         auto name = trim(preset_name_->text());
         if (!SettingsPresets::valid_name(name)) return set_status(tr("Enter a valid preset name (1–64 bytes)."), true);
@@ -6800,6 +6869,8 @@ private:
             } else {
                 if (preset_names_.size() >= 256) return set_status(tr("Preset limit reached."), true);
                 auto draft = current_preset();
+                if (!preset_mime_.current(app_drafts_)) return set_status(tr(Trial::conflict), true);
+                draft.mime = preset_mime_.values;
                 if (save_screen_->is_checked()) {
                     if (!preset_capture_ || !capture_current(*preset_capture_))
                         return set_status(tr("Display changed. Select the mode again or exclude it."), true);
@@ -6885,19 +6956,6 @@ private:
                     return set_status(tr(field_names[DocumentsDir + i]) + ": " + tr(folder_error), true);
                 }
             }
-            for (auto &row : mime_preview_.rows) {
-                if (!row.selected) continue;
-                XdgRegistry::Version current;
-                int error = 0;
-                auto apps = XdgRegistry::scan_applications(row.mime, current, error);
-                if (error || !current.require_profile(row.version) || app_drafts_.count(row.mime))
-                    return set_status(tr(profile_changed), true);
-                if (!row.supports(apps)) {
-                    row.available = row.selected = false;
-                    preview_preset();
-                    return set_status(row.mime + ": " + tr("Unavailable or incompatible application"), true);
-                }
-            }
         } else {
             Store store;
             unchanged = store.open(false) && store.current(preset_generation_) &&
@@ -6909,6 +6967,17 @@ private:
             if (portable_) preview_preset();
             else reload_presets(selected_preset());
             return set_status(tr("Preview changed. Review the differences again."), true);
+        }
+        for (auto &row : mime_preview_.rows) {
+            if (!row.selected) continue;
+            auto handler = reviewed_handlers_.find(row.mime);
+            if (handler == reviewed_handlers_.end() || app_drafts_.count(row.mime) ||
+                !mime_preview_.profile.matches(mime_preview_.profile.base)) return set_status(tr(Trial::conflict), true);
+            if (auto error = handler->second.inspect(row, false)) {
+                row.selected = false;
+                preview_preset();
+                return set_status(row.mime + ": " + tr(error), true);
+            }
         }
         auto before = current_preset().fields();
         // Only change the form. Retain the original baselines for three-way
@@ -6961,6 +7030,12 @@ private:
         }
         for (auto &row : mime_preview_.rows) {
             if (!row.selected) continue;
+            clear_trial();
+            if (!row.target.empty()) {
+                const auto &handler = reviewed_handlers_.at(row.mime);
+                selected_handlers_[row.mime] = handler.app;
+                tested_handlers_[row.mime] = handler.approval;
+            }
             app_base_[row.mime] = row.version;
             if (row.valid && row.current.empty()) inherited_base_[row.mime] = row.effective;
             app_drafts_[row.mime] = row.target;
@@ -7607,6 +7682,18 @@ private:
         auto files = std::make_shared<SectionCard>("Session presets", "Save the current draft under a new name.");
         files->add_full_widget(preset_list_, 132);
         files->add_row("Preset name", {}, preset_name_);
+        files->add_full_widget(save_types_, 180);
+        auto capture_type = button("Use draft or current app"), inherit_type = button("Restore inheritance"),
+             exclude_type = button("Exclude");
+        capture_type->on_click.connect([this] { edit_save_type(TypeAction::Capture); });
+        inherit_type->on_click.connect([this] { edit_save_type(TypeAction::Inherit); });
+        exclude_type->on_click.connect([this] { edit_save_type(TypeAction::Exclude); });
+        files->add_full_widget(dir_actions({capture_type, inherit_type, exclude_type}), 38);
+        update_types_->on_click.connect([this] {
+            mode_dialog_->present(tr("Replace only document associations?"), selected_preset(),
+                                  tr("Replace"), [this] { update_preset_types(); });
+        });
+        files->add_full_widget(update_types_, 38);
         files->add_row("Save display mode", "Selected draft or current mode", save_screen_);
         files->add_dynamic_row([this] {
             return std::make_pair(tr("Mode in preset"), preset_capture_ ? mode_label(*preset_capture_) : "—");
@@ -7649,21 +7736,24 @@ private:
         files->add_full_widget(dir_actions({create, rename_preset_, delete_preset_}), 38);
         auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → selection. Apply saves all pending changes.");
         auto regional_only = button("Select only regional settings");
-        regional_only->on_click.connect([this] {
+        auto types_only = button("Keep only selected associations");
+        auto narrow_selection = [this](bool regional) {
             std::fill(clips_.targets.begin(), clips_.targets.end(), Clips::Plan::skip);
             show_clips(clip_list_->selected());
             for (size_t i = 0; i < sections_.size(); ++i)
-                sections_[i]->set_checked(i == SettingsPresets::Language || i == SettingsPresets::Layout ||
-                                          i == SettingsPresets::Zone, false);
+                sections_[i]->set_checked(regional && (i == SettingsPresets::Language || i == SettingsPresets::Layout ||
+                                          i == SettingsPresets::Zone), false);
             for (auto toggle : {desktop_section_, include_screen_, include_shell_, include_emulator_, include_wallpaper_, include_viewer_, include_editor_, include_bookmarks_})
                 toggle->set_checked(false, false);
             for (auto &field : workspace_fields_) field->set_checked(false, false);
             selected_rules_.clear();
             for (auto &row : folder_rows_) row.selected = false;
             for (auto &row : startup_rows_) row.selected = false;
-            for (auto &row : mime_preview_.rows) row.selected = false;
+            if (regional) for (auto &row : mime_preview_.rows) row.selected = false;
             preview_preset();
-        });
+        };
+        regional_only->on_click.connect([narrow_selection] { narrow_selection(true); });
+        types_only->on_click.connect([narrow_selection] { narrow_selection(false); });
         compare->add_full_widget(regional_only, 38);
         for (size_t i = 0; i < sections_.size(); ++i) {
             sections_[i] = std::make_shared<Switch>("", true);
@@ -7757,11 +7847,18 @@ private:
         include_mime_->on_toggled.connect([this](bool checked) {
             auto row = selected_comparison();
             if (!row || !row->available || !row->changed || app_drafts_.count(row->mime)) return;
+            if (checked) {
+                if (auto error = reviewed_handlers_[row->mime].inspect(*row, true)) {
+                    preview_preset();
+                    return set_status(row->mime + ": " + tr(error), true);
+                }
+            } else reviewed_handlers_.erase(row->mime);
             row->selected = checked;
             preview_preset();
         });
         compare->add_full_widget(mime_comparison_, 180);
         compare->add_row("Include selected file type", "Choose each association separately", include_mime_);
+        compare->add_full_widget(types_only, 38);
         folder_comparison_->on_selected.connect([this](int) { sync_folder_switch(); });
         include_dir_->on_toggled.connect([this](bool checked) {
             int i = folder_comparison_->selected();
