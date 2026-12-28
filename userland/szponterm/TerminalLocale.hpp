@@ -3,6 +3,7 @@
 #include <SzpontUI/Theme/Theme.hpp>
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 
@@ -12,6 +13,22 @@ namespace SzponTerm {
 // even when a window is created inside one of those earlier notifications.
 inline bool polish_messages() {
     return SzpontUI::ThemeManager::instance().region()->messages == "pl_PL.UTF-8";
+}
+
+// TerminalSession supplies LANG from the region, retaining LC_* overrides.
+// nano enables multibyte columns only if setlocale(LC_ALL, "") succeeds.
+inline bool nano_utf8_locale() {
+    auto utf8 = [](std::string_view value) {
+        return value == "C.UTF-8" || value == "pl_PL.UTF-8" || value == "en_US.UTF-8";
+    };
+    if (auto all = getenv("LC_ALL"); all && *all) return utf8(all);
+    for (auto key : {"LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY", "LC_MESSAGES"}) {
+        auto value = getenv(key);
+        if (value && *value && !utf8(value) && std::string_view(value) != "C" &&
+            std::string_view(value) != "POSIX") return false;
+    }
+    if (auto type = getenv("LC_CTYPE"); type && *type) return utf8(type);
+    return utf8(SzpontUI::ThemeManager::instance().region()->language);
 }
 
 class RegionSubscription {
@@ -377,6 +394,7 @@ inline const char *translate_pl(const char *id) {
         {"Name conflict", "Konflikt nazw"},
         {"Nano launch failed", "Błąd uruchamiania nano"},
         {"Nano launch report", "Raport otwierania w nano"},
+        {"Nano locale is not UTF-8", "Ustawienia językowe nano nie używają UTF-8"},
         {"New Tab", "Nowa karta"},
         {"New Tab in Folder…  Ctrl+Shift+Y", "Nowa karta w folderze…  Ctrl+Shift+Y"},
         {"New Window  Ctrl+Shift+O", "Nowe okno  Ctrl+Shift+O"},
@@ -407,6 +425,7 @@ inline const char *translate_pl(const char *id) {
         {"No tabs selected", "Nie zaznaczono kart"},
         {"No unavailable closed tab folders to map.", "Brak niedostępnych folderów zamkniętych kart do przypisania."},
         {"No unavailable tabs match this folder prefix.", "Żadna niedostępna karta nie pasuje do tego prefiksu."},
+        {"Nonstandard line endings", "Niestandardowe zakończenia wierszy"},
         {"Not a folder or document", "To nie folder ani dokument"},
         {"Not a readable file", "Nie można odczytać pliku"},
         {"Not enough memory for transcript", "Za mało pamięci na zapis terminala"},
@@ -459,6 +478,7 @@ inline const char *translate_pl(const char *id) {
         {"Preferences", "Ustawienia"},
         {"Preferences not saved", "Nie zapisano ustawień"},
         {"Prefs", "Ustaw."},
+        {"Preserve encoding", "Zachowaj kodowanie"},
         {"Preview", "Podgląd"},
         {"Preview and map folders", "Podgląd i przypisanie folderów"},
         {"Preview headers and order…", "Podgląd nagłówków i kolejności…"},
@@ -685,6 +705,7 @@ inline const char *translate_pl(const char *id) {
         {"Window and tab actions…", "Okna, karty i panele…"},
         {"Window busy", "Okno zajęte"},
         {"Working directory", "Katalog roboczy"},
+        {"Zero-width position", "Pozycja przy znaku zerowej szerokości"},
         {"[Closing] ", "[Zamykanie] "},
         {"[Invalid UTF-8]", "[Nieprawidłowy UTF-8]"},
         {"[Non-text folder name]", "[Nietekstowa nazwa folderu]"},

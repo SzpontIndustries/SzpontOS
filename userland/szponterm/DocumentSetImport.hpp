@@ -36,7 +36,7 @@ struct DocumentSetImport {
         std::string source, path, position, error;
         std::string directory, encoding, context;
         size_t nano_column{};
-        bool bom{}, in_editor{};
+        bool bom{}, in_editor{}, non_ascii{}, unsafe_breaks{}, zero_width_hit{};
         file_version_t version{}, parent{};
         long line{}, column{};
         bool selected{}, duplicate{}, another_position{}, verified{};
@@ -45,7 +45,17 @@ struct DocumentSetImport {
             return verified && !duplicate && (report ? result == Result::Failed :
                                               error.empty() && result == Result::Unattempted);
         }
-        bool nano_compatible() const { return verified && !bom && encoding == "UTF-8"; }
+        const char *nano_barrier(bool utf8_locale) const {
+            if (!verified || bom || encoding != "UTF-8") return "Preserve encoding";
+            if (unsafe_breaks) return "Nonstandard line endings";
+            if (non_ascii && !utf8_locale) return "Nano locale is not UTF-8";
+            if (zero_width_hit) return "Zero-width position";
+            if (line && !nano_column) return "Invalid line or column";
+            return nullptr;
+        }
+        std::string nano_position() const {
+            return "+" + std::to_string(line) + "," + std::to_string(nano_column);
+        }
         auto key() const { return std::make_tuple(version.filesystem, version.inode, version.generation); }
     };
     DocumentTarget target;
@@ -202,7 +212,7 @@ struct DocumentSetImport {
         static std::string display(unsigned cp) {
             return SzpontUI::Utf8::encode(cp == '\t' ? 0x21e5 : cp == '\f' ? ' ' : cp);
         }
-        void visit(size_t column, size_t cell) {
+        void visit(size_t column, size_t cell, bool zero_width = false) {
             while (next < hits.size()) {
                 auto row = hits[next];
                 size_t y = row->line, x = row->column;
@@ -210,6 +220,8 @@ struct DocumentSetImport {
                 ++next;
                 if (y != line || x != column) continue;
                 row->nano_column = cell;
+                // actual_x() consumes zero-width scalars at the requested cell.
+                row->zero_width_hit = zero_width;
                 for (auto cp : before) row->context += display(cp);
                 row->context += "▏";
                 after.emplace_back(row, 32);
@@ -230,7 +242,8 @@ struct DocumentSetImport {
                 editor = {}; nano = {};
                 before.clear(); after.clear();
             } else if (!after.empty() || (next < hits.size() && size_t(hits[next]->line) == line)) {
-                visit(editor.push(cp), nano.push(cp));
+                auto cell = nano.push(cp);
+                visit(editor.push(cp), cell, cell == nano.end_column());
                 for (auto &[row, left] : after) { row->context += display(cp); --left; }
                 while (!after.empty() && !after.front().second) after.pop_front();
                 if (before.size() == 16) before.pop_front();
@@ -249,7 +262,16 @@ struct DocumentSetImport {
                            hint == "ISO-8859-2" ? &Legacy::iso88592 : nullptr;
         Szponter::DocumentDecoder decoder;
         Context context(hits);
+        // nano's read_file splits on LF only and chooses one output format
+        // from the first newline. Scan through EOF, even past the last hit.
+        bool cr = false, bare_cr = false, lf = false, crlf = false, non_ascii = false;
         auto emit = [&](unsigned cp) {
+            non_ascii |= cp >= 128;
+            if (cp == '\n') {
+                if (cr) crlf = true;
+                else lf = true;
+            } else if (cr) bare_cr = true;
+            cr = cp == '\r';
             if (positioned) context.push(cp);
             return true;
         };
@@ -311,6 +333,8 @@ struct DocumentSetImport {
         } while (offset < size);
         if (positioned) context.finish();
         for (auto row : hits) {
+            row->unsafe_breaks = cr || bare_cr || (lf && crlf);
+            row->non_ascii = non_ascii;
             if (positioned && !row->nano_column)
                 row->error = size_t(row->line) > context.line ? "Line outside document" : "Column outside line";
             else row->verified = true;

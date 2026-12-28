@@ -134,6 +134,7 @@ private:
     void load_documents(DocumentTarget target, const std::string &path, bool positions,
                         const std::string &base, const std::string &title, file_version_t expected);
     void insert_documents(const DocumentSetImport &draft);
+    void open_editor_batch(DocumentSetImport &draft);
     void review_documents(int index = 0);
     void select_document(int index);
     void next_document();

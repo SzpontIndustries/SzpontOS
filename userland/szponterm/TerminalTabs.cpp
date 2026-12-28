@@ -4381,12 +4381,21 @@ bool dispatch_editor(const DocumentSetImport &draft, const EditorGroup &group) {
     return sent;
 }
 
-void open_in_editor(DocumentSetImport &draft, EditorGroup group) {
+} // namespace
+
+void TerminalTabs::open_editor_batch(DocumentSetImport &draft) {
     using Result = DocumentSetImport::Result;
+    auto group = std::move(draft.editor_batches.front());
+    draft.editor_batches.pop_front();
     auto problem = document_list_error(draft);
     group.erase(std::remove_if(group.begin(), group.end(), [&](auto row) {
         row->selected = false;
-        if (problem.empty() && current_document(*row)) return false;
+        if (problem.empty() && current_document(*row)) {
+            if (!workspace_.editing_in_nano(row->version, row->path)) return false;
+            row->result = Result::Failed;
+            row->error = "Already open in nano";
+            return true;
+        }
         row->result = Result::Conflict;
         row->error = problem.empty() ? "File changed or unavailable" : problem;
         return true;
@@ -4407,6 +4416,7 @@ void open_in_editor(DocumentSetImport &draft, EditorGroup group) {
     }
 }
 
+namespace {
 void queue_editor_batches(DocumentSetImport &draft) {
     using Result = DocumentSetImport::Result;
     std::vector<EditorGroup> documents;
@@ -4498,8 +4508,10 @@ void TerminalTabs::review_documents(int index) {
     }
     auto capacity = document_capacity();
     size_t terminals = 0;
+    const bool utf8 = nano_utf8_locale();
     for (auto &row : draft.rows) {
-        if (!draft.report) row.in_editor = !row.nano_compatible() || counts[row.key()] > 1;
+        if (!draft.report) row.in_editor = row.nano_barrier(utf8) || counts[row.key()] > 1;
+        else if (row.selectable(true) && row.nano_barrier(utf8)) row.in_editor = true;
         if (row.selected && !row.in_editor) ++terminals;
     }
     std::vector<ListEntry> entries;
@@ -4537,8 +4549,16 @@ void TerminalTabs::review_documents(int index) {
         else if (status.empty() && row.another_position) status = tr("Another position");
         if (!row.encoding.empty() && (row.error != "Binary data" || row.bom)) {
             if (!status.empty()) status += " · ";
-            if (row.verified && !row.duplicate && row.result != Result::Conflict)
-                status += row.in_editor ? "SzpontEdit · " : "nano · ";
+            if (row.verified && !row.duplicate && row.result != Result::Conflict) {
+                if (row.in_editor) {
+                    status += "SzpontEdit · ";
+                    if (auto reason = row.nano_barrier(utf8)) status += std::string(tr(reason)) + " · ";
+                } else {
+                    status += "nano";
+                    if (draft.positioned && row.nano_column != size_t(row.column)) status += " " + row.nano_position();
+                    status += " · ";
+                }
+            }
             status += row.encoding;
             if (row.bom) status += " BOM";
             if (row.verified && !row.context.empty()) status += " · " + row.context;
@@ -4607,8 +4627,7 @@ void TerminalTabs::next_document() {
         }
         batch.cursor = batch.rows.size();
     } else if (!batch.editor_batches.empty()) {
-        open_in_editor(batch, std::move(batch.editor_batches.front()));
-        batch.editor_batches.pop_front();
+        open_editor_batch(batch);
         // Yield between receivers so Cancel can stop the remaining launches.
         Application::instance()->set_timeout(0, [weak = weak_from_this()] {
             auto owner = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
@@ -4620,11 +4639,6 @@ void TerminalTabs::next_document() {
         auto &row = batch.rows[batch.cursor++];
         if (!row.selected || row.in_editor || !row.selectable(batch.report)) continue;
         row.selected = false;
-        if (!row.nano_compatible() || (batch.positioned && !row.nano_column)) {
-            row.result = DocumentSetImport::Result::Conflict;
-            row.error = row.nano_compatible() ? "Invalid line or column" : "Unsupported encoding";
-            continue;
-        }
         row.error = document_list_error(batch);
         if (row.error.empty() && !current_document(row)) row.error = "File changed or unavailable";
         if (!row.error.empty()) {
@@ -4642,11 +4656,19 @@ void TerminalTabs::next_document() {
             row.error = "Tab limit reached";
             continue;
         }
-        std::vector<std::string> args{"/bin/nano"};
-        // Match NanoColumn even when the user's nanorc changes tab stops.
-        if (batch.positioned) args.push_back("-T8");
+        if (auto reason = row.nano_barrier(nano_utf8_locale())) {
+            // Region settings may have changed while another PTY started.
+            row.in_editor = true;
+            row.result = DocumentSetImport::Result::Failed;
+            row.error = reason;
+            continue;
+        }
+        std::vector<std::string> args{"/bin/nano", "-L"};
+        // getopt consumes -- before nano parses +line,cell as an operand.
+        // Pin tab stops and prevent nanorc from changing newline conversion.
+        if (batch.positioned) args.insert(args.end(), {"-I", "-T8"});
         args.push_back("--");
-        if (batch.positioned) args.push_back("+" + std::to_string(row.line) + "," + std::to_string(row.nano_column));
+        if (batch.positioned) args.push_back(row.nano_position());
         args.push_back(row.path);
         auto title = batch.title.empty() ? row.path.substr(row.path.rfind('/') + 1) : batch.title;
         return start_tab(args, title, batch.base);
@@ -5107,6 +5129,12 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
     pending_ = tab;
     std::optional<file_version_t> approved;
     if (reopening || merging_ || launching_ || project_launch_) approved = directory.identity;
+    if (launching_) {
+        // Reserve before the asynchronous PTY handshake. Other windows may
+        // dispatch a hard-link alias before the exec receipt arrives.
+        const auto &row = launching_->rows[launching_->cursor - 1];
+        workspace_.nano_writers.push_back({tab, row.version, row.path});
+    }
     tab->start_async(command, title, directory.path, [weak = weak_from_this(), shell = command.empty(),
                                                       reopening, directory, receipt](bool ok) mutable {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
@@ -5153,12 +5181,16 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
             auto &row = batch->rows[batch->cursor - 1];
             if (ok) {
                 row.result = DocumentSetImport::Result::Opened;
-                self->workspace_.nano_writers.push_back({tab, row.version, row.path});
                 self->attach_tab(std::move(tab), false);
                 return self->next_document();
             }
-            row.result = DocumentSetImport::Result::Failed;
-            row.error = tab->start_error().empty() ? "Nano launch failed" : tab->start_error();
+            row.error = document_list_error(*batch);
+            if (row.error.empty() && !current_document(row)) row.error = "File changed or unavailable";
+            if (!row.error.empty()) row.result = DocumentSetImport::Result::Conflict;
+            else {
+                row.result = DocumentSetImport::Result::Failed;
+                row.error = tab->start_error().empty() ? "Nano launch failed" : tab->start_error();
+            }
             std::fprintf(stderr, "szponterm: record %zu: %s\n", batch->cursor, row.error.c_str());
             // Immediate PTY failures must not recurse through the entire list.
             self->pending_ = std::move(tab);
