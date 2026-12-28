@@ -15,6 +15,7 @@
 namespace SzpontDesktop {
 struct PinnedDocumentImport;
 struct PinnedDocumentExport;
+enum class PinProjectAction;
 
 class WindowManager;
 class ClipboardManager;
@@ -198,8 +199,12 @@ public:
     void set_recent(const std::vector<std::string> &ids, bool enabled, HistoryStatus status);
     void recover_searches(bool discard = false);
     bool pin_export_pending() const;
+    bool pin_export_busy() const;
+    bool pin_export_durable() const;
+    void recover_pin_export();
     void resume_pin_export();
-    bool searches_pending() const { return searches_busy() || pin_export_pending() || saved_->pending() || deferred_save_; }
+    bool searches_pending() const { return searches_busy() || saved_->pending() || deferred_save_; }
+    bool launcher_pending() const { return searches_pending() || pin_export_pending(); }
     bool searches_busy() const { return saved_job_ || export_job_ || pin_job_ || failure_job_; }
     const char *search_status() const;
     std::function<void()> on_search_status;
@@ -292,9 +297,10 @@ private:
     void check_pin(bool launch);
     enum class PinEdit { Rename, Remove, Up, Down, Bind };
     void edit_pin(PinEdit edit);
+    using ProjectAction = PinProjectAction;
     void run_pins(int index, std::optional<PinnedDocuments::List> next = {},
                   std::optional<PinnedDocuments::Entry> add = {}, bool apply = false,
-                  SzpontUI::FilePicker::SaveTarget target = {});
+                  SzpontUI::FilePicker::SaveTarget target = {}, ProjectAction action = {});
     void poll_pins();
     void run_saved(std::function<Save(SavedDocumentSearches &)> work, std::function<void(Save)> finish = {},
                    bool defer_on_failure = true);
