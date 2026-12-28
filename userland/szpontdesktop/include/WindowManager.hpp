@@ -16,6 +16,7 @@
 #include "Config.hpp"
 #include "WorkspacePreferences.hpp"
 #include "WindowPlacementStore.hpp"
+#include "Shortcuts.hpp"
 
 namespace SzpontDesktop {
 
@@ -155,10 +156,12 @@ public:
     std::function<void()> on_windows_changed;
     std::function<void()> on_session_exit_requested;
     std::function<void()> on_toggle_app_menu;
-    std::function<void(int index)> on_quick_launch;
+    std::function<void(const std::string &)> on_quick_launch;
+    std::function<void()> on_pick_documents;
+    std::function<bool()> on_close_popup;
 
 private:
-    void grab_shortcuts();
+    Shortcuts::Reply grab_shortcuts(const Shortcuts::Profile &profile, bool publish, bool best_effort = false);
     uint32_t server_time();
     bool read_value(Window id, Atom property, Atom type, uint32_t &value, bool *missing = nullptr) const;
     Strut read_strut(Window id) const;
@@ -334,7 +337,11 @@ private:
     bool sync_{false};
     int sync_event_base_{0};
     int xkb_event_{-1};
-    unsigned super_mask_{Mod4Mask};
+    using Grab = std::pair<unsigned, unsigned>; // keycode and exact core modifiers
+    std::map<Grab, size_t> grabs_;
+    Shortcuts::Profile shortcuts_;
+    unsigned switch_mask_{Mod1Mask};
+    unsigned lock_mask_{LockMask};
     bool super_pressed_{false};
     bool super_alone_{false};
     Time desktop_key_release_{};

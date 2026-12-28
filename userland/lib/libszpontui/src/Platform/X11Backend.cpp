@@ -2817,7 +2817,14 @@ void X11Backend::pump_events() {
 
         if (xev.type == MappingNotify || xev.type == xkb_event_) {
             if (xev.type == MappingNotify) XRefreshKeyboardMapping(&xev.xmapping);
-            else XkbRefreshKeyboardMapping(&reinterpret_cast<XkbEvent *>(&xev)->map);
+            else {
+                auto &xkb = *reinterpret_cast<XkbEvent *>(&xev);
+                if (xkb.any.xkb_type == XkbStateNotify) {
+                    if (raw_event_filter_ && (xkb.state.changed & XkbGroupStateMask)) raw_event_filter_(&xev);
+                    continue;
+                }
+                XkbRefreshKeyboardMapping(&xkb.map);
+            }
             if (xev.type == MappingNotify && xev.xmapping.request == MappingPointer) continue;
             for (auto &entry : windows_) reset_composition(*entry.second);
             // Passive shortcut grabs use keycodes. Let the window manager

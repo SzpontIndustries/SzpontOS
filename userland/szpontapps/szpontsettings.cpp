@@ -26,6 +26,7 @@
 #include "AutostartSchedule.hpp"
 #include "MimeHistoryReview.hpp"
 #include "WindowPlacementStore.hpp"
+#include "Shortcuts.hpp"
 #include <cerrno>
 #include <X11/keysym.h>
 #include <arpa/inet.h>
@@ -55,6 +56,12 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <X11/Xlib.h>
+#undef None
+#undef Status
+#undef Always
+
+namespace Keys = SzpontDesktop::Shortcuts;
 
 using namespace SzpontUI;
 using namespace SzpontTerminal;
@@ -1522,7 +1529,7 @@ class SettingsCenter final : public Widget {
     // Construct the translation registry before any button() member initializer.
     std::vector<std::pair<std::shared_ptr<Button>, std::string>> buttons_;
 public:
-    SettingsCenter(Window &win, const SettingsJournal &startup, const WallpaperSource *proposal, StartupRepair repair)
+    SettingsCenter(SzpontUI::Window &win, const SettingsJournal &startup, const WallpaperSource *proposal, StartupRepair repair)
         : Widget("SettingsCenter"), window_(win), wallpaper_only_(proposal != nullptr) {
         repair_ = std::move(repair);
         const char *recovery = startup.notice;
@@ -1554,7 +1561,7 @@ public:
              "theme dark light accent turquoise emerald cyan scale wallpaper"
              " motyw ciemny jasny akcent kolor skala tapeta tło"},
             {Symbol::Desktop,  "Taskbar & Windows","Floating bottom taskbar layout, pinned apps, and window borders",
-             "taskbar panel bottom floating align pinned window border radius corners"
+             "taskbar panel bottom floating align pinned window border radius corners shortcuts keyboard hotkeys skróty klawiszowe"
              " panel przypięte aplikacje ramki rogi wyrównanie pasek zadań"},
             {Symbol::Display,  "Display & Input",  "Graphics driver, display mode, keyboard repeat, pointer, and login",
              "display resolution gpu drm mouse pointer keyboard repeat delay rate login dpms idle sleep screen power"
@@ -1694,6 +1701,7 @@ public:
         if (recovery) set_status(tr(recovery), true);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
+            if (shortcut_timer_) return false;
             if (clipboard_job_ && clipboard_job_->save) return false;
             if (keyboard_trial_) {
                 finish_keyboard(false);
@@ -1730,6 +1738,8 @@ public:
     }
 
     ~SettingsCenter() override {
+        X11Backend::instance().set_raw_event_filter({});
+        if (shortcut_timer_ && Application::instance()) Application::instance()->cancel_timer(shortcut_timer_);
         if (clipboard_timer_ && Application::instance()) Application::instance()->cancel_timer(clipboard_timer_);
         if (keyboard_trial_) restore_input();
         if (draft_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(draft_worker_.fd());
@@ -1985,6 +1995,7 @@ private:
         checking_terminal_ = false;
         if (idx == effective_tab_) read_effective();
         if (idx == privacy_tab_) refresh_clipboard();
+        if (idx == desktop_tab_ && !shortcut_timer_) read_shortcuts();
         if (idx == apps_tab_) load_mime_history();
         update_actions(idx);
         refresh_catalog(false, false, idx == apps_tab_);
@@ -2319,6 +2330,7 @@ private:
         });
         panel_card->add_row("Taskbar Height", "Adjust floating bottom panel height (34px – 64px)", panel_height_slider_);
         page->add_card(panel_card);
+        page->add_card(shortcut_card());
         page->add_card(rule_card());
 
         auto pins_card = std::make_shared<SectionCard>("Pinned Taskbar Applications", "Top to bottom sets the left-to-right order for this account.");
@@ -3316,6 +3328,7 @@ private:
             show_startup_list(&entries);
         } else {
             catalog_ = std::move(result.data.apps);
+            show_shortcut_apps();
             refresh_rules();
             if (result.view == CatalogView::Defaults) apply_appearance_defaults();
             else refresh_pins(pinned_list_->selected());
@@ -4465,6 +4478,133 @@ private:
         const auto &name = rule_names_.names[target - 1];
         auto number = std::to_string(target);
         return tr("Workspace") + " " + number + (name == number ? "" : " · " + name);
+    }
+
+    Keys::Profile shortcuts_;
+    std::shared_ptr<ListBox> shortcut_list_{std::make_shared<ListBox>()}, shortcut_apps_{std::make_shared<ListBox>()};
+    std::shared_ptr<TextBox> shortcut_text_{std::make_shared<TextBox>()};
+    uint64_t shortcut_token_{};
+    TimerId shortcut_timer_{};
+
+    void show_shortcut_apps() {
+        int row = shortcut_list_->selected();
+        bool launch = row >= 0 && size_t(row) < shortcuts_.keys.size() &&
+                      Keys::definitions[row].action == Keys::Action::Launch;
+        shortcut_apps_->set_enabled(launch);
+        std::vector<ListEntry> entries;
+        int selected = -1;
+        if (launch) {
+            auto &id = shortcuts_.apps[Keys::definitions[row].index];
+            for (const auto &app : catalog_) {
+                if (app.id == id) selected = int(entries.size());
+                entries.push_back({app.name, app.id, {}});
+            }
+        } else entries.push_back({tr("Select a launch action to choose an application."), {}, {}});
+        shortcut_apps_->set_entries(std::move(entries));
+        shortcut_apps_->set_selected(selected);
+    }
+
+    void select_shortcut(int row) {
+        if (row < 0 || size_t(row) >= shortcuts_.keys.size()) return;
+        shortcut_text_->set_text(shortcuts_.keys[row]);
+        show_shortcut_apps();
+    }
+
+    void read_shortcuts() {
+        bool damaged = false;
+        shortcuts_ = Keys::load(false, &damaged);
+        int row = std::max(0, shortcut_list_->selected());
+        std::vector<ListEntry> entries;
+        for (auto &def : Keys::definitions) {
+            auto label = tr(def.label);
+            if (def.action == Keys::Action::Launch) label += " · " + shortcuts_.apps[def.index];
+            entries.push_back({label, shortcuts_.keys[entries.size()], {}});
+        }
+        shortcut_list_->set_entries(std::move(entries), true);
+        shortcut_list_->set_selected(row);
+        select_shortcut(row);
+        if (damaged && !session_system_only()) set_status(tr("Shortcut profile unreadable. Restore defaults to repair it."), true);
+    }
+
+    void shortcut_reply(Keys::Reply reply) {
+        if (shortcut_timer_) Application::instance()->cancel_timer(shortcut_timer_);
+        shortcut_timer_ = 0;
+        shortcut_token_ = 0;
+        if (reply == Keys::Reply::Busy) return set_status(tr("X11 shortcut unavailable. Previous bindings kept."), true);
+        if (reply == Keys::Reply::Failed) return set_status(tr("Could not save shortcuts."), true);
+        read_shortcuts();
+        if (reply == Keys::Reply::Changed) return set_status(tr("Shortcuts changed elsewhere. Review and retry."), true);
+        if (reply == Keys::Reply::Waiting) return set_status(tr("No desktop confirmation. Check the saved shortcuts."), true);
+        if (reply == Keys::Reply::Unsynced) return set_status(tr("Shortcuts active but disk sync failed."), true);
+        set_status(tr("Shortcuts saved and active."));
+    }
+
+    void write_shortcut(bool reset) {
+        if (shortcut_timer_ || saving_ || recovering()) return;
+        if (session_system_only()) return set_status(tr("Profile protected"), true);
+        auto next = reset ? Keys::Profile{} : shortcuts_;
+        if (!reset) {
+            int row = shortcut_list_->selected();
+            if (row < 0 || size_t(row) >= next.keys.size()) return;
+            auto &def = Keys::definitions[row];
+            auto text = trim(shortcut_text_->text());
+            auto chord = Keys::parse(text);
+            if (!chord.key) return set_status(tr("Use Ctrl, Alt or Super plus a key, e.g. Ctrl+Shift+F2."), true);
+            int other = next.conflict(row, chord);
+            if (other >= 0) return set_status(tr("Shortcut already used by") + ": " + tr(Keys::definitions[other].label), true);
+            next.keys[row] = text;
+            int app = shortcut_apps_->selected();
+            if (def.action == Keys::Action::Launch && app >= 0 && size_t(app) < catalog_.size())
+                next.apps[def.index] = catalog_[app].id;
+        }
+        uint64_t token{};
+        auto *owner = static_cast<X11WindowData *>(window_.backend_handle());
+        if (!owner || getentropy(&token, sizeof(token)) || !token) return set_status(tr("Could not save shortcuts."), true);
+        next.base = shortcuts_.revision;
+        next.revision = std::to_string(token);
+        // The WM reads the account-owned proposal, never settings supplied by X clients.
+        if (Keys::save(next, true) != Keys::Reply::Saved) return set_status(tr("Could not save shortcuts."), true);
+        auto &backend = X11Backend::instance();
+        XEvent request{};
+        auto &msg = request.xclient;
+        msg.type = ClientMessage;
+        msg.window = backend.root_window();
+        msg.message_type = XInternAtom(backend.display(), Keys::message, False);
+        msg.format = 32;
+        msg.data.l[0] = owner->x_win;
+        msg.data.l[1] = uint32_t(token);
+        msg.data.l[2] = token >> 32;
+        backend.set_raw_event_filter([this, atom = msg.message_type, target = owner->x_win](const void *native) {
+            const auto &event = *static_cast<const XEvent *>(native);
+            if (event.type != ClientMessage || event.xclient.message_type != atom || event.xclient.window != target ||
+                event.xclient.format != 32) return false;
+            auto &data = event.xclient.data.l;
+            if (shortcut_token_ && shortcut_token_ == (uint32_t(data[1]) | (uint64_t(uint32_t(data[2])) << 32)))
+                shortcut_reply(Keys::Reply(data[3]));
+            return true;
+        });
+        if (!XSendEvent(backend.display(), msg.window, False, SubstructureRedirectMask, &request))
+            return shortcut_reply(Keys::Reply::Failed);
+        XFlush(backend.display());
+        shortcut_token_ = token;
+        shortcut_timer_ = Application::instance()->set_timeout(5000, [this] { shortcut_reply(Keys::Reply::Waiting); });
+    }
+
+    std::shared_ptr<SectionCard> shortcut_card() {
+        auto card = std::make_shared<SectionCard>("Keyboard shortcuts", "Save one action now or restore all shortcuts for this account.");
+        shortcut_list_->on_selected.connect([this](int row) { select_shortcut(row); });
+        card->add_full_widget(shortcut_list_, 180);
+        card->add_row("Shortcut", "Alt+Tab, Ctrl+Shift+F2, Super+Left", shortcut_text_);
+        card->add_full_widget(shortcut_apps_, 110);
+        auto save = button("Save shortcut"), reset = button("Restore shortcuts");
+        save->on_click.connect([this] { write_shortcut(false); });
+        reset->on_click.connect([this] {
+            mode_dialog_->present(tr("Restore shortcuts"), tr("Reset all keys and launch applications?"),
+                                  tr("Restore"), [this] { write_shortcut(true); });
+        });
+        card->add_full_widget(save, 36);
+        card->add_full_widget(reset, 36);
+        return card;
     }
 
     static std::string rule_key(const SzpontDesktop::XdgApp &app) {
@@ -9998,7 +10138,7 @@ private:
         fclose(file);
     }
 
-    Window &window_;
+    SzpontUI::Window &window_;
     std::vector<DisplayMode> modes_;
     DisplayMode selected_mode_, requested_, previous_mode_;
     std::shared_ptr<ListBox> mode_list_{std::make_shared<ListBox>()};
@@ -10236,13 +10376,13 @@ int main(int argc, char **argv) {
     if (!ready || invalid) {
         startup.release();
         polish_ui = uses_polish(session_settings(!session_system_only()));
-        auto error = std::make_shared<Window>(Size{ui_px(730), ui_px(100)}, tr("System Settings"));
+        auto error = std::make_shared<SzpontUI::Window>(Size{ui_px(730), ui_px(100)}, tr("System Settings"));
         error->set_app_id("szpontsettings");
         error->set_root_widget(std::make_shared<Label>(tr(invalid ? "Invalid or changed image" : startup.error)));
         error->show();
         return app.exec();
     }
-    auto window = std::make_shared<Window>(Size{ui_px(860), ui_px(600)}, "System Settings");
+    auto window = std::make_shared<SzpontUI::Window>(Size{ui_px(860), ui_px(600)}, "System Settings");
     window->set_app_id("szpontsettings");
     auto root = std::make_shared<SettingsCenter>(*window, startup, preview ? &proposal : nullptr, std::move(repair));
     proposal = {};

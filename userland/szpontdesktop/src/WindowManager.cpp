@@ -106,12 +106,7 @@ Placement directional_placement(Placement current, KeySym key, const std::array<
     return step < 0 ? Placement::Maximized : Placement::Floating;
 }
 
-// The navigation block mirrors the screen corners without consuming the
-// workspace digits or changing the existing Super+arrow transitions.
-constexpr struct { KeySym key; Placement target; } corner_shortcuts[] = {
-    {XK_Home, Placement::TopLeft}, {XK_Page_Up, Placement::TopRight},
-    {XK_End, Placement::BottomLeft}, {XK_Page_Down, Placement::BottomRight}
-};
+constexpr Placement corners[] = {Placement::TopLeft, Placement::TopRight, Placement::BottomLeft, Placement::BottomRight};
 
 Placement drop_placement(Point pointer, Rect area) {
     // Negative distances include panel reservations outside the workarea.
@@ -212,12 +207,12 @@ int window_error(Display *display, XErrorEvent *event) {
 
 unsigned long pixel(SzpontUI::Color color) { return color.to_argb() & 0xFFFFFF; }
 
-bool alt_held(Display *display, Window root) {
+bool modifiers_held(Display *display, Window root, unsigned required) {
     Window parent, child;
     int x, y, wx, wy;
     unsigned mask = 0;
     XQueryPointer(display, root, &parent, &child, &x, &y, &wx, &wy, &mask);
-    return mask & Mod1Mask;
+    return (mask & required) == required;
 }
 
 void put_surface(Display *display, int screen, Window window, GC gc, SzpontUI::BitmapSurface &buf) {
@@ -339,7 +334,97 @@ Atom WindowManager::atom(const char *name) const {
     return a;
 }
 
-void WindowManager::grab_shortcuts() {
+Shortcuts::Reply WindowManager::grab_shortcuts(const Shortcuts::Profile &profile, bool publish, bool best_effort) {
+    using Shortcuts::Reply;
+    unsigned alt = Mod1Mask, super = Mod4Mask, locks = LockMask | Mod2Mask;
+    int first = 0, last = 0, group = 0;
+    if (xkb_event_ >= 0) {
+        constexpr unsigned extra = Mod1Mask | Mod2Mask | Mod3Mask | Mod4Mask | Mod5Mask;
+        auto modifiers = [&](KeySym left, KeySym right) {
+            return (XkbKeysymToModifiers(display_, left) | XkbKeysymToModifiers(display_, right)) & extra;
+        };
+        alt = modifiers(XK_Alt_L, XK_Alt_R);
+        super = modifiers(XK_Super_L, XK_Super_R);
+        locks = LockMask | ((XkbKeysymToModifiers(display_, XK_Num_Lock) |
+                             XkbKeysymToModifiers(display_, XK_Scroll_Lock)) & extra & ~(alt | super));
+        XkbStateRec state{};
+        if (XkbGetState(display_, XkbUseCoreKbd, &state) == Success) group = state.group;
+        XDisplayKeycodes(display_, &first, &last);
+    }
+    auto keycode = [&](KeySym key) -> unsigned {
+        // Prefer the active group's base key; fall back to other levels or an
+        // available Latin group when the current script has no matching key.
+        for (int level = 0; level < 2; ++level)
+            for (int code = first; code && code <= last; ++code)
+                if (XkbKeycodeToKeysym(display_, code, group, level) == key) return code;
+        return XKeysymToKeycode(display_, key);
+    };
+    constexpr size_t super_tap = std::size(Shortcuts::definitions);
+    std::map<Grab, size_t> next;
+    for (size_t i = 0; i < profile.keys.size(); ++i) {
+        auto chord = Shortcuts::parse(profile.keys[i]);
+        unsigned code = keycode(chord.key);
+        if (!code || (chord.super && !super) || (chord.alt && !alt)) {
+            if (best_effort) continue;
+            return Reply::Busy;
+        }
+        unsigned base = (chord.ctrl ? ControlMask : 0) | (chord.shift ? ShiftMask : 0);
+        unsigned a = chord.alt ? alt : 0, s = chord.super ? super : 0;
+        for (unsigned am = a;; am = (am - 1) & a) {
+            for (unsigned sm = s;; sm = (sm - 1) & s) {
+                for (unsigned noise = locks;; noise = (noise - 1) & locks) {
+                    auto [it, inserted] = next.emplace(Grab{code, base | am | sm | noise}, i);
+                    if (!inserted && it->second != i && !best_effort) return Reply::Busy;
+                    if (!noise) break;
+                }
+                if (!sm || !((sm - 1) & s)) break;
+            }
+            if (!am || !((am - 1) & a)) break;
+        }
+    }
+    // A tap on either Super key still opens the menu. Its active grab also
+    // delivers the entire chord, so dispatch must match the exact modifiers.
+    for (auto key : {XK_Super_L, XK_Super_R}) {
+        if (auto code = keycode(key))
+            for (unsigned noise = locks;; noise = (noise - 1) & locks) {
+                next.emplace(Grab{code, noise}, super_tap);
+                if (!noise) break;
+            }
+    }
+
+    // XGrabKey reports BadAccess asynchronously. Keep all previous grabs
+    // until XSync confirms the additions and the account write succeeds.
+    XSync(display_, False);
+    redirect_error = 0;
+    auto previous = XSetErrorHandler(claim_error);
+    for (auto it = next.begin(); it != next.end();) {
+        auto [code, mods] = it->first;
+        if (!grabs_.count(it->first)) {
+            XGrabKey(display_, code, mods, root_, False, GrabModeAsync, GrabModeAsync);
+            if (best_effort) {
+                XSync(display_, False);
+                if (redirect_error) {
+                    redirect_error = 0;
+                    it = next.erase(it);
+                    continue;
+                }
+            }
+        }
+        ++it;
+    }
+    XSync(display_, False);
+    XSetErrorHandler(previous);
+    Reply result = redirect_error ? Reply::Busy : publish ? Shortcuts::save(profile, false) : Reply::Saved;
+    bool accepted = result == Reply::Saved || result == Reply::Unsynced;
+    const auto &keep = accepted ? next : grabs_;
+    for (const auto &[grab, index] : accepted ? grabs_ : next)
+        if (!keep.count(grab)) XUngrabKey(display_, grab.first, grab.second, root_);
+    XFlush(display_);
+    if (!accepted) return result;
+    if (switcher_.overlay) finish_switcher();
+    grabs_.swap(next);
+    shortcuts_ = profile;
+    lock_mask_ = locks;
     // A remap may change the symbol sent on release of an already held key.
     super_pressed_ = super_alone_ = false;
     direction_held_.fill(false);
@@ -347,40 +432,7 @@ void WindowManager::grab_shortcuts() {
     std::fill_n(workspace_key_release_, workspace_count, CurrentTime);
     desktop_key_release_ = layer_key_release_ = CurrentTime;
 
-    unsigned locks = LockMask | Mod2Mask;
-    if (xkb_event_ >= 0) {
-        constexpr unsigned extra = Mod2Mask | Mod3Mask | Mod4Mask | Mod5Mask;
-        const unsigned mods = XkbKeysymToModifiers(display_, XK_Super_L) |
-                              XkbKeysymToModifiers(display_, XK_Super_R);
-        super_mask_ = mods & extra;
-        locks = LockMask | ((XkbKeysymToModifiers(display_, XK_Num_Lock) |
-                             XkbKeysymToModifiers(display_, XK_Scroll_Lock)) & extra & ~super_mask_);
-    }
-    XUngrabKey(display_, AnyKey, AnyModifier, root_);
-    auto grab = [&](KeySym key, unsigned modifiers) {
-        const auto code = XKeysymToKeycode(display_, key);
-        if (!code) return;
-        for (unsigned noise = locks;; noise = (noise - 1) & locks) {
-            XGrabKey(display_, code, modifiers | noise, root_, False, GrabModeAsync, GrabModeAsync);
-            if (!noise) break;
-        }
-    };
-    for (auto key : {XK_1, XK_2, XK_3, XK_4, XK_q, XK_w, XK_F4, XK_F7, XK_F8, XK_Tab, XK_F1, XK_space, XK_m})
-        grab(key, Mod1Mask);
-    grab(XK_Tab, Mod1Mask | ShiftMask);
-    for (auto key : {XK_Super_L, XK_Super_R}) {
-        if (auto code = XKeysymToKeycode(display_, key))
-            XGrabKey(display_, code, AnyModifier, root_, False, GrabModeAsync, GrabModeAsync);
-    }
-    for (unsigned mod = Mod2Mask; mod <= Mod5Mask; mod <<= 1) {
-        if (!(super_mask_ & mod)) continue;
-        for (auto key : {XK_1, XK_2, XK_3, XK_4}) {
-            grab(key, mod);
-            grab(key, mod | ShiftMask);
-        }
-        for (auto key : {XK_Left, XK_Right, XK_Up, XK_Down, XK_d, XK_t}) grab(key, mod);
-        for (auto shortcut : corner_shortcuts) grab(shortcut.key, mod);
-    }
+    return result;
 }
 
 bool WindowManager::initialize() {
@@ -456,7 +508,8 @@ bool WindowManager::initialize() {
 
     int opcode, error, major = XkbMajorVersion, minor = XkbMinorVersion;
     if (!XkbQueryExtension(display_, &opcode, &xkb_event_, &error, &major, &minor)) xkb_event_ = -1;
-    grab_shortcuts();
+    else XkbSelectEventDetails(display_, XkbUseCoreKbd, XkbStateNotify, XkbAllStateComponentsMask, XkbGroupStateMask);
+    grab_shortcuts(Shortcuts::load(), false, true);
     for (unsigned int noise : {0, LockMask, Mod2Mask, LockMask | Mod2Mask}) {
         for (auto button : {Button1, Button3}) {
             XGrabButton(display_, button, Mod1Mask | noise, root_, False, ButtonPressMask,
@@ -2152,10 +2205,9 @@ void WindowManager::cycle_switcher(bool reverse, Time time) {
     bool held = true;
     if (!s.overlay) {
         if (negotiating_ || drag_.window || clients_.empty()) return;
-        // The passive grab ends on Tab-up. Replace it before doing any
-        // property round trips, then catch Alt-up if it already raced us.
+        // Replace the passive grab before the activation key is released.
         if (XGrabKeyboard(display_, root_, False, GrabModeAsync, GrabModeAsync, time) != GrabSuccess) return;
-        held = alt_held(display_, root_);
+        held = modifiers_held(display_, root_, switch_mask_);
 
         std::vector<ClientWindow *> targets;
         auto append = [&](ClientWindow *window) {
@@ -2969,9 +3021,24 @@ void WindowManager::moveresize_window(ClientWindow &window, const long *data) {
 }
 
 bool WindowManager::handle_event(const XEvent &event) {
+    if (event.type == ClientMessage && event.xclient.window == root_ && event.xclient.format == 32 &&
+        event.xclient.message_type == atom(Shortcuts::message)) {
+        XEvent answer = event;
+        auto &data = answer.xclient.data.l;
+        answer.xclient.window = uint32_t(data[0]);
+        uint64_t token = uint32_t(data[1]) | (uint64_t(uint32_t(data[2])) << 32);
+        auto request = Shortcuts::load(true);
+        auto result = Shortcuts::Reply::Changed;
+        if (token && request.revision == std::to_string(token) && request.revision != request.base)
+            result = grab_shortcuts(request, true);
+        data[3] = static_cast<long>(result);
+        XSendEvent(display_, answer.xclient.window, False, NoEventMask, &answer);
+        XFlush(display_);
+        return true;
+    }
     if (event.type == xkb_event_ || (event.type == MappingNotify && event.xmapping.request != MappingPointer)) {
         // SzpontUI has refreshed the shared display's Xlib map already.
-        if (!event.xany.send_event) grab_shortcuts();
+        if (!event.xany.send_event) grab_shortcuts(shortcuts_, false);
         return true;
     }
     if (sync_ && event.type == sync_event_base_ + XSyncAlarmNotify) {
@@ -3432,19 +3499,19 @@ bool WindowManager::handle_event(const XEvent &event) {
         }
         case KeyPress:
         case KeyRelease: {
+            if (event.xany.send_event || event.xkey.window != root_) break;
+            using Shortcuts::Action;
             auto key = XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0);
+            const unsigned mods = event.xkey.state & 0xff;
+            auto found = grabs_.find({event.xkey.keycode, mods});
+            auto *binding = found == grabs_.end() || found->second >= std::size(Shortcuts::definitions)
+                ? nullptr : &Shortcuts::definitions[found->second];
             if (switcher_.overlay) {
-                // Core autorepeat sends Tab release/press pairs. Advance once
-                // per press and keep the grab across intervening releases.
                 if (event.type == KeyPress) {
                     if (key == XK_Escape) finish_switcher();
-                    else if (key == XK_Tab || key == XK_ISO_Left_Tab)
-                        cycle_switcher(event.xkey.state & ShiftMask, event.xkey.time);
-                } else if (key != XK_Tab && key != XK_ISO_Left_Tab && key != XK_Shift_L && key != XK_Shift_R) {
-                    // Mod1 can be remapped or held by both Alt keys. The
-                    // event's state still describes the instant before key-up.
-                    if (!alt_held(display_, root_)) finish_switcher(event.xkey.time);
-                }
+                    else if (binding && (binding->action == Action::Next || binding->action == Action::Previous))
+                        cycle_switcher(binding->action == Action::Previous, event.xkey.time);
+                } else if (!modifiers_held(display_, root_, switch_mask_)) finish_switcher(event.xkey.time);
                 return true;
             }
             if (drag_.window) {
@@ -3453,7 +3520,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                 return true;
             }
             if (key == XK_Super_L || key == XK_Super_R) {
-                if (event.type == KeyPress && !super_pressed_) {
+                if (event.type == KeyPress && !super_pressed_ && found != grabs_.end() && !binding) {
                     direction_held_.fill(false);
                     super_pressed_ = true;
                     super_alone_ = true;
@@ -3465,67 +3532,61 @@ bool WindowManager::handle_event(const XEvent &event) {
                 }
                 return true;
             }
+            if (event.type == KeyPress) super_alone_ = false;
+            if (!binding) break;
+            const auto index = binding->index;
+            const auto time = event.xkey.time;
             if (event.type == KeyRelease) {
-                if (key == XK_d) desktop_key_release_ = event.xkey.time;
-                if (key == XK_t) layer_key_release_ = event.xkey.time;
-                if (key >= XK_Left && key <= XK_Down) {
-                    direction_held_[key - XK_Left] = false;
-                    direction_key_release_[key - XK_Left] = event.xkey.time;
+                if (binding->action == Action::Desktop) desktop_key_release_ = time;
+                if (binding->action == Action::ToggleAbove) layer_key_release_ = time;
+                if (binding->action == Action::Direction) {
+                    direction_held_[index] = false;
+                    direction_key_release_[index] = time;
                 }
-                if (key >= XK_1 && key <= XK_4) workspace_key_release_[key - XK_1] = event.xkey.time;
-                break;
-            }
-            if (super_pressed_ || (event.xkey.state & super_mask_)) {
-                super_alone_ = false;
-                if (key >= XK_1 && key <= XK_4) {
-                    const unsigned index = key - XK_1;
-                    if (event.xkey.state & ShiftMask) {
-                        // Ignore autorepeat so the next focused family stays put.
-                        if (focused_ && event.xkey.time != workspace_key_release_[index])
-                            move_family(*focused_, index);
-                    } else switch_workspace(index);
-                    return true;
-                }
-                if (key == XK_d) {
-                    // Core X11 autorepeat pairs a release and press at the same time.
-                    if (!desktop_key_release_ || event.xkey.time != desktop_key_release_)
-                        set_showing_desktop(!desktop_.showing);
-                    return true;
-                }
-                if (!focused_) return true;
-                for (auto shortcut : corner_shortcuts) {
-                    if (key != shortcut.key) continue;
-                    if (focused_->placement != shortcut.target)
-                        request_placement(*focused_, shortcut.target);
-                    return true;
-                }
-                if (key == XK_t) {
-                    if (!layer_key_release_ || event.xkey.time != layer_key_release_)
-                        apply_state(*focused_, 2, {atom("_NET_WM_STATE_ABOVE")}, false);
-                }
-                else if (key >= XK_Left && key <= XK_Down) {
-                    const auto index = key - XK_Left;
-                    const bool repeat = direction_held_[index] || direction_key_release_[index] == event.xkey.time;
-                    direction_held_[index] = super_pressed_;
-                    if (repeat) return true;
-                    if (focused_->fullscreen && key == XK_Down)
-                        request_placement(*focused_, Placement::Floating);
-                    else request_placement(*focused_, directional_placement(focused_->placement, key, direction_held_));
-                }
+                if (binding->action == Action::Send) workspace_key_release_[index] = time;
                 return true;
             }
-            if (!(event.xkey.state & Mod1Mask)) break;
-            if (key >= XK_1 && key <= XK_4 && on_quick_launch) on_quick_launch(key - XK_1);
-            else if (key == XK_F1 || key == XK_space) { if (on_toggle_app_menu) on_toggle_app_menu(); }
-            else if (key == XK_F4 || key == XK_w) close_window(focused_, event.xkey.time);
-            else if (key == XK_F7 || key == XK_F8) {
-                if (focused_) begin_drag(*focused_, {}, key == XK_F8 ? Point{1, 1} : Point{}, 0, true);
+            switch (binding->action) {
+            case Action::Next:
+            case Action::Previous:
+                switch_mask_ = mods & ~(ShiftMask | lock_mask_);
+                super_pressed_ = false;
+                direction_held_.fill(false);
+                cycle_switcher(binding->action == Action::Previous, time);
+                break;
+            case Action::Workspace: switch_workspace(index); break;
+            case Action::Send:
+                if (focused_ && time != workspace_key_release_[index]) move_family(*focused_, index);
+                break;
+            case Action::Desktop:
+                if (time != desktop_key_release_) set_showing_desktop(!desktop_.showing);
+                break;
+            case Action::Corner:
+                if (focused_ && focused_->placement != corners[index]) request_placement(*focused_, corners[index]);
+                break;
+            case Action::ToggleAbove:
+                if (focused_ && time != layer_key_release_)
+                    apply_state(*focused_, 2, {atom("_NET_WM_STATE_ABOVE")}, false);
+                break;
+            case Action::Direction: {
+                if (!focused_ || direction_held_[index] || direction_key_release_[index] == time) break;
+                direction_held_[index] = super_pressed_;
+                const KeySym direction = XK_Left + index;
+                if (focused_->fullscreen && direction == XK_Down) request_placement(*focused_, Placement::Floating);
+                else request_placement(*focused_, directional_placement(focused_->placement, direction, direction_held_));
+                break;
             }
-            else if (key == XK_m) minimize_window(focused_);
-            else if (key == XK_q) { if (on_session_exit_requested) on_session_exit_requested(); }
-            else if (key == XK_Tab || key == XK_ISO_Left_Tab)
-                cycle_switcher(event.xkey.state & ShiftMask, event.xkey.time);
-            else break;
+            case Action::Launch: if (on_quick_launch) on_quick_launch(shortcuts_.apps[index]); break;
+            case Action::Menu: if (on_toggle_app_menu) on_toggle_app_menu(); break;
+            case Action::Documents: if (on_pick_documents) on_pick_documents(); break;
+            case Action::Close: if (!on_close_popup || !on_close_popup()) close_window(focused_, time); break;
+            case Action::Move:
+            case Action::Resize:
+                if (focused_) begin_drag(*focused_, {}, binding->action == Action::Resize ? Point{1, 1} : Point{}, 0, true);
+                break;
+            case Action::Minimize: minimize_window(focused_); break;
+            case Action::Logout: if (on_session_exit_requested) on_session_exit_requested(); break;
+            }
             return true;
         }
     }

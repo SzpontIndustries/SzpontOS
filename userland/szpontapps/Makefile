@@ -25,7 +25,7 @@ $(OBJECT_DIR)/SearchCriteria.o: CXXFLAGS_APPS += -isystem $(SYSROOT_DIR)/usr/inc
 vpath XdgApp.cpp $(ROOT_DIR)/userland/szpontdesktop/src
 vpath Config.cpp $(ROOT_DIR)/userland/szpontdesktop/src
 $(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/SearchCriteria.o $(OBJECT_DIR)/XdgApp.o $(OBJECT_DIR)/Config.o $(ROOTFS_DIR)/usr/lib/libszpontterminal.so
-$(ROOTFS_DIR)/usr/bin/szpontsettings: APP_LIBS := -lszpontterminal -lharfbuzz -lz
+$(ROOTFS_DIR)/usr/bin/szpontsettings: APP_LIBS := -lszpontterminal -lharfbuzz -lz -lX11
 
 $(OBJECT_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(UI_HEADERS)
 	@mkdir -p $(dir $@)

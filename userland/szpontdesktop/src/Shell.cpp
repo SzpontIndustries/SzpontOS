@@ -3010,7 +3010,7 @@ void LauncherWindow::update_button() {
     if (!marked_.empty())
         pick_->set_text(shell_text("Open selected: ", "Otwórz zaznaczone: ") + std::to_string(marked_.size()) + " (Enter)");
     else if (files_) pick_->set_text(shell_text("Open…", "Otwórz…"));
-    else pick_->set_text(shell_text("Open document (Super+O)", "Otwórz dokument (Super+O)"));
+    else pick_->set_text(shell_text("Open document", "Otwórz dokument"));
     previous_page_->set_enabled(documents_ && !pending_search_ && documents_->has_previous);
     next_page_->set_enabled(documents_ && !pending_search_ && documents_->has_next);
     search_->set_enabled(!choosing_location_ && !showing);

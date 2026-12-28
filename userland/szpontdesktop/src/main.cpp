@@ -569,7 +569,7 @@ public:
             launch_action(id, action);
         };
         panel_.on_pin = [this](const std::string &id, bool pin) { pin_app(id, pin); };
-        session_.on_settings = [this]() { launch("szpontsettings"); };
+        session_.on_settings = [this]() { launch(resolve_command("szpontsettings")); };
         session_.on_save_document = [this](std::string text) { save_clipboard_document(std::move(text)); };
         session_.on_cancel_document = [this] {
             panel_.set_session_active(false);
@@ -613,9 +613,12 @@ public:
         session_.on_logout = [this](SessionMenu::Action action) { logout(action); };
         wm_.on_toggle_app_menu = [this]() { toggle_launcher(); };
         wm_.on_session_exit_requested = [this]() { logout(); };
-        wm_.on_quick_launch = [this](int index) {
-            const char *apps[] = {"szponter", "szponterm", "szpontview", "szpontmon"};
-            if (index >= 0 && index < 4) launch(apps[index]);
+        wm_.on_quick_launch = [this](const std::string &id) { launch(id); };
+        wm_.on_pick_documents = [this] { pick_documents(); };
+        wm_.on_close_popup = [this] {
+            if (!picker_ || !picker_->is_visible() || !picker_focused()) return false;
+            picker_->close();
+            return true;
         };
         backend_.set_raw_event_filter([this](const void *native) {
             const auto &event = *static_cast<const XEvent *>(native);
@@ -674,25 +677,8 @@ public:
                 auto *handle = static_cast<X11WindowData *>(picker_->backend_handle());
                 if (handle && event.type == ButtonPress && event.xbutton.window == handle->x_win)
                     focus_popup(*picker_);
-                if (handle && event.type == KeyPress && (event.xkey.state & Mod1Mask)) {
-                    auto key = XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0);
-                    if ((key == XK_F4 || key == XK_w) && picker_focused()) {
-                        picker_->close();
-                        return true;
-                    }
-                }
             }
-            // The WM grabs Super on the root. Let it consume the chord first
-            // so releasing Super doesn't also toggle the launcher.
-            bool handled = wm_.handle_event(event);
-            if (!event.xany.send_event && (event.type == KeyPress || event.type == KeyRelease) &&
-                event.xkey.window == backend_.root_window()) {
-                auto key = XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0);
-                if (key == XK_Super_L || key == XK_Super_R) super_down_ = event.type == KeyPress;
-                else if (handled && super_down_ && key == XK_o && event.type == KeyPress &&
-                         !(event.xkey.state & (ControlMask | ShiftMask | Mod1Mask))) pick_documents();
-            }
-            return handled;
+            return wm_.handle_event(event);
         });
         // Establish the login snapshot before the event loop and autostart.
         install_config_watch(sources_.watch());
@@ -2140,7 +2126,9 @@ private:
             early_shortcuts_.push_back(id);
             return;
         }
-        launch(resolve_command(id));
+        auto app = std::find_if(apps_->begin(), apps_->end(), [&](const auto &entry) { return entry.id == id; });
+        if (app != apps_->end()) launch(*app);
+        else panel_.report("Application unavailable", "Aplikacja niedostępna");
     }
 
     void pin_app(const std::string &id, bool pin) {
@@ -2261,7 +2249,7 @@ private:
             logout_ = Logout::Saving;
             return panel_.report("Waiting for document save…", "Oczekiwanie na zapis dokumentu…");
         }
-        panel_.report("Signing out… Alt+Q for options", "Wylogowywanie… Alt+Q: opcje");
+        panel_.report("Signing out…", "Wylogowywanie…");
         wait_for_clients();
         schedule_review();
     }
@@ -2711,7 +2699,6 @@ private:
     WallpaperManager wallpaper_;
     PanelWindow panel_;
     LauncherWindow launcher_;
-    bool super_down_{};
     std::shared_ptr<FilePicker> picker_;
     size_t export_bytes_{};
     std::unique_ptr<ClipboardDocumentExport> export_job_;
