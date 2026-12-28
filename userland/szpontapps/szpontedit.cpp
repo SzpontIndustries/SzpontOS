@@ -1192,19 +1192,37 @@ class BatchReview final : public Widget {
 public:
     bool live{}, rescuing{}, busy{}, attempted{};
     std::string message;
-    Signal<bool, bool> check;
+    Signal<Operation, bool, std::optional<FilePicker::SaveTarget>, size_t> check;
     void pick_folder() {
-        if (picking()) return;
-        picker = std::make_shared<FilePicker>("Rescue independent copies to a folder", false, plan->rescue_folder, window);
-        picker->choose_directory().connect([this](const std::string &path, file_version_t parent) {
-            if (!plan || busy) return;
-            if (!rescuing) for (auto &e : plan->entries)
-                e.included = !e.record.saved && !e.record.skipped && ((live && !e.image.empty()) || e.draft) &&
-                             (!live || !e.base || e.choice != Choice::Skip);
-            rescuing = true;
-            plan->rescue_folder = path;
-            plan->rescue_parent = parent;
-            check.emit(false, true);
+        if (picking() || !plan || plan->portable) return;
+        if (!rescuing) for (auto &e : plan->entries)
+            e.included = !e.record.saved && !e.record.skipped && ((live && !e.image.empty()) || e.draft) &&
+                         (!live || !e.base || e.choice != Choice::Skip);
+        rescuing = true;
+        plan->ready_to_copy = false;
+        plan->capacity.clear();
+        refresh();
+        check.emit(Operation::MeasureRescue, false, {}, 0);
+    }
+    void pick_first_copy(const FileJob &job) {
+        message = "Choose a new name for the first copy or adjust the selection.";
+        refresh();
+        // Directory-only mode bypasses FilePicker's save preflight. Bind the
+        // folder to a real output and review all names before publication.
+        auto initial = plan->rescue_folder;
+        if (!initial.empty() && initial.back() != '/') initial += '/';
+        picker = std::make_shared<FilePicker>(polish() ? "Ratowanie dokumentów · Nazwa pierwszej kopii" :
+            "Rescue documents · Name the first copy", true, initial + job.path, window);
+        picker->set_save_requirements({job.output_bytes, job.workspace_bytes});
+        picker->on_save().connect([this, expected = std::weak_ptr(plan), i = job.batch_index](const FilePicker::SaveTarget &target) {
+            if (!plan || plan != expected.lock() || busy || !rescuing) return;
+            if (target.version) {
+                message = "Choose an unused filename. No file replaced.";
+                return update();
+            }
+            plan->rescue_folder = save_folder(target.path);
+            plan->rescue_parent = target.parent;
+            check.emit(Operation::CheckRescue, true, target, i);
         });
         picker->show();
     }
@@ -1244,7 +1262,11 @@ public:
                 dirty();
             }
         });
-        name->on_return_pressed.connect([this](const std::string &) { if (!picking()) check.emit(false, false); });
+        name->on_return_pressed.connect([this](const std::string &) {
+            if (picking()) return;
+            if (plan->rescue_folder.empty()) return pick_folder();
+            check.emit(Operation::CheckRescue, false, {}, 0);
+        });
         for (auto b : {toggle, copy, skip, apply, compare, cancel}) add_child(b);
         toggle->on_click.connect([this]() { choose(Choice::Resume); });
         copy->on_click.connect([this]() { choose(Choice::Copy); });
@@ -3051,6 +3073,7 @@ private:
         }
         case Operation::RetryManifest:
         case Operation::PrepareBatch:
+        case Operation::MeasureRescue:
         case Operation::CheckRescue:
         case Operation::PublishRescue:
         case Operation::SelectBatch:
@@ -4295,7 +4318,11 @@ private:
             auto job = request(Operation::MeasureSave);
             if (range) job->range = exporting_ = range;
             else {
-                job->buffer = buffer_;
+                if (mode == PickerMode::SpaceCopy) {
+                    if (!paused_save_ || paused_save_->base != document_ || paused_save_->revision != revision_ ||
+                        paused_save_->store != recovery_) return status("Document changed. Choose the file again.", true);
+                    job->buffer = paused_save_->paused_submission();
+                } else job->buffer = buffer_;
                 if (mode == PickerMode::Copy && after == Transition::Nano) nano_copy_format(job->buffer);
             }
             measuring_ = SavePrompt{mode, after, generation_, space_serial_};
@@ -4379,8 +4406,8 @@ private:
                     if (space_after_.action == Transition::Batch && !document_->unresolved && !document_->sync_pending &&
                         !paused_save_->copy_intent && paused_save_->issue.phase != SavePhase::Batch &&
                         paused_save_->issue.phase != SavePhase::Recovery)
-                        return save_to(selected.path, Transition::Batch, true, &selected);
-                    return save_to(selected.path, Transition::Idle, true, &selected);
+                        return save_to(selected.path, Transition::Batch, true, &selected, false, &paused_save_->paused_submission());
+                    return save_to(selected.path, Transition::Idle, true, &selected, false, &paused_save_->paused_submission());
                 }
                 if (mode == PickerMode::Move) {
                     if (selected.version || selected.path == document_->path)
@@ -4430,7 +4457,7 @@ private:
                     tab->text_->restore_view(view);
                     return tab->save_to(selected.path, after, false, &selected);
                 }
-                save_to(selected.path, after, copy, &selected, false, prepared);
+                save_to(selected.path, after, copy, &selected, false, prepared ? &document_->unresolved->submitted : nullptr);
             });
         }
         picker_->show();
@@ -4656,11 +4683,11 @@ private:
         title();
         cancel_recovery();
         publish();
-        save_to(document_->path, Transition::Idle, false, nullptr, false, false, observed_);
+        save_to(document_->path, Transition::Idle, false, nullptr, false, nullptr, observed_);
     }
 
     void save_to(const std::string &destination, Transition after, bool copy = false,
-                 const FilePicker::SaveTarget *selection = nullptr, bool automatic = false, bool prepared = false,
+                 const FilePicker::SaveTarget *selection = nullptr, bool automatic = false, const Buffer *submission = nullptr,
                  std::optional<Inspection> external = {}) {
         ++generation_;
         auto job = request(Operation::Save);
@@ -4670,9 +4697,9 @@ private:
         if (alternate) job->batch_index = paused_save_->batch_index;
         if (after == Transition::Batch && !(alternate ? tabs_.resume_space(*job) : tabs_.bind_save(*job)))
             return status("Save request expired. Buffer kept.", true);
-        if (alternate) clear_space();
         job->path = destination;
-        job->buffer = prepared ? document_->unresolved->submitted : buffer_;
+        job->buffer = submission ? *submission : buffer_;
+        if (alternate) clear_space();
         job->external = external;
         job->recreate = external && external->change == DiskChange::Deleted && !copy;
         if (external && copy) job->rescue = true;
@@ -5276,7 +5303,7 @@ void EditorTabs::finish_disk(bool apply) {
             if (!row.target || row.target->version || std::any_of(tabs_.begin(), tabs_.end(), [&](const auto &other) {
                     return other->document_->path == row.target->path;
                 })) tab->status("Choose a new copy name outside the open documents.", true);
-            else tab->save_to(row.target->path, Editor::Transition::Idle, true, &*row.target, false, false, row.disk);
+            else tab->save_to(row.target->path, Editor::Transition::Idle, true, &*row.target, false, nullptr, row.disk);
             continue;
         }
         ++tab->generation_;
@@ -5637,15 +5664,18 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
     selection_->apply->on_click.connect([this]() { if (selection_->is_visible()) select_saves(false); });
     selection_->stop->on_click.connect([this]() { if (selection_->is_visible()) select_saves(true); });
     batch_review_->window = &window_;
-    batch_review_->check.connect([this](bool publish, bool generate) {
+    batch_review_->check.connect([this](Operation op, bool generate, std::optional<FilePicker::SaveTarget> target, size_t index) {
         auto &panel = *batch_review_;
         if (panel.busy || !panel.rescuing) return;
+        const bool publish = op == Operation::PublishRescue;
         panel.busy = true;
         panel.attempted |= publish;
         panel.message = publish ? "Publishing independent copies…" : "Checking names and free space…";
         panel.set_enabled(false);
         panel.update();
-        auto job = std::make_unique<FileJob>(publish ? Operation::PublishRescue : Operation::CheckRescue, 0, 0);
+        auto job = std::make_unique<FileJob>(op, 0, 0);
+        job->selection = std::move(target);
+        job->batch_index = index;
         job->batch = panel.plan;
         job->automatic = generate;
         io_.submit(std::move(job));
@@ -5706,11 +5736,15 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
                 else disk_->pick_copy(i, job->output_bytes);
                 continue;
             }
-            if (job->op == Operation::CheckRescue || job->op == Operation::PublishRescue) {
+            if (job->op == Operation::MeasureRescue || job->op == Operation::CheckRescue || job->op == Operation::PublishRescue) {
                 auto &panel = *batch_review_;
                 if (job->batch != panel.plan) continue;
                 panel.busy = false;
                 panel.set_enabled(true);
+                if (job->op == Operation::MeasureRescue && job->error.empty()) {
+                    panel.pick_first_copy(*job);
+                    continue;
+                }
                 size_t remaining = 0, copies = 0;
                 for (auto &e : panel.plan->entries) {
                     if (e.record.saved && e.record.copy) ++copies;
@@ -7556,7 +7590,7 @@ void EditorTabs::show_batch(std::shared_ptr<SaveBatch> plan, bool live) {
     if (!live && batch_review_->plan->portable) {
         batch_review_->rescuing = true;
         for (auto &e : batch_review_->plan->entries) e.included = bool(e.draft);
-        batch_review_->check.emit(false, true);
+        batch_review_->check.emit(Operation::CheckRescue, true, {}, 0);
     }
 }
 
@@ -7618,7 +7652,11 @@ void EditorTabs::cancel_batch(bool compare) {
 
 void EditorTabs::apply_batch() {
     if (batch_review_->picking()) return;
-    if (batch_review_->rescuing) return batch_review_->check.emit(batch_review_->plan->ready_to_copy, false);
+    if (batch_review_->rescuing) {
+        if (batch_review_->plan->rescue_folder.empty()) return batch_review_->pick_folder();
+        return batch_review_->check.emit(batch_review_->plan->ready_to_copy ? Operation::PublishRescue : Operation::CheckRescue,
+                                         false, {}, 0);
+    }
     if (batch_ == Batch::Paused) return cancel_batch(false);
     window_.set_focus_scope(nullptr);
     batch_review_->set_visible(false);
@@ -7893,7 +7931,7 @@ void EditorTabs::advance_saves() {
                 tab.save_to(selection.path, Editor::Transition::Batch, item.copy, &selection);
             } else if (item.copy) tab.choose_file(Editor::PickerMode::Copy, Editor::Transition::Batch);
             else if (plan_ && plan_->entries[item.index].choice == SaveBatch::Choice::Recreate && !tab.document_->unresolved)
-                tab.save_to(plan_->entries[item.index].path, Editor::Transition::Batch, false, nullptr, false, false,
+                tab.save_to(plan_->entries[item.index].path, Editor::Transition::Batch, false, nullptr, false, nullptr,
                             Inspection{DiskChange::Deleted});
             else tab.save_document(false, Editor::Transition::Batch);
             if (!tab.saving_) retry_dispatch();

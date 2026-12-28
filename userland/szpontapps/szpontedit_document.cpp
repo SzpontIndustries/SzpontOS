@@ -5532,17 +5532,19 @@ void SaveBatch::preflight() {
     std::vector<Space> volumes;
     for (auto &e : entries) {
         e.problem.clear();
-        if (!e.base || e.choice == Choice::Skip || e.choice == Choice::Review || e.choice == Choice::Keep) continue;
+        if (!e.base || !e.draft || e.choice == Choice::Review || e.choice == Choice::Keep) continue;
+        // A skipped row can be re-enabled directly through the name picker.
+        std::string bytes;
+        e.output_bytes.reset();
+        if (e.draft->buffer.serialize(bytes, e.problem)) e.output_bytes = bytes.size();
+        if (e.choice == Choice::Skip) { e.problem.clear(); continue; }
+        if (!e.output_bytes) continue;
         const auto &doc = *e.base;
         const bool copy = e.choice == Choice::Copy;
         const bool recreate = e.choice == Choice::Recreate;
         if (!copy) e.can_recreate = false;
         const auto intent = copy ? nullptr : doc.unresolved;
         std::string path = e.selection ? e.selection->path : intent ? intent->target.path : doc.path;
-        std::string bytes;
-        e.output_bytes.reset();
-        if (!e.draft->buffer.serialize(bytes, e.problem)) continue;
-        e.output_bytes = bytes.size();
         if (path.empty() || (copy && !e.selection)) {
             e.problem = copy ? "Choose a new name for the copy." : "Choose a filename before saving.";
             continue;
@@ -5693,7 +5695,61 @@ static std::string rescue_name(std::string_view leaf, size_t limit, unsigned num
     return std::string(leaf.substr(0, n)) + suffix;
 }
 
+// Both the picker and the last pre-publication check use the journal's
+// revision, even if the tab has since been edited or closed.
+static bool rescue_size(SaveBatch::Entry &e, Recovery &pin) {
+    e.copy_problem.clear();
+    e.output_bytes.reset();
+    if (e.image.empty() && e.draft && !e.base) e.image = BatchJournal::freeze(e.draft->document, e.draft->buffer);
+    std::string bytes;
+    if (!BatchJournal::thaw(e, pin) || fingerprint(pin.buffer.text) != e.record.text ||
+        unsigned(pin.buffer.encoding) != e.record.encoding || unsigned(pin.buffer.preferred) != e.record.ending ||
+        fingerprint(pin.buffer.metadata()) != e.record.metadata || !pin.buffer.serialize(bytes, e.copy_problem)) {
+        if (e.copy_problem.empty()) e.copy_problem = "Pinned revision unavailable";
+        return false;
+    }
+    e.output_bytes = bytes.size();
+    return true;
+}
+
+// Before navigation the destination strings are unknown. Once a folder is
+// pinned include every full path and round each simultaneous file separately.
+static size_t rescue_workspace(const SaveBatch &plan, std::string_view prefix, size_t unit) {
+    size_t manifest = 16; // Magic and checksum.
+    for (const auto &e : plan.entries) {
+        manifest += sizeof(SaveBatch::Record) + sizeof(BatchJournal::Extension) + e.path.size();
+        if (e.included && !e.record.saved && !e.record.skipped) {
+            manifest += e.image.size();
+            if (!prefix.empty()) manifest += prefix.size() + e.copy_name.size();
+        } else manifest += e.destination.size() + (plan.committed ? e.image.size() : 0);
+    }
+    auto units = [unit](size_t n) { return n / unit + (n % unit != 0); };
+    return (plan.committed ? 1 : 2) * units(manifest) +
+           units(intent_magic.size() + sizeof(ProfileIntent) + sizeof(unsigned long));
+}
+
 void SaveBatch::rescue(FileJob &job) {
+    if (job.op == Operation::MeasureRescue) {
+        for (size_t i = 0; i < entries.size(); ++i) {
+            auto &e = entries[i];
+            if (!e.included || e.record.saved || e.record.skipped) continue;
+            Recovery pin;
+            if (!rescue_size(e, pin)) { job.error = e.copy_problem; return; }
+            job.output_bytes += *e.output_bytes;
+            if (job.path.empty()) {
+                job.batch_index = i;
+                job.path = e.path.empty() ? "Untitled-" + std::to_string(i + 1) + ".txt" :
+                    rescue_name(e.path.substr(e.path.rfind('/') + 1), NAME_MAX, 2);
+                if (!e.copy_name.empty() && e.copy_name.find('/') == e.copy_name.npos &&
+                    e.copy_name != "." && e.copy_name != "..") job.path = e.copy_name;
+            }
+        }
+        if (job.path.empty()) job.error = "Include at least one pending document.";
+        // Only a portable journal is guaranteed to share the chosen volume.
+        // The staged sibling becomes the output by rename, not by copying.
+        if (rescue_only) job.workspace_bytes = rescue_workspace(*this, {}, 1);
+        return;
+    }
     const bool publish = job.op == Operation::PublishRescue;
     ready_to_copy = false;
     capacity.clear();
@@ -5726,12 +5782,7 @@ void SaveBatch::rescue(FileJob &job) {
         e.copy_problem.clear();
         if (e.record.saved || e.record.skipped || !e.included) continue;
         Recovery pin;
-        std::string bytes;
-        if (e.image.empty() && e.draft && !e.base) e.image = BatchJournal::freeze(e.draft->document, e.draft->buffer);
-        if (!BatchJournal::thaw(e, pin) || fingerprint(pin.buffer.text) != e.record.text ||
-            unsigned(pin.buffer.encoding) != e.record.encoding || unsigned(pin.buffer.preferred) != e.record.ending ||
-            fingerprint(pin.buffer.metadata()) != e.record.metadata || !pin.buffer.serialize(bytes, e.copy_problem)) {
-            if (e.copy_problem.empty()) e.copy_problem = "Pinned revision unavailable";
+        if (!rescue_size(e, pin)) {
             valid = false;
             continue;
         }
@@ -5747,7 +5798,9 @@ void SaveBatch::rescue(FileJob &job) {
                 continue;
             }
         }
-        if (job.automatic && !publish) {
+        if (job.automatic && !publish && job.selection && job.batch_index == i) {
+            e.copy_name = job.selection->path.substr(job.selection->path.rfind('/') + 1);
+        } else if (job.automatic && !publish) {
             std::string leaf = e.path.empty() ? "Untitled-" + std::to_string(i + 1) + ".txt" : e.path.substr(e.path.rfind('/') + 1);
             if (e.record.copy && !e.destination.empty() && same_generation(e.parent, dir.id))
                 leaf = e.destination.substr(e.destination.rfind('/') + 1);
@@ -5767,20 +5820,15 @@ void SaveBatch::rescue(FileJob &job) {
         else if (auto reason = SzpontUI::FilePicker::SaveTarget{path, dir.id, std::nullopt}.conflict()) e.copy_problem = reason;
         names.push_back(name);
         valid &= e.copy_problem.empty();
-        blocks += bytes.size() / unit + (bytes.size() % unit != 0);
+        blocks += *e.output_bytes / unit + (*e.output_bytes % unit != 0);
         ++nodes;
     }
     // A portable queue needs its private directory, lease, current and
     // next manifest and the publication intent on this same volume.
-    if (rescue_only && nodes) {
-        size_t manifest = 16;
-        for (const auto &e : entries) {
-            manifest += sizeof(Record) + sizeof(BatchJournal::Extension) + e.path.size();
-            if (e.included && !e.record.saved) manifest += prefix.size() + e.copy_name.size() + e.image.size();
-            else manifest += e.destination.size();
-        }
-        blocks += (committed ? 1 : 2) * ((manifest + unit - 1) / unit) + (portable ? 1 : 2);
-        nodes += (committed ? 2 : 3) + (portable ? 0 : 2);
+    if (nodes && (rescue_only || (directory && directory->id.filesystem == dir.id.filesystem))) {
+        const bool create_directory = rescue_only && !portable;
+        blocks += rescue_workspace(*this, prefix, unit) + (create_directory ? 1 : 0);
+        nodes += (committed ? 2 : 3) + (create_directory ? 2 : 0);
     }
     const bool unlimited = !fs.f_blocks && !fs.f_files && fs.f_type == 0x858458f6;
     capacity = std::to_string(blocks) + "/" + (unlimited ? "∞" : std::to_string(fs.f_bavail)) + " blocks · " +
@@ -6570,6 +6618,7 @@ void FileJob::run() {
         }
         if (batch->portable && batch->entries.empty() && error.empty()) error = "No unfinished rescue found in this folder.";
         break;
+    case Operation::MeasureRescue:
     case Operation::CheckRescue:
     case Operation::PublishRescue:
         batch->rescue(*this);

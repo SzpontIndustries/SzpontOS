@@ -517,7 +517,7 @@ struct MoveRequest {
     bool keep{};
     std::shared_ptr<Document> rebound;
 };
-enum class Operation { MeasureSave, CheckSpace, RetryManifest, StageNano, ReadNano, CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, CheckRescue, PublishRescue,
+enum class Operation { MeasureSave, CheckSpace, RetryManifest, StageNano, ReadNano, CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, MeasureRescue, CheckRescue, PublishRescue,
                        Page, EditRange, Export, Collection, Reveal, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument, PreviewPatch, ExportPatch,
@@ -548,7 +548,7 @@ struct FileJob {
     SzpontUI::TextArea::MatchIndex find;
     std::shared_ptr<std::atomic_bool> cancelled;
     std::shared_ptr<RangeExport> range;
-    size_t output_bytes{};
+    size_t output_bytes{}, workspace_bytes{};
     bool different_prepared{};
     MoveRequest move;
     std::unique_ptr<CollectionExport> collection;
@@ -588,6 +588,12 @@ struct FileJob {
     SaveIssue issue;
     bool resuming{}, detached_intent{};
     std::shared_ptr<Publication> copy_intent;
+    const Buffer &paused_submission() const {
+        // An independent copy may coexist with an unrelated original intent.
+        if (copy_intent) return copy_intent->submitted;
+        if (!rescue && base->unresolved) return base->unresolved->submitted;
+        return buffer;
+    }
     std::unique_ptr<Recovery> snapshot;
     std::string recovery_error;
     RecoveryState recovery_state{RecoveryState::Ready};
