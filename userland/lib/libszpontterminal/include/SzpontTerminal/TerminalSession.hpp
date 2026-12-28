@@ -15,6 +15,8 @@
 #include <termios.h>
 #include <vector>
 
+namespace SzpontUI { struct RegionalSettings; }
+
 namespace SzpontTerminal {
 
 constexpr uint32_t DEFAULT_BG_COLOR = 0x00000000u;
@@ -226,6 +228,7 @@ private:
     bool begin_spawn(int cols, int rows, const std::string &shell_path,
                      const std::vector<std::string> &args, const std::string &title,
                      int cell_width, int cell_height, const std::string &directory,
+                     std::shared_ptr<const SzpontUI::RegionalSettings> region,
                      std::optional<file_version_t> approved = {});
     std::optional<int> finish_spawn(bool block);
     void abort_spawn();

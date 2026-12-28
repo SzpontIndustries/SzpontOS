@@ -1417,7 +1417,10 @@ bool TerminalWidget::launch(const std::vector<std::string> &exec_args, const std
 
     starting_ = std::make_shared<TerminalSession>();
     starting_->set_scrollback_limit(profile_.scrollback);
-    if (!starting_->begin_spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_, directory, approved))
+    // Capture at launch, including retries and restarts of long-lived widgets.
+    // A profile install can precede delivery of the region_changed signal.
+    if (!starting_->begin_spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_, directory,
+                                ThemeManager::instance().region(), approved))
         return commit_start(errno, exec_args, custom_title);
     if (!complete) return commit_start(*starting_->finish_spawn(true), exec_args, custom_title);
 

@@ -102,7 +102,6 @@ int read_locked_region(const char *home, int dir, session_settings_t &region) {
 }
 
 int snapshot_standalone_region(session_settings_t &region) {
-    if (getuid() != geteuid() || getgid() != getegid()) return EACCES;
     const char *home = getenv("HOME");
     int dir = session_lock_profile(home, LOCK_SH);
     if (dir < 0) {
@@ -113,6 +112,41 @@ int snapshot_standalone_region(session_settings_t &region) {
     int code = read_locked_region(home, dir, region);
     if (close(dir)) return errno;
     return code;
+}
+
+// ThemeManager has already validated the live profile. Do not re-open zone
+// files or session.conf here: they may belong to a later, uncommitted edit.
+template<size_t N>
+bool environment_entry(char (&entry)[N], const char *prefix, const std::string &value) {
+    size_t length = strlen(prefix);
+    if (length >= N || value.empty() || value.size() >= N - length) return false;
+    memcpy(entry, prefix, length);
+    memcpy(entry + length, value.c_str(), value.size() + 1);
+    return true;
+}
+
+int prepare_region(const SzpontUI::ThemeManager::Region &region, session_settings_t &settings,
+                   std::chrono::steady_clock::time_point retry_until) {
+    if (!session_system_only() && (getuid() != geteuid() || getgid() != getegid())) return EACCES;
+    if (region) {
+        if (!environment_entry(settings.lang, "LANG=", region->language) ||
+            !environment_entry(settings.zone, "TZ=", region->timezone) ||
+            !environment_entry(settings.layout, "XKB_DEFAULT_LAYOUT=", region->keyboard_layout) ||
+            region->messages.empty()) return EINVAL;
+        return 0;
+    }
+    if (session_system_only()) {
+        settings = session_system_settings();
+        return 0;
+    }
+    // Only synchronous standalone clients reach this path. Release the
+    // directory lock before fork and never consume a journaled candidate.
+    for (;;) {
+        int error = snapshot_standalone_region(settings);
+        if (!temporary_error(error)) return error;
+        if (std::chrono::steady_clock::now() >= retry_until) return EBUSY;
+        if (usleep(25000) && errno != EINTR) return errno;
+    }
 }
 
 const uint32_t g_ansi_16[16] = {
@@ -395,7 +429,13 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
                             const std::vector<std::string> &exec_args,
                             const std::string &custom_title, int cell_width, int cell_height,
                             const std::string &directory) {
-    if (!begin_spawn(cols, rows, shell_path, exec_args, custom_title, cell_width, cell_height, directory))
+    // Direct library callers may have no widget. A desktop activation token
+    // still forbids disk fallback even when the X11 publication is unavailable.
+    const char *desktop = getenv(SzpontSession::activation_env);
+    SzpontUI::ThemeManager::Region region;
+    if (SzpontUI::Application::instance() || (!session_system_only() && desktop && *desktop))
+        region = SzpontUI::ThemeManager::instance().region();
+    if (!begin_spawn(cols, rows, shell_path, exec_args, custom_title, cell_width, cell_height, directory, region))
         return false;
     int code = *finish_spawn(true);
     if (code) errno = code;
@@ -416,7 +456,8 @@ const char *TerminalSession::spawn_stage() const {
 bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_path,
                                   const std::vector<std::string> &exec_args,
                                   const std::string &custom_title, int cell_width, int cell_height,
-                                  const std::string &directory, std::optional<file_version_t> approved) {
+                                  const std::string &directory, SzpontUI::ThemeManager::Region region,
+                                  std::optional<file_version_t> approved) {
     detach();
     report_ = {};
     received_ = 0;
@@ -432,22 +473,12 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
     for (const auto &a : exec_args) argv.push_back(const_cast<char *>(a.c_str()));
     argv.push_back(nullptr);
 
-    // Freeze one revision for shells and direct commands alike. ThemeManager
-    // validates ActiveProfile in the desktop and reads committed settings for
-    // standalone windows. A missing desktop publication must never authorize
-    // a disk read: keep the last known (initially inherited) region instead.
-    const bool system_only = session_system_only();
-    const char *desktop = getenv(SzpontSession::activation_env);
-    SzpontUI::ThemeManager::Region region;
-    if (system_only) {
-        if (SzpontUI::Application::instance()) region = SzpontUI::ThemeManager::instance().region();
-    } else {
-        if (getuid() != geteuid() || getgid() != getegid()) {
-            errno = EACCES;
-            return false;
-        }
-        auto &themes = SzpontUI::ThemeManager::instance();
-        if (themes.profile_enabled() || (desktop && *desktop)) region = themes.region();
+    session_settings_t settings{};
+    auto retry_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(spawn_timeout_ms - 500);
+    if (int code = prepare_region(region, settings, retry_until)) {
+        report_ = {Stage::Environment, code};
+        errno = code;
+        return false;
     }
 
     int master = -1, slave = -1;
@@ -565,30 +596,10 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
         if (sigemptyset(&empty) || sigprocmask(SIG_SETMASK, &empty, nullptr) < 0)
             fail(Stage::Signals, errno);
 
-        if (region) {
-            // Preserve explicit LC_MESSAGES/LC_ALL overrides just as the UI
-            // does. Only the child changes its environment, never the owner.
-            if (setenv("LANG", region->language.c_str(), 1) ||
-                setenv("TZ", region->timezone.c_str(), 1) ||
-                setenv("XKB_DEFAULT_LAYOUT", region->keyboard_layout.c_str(), 1))
-                fail(Stage::Environment, errno);
-        } else {
-            // Library clients without a profile monitor still need a locked
-            // snapshot. Keep retries off the dispatcher and leave time for exec.
-            session_settings_t settings{};
-            if (system_only) settings = session_system_settings();
-            else {
-                const auto retry_until = spawn_deadline_ - std::chrono::milliseconds(500);
-                for (;;) {
-                    int error = snapshot_standalone_region(settings);
-                    if (!error) break;
-                    if (!temporary_error(error)) fail(Stage::Environment, error);
-                    if (std::chrono::steady_clock::now() >= retry_until) fail(Stage::Environment, EBUSY);
-                    if (usleep(25000) && errno != EINTR) fail(Stage::Environment, errno);
-                }
-            }
-            if (export_session_settings(&settings)) fail(Stage::Environment, errno);
-        }
+        // Clear inherited category overrides first. Leave messages following
+        // LANG unless the live UI actually selected a different language.
+        if (export_session_settings(&settings) || (region && region->messages != region->language &&
+            setenv("LC_MESSAGES", region->messages.c_str(), 1))) fail(Stage::Environment, errno);
         if (setenv("TERM", "xterm-256color", 1) || setenv("COLORTERM", "truecolor", 1) ||
             setenv("TERM_PROGRAM", "Szponterm", 1) ||
             (exec_args.empty() && !shell_path.empty() && setenv("SHELL", shell, 1)) ||

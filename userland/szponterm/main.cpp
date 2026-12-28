@@ -194,13 +194,14 @@ int main(int argc, char *argv[]) {
     // Project shells can be saved as a named set. Automatic saving stays off.
     workspace.isolated = isolated && !folders;
     // One subscription for the whole workspace, including restored windows.
-    // Each new PTY captures themes.region() even for timezone/layout-only changes.
+    // Widgets capture the live region independently at launch. Only labels
+    // and nano's encoding review need refreshing in existing windows.
     auto previous = themes.region();
     SzponTerm::RegionSubscription connection([&](const ThemeManager::Region &region) {
         if (!region || region != themes.region() || region->revision <= previous->revision) return;
-        bool translate = previous->messages != region->messages;
+        bool refresh = previous->messages != region->messages || previous->language != region->language;
         previous = region;
-        if (!translate) return;
+        if (!refresh) return;
         for (auto &entry : workspace.windows) entry.first->language_changed();
     });
     auto *terminal = workspace.create(custom_title);

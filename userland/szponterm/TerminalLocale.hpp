@@ -3,7 +3,6 @@
 #include <SzpontUI/Theme/Theme.hpp>
 #include <algorithm>
 #include <cerrno>
-#include <cstdlib>
 #include <string>
 #include <string_view>
 
@@ -15,20 +14,15 @@ inline bool polish_messages() {
     return SzpontUI::ThemeManager::instance().region()->messages == "pl_PL.UTF-8";
 }
 
-// TerminalSession supplies LANG from the region, retaining LC_* overrides.
-// nano enables multibyte columns only if setlocale(LC_ALL, "") succeeds.
+// The PTY exporter clears inherited categories. nano needs a UTF-8 LANG
+// and a valid message locale for setlocale(LC_ALL, "") to succeed.
 inline bool nano_utf8_locale() {
     auto utf8 = [](std::string_view value) {
         return value == "C.UTF-8" || value == "pl_PL.UTF-8" || value == "en_US.UTF-8";
     };
-    if (auto all = getenv("LC_ALL"); all && *all) return utf8(all);
-    for (auto key : {"LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY", "LC_MESSAGES"}) {
-        auto value = getenv(key);
-        if (value && *value && !utf8(value) && std::string_view(value) != "C" &&
-            std::string_view(value) != "POSIX") return false;
-    }
-    if (auto type = getenv("LC_CTYPE"); type && *type) return utf8(type);
-    return utf8(SzpontUI::ThemeManager::instance().region()->language);
+    auto region = SzpontUI::ThemeManager::instance().region();
+    return utf8(region->language) &&
+        (utf8(region->messages) || region->messages == "C" || region->messages == "POSIX");
 }
 
 class RegionSubscription {
