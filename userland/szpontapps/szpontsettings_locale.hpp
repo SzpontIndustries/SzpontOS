@@ -11,6 +11,21 @@ struct Message {
 };
 
 inline constexpr Message messages[] = {
+    {"Szponter searches", "Wyszukiwania Szpontera"},
+    {"Szponterm searches", "Wyszukiwania Szponterm"},
+    {"All definitions, unencrypted. No results or history.", "Wszystkie definicje bez szyfrowania. Bez wyników i historii."},
+    {"Skipped searches keep local definitions. Restart the app after applying.", "Pominięte wpisy zachowają lokalne definicje. Po zapisie uruchom aplikację ponownie."},
+    {"Confirm an absolute path under HOME for each imported search.", "Dla każdego wpisu potwierdź pełną ścieżkę w katalogu domowym."},
+    {"Choose an accessible folder owned by you under HOME.", "Wybierz dostępny, własny katalog w katalogu domowym."},
+    {"Search profile or folder changed. Reopen the backup.", "Profil wyszukiwań lub katalog zmienił się. Otwórz kopię ponownie."},
+    {"Apply or revert staged searches first.", "Najpierw zastosuj lub cofnij szkic wyszukiwań."},
+    {"Stage searches", "Wczytaj wyszukiwania do szkicu"},
+    {"Select searches first.", "Najpierw wybierz wyszukiwania."},
+    {"Too many Szponter searches (maximum 128).", "Zbyt wiele wyszukiwań Szpontera (maksymalnie 128)."},
+    {"Check Szponterm names and the limit of 32 searches.", "Sprawdź nazwy i limit 32 wyszukiwań Szponterm."},
+    {"Empty catalog", "Pusta lista"}, {"Document text", "Tekst dokumentu"}, {"File names", "Nazwy plików"},
+    {"Match case", "Uwzględnij wielkość liter"}, {"Hidden files", "Ukryte pliki"},
+    {"Regular expression", "Wyrażenie regularne"}, {"Literal text", "Tekst dosłowny"}, {"Whole words", "Całe słowa"},
     {"Desktop searches", "Wyszukiwania pulpitu"},
     {"Default launcher scope", "Domyślny zakres launchera"},
     {"Export the saved search scope", "Eksportuj zapisany zakres wyszukiwania"},

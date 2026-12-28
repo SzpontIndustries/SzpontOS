@@ -13,7 +13,8 @@ enum { SETTINGS_MAX = 4 * 1024 * 1024, SETTINGS_LEGACY_COUNT = 4,
        SETTINGS_DIRS = 4, SETTINGS_XDG = 5, SETTINGS_V3_COUNT = 6,
        SETTINGS_DESKTOP = 6, SETTINGS_V4_COUNT = 7, SETTINGS_VIEWER = 7, SETTINGS_V5_COUNT = 8,
        SETTINGS_CLIPBOARD = 8, SETTINGS_V6_COUNT = 9, SETTINGS_SEARCHES = 9,
-       SETTINGS_SCOPE = 10, SETTINGS_COUNT = 11,
+       SETTINGS_SCOPE = 10, SETTINGS_V7_COUNT = 11, SETTINGS_SZPONTER_SEARCHES = 11,
+       SETTINGS_TERMINAL_SEARCHES = 12, SETTINGS_COUNT = 13,
        SETTINGS_STARTUP_MAX = 64, SETTINGS_RECORDS = SETTINGS_COUNT + SETTINGS_STARTUP_MAX,
        SETTINGS_LOG_MAX = SETTINGS_COUNT * SETTINGS_MAX + 4096 + 2 * SETTINGS_MAX,
        SETTINGS_PATH_MAX = 512 };
@@ -221,6 +222,8 @@ static const char *const settings_suffix[SETTINGS_V4_COUNT] = {
 
 static inline const char *settings_profile_suffix(unsigned index, char private_name[64]) {
     if (index < SETTINGS_V4_COUNT) return settings_suffix[index];
+    if (index == SETTINGS_SZPONTER_SEARCHES) return "/szpontos/szponter-searches.conf";
+    if (index == SETTINGS_TERMINAL_SEARCHES) return "/szpontos/terminal-searches.conf";
     snprintf(private_name, 64, "/szpontos/%s-%u.conf",
              index == SETTINGS_VIEWER ? "szpontview-defaults" : index == SETTINGS_CLIPBOARD ? "clipboard-pins" :
              index == SETTINGS_SEARCHES ? "launcher-searches" : "launcher-scope", (unsigned)geteuid());
@@ -232,7 +235,8 @@ static inline unsigned settings_slots(const char *magic) {
     if (!memcmp(magic, "SZPSET04", 8)) return SETTINGS_V4_COUNT;
     if (!memcmp(magic, "SZPSET05", 8)) return SETTINGS_V5_COUNT;
     if (!memcmp(magic, "SZPSET06", 8)) return SETTINGS_V6_COUNT;
-    if (!memcmp(magic, "SZPSET07", 8)) return SETTINGS_COUNT;
+    if (!memcmp(magic, "SZPSET07", 8)) return SETTINGS_V7_COUNT;
+    if (!memcmp(magic, "SZPSET08", 8)) return SETTINGS_COUNT;
     return SETTINGS_V3_COUNT;
 }
 
@@ -358,7 +362,7 @@ enum settings_result { SETTINGS_OK, SETTINGS_ROLLED_BACK, SETTINGS_CONFLICT, SET
 enum settings_file_state { SETTINGS_UNKNOWN, SETTINGS_BASE, SETTINGS_PUBLISHED, SETTINGS_CHANGED,
                            SETTINGS_PRESENT, SETTINGS_ABSENT, SETTINGS_UNREADABLE, SETTINGS_FOREIGN };
 
-/* SZPREP04 wraps the complete original log, including its checksum. Entries
+/* SZPREP05 wraps the complete original log, including its checksum. Entries
  * follow log order (not slot order). All fields are little-endian u64s. */
 typedef struct {
     uint64_t restore, content, size, mode;
@@ -373,7 +377,8 @@ typedef struct {
 static inline size_t settings_repair_size(const char *magic) {
     unsigned slots = !memcmp(magic, "SZPREP01", 8) ? SETTINGS_V4_COUNT :
                      !memcmp(magic, "SZPREP02", 8) ? SETTINGS_V5_COUNT :
-                     !memcmp(magic, "SZPREP03", 8) ? SETTINGS_V6_COUNT : SETTINGS_COUNT;
+                     !memcmp(magic, "SZPREP03", 8) ? SETTINGS_V6_COUNT :
+                     !memcmp(magic, "SZPREP04", 8) ? SETTINGS_V7_COUNT : SETTINGS_COUNT;
     return sizeof(settings_repair_t) - (SETTINGS_COUNT - slots) * sizeof(settings_decision_t);
 }
 
@@ -551,7 +556,8 @@ static inline enum settings_result settings_inspect(settings_journal_t *j, const
         !settings_unchanged(j, p)) return SETTINGS_IO;
     settings_snapshot_t inner = p->log, *log = &inner;
     if (log->st.st_size >= 8 && (!memcmp(log->bytes, "SZPREP01", 8) || !memcmp(log->bytes, "SZPREP02", 8) ||
-                                !memcmp(log->bytes, "SZPREP03", 8) || !memcmp(log->bytes, "SZPREP04", 8))) {
+                                !memcmp(log->bytes, "SZPREP03", 8) || !memcmp(log->bytes, "SZPREP04", 8) ||
+                                !memcmp(log->bytes, "SZPREP05", 8))) {
         size_t prefix = settings_repair_size(log->bytes);
         if (committed || log->st.st_size < (off_t)prefix + 8) return SETTINGS_INVALID;
         uint64_t checksum;

@@ -159,6 +159,7 @@ namespace ViewerTransfer = SettingsTransfer::Viewer;
 namespace Places = SettingsTransfer::Bookmarks;
 namespace Clips = SettingsTransfer::Snippets;
 namespace Launcher = SettingsTransfer::Launcher;
+namespace Searches = SettingsTransfer::AppSearch;
 namespace Desks = SettingsTransfer::Workspaces;
 namespace Rules = SzpontDesktop::WorkspaceRules;
 using PlacementStore = SzpontDesktop::WindowPlacementStore;
@@ -1900,7 +1901,8 @@ private:
 
     bool has_changes() const {
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
-               dirs_dirty() || emulator_draft_ || viewer_draft_ || editor_draft_ || clip_draft_ || search_draft_ || bookmark_draft_ || workspace_draft_ || !app_drafts_.empty() ||
+               dirs_dirty() || emulator_draft_ || viewer_draft_ || editor_draft_ || clip_draft_ || search_draft_ ||
+               catalogs_[0].draft || catalogs_[1].draft || bookmark_draft_ || workspace_draft_ || !app_drafts_.empty() ||
                !rule_edit_.changes.empty() || !startup_drafts_.empty() || !mode_key_.empty();
     }
 
@@ -3974,6 +3976,105 @@ private:
     }
 
     enum class QueryAction { Include, Replace, Skip, Rename, Map };
+    struct CatalogPanel {
+        std::shared_ptr<Switch> include = std::make_shared<Switch>("", false);
+        std::shared_ptr<Switch> full = std::make_shared<Switch>("", false);
+        std::shared_ptr<ListBox> list = std::make_shared<ListBox>(), details = std::make_shared<ListBox>();
+        std::shared_ptr<TextBox> name = std::make_shared<TextBox>(), folder = std::make_shared<TextBox>();
+        Searches::Edit preview;
+        std::optional<Searches::Edit> draft;
+        ImportField guard{};
+        bool readable{};
+    };
+    std::array<CatalogPanel, Searches::Count> catalogs_;
+    Searches::Sections backup_catalogs_;
+
+    static std::string describe(const Searches::FM::Definition &d) {
+        return tr(d.contents ? "Document text" : "File names") + (d.exact ? " · " + tr("Match case") : "") +
+               (d.hidden ? " · " + tr("Hidden files") : "") + " · " + d.query;
+    }
+    static std::string describe(const Searches::Term::Entry &e) {
+        return tr(e.regex ? "Regular expression" : "Literal text") + (e.exact ? " · " + tr("Match case") : "") +
+               (e.words ? " · " + tr("Whole words") : "") + " · " + e.query;
+    }
+    static std::string local_search(const Searches::Edit &edit, const std::string &name) {
+        auto it = edit.base.files.find(name);
+        if (it != edit.base.files.end()) return it->second.base.path + " · " + describe(it->second);
+        auto e = Searches::Term::named(edit.base.terminal, name);
+        return e ? describe(*e) : "";
+    }
+    void select_catalog_row(Searches::App app, size_t i) {
+        auto &panel = catalogs_[app];
+        panel.name->set_text({});
+        panel.folder->set_text({});
+        std::vector<ListEntry> details;
+        if (i < panel.preview.rows.size()) {
+            const auto &r = panel.preview.rows[i];
+            panel.name->set_text(r.name);
+            panel.folder->set_text(r.mapped.path.empty() ? r.suggested() : r.mapped.path);
+            append_text(details, r.original + " · " + (app == Searches::Files ? describe(r.file) : describe(r.terminal)));
+            if (panel.preview.conflict(r.name)) append_text(details, tr("Same name") + ": " + local_search(panel.preview, r.name));
+        }
+        panel.details->set_entries(std::move(details));
+    }
+    void show_catalog(Searches::App app, int index = 0) {
+        auto &p = catalogs_[app];
+        std::vector<ListEntry> rows;
+        for (const auto &r : p.preview.rows) {
+            auto label = tr(!r.selected ? "Skip" : r.replace ? "Replace" : "Append");
+            if (p.preview.conflict(r.name)) label += " · " + tr("Same name");
+            std::string detail = describe(r.terminal);
+            if (app == Searches::Files) {
+                file_version_t id{};
+                auto path = r.mapped.path.empty() ? r.suggested() : r.mapped.path;
+                bool available = r.mapped.path.empty() ? Searches::inspect(path, id) : r.current();
+                detail = (!available ? tr("Unavailable") + " · " : r.mapped.path.empty() ? tr("Choose folder") + " · " : "✓ ") + path;
+            }
+            rows.push_back({label + " · " + r.name, detail, {}});
+        }
+        if (backup_catalogs_[app] && rows.empty()) rows.push_back({tr(p.readable ? "Empty catalog" : Searches::changed), {}, {}});
+        p.list->set_entries(std::move(rows));
+        p.list->set_selected(index, false);
+        select_catalog_row(app, index);
+    }
+    void read_catalog(Searches::App app) {
+        auto &p = catalogs_[app];
+        p.preview = {};
+        p.readable = backup_catalogs_[app] && p.preview.read(app, *backup_catalogs_[app]);
+        p.full->set_checked(false, false);
+        p.full->set_enabled(p.readable && history_local_.has_value());
+        show_catalog(app);
+    }
+    void change_catalog(Searches::App app, QueryAction action) {
+        auto &p = catalogs_[app];
+        size_t i = p.list->selected();
+        if (i >= p.preview.rows.size()) return;
+        auto &r = p.preview.rows[i];
+        if (action == QueryAction::Map) {
+            Searches::Directory location{p.folder->text(), {}};
+            if (!Searches::inspect(location.path, location.identity)) return set_status(tr("Choose an accessible folder owned by you under HOME."), true);
+            r.mapped = std::move(location);
+        } else {
+            auto name = action == QueryAction::Rename ? p.name->text() : r.original;
+            if (action == QueryAction::Rename && (name.empty() || p.preview.conflict(name)))
+                return set_status(tr("Name conflict. Rename, replace or skip the search."), true);
+            r.name = name;
+            r.selected = action != QueryAction::Skip;
+            r.replace = action == QueryAction::Replace && p.preview.conflict(name);
+        }
+        show_catalog(app, i);
+    }
+    void stage_catalog(Searches::App app) {
+        auto &p = catalogs_[app];
+        if (p.draft) return set_status(tr("Apply or revert staged searches first."), true);
+        if (!portable_ || !p.readable || !preset_file_.matches(preset_file_.base)) return set_status(tr(backup_changed), true);
+        auto edit = p.preview;
+        if (auto error = edit.prepare(app, history_local_ && p.full->is_checked())) return set_status(tr(error), true);
+        p.guard = {{}, preset_file_.path, preset_file_.base, edit.base.file};
+        p.draft = std::move(edit);
+        mark_dirty(false);
+        set_status(tr("Sections loaded. Click Apply to save all drafts."));
+    }
     void change_query(QueryAction action) {
         size_t i = queries_list_->selected();
         if (i >= incoming_queries_.rows.size()) return;
@@ -4045,14 +4146,11 @@ private:
     std::shared_ptr<Button> append_clip_, replace_clip_, skip_clip_, stage_clips_;
     static constexpr auto clip_error = "Pinned snippets changed or unavailable. Revert staged snippets and reopen the backup.";
 
-    static void show_text(const std::shared_ptr<ListBox> &view, const Clips::Entry *entry) {
-        std::vector<ListEntry> rows;
-        if (entry) {
-            rows.push_back({entry->name, std::to_string(entry->text.size()) + " B", {}});
+    static void append_text(std::vector<ListEntry> &rows, const std::string &text) {
             // Bound each row even for a single very long line. Keep line and
             // tab boundaries visible without editing the underlying UTF-8.
             std::string line;
-            for (unsigned char c : entry->text) {
+            for (unsigned char c : text) {
                 if (line.size() >= 32 && (c & 0xc0) != 0x80) {
                     rows.push_back({std::move(line), {}, {}});
                     line.clear();
@@ -4063,6 +4161,12 @@ private:
                 else line += c < 32 || c == 127 ? '?' : char(c);
             }
             if (!line.empty()) rows.push_back({std::move(line), {}, {}});
+    }
+    static void show_text(const std::shared_ptr<ListBox> &view, const Clips::Entry *entry) {
+        std::vector<ListEntry> rows;
+        if (entry) {
+            rows.push_back({entry->name, std::to_string(entry->text.size()) + " B", {}});
+            append_text(rows, entry->text);
         }
         view->set_entries(std::move(rows));
     }
@@ -4935,8 +5039,8 @@ private:
                               ViewerTransfer::Section *viewer = nullptr, Desks::Section *workspaces = nullptr,
                               EditorTransfer::Section *editor = nullptr, Places::Section *bookmarks = nullptr,
                               RuleSection *rules = nullptr, Clips::Section *snippets = nullptr,
-                              Launcher::Section *queries = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries) : draft.decode(bytes))
+                              Launcher::Section *queries = nullptr, Searches::Sections *catalogs = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -5061,7 +5165,8 @@ private:
         RuleSection rules;
         Clips::Section snippets;
         Launcher::Section queries;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries))
+        Searches::Sections catalogs;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -5076,7 +5181,7 @@ private:
             source.choose_destination(source.embedded->bytes.front());
             check.look.wallpaper = "/-";
         }
-        if (source.embedded || !snippets.empty() || queries) {
+        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1]) {
             // Keep only the portable fields for repeated comparisons. Optional
             // sections have their own immutable snapshots and file.base still
             // guards the complete original backup through Apply.
@@ -5091,6 +5196,8 @@ private:
         history_desktop_ = std::move(desktop);
         history_emulator_ = std::move(emulator);
         history_local_ = std::move(local);
+        backup_catalogs_ = std::move(catalogs);
+        for (auto app : Searches::apps) read_catalog(app);
         read_queries(std::move(queries));
         read_clips(std::move(snippets));
         backup_rules_ = std::move(rules);
@@ -5328,10 +5435,18 @@ private:
                 validation_error = "Select searches for export. If changed, toggle export off and on.";
                 return BackupState::Failed;
             }
+            Searches::Sections catalogs;
+            for (auto app : Searches::apps) if (catalogs_[app].include->is_checked() &&
+                !SettingsBackup::Journal::capture_catalog(app, catalogs)) {
+                validation_error = Searches::changed;
+                return BackupState::Failed;
+            }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries);
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs);
             std::string().swap(image);
             auto result = publish(bytes);
+            if (result == BackupState::Complete || journal.version.filesystem)
+                for (auto app : Searches::apps) catalogs_[app].include->set_checked(false, false);
             if (queries.catalog && (result == BackupState::Complete || journal.version.filesystem)) reset_query_export(false);
             if (!snippets.empty() && (result == BackupState::Complete || journal.version.filesystem)) reset_export_text(false);
             return result;
@@ -5808,6 +5923,8 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        backup_catalogs_ = {};
+        for (auto app : Searches::apps) read_catalog(app);
         read_queries({});
         read_clips({});
         backup_bookmarks_.reset();
@@ -6156,6 +6273,8 @@ private:
         backup->add_row("Export directory bookmarks", "HOME and XDG are portable; other paths stay absolute", export_bookmarks_);
         backup->add_row("Export custom wallpaper", "Include the original PNG or JPEG (up to 32 MiB)", export_wallpaper_);
         backup->add_row("Default launcher scope", "Export the saved search scope", export_scope_);
+        for (auto app : Searches::apps)
+            backup->add_row(Searches::titles[app], "All definitions, unencrypted. No results or history.", catalogs_[app].include);
         backup->add_row("Desktop searches", "Selected queries are saved unencrypted.", export_queries_toggle_);
         export_queries_toggle_->on_toggled.connect([this](bool enabled) { reset_query_export(enabled); });
         backup->add_full_widget(export_queries_list_, 132);
@@ -6224,6 +6343,34 @@ private:
         stage_searches->on_click.connect([this] { stage_queries(); });
         queries->add_full_widget(stage_searches, 38);
         page->add_card(queries);
+        for (auto app : Searches::apps) {
+            auto &p = catalogs_[app];
+            auto card = std::make_shared<SectionCard>(Searches::titles[app], "Skipped searches keep local definitions. Restart the app after applying.");
+            card->add_full_widget(p.list, 156);
+            p.list->on_selected.connect([this, app](int i) { select_catalog_row(app, i); });
+            card->add_full_widget(p.details, 124);
+            auto action = [this, app](const char *label, QueryAction choice) {
+                auto b = button(label);
+                b->on_click.connect([this, app, choice] { change_catalog(app, choice); });
+                return b;
+            };
+            card->add_full_widget(dir_actions({action("Append", QueryAction::Include), action("Replace", QueryAction::Replace),
+                                               action("Skip", QueryAction::Skip)}), 38);
+            card->add_full_widget(p.name, 36);
+            card->add_full_widget(action("Rename and append", QueryAction::Rename), 38);
+            if (app == Searches::Files) {
+                card->add_row("Choose folder", "Confirm an absolute path under HOME for each imported search.", nullptr);
+                card->add_full_widget(p.folder, 36);
+                card->add_full_widget(action("Choose folder", QueryAction::Map), 38);
+            }
+            p.full->set_enabled(false);
+            card->add_row("Restore entire catalog", "Restore point only. Replaces all local searches, ignoring selection.", p.full);
+            auto stage = button("Stage searches"), reload = button("Refresh");
+            stage->on_click.connect([this, app] { stage_catalog(app); });
+            reload->on_click.connect([this, app] { read_catalog(app); });
+            card->add_full_widget(dir_actions({stage, reload}), 38);
+            page->add_card(card);
+        }
         auto snippets = std::make_shared<SectionCard>("Pinned snippets", "Choose backup texts to append or replace. Unselected local pins stay first.");
         snippets->add_full_widget(clip_list_, 148);
         snippets->add_full_widget(clip_text_, 124);
@@ -6817,8 +6964,15 @@ private:
     enum Section : unsigned {
         Look = 1, Term = 2, Region = 4, Input = 8, Screen = 16, Startup = 32,
         Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048, Workspaces = 4096, Editor = 8192,
-        DirectoryPlaces = 16384, Assignments = 32768, SnippetSection = 65536, LauncherSection = 131072
+        DirectoryPlaces = 16384, Assignments = 32768, SnippetSection = 65536, LauncherSection = 131072,
+        FileSearchSection = 262144, TermSearchSection = 524288
     };
+    static Section catalog_section(Searches::App app) { return app == Searches::Files ? FileSearchSection : TermSearchSection; }
+    void reset_catalog(Searches::App app) {
+        catalogs_[app].draft.reset();
+        catalogs_[app].guard = {};
+        read_catalog(app);
+    }
     int review_tab_{-1};
     unsigned applying_{};
     std::map<Section, std::shared_ptr<Switch>> review_switches_;
@@ -7020,6 +7174,7 @@ private:
     }
 
     static const char *section_title(Section section) {
+        for (auto app : Searches::apps) if (section == catalog_section(app)) return Searches::titles[app];
         if (section == LauncherSection) return "Desktop searches";
         if (section == SnippetSection) return "Pinned snippets";
         if (section == DirectoryPlaces) return "Directory bookmarks";
@@ -7377,6 +7532,23 @@ private:
                     i < before_places.size() ? before_places[i].path : "—", i < after_places.size() ? after_places[i].path : "—");
             }
         }
+        for (auto app : Searches::apps) if (catalogs_[app].draft) {
+            const auto &edit = *catalogs_[app].draft;
+            auto section = catalog_section(app);
+            if (edit.full) {
+                add(section, tr("Restore entire catalog"), std::to_string(edit.base.files.size() + edit.base.terminal.size()),
+                    std::to_string(edit.rows.size()));
+                auto removed = [&](const std::string &name) {
+                    if (std::none_of(edit.rows.begin(), edit.rows.end(), [&](const auto &r) { return name == r.name; }))
+                        add(section, name, local_search(edit, name), "—");
+                };
+                for (const auto &[name, d] : edit.base.files) removed(name);
+                for (const auto &e : edit.base.terminal) removed(e.name);
+            }
+            for (const auto &r : edit.rows) if (r.selected)
+                add(section, r.name, local_search(edit, r.name), app == Searches::Files ?
+                    r.mapped.path + " · " + describe(r.file) : describe(r.terminal));
+        }
         if (search_draft_) {
             const auto &edit = search_draft_->edit;
             if (!edit.scope.empty()) add(LauncherSection, tr("Default launcher scope"), tr(edit.base.scope), tr(edit.scope));
@@ -7481,6 +7653,7 @@ private:
         if (mask & Folders) sync_configs(DirsFile, DirsFile);
         if (mask & Editor) editor_draft_.reset();
         if (mask & LauncherSection) { search_draft_.reset(); read_queries(std::move(backup_queries_)); }
+        for (auto app : Searches::apps) if (mask & catalog_section(app)) reset_catalog(app);
         if (mask & SnippetSection) { clip_draft_.reset(); read_clips(std::move(clips_.incoming)); }
         if (mask & DirectoryPlaces) { bookmark_draft_.reset(); read_bookmarks(); }
         if (mask & Viewer) viewer_draft_.reset();
@@ -7507,6 +7680,7 @@ private:
             rule_edit_.sources.clear();
             bookmark_draft_.reset();
             search_draft_.reset();
+            for (auto app : Searches::apps) reset_catalog(app);
             read_queries(std::move(backup_queries_));
             clip_draft_.reset();
             read_clips(std::move(clips_.incoming));
@@ -7711,6 +7885,8 @@ private:
             std::optional<EditorImport> editor{};
             std::optional<ClipImport> snippets{};
             std::optional<Launcher::Edit> searches{};
+            std::array<std::optional<Searches::Edit>, Searches::Count> catalogs{};
+            bool has_catalogs() const { return catalogs[0] || catalogs[1]; }
             std::optional<WorkspaceImport> workspaces{};
             std::optional<BookmarkImport> bookmarks{};
             std::optional<RuleEdit> rules{};
@@ -7738,7 +7914,7 @@ private:
         SettingsPresets::Draft prior;
 
         bool needs_history() const {
-            return draft.searches || draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.editor || draft.workspaces || draft.bookmarks || draft.rules || !draft.mode.empty() ||
+            return draft.has_catalogs() || draft.searches || draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.editor || draft.workspaces || draft.bookmarks || draft.rules || !draft.mode.empty() ||
                    !draft.apps.empty() || !draft.startup_drafts.empty();
         }
 
@@ -7857,7 +8033,9 @@ private:
             // export includes clipboard text; in-flight rollback uses the journal.
             Launcher::Section searches;
             if (draft.searches && !draft.searches->base.export_to(searches)) return false;
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches);
+            Searches::Sections catalogs;
+            for (auto app : Searches::apps) if (draft.catalogs[app] && !draft.catalogs[app]->base.export_to(app, catalogs)) return false;
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs);
             std::string().swap(image);
             SettingsPresets::Draft checked;
             if (cancelled || SettingsTransfer::decode(data, prior, checked) ||
@@ -8108,6 +8286,25 @@ private:
         }
 
         std::unique_ptr<ProfileIO::ProfileFile> query_lock, scope_lock;
+        std::array<std::unique_ptr<ProfileIO::ProfileFile>, Searches::Count> catalog_locks;
+        bool save_catalogs() {
+            for (auto app : Searches::apps) if (draft.catalogs[app]) {
+                const auto &edit = *draft.catalogs[app];
+                auto file = edit.base.file;
+                auto &lock = catalog_locks[app];
+                lock = std::make_unique<ProfileIO::ProfileFile>(Searches::profiles[app]);
+                file_version_t parent{};
+                if (file.path != journal.path(Searches::slots[app]) ||
+                    !settings_config_root(getenv("HOME"), edit.base.root.c_str(), SETTINGS_CREATE) ||
+                    lock->open_locked(true) != ProfileRead::Loaded || szpont_lversion(edit.base.root.c_str(), &parent) ||
+                    !edit.base.matches() || !edit.current()) {
+                    save_error_ = tr(Searches::changed);
+                    return false;
+                }
+                if (!publish_account_file(file, edit.content, save_error_, &parent)) return false;
+            }
+            return true;
+        }
         bool save_queries() {
             if (!draft.searches) return true;
             const auto &edit = *draft.searches;
@@ -8211,8 +8408,8 @@ private:
             bool ready = (!draft.sys_dirty_ || (merge_config(HostFile, error) && merge_config(ResolverFile, error) &&
                                                 merge_config(ServicesFile, error))) &&
                          (!draft.login_dirty_ || merge_config(LoginFile, error));
-            if (ready && (!draft.dirs_path.empty() || draft.emulator || draft.viewer || draft.searches)) {
-                auto &path = draft.emulator || draft.viewer || draft.searches ? draft.desktop_path : draft.dirs_path;
+            if (ready && (!draft.dirs_path.empty() || draft.emulator || draft.viewer || draft.searches || draft.has_catalogs())) {
+                auto &path = draft.emulator || draft.viewer || draft.searches || draft.has_catalogs() ? draft.desktop_path : draft.dirs_path;
                 auto root = path.substr(0, path.rfind('/'));
                 if ((!draft.dirs_path.empty() && draft.dirs_path != journal.path(SETTINGS_DIRS)) ||
                     (draft.emulator && draft.desktop_path != journal.path(SETTINGS_DESKTOP)) ||
@@ -8578,6 +8775,10 @@ private:
         }
 
         bool check_imports(bool published) {
+            for (const auto &edit : draft.catalogs) if (edit && ((!published && !edit->base.matches()) || !edit->current())) {
+                save_error_ = tr(Searches::changed);
+                return false;
+            }
             if (draft.searches) {
                 auto planned = draft.bookmarks ? draft.bookmarks->plan.result() : Places::DB::Bookmarks{};
                 if ((!published && !draft.searches->base.matches()) ||
@@ -8750,7 +8951,7 @@ private:
             if (!check_imports(false) || !stable_history()) return false;
             if (cancelled || !prepare_session() || cancelled || !save_configs(save_error_) ||
                 cancelled || !save_emulator() || !save_apps() || !save_startup(StartupPass::Write)) return false;
-            if (cancelled || !save_queries() || !save_snippets() || !save_viewer() || (draft.terminal && !save_ui_profile(true))) return false;
+            if (cancelled || !save_catalogs() || !save_queries() || !save_snippets() || !save_viewer() || (draft.terminal && !save_ui_profile(true))) return false;
             if (cancelled || (draft.appearance && !save_ui_profile(false))) return false;
             if (draft.appearance) {
                 effective_app = published_app;
@@ -9333,6 +9534,7 @@ private:
             if (!selector_base_.empty() || root != std::string(getenv("HOME")) + "/.config") selector_base_ = root;
             sync_configs(DirsFile, DirsFile);
         }
+        for (auto app : Searches::apps) if (tx.draft.catalogs[app]) reset_catalog(app);
         if (tx.draft.searches) {
             search_draft_.reset();
             read_queries(std::move(backup_queries_));
@@ -9501,6 +9703,10 @@ private:
             for (const auto &[i, field] : imported_fields_)
                 if ((applying_ & field_section(fields[i])) && fields[i].value == field.value &&
                     fields[i].value != saved[i].value) draft.imports.push_back(field);
+        }
+        for (auto app : Searches::apps) if ((applying_ & catalog_section(app)) && catalogs_[app].draft) {
+            draft.catalogs[app] = catalogs_[app].draft;
+            draft.imports.push_back(catalogs_[app].guard);
         }
         if ((applying_ & LauncherSection) && search_draft_) {
             draft.searches = search_draft_->edit;

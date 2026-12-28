@@ -33,8 +33,9 @@ inline bool valid_base(const std::string &path) {
 }
 
 // Length prefixes keep arbitrary directory bytes separate from UTF-8 input.
-inline bool write_catalog(FILE *stream, const Catalog &entries) {
-    std::string bytes = "SQS1";
+// SQB1 uses HOME-relative hints (empty for external folders), never local identities.
+inline std::string encode_catalog(const Catalog &entries, bool portable = false) {
+    std::string bytes = portable ? "SQB1" : "SQS1";
     auto put = [&](unsigned long v, int count) {
         while (count--) { bytes.push_back(char(v)); v >>= 8; }
     };
@@ -44,25 +45,23 @@ inline bool write_catalog(FILE *stream, const Catalog &entries) {
             put(s->size(), 2);
             bytes += *s;
         }
-        auto id = d.base.identity;
-        put(id.filesystem, 8); put(id.inode, 8); put(id.generation, 8);
+        if (!portable) {
+            auto id = d.base.identity;
+            put(id.filesystem, 8); put(id.inode, 8); put(id.generation, 8);
+        }
         put(d.contents | (d.exact << 1) | (d.hidden << 2), 1);
     }
+    return bytes;
+}
+
+inline bool write_catalog(FILE *stream, const Catalog &entries) {
+    auto bytes = encode_catalog(entries);
     return fwrite(bytes.data(), 1, bytes.size(), stream) == bytes.size();
 }
 
-inline bool load(int fd, Catalog &out) {
-    struct stat st{};
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_size < 6 ||
-        size_t(st.st_size) > 6 + max_entries * (128 + max_query + 255 + 31)) return false;
-    std::string bytes(st.st_size, '\0');
-    for (size_t pos = 0; pos < bytes.size();) {
-        auto n = read(fd, bytes.data() + pos, bytes.size() - pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        pos += n;
-    }
-    if (bytes.compare(0, 4, "SQS1")) return false;
+constexpr size_t catalog_limit = 6 + max_entries * (128 + max_query + 255 + 31);
+inline bool decode_catalog(const std::string &bytes, Catalog &out, bool portable = false) {
+    if (bytes.size() < 6 || bytes.size() > catalog_limit || bytes.compare(0, 4, portable ? "SQB1" : "SQS1")) return false;
     size_t pos = 4;
     auto get = [&](int count) {
         unsigned long value = 0;
@@ -82,14 +81,28 @@ inline bool load(int fd, Catalog &out) {
             s->assign(bytes, pos, length);
             pos += length;
         }
-        if (bytes.size() - pos < 25 || !valid_text(name, 128) || !valid_text(d.query, max_query) ||
-            !valid_base(d.base.path)) return false;
-        d.base.identity = {get(8), get(8), get(8), 0};
+        if (bytes.size() - pos < (portable ? 1u : 25u) || !valid_text(name, 128) || !valid_text(d.query, max_query) ||
+            (!(portable && d.base.path.empty()) && !valid_base(d.base.path))) return false;
+        if (!portable) d.base.identity = {get(8), get(8), get(8), 0};
         auto flags = get(1);
         d.contents = flags & 1; d.exact = flags & 2; d.hidden = flags & 4;
-        if (flags > 7 || !Session::usable(d.base.identity) || !out.emplace(name, std::move(d)).second) return false;
+        if (flags > 7 || (!portable && !Session::usable(d.base.identity)) || !out.emplace(name, std::move(d)).second) return false;
     }
     return pos == bytes.size();
+}
+
+inline bool load(int fd, Catalog &out) {
+    struct stat st{};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_size < 6 ||
+        size_t(st.st_size) > catalog_limit) return false;
+    std::string bytes(st.st_size, '\0');
+    for (size_t pos = 0; pos < bytes.size();) {
+        auto n = read(fd, bytes.data() + pos, bytes.size() - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        pos += n;
+    }
+    return decode_catalog(bytes, out);
 }
 
 struct Job {

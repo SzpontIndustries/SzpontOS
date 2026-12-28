@@ -66,7 +66,7 @@ class SettingsJournal {
         if (!bytes_.empty()) return true;
         std::string config = std::string(getenv("HOME")) + "/.config";
         if (!settings_sync(config.c_str()) || !settings_sync((config + "/szpontos").c_str())) return fail();
-        bytes_ = "SZPSET07";
+        bytes_ = "SZPSET08";
         put(bytes_, geteuid());
         return true;
     }
@@ -273,7 +273,9 @@ public:
                   root + settings_profile_suffix(SETTINGS_VIEWER, viewer),
                   root + settings_profile_suffix(SETTINGS_CLIPBOARD, viewer),
                   root + settings_profile_suffix(SETTINGS_SEARCHES, viewer),
-                  root + settings_profile_suffix(SETTINGS_SCOPE, viewer)};
+                  root + settings_profile_suffix(SETTINGS_SCOPE, viewer),
+                  root + settings_profile_suffix(SETTINGS_SZPONTER_SEARCHES, viewer),
+                  root + settings_profile_suffix(SETTINGS_TERMINAL_SEARCHES, viewer)};
         auto result = settings_open_profile(&journal_, dir, getenv("HOME"), startup);
         if (result > SETTINGS_CONFLICT) return fail(message(result));
         if (result != SETTINGS_OK) notice = message(result);

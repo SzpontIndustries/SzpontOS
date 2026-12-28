@@ -23,7 +23,7 @@ inline constexpr const char *invalid = "Invalid or unsupported settings backup."
 // entire section at a file boundary cannot look like an intentional omission.
 inline constexpr std::string_view with_snippets = "ContainsClipboardPins\n";
 inline constexpr std::string_view with_launcher = "ContainsLauncherSearches\n";
-inline constexpr size_t limit = Launcher::limit + with_launcher.size() + header.size() + SettingsPresets::limit + Screen::limit + Directories::limit +
+inline constexpr size_t limit = AppSearch::limit + Launcher::limit + with_launcher.size() + header.size() + SettingsPresets::limit + Screen::limit + Directories::limit +
                                 Startup::limit + Shell::limit + Mime::limit + Wallpaper::limit + Viewer::limit +
                                 Workspaces::limit + Editor::limit + Bookmarks::limit + Placement::limit + Snippets::limit + with_snippets.size();
 
@@ -41,7 +41,7 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
                           const Viewer::Section &viewer = {}, const Workspaces::Section &workspaces = {},
                           const Editor::Section &editor = {}, const Bookmarks::Section &bookmarks = {},
                           const Placement::Section &rules = {}, const Snippets::Section &snippets = {},
-                          const Launcher::Section &launcher = {}) {
+                          const Launcher::Section &launcher = {}, const AppSearch::Sections &catalogs = {}) {
     if (image.size() > Wallpaper::max_bytes) return {};
     auto shell = include_shell ? Shell::encode(draft.term.shell) : std::string{};
     draft.term.shell = "/bin/sh";
@@ -60,6 +60,7 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
     std::string bytes(header);
     if (!snippets.empty()) bytes += with_snippets;
     if (launcher) bytes += with_launcher;
+    for (auto app : AppSearch::apps) if (catalogs[app]) bytes += AppSearch::markers[app];
     bytes += draft.encode();
     bytes.reserve(bytes.size() + image.size() + 64 + display.size() + locations.size() + apps.size() + shell.size() + section.size());
     if (!image.empty() && !Wallpaper::append(bytes, image)) return {};
@@ -97,6 +98,7 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
         bytes += encoded;
     }
     if (launcher) bytes += Launcher::encode(launcher);
+    for (auto app : AppSearch::apps) if (catalogs[app] && !AppSearch::append(bytes, app, *catalogs[app])) return {};
     bytes += display + locations + apps + shell + section;
     return bytes;
 }
@@ -107,13 +109,22 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
                    std::string_view *image = nullptr, Startup::Choices *startup = nullptr, std::string *shell = nullptr,
                    Viewer::Section *viewer = nullptr, Workspaces::Section *workspaces = nullptr,
                    Editor::Section *editor = nullptr, Bookmarks::Section *bookmarks = nullptr,
-                   Placement::Section *rules = nullptr, Snippets::Section *snippets = nullptr, Launcher::Section *launcher = nullptr) {
+                   Placement::Section *rules = nullptr, Snippets::Section *snippets = nullptr, Launcher::Section *launcher = nullptr,
+                   AppSearch::Sections *catalogs = nullptr) {
     if (bytes.size() > limit || bytes.compare(0, header.size(), header)) return false;
     size_t pos = header.size();
     bool declared = !bytes.compare(pos, with_snippets.size(), with_snippets);
     if (declared) pos += with_snippets.size();
     bool searches = !bytes.compare(pos, with_launcher.size(), with_launcher);
     if (searches) pos += with_launcher.size();
+    AppSearch::Sections records;
+    for (auto app : AppSearch::apps) {
+        auto marker = AppSearch::markers[app];
+        if (!bytes.compare(pos, marker.size(), marker)) {
+            records[app].emplace();
+            pos += marker.size();
+        }
+    }
     size_t start = pos;
     for (int i = 0; i < 30; ++i) {
         pos = bytes.find('\n', pos);
@@ -144,9 +155,11 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
         !Bookmarks::consume(tail, places) || !Placement::consume(tail, assignments) ||
         !Snippets::consume(tail, texts) || (declared != !texts.empty()) ||
         !Launcher::consume(tail, queries) || searches != bool(queries) ||
+        !AppSearch::consume(tail, records) ||
         !Screen::consume(tail, mode) || !Directories::consume(tail, locations) ||
         !Startup::consume(tail, apps) || !Shell::consume(tail, name) || !Mime::decode(tail, choices)) return false;
     if (launcher) *launcher = std::move(queries);
+    if (catalogs) *catalogs = std::move(records);
     if (snippets) *snippets = std::move(texts);
     if (bookmarks) *bookmarks = std::move(places);
     if (rules) *rules = std::move(assignments);
@@ -167,11 +180,12 @@ inline const char *decode(const std::string &bytes, const Draft &local, Draft &o
                           Wallpaper::Snapshot *image = nullptr, Startup::Choices *startup = nullptr,
                           std::string *shell = nullptr, Viewer::Section *viewer = nullptr, Workspaces::Section *workspaces = nullptr,
                           Editor::Section *editor = nullptr, Bookmarks::Section *bookmarks = nullptr,
-                          Placement::Section *rules = nullptr, Snippets::Section *snippets = nullptr, Launcher::Section *launcher = nullptr) {
+                          Placement::Section *rules = nullptr, Snippets::Section *snippets = nullptr, Launcher::Section *launcher = nullptr,
+                          AppSearch::Sections *catalogs = nullptr) {
     std::string payload;
     Mime::Registry::Choices choices;
     std::string_view data;
-    if (!unpack(bytes, payload, choices, screen, dirs, &data, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, launcher)) return invalid;
+    if (!unpack(bytes, payload, choices, screen, dirs, &data, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, launcher, catalogs)) return invalid;
     if (auto error = out.decode(payload)) return error == SettingsPresets::invalid ? invalid : error;
     out.term.shell = local.term.shell;
     if (image) image->reset();

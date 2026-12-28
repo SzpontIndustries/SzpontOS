@@ -143,6 +143,11 @@ class Journal {
     }
 
 public:
+    static bool capture_catalog(SettingsTransfer::AppSearch::App app, SettingsTransfer::AppSearch::Sections &out) {
+        SettingsTransfer::AppSearch::Snapshot current;
+        return current.capture(app) && current.export_to(app, out);
+    }
+
     static bool capture_searches(const SettingsTransfer::Launcher::Snapshot *reviewed,
                                  const std::vector<bool> &marks, bool scope, SettingsTransfer::Launcher::Section &out) {
         if (reviewed && !reviewed->export_to(out, &marks)) return false;

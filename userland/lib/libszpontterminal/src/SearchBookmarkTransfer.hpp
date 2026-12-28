@@ -23,10 +23,9 @@ inline bool pack(const Catalog &entries, std::string &bytes) {
     return true;
 }
 
-inline bool unpack(int fd, Catalog &entries) {
-    constexpr size_t limit = 9 + capacity * (3 + name_limit + query_limit);
-    std::string bytes;
-    if (!read_bytes(fd, limit, bytes, false) || bytes.size() < 9 ||
+constexpr size_t transfer_limit = 9 + capacity * (3 + name_limit + query_limit);
+inline bool unpack_bytes(std::string bytes, Catalog &entries) {
+    if (bytes.size() > transfer_limit || bytes.size() < 9 ||
         bytes.compare(0, 4, "SZB1") || !bytes[4]) return false;
     uint32_t crc = 0;
     for (int i = 0; i < 4; ++i) {
@@ -36,6 +35,11 @@ inline bool unpack(int fd, Catalog &entries) {
     if (checksum(bytes) != crc || !decode(bytes, entries, false)) return false;
     for (auto &entry : entries) entry.id.clear();
     return true;
+}
+
+inline bool unpack(int fd, Catalog &entries) {
+    std::string bytes;
+    return read_bytes(fd, transfer_limit, bytes, false) && unpack_bytes(std::move(bytes), entries);
 }
 
 struct Transfer {
