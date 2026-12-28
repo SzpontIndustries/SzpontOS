@@ -298,6 +298,7 @@ static constexpr struct TextFormat {
     {"text/x-asm", {".asm", ".s"}, {}},
     {"text/x-makefile", {".mk"}, "Makefile"},
     {"text/x-patch", {".diff", ".patch"}, {}},
+    {"text/tab-separated-values", {".tsv"}, {}},
 };
 
 struct StartupFile;

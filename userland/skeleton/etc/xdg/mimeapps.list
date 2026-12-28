@@ -1,5 +1,6 @@
 [Default Applications]
 text/plain=szpontedit.desktop;
+text/tab-separated-values=szpontedit.desktop;
 application/x-szpontcalc=szpontcalc.desktop;
 application/x-szpontcalc-work=szpontcalc.desktop;
 image/png=szpontview.desktop;
