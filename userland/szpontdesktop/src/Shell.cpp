@@ -2894,7 +2894,13 @@ class LauncherWindow::ProjectPreview final : public SzpontUI::Window {
 
     void controls(int i) {
         auto row = active(i);
-        mark_->set_enabled(row != nullptr);
+        auto candidate = ready_ && i >= 0 && size_t(i) < job_->rows.size() ? &job_->rows[i] : nullptr;
+        bool changed = candidate && candidate->position.confirmable;
+        bool conflict = candidate && candidate->item.reason == Report::EncodingConflict;
+        mark_->set_enabled(row || changed || conflict);
+        mark_->set_text(changed ? shell_text("Approve new version", "Zatwierdź nową wersję") :
+                        conflict ? shell_text("Use this encoding", "Użyj tego kodowania") :
+                                   shell_text("Toggle (Enter)", "Zaznacz/odznacz (Enter)"));
         app_->set_enabled(row && job_->handlers.at(row->item.mime).apps.size() > 1);
     }
 
@@ -2911,12 +2917,17 @@ class LauncherWindow::ProjectPreview final : public SzpontUI::Window {
                 title = row.selected ? "[✓] " : "[ ] ";
                 const auto &choice = job_->handlers.at(item.mime).apps[row.choice];
                 detail = Report::escaped(choice.second.empty() ? choice.first : choice.second);
+                if (row.position.approved) detail = std::string(shell_text("Approved · ", "Zatwierdzono · ")) + detail;
             } else {
                 title = "[–] ";
                 detail = row.outside ? shell_text("Outside base or linked", "Poza bazą lub dowiązanie") :
+                         row.position.confirmable ? shell_text("Outdated version", "Nieaktualna wersja") :
+                         job_->positions && item.reason == Report::NoApp ? shell_text("No compatible editor", "Brak zgodnego edytora") :
                          item.reason == Report::Duplicate ? shell_text("Duplicate", "Duplikat") : collection_reason(item);
             }
-            if (item.position.line) title += "+" + std::to_string(item.position.line) + ":" + std::to_string(item.position.column) + " · ";
+            const auto &pos = row.position.original;
+            if (pos.line) title += "+" + std::to_string(pos.line) + ":" + std::to_string(pos.column) + " · ";
+            if (!pos.encoding.empty()) title += pos.encoding + " · ";
             title += Report::escaped(row.record.substr(row.record.rfind('/') + 1));
             entries.push_back({title, detail + " · " + Report::escaped(item.path.empty() ? row.record : item.path), ":file"});
         }
@@ -2976,7 +2987,13 @@ public:
         format_->on_click.connect([this] { job_->positions = !job_->positions; start(false); });
         list_->on_selected.connect([this](int i) { controls(i); });
         list_->on_activated.connect([this](int i) { toggle(i); });
-        mark_->on_click.connect([this] { toggle(list_->selected()); });
+        mark_->on_click.connect([this] {
+            int index = list_->selected();
+            if (!ready_ || index < 0 || size_t(index) >= job_->rows.size()) return;
+            if (active(index)) return toggle(index);
+            job_->approve(job_->rows[index]);
+            render();
+        });
         all_->on_click.connect([this] {
             bool select = std::none_of(job_->rows.begin(), job_->rows.end(), [](const auto &row) { return row.selected; });
             for (auto &row : job_->rows) row.selected = select && row.item.reason == Report::Unsent;
@@ -2997,6 +3014,12 @@ public:
     void poll() {
         if (dispatching_) {
             if (next_ < job_->commands.size()) {
+                if (!job_->current()) {
+                    dispatching_ = false;
+                    status_ = shell_text("Manifest changed. Dispatch stopped.", "Manifest zmieniony. Wstrzymano otwieranie.");
+                    update();
+                    return;
+                }
                 if (job_->account.uid != geteuid() || XdgApp::launch_command(std::move(job_->commands[next_])) <= 0)
                     failed_ = true;
                 ++next_;
@@ -3011,15 +3034,18 @@ public:
         }
         if (!working_ || !job_->done) return;
         working_ = false;
-        format_->set_enabled(!job_->applying);
+        format_->set_enabled(!job_->applying && !job_->versioned);
+        if (job_->versioned) format_->set_text("positions0 · SZPOS1");
         base_->set_enabled(!job_->applying);
         using Result = Job::Result;
         switch (job_->result) {
         case Result::Ready:
             if (job_->applying) {
                 render(false);
-                dispatching_ = true;
-                status_ = shell_text("Sending to xdg-open…", "Przekazywanie do xdg-open…");
+                dispatching_ = !job_->commands.empty();
+                status_ = dispatching_ ? shell_text("Sending to xdg-open…", "Przekazywanie do xdg-open…") :
+                    shell_text("No selection passed recheck. Reopen the project.", "Żaden wybór nie przeszedł kontroli. Otwórz projekt ponownie.");
+                if (!dispatching_) cancel_->set_text(shell_text("Close", "Zamknij"));
             } else {
                 ready_ = true;
                 heading_ = shell_text("Base: ", "Baza: ") + Report::escaped(job_->base) + " · " + Report::escaped(job_->source.path);
@@ -3027,7 +3053,7 @@ public:
                 list_->set_focus();
             }
             break;
-        case Result::Invalid: status_ = shell_text("Invalid list. Check files0 / positions0.", "Błędna lista. Sprawdź format files0 / positions0."); break;
+        case Result::Invalid: status_ = shell_text("Invalid files0 / positions0 / SZPOS1 list", "Błędna lista files0 / positions0 / SZPOS1"); break;
         case Result::ManifestChanged: status_ = shell_text("Manifest changed, unreadable or over 512 KiB", "Manifest zmieniony, nieczytelny lub ponad 512 KiB"); break;
         case Result::BaseChanged: status_ = shell_text("Choose the base folder again", "Wybierz katalog bazowy ponownie"); break;
         case Result::ReportError: status_ = shell_text("Cannot save report. Nothing launched.", "Nie można zapisać raportu. Nic nie otwarto."); break;
@@ -5134,7 +5160,8 @@ static const char *collection_reason(const Collection::OpenCollectionReport::Ite
     case R::NoApp: return shell_text("No usable app", "Brak zgodnej aplikacji");
     case R::DisplayError: return shell_text("Display unavailable", "Ekran niedostępny");
     case R::LaunchFailed: return shell_text("Launch failed", "Błąd uruchomienia");
-    case R::Encoding: case R::EncodingConflict: return shell_text("Encoding problem", "Problem z kodowaniem");
+    case R::Encoding: return shell_text("Incompatible encoding", "Niezgodne kodowanie");
+    case R::EncodingConflict: return shell_text("Conflicting encodings", "Sprzeczne kodowania");
     case R::Skipped: case R::Duplicate: case R::Cancel: return shell_text("Skipped", "Pominięto");
     default: return shell_text("Pending", "Oczekuje");
     }

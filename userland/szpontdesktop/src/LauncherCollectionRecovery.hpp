@@ -3,6 +3,7 @@
 #include "Shell.hpp"
 #include "OpenCollectionReport.hpp"
 #include "OpenPositionBatch.hpp"
+#include "LauncherPositionReview.hpp"
 #include "../../szponter/DocumentSearch.hpp"
 #include <dirent.h>
 #include <ctime>
@@ -18,7 +19,8 @@ namespace Collection {
 struct LauncherCollectionRecovery {
     using Report = Collection::OpenCollectionReport;
     using Files = SessionMenu::ClipboardFiles;
-    static constexpr size_t max_paths = 256, max_bytes = 512 * 1024;
+    static constexpr size_t max_paths = OpenPositionBatch::max_records, max_bytes = OpenPositionBatch::max_bytes;
+    static constexpr size_t file_batch = 256;
     enum class Action { Create, Load, Preview, Apply, Forget };
     enum class Change { Original, File, Project };
     struct Row {
@@ -114,15 +116,27 @@ struct LauncherCollectionRecovery {
         return true;
     }
 
+    // --index is repeatable. Keep each argument within the ELF string limit
+    // without splitting a document's positions across editor processes.
+    static void append_indices(std::vector<std::string> &args, std::string_view indices) {
+        while (!indices.empty()) {
+            auto end = indices.size() > 4000 ? indices.rfind(',', 4000) : indices.size();
+            args.push_back("--index=" + std::string(indices.substr(0, end)));
+            if (end == indices.size()) break;
+            indices.remove_prefix(end + 1);
+        }
+    }
+
     void dispatch(const std::string &indices) {
         if (indices.empty()) return;
-        command = {DocumentLaunch::opener, "--retry-report=" + name, "--report-version=" + revision, "--index=" + indices};
-        if (!app.empty()) command.push_back("--app=" + app);
+        command = {DocumentLaunch::opener, "--retry-report=" + name, "--report-version=" + revision};
+        append_indices(command, indices);
+        if (!app.empty()) command.insert(command.end(), {"--app", app});
     }
 
     bool create(Report &report) {
         unsigned long nonce;
-        if (files.sources.empty() || files.sources.size() > max_paths || getentropy(&nonce, sizeof(nonce))) return false;
+        if (files.sources.empty() || files.sources.size() > file_batch || getentropy(&nonce, sizeof(nonce))) return false;
         name = directory + '/';
         DocumentLaunch::append_word(name, time(nullptr));
         DocumentLaunch::append_word(name, nonce);
@@ -172,11 +186,11 @@ struct LauncherCollectionRecovery {
 
     using Apps = std::vector<std::pair<std::string, std::string>>;
     std::map<std::string, Apps> handlers;
-    const Apps &applications(const std::string &mime, bool positioned) {
+    const Apps &applications(const std::string &mime, const Report &report) {
         auto [it, fresh] = handlers.try_emplace(mime);
         if (fresh && !mime.empty()) {
             for (const auto &entry : XdgRegistry::scan_applications(mime))
-                if (entry.document_batch_size() && (!positioned || entry.position_format() != XdgApp::PositionFormat::Unsupported))
+                if (LauncherPositionReview::accepts(entry, report.positioned, report.versioned))
                     it->second.emplace_back(entry.id, entry.name);
         }
         return it->second;
@@ -192,7 +206,7 @@ struct LauncherCollectionRecovery {
                 auto &item = row.item;
                 if (item.path.empty()) item.path = encoded ? operands[i] : (base == "/" ? base : base + '/') + operands[i];
                 auto mime = item.mime.empty() ? XdgRegistry::document_type(item.path.substr(item.path.rfind('/') + 1)) : item.mime;
-                const auto &apps = applications(mime, report.positioned);
+                const auto &apps = applications(mime, report);
                 if (!apps.empty()) row.suggestion = apps.front().second;
             }
             return report.attached();
@@ -203,6 +217,7 @@ struct LauncherCollectionRecovery {
         std::string indices;
         preview = true;
         bool first = true;
+        LauncherPositionReview::Cache decoded;
         if (change != Change::Original && (target.empty() || target.front() != '/' || target.size() >= PATH_MAX)) return false;
         for (size_t i = 0; i < rows.size(); ++i) {
             auto &row = rows[i];
@@ -226,9 +241,14 @@ struct LauncherCollectionRecovery {
                 doc.parent = doc.path.substr(0, std::max<size_t>(1, doc.path.rfind('/')));
                 auto expected = item.mime.empty() ? XdgRegistry::document_type(item.path.substr(item.path.rfind('/') + 1)) : item.mime;
                 bool probed = doc.probe(doc.mime);
+                if (report.versioned && probed) LauncherPositionReview::infer_text(doc);
                 if (encoded && probed && doc.mime.empty() && !item.mime.empty()) doc.mime = item.mime;
                 if (report.journal.aliases(doc.version) || !probed || !report.compatible(item, doc, expected))
                     row.problem = shell_text("Incompatible type", "Niezgodny typ");
+                if (!item.position.matches(doc.version))
+                    row.problem = shell_text("Version changed · reopen the manifest", "Zmieniona wersja · otwórz manifest ponownie");
+                else if (report.versioned && LauncherPositionReview::check(doc, item.position.encoding, decoded) != Report::Unsent)
+                    row.problem = shell_text("Unreadable or incompatible encoding", "Błąd odczytu lub niezgodne kodowanie");
                 for (size_t n = 0; n < rows.size(); ++n) {
                     if ((rows[n].item.reason == Report::Delivered && DocumentLaunch::same_object(rows[n].item.file, doc.version)) ||
                         (n < i && rows[n].selected && DocumentLaunch::same_object(rows[n].candidate.version, doc.version) &&
@@ -247,7 +267,7 @@ struct LauncherCollectionRecovery {
             row.candidate_root = root.version();
             row.candidate = {doc.path, doc.version, doc.directory};
             row.mime = doc.mime;
-            const auto &apps = applications(doc.mime, report.positioned);
+            const auto &apps = applications(doc.mime, report);
             row.suggestion = apps.empty() ? "" : apps.front().second;
             if (apps.empty() && row.problem.empty()) row.problem = shell_text("No compatible app", "Brak zgodnej aplikacji");
             if (first) choices = apps;

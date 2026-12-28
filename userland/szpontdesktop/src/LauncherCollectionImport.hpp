@@ -13,6 +13,7 @@ struct LauncherCollectionImport {
     struct Row {
         std::string record;
         Report::Item item;
+        LauncherPositionReview position;
         size_t choice{};
         bool selected{}, outside{};
     };
@@ -23,7 +24,7 @@ struct LauncherCollectionImport {
     Source source;
     std::string bytes, base;
     file_version_t directory{};
-    bool positions{}, explicit_base{}, applying{};
+    bool positions{}, versioned{}, explicit_base{}, applying{};
     std::vector<Row> rows;
     std::map<std::string, Handlers> handlers;
     std::vector<std::vector<std::string>> commands;
@@ -33,8 +34,7 @@ struct LauncherCollectionImport {
     Result result{};
 
     explicit LauncherCollectionImport(Source file) : source(std::move(file)) {
-        auto dot = source.path.rfind('.');
-        positions = dot != source.path.npos && !strcasecmp(source.path.c_str() + dot, ".positions0");
+        positions = DocumentLaunch::manifest(source.path) == DocumentLaunch::Manifest::Positions;
     }
 
     std::string parent() const { return source.path.substr(0, std::max<size_t>(1, source.path.rfind('/'))); }
@@ -73,6 +73,12 @@ struct LauncherCollectionImport {
     bool parse() {
         rows.clear();
         std::string_view input(bytes);
+        constexpr auto magic = DocumentLaunch::position_header;
+        versioned = input.substr(0, magic.size()) == magic;
+        if (versioned) {
+            positions = true;
+            input.remove_prefix(magic.size());
+        }
         auto field = [&] {
             auto end = input.find('\0');
             if (!end || end == input.npos) return std::string_view{};
@@ -88,8 +94,7 @@ struct LauncherCollectionImport {
             auto &row = rows.emplace_back();
             row.record = path;
             relative |= path.front() != '/';
-            auto &pos = row.item.position;
-            if (positions && (!pos.number(field(), pos.line) || !pos.number(field(), pos.column))) return false;
+            if (positions && !row.position.parse(field, versioned)) return false;
         }
         // Never let an absolute operand bypass --base-directory in a mixed list.
         if (!explicit_base) {
@@ -107,19 +112,20 @@ struct LauncherCollectionImport {
         int error = 0;
         auto apps = XdgRegistry::scan_applications(mime, result.version, error);
         if (!error) for (const auto &app : apps) {
-            if (!app.document_batch_size()) continue;
-            if (positions && app.position_format() == XdgApp::PositionFormat::Unsupported) continue;
+            if (!LauncherPositionReview::accepts(app, positions, versioned)) continue;
             result.apps.emplace_back(app.id, app.name);
         }
         return result;
     }
 
-    Report::Reason inspect(Row &row, OpenCollectionRoot &root, std::map<std::string, Handlers> &cache) {
+    Report::Reason inspect(Row &row, OpenCollectionRoot &root, std::map<std::string, Handlers> &cache,
+                           LauncherPositionReview::Cache &decoded) {
         auto &item = row.item;
         if (!root.valid_record(row.record)) {
             row.outside = true;
             return Report::Recognition;
         }
+        if (row.position.unsupported) return Report::Encoding;
         XdgCli::Document doc("launcher");
         doc.approved = true;
         if (!root.snapshot(row.record, doc.path, doc.directory, doc.version, &doc.operand)) {
@@ -133,23 +139,113 @@ struct LauncherCollectionImport {
         item.file = doc.version;
         item.parent = doc.directory;
         item.base = root.version();
-        if (!doc.probe(doc.mime) || doc.mime.empty()) return Report::Recognition;
+        if (!doc.probe(doc.mime)) return Report::issue(errno, Report::Recognition);
+        if (versioned) {
+            auto result = LauncherPositionReview::check(doc, row.position.original.encoding, decoded);
+            if (result != Report::Unsent) return result;
+            LauncherPositionReview::infer_text(doc);
+        }
+        if (doc.mime.empty()) return Report::Recognition;
         if (positions && doc.mime != "text/plain" && XdgRegistry::document_parent(doc.mime) != "text/plain")
             return Report::Recognition;
         auto &available = resolve(cache, doc.mime);
+        if (!root.matches(row.record, doc.path, doc.directory, doc.version)) return Report::Changed;
+        if (!applying) item.mime = doc.mime;
+        if (available.apps.empty()) return Report::NoApp;
         if (applying) {
             const auto &reviewed = handlers.at(item.mime);
             if (item.mime != doc.mime || !available.version.same_association(reviewed.version)) return Report::Changed;
             if (row.choice >= available.apps.size() || available.apps[row.choice] != reviewed.apps[row.choice])
                 return Report::NoApp;
         }
-        item.mime = doc.mime;
-        if (available.apps.empty()) return Report::NoApp;
         if (!applying && positions) {
             auto editor = std::find_if(available.apps.begin(), available.apps.end(), [](const auto &a) { return a.first == "szpontedit"; });
             if (editor != available.apps.end()) row.choice = editor - available.apps.begin();
         }
+        if (!row.position.approved && !row.position.original.matches(item.file)) {
+            row.position.confirmable = !applying;
+            return Report::Changed;
+        }
         return Report::Unsent;
+    }
+
+    void check_conflicts() {
+        std::map<std::tuple<unsigned long, unsigned long, unsigned long>, std::string> encodings;
+        for (auto &row : rows) {
+            if (!row.selected) continue;
+            auto &v = row.item.file;
+            auto [it, fresh] = encodings.try_emplace({v.filesystem, v.inode, v.generation}, row.position.original.encoding);
+            if (!fresh && it->second != row.position.original.encoding) it->second.clear();
+        }
+        for (auto &row : rows) {
+            auto &v = row.item.file;
+            if (row.selected && encodings.at({v.filesystem, v.inode, v.generation}).empty()) {
+                row.selected = false;
+                row.item.reason = Report::EncodingConflict;
+            }
+        }
+    }
+
+    void approve(Row &row) {
+        if (row.position.confirmable) {
+            row.position.approved = true;
+            row.position.confirmable = false;
+        } else if (row.item.reason != Report::EncodingConflict) return;
+        for (auto &other : rows) {
+            if (!DocumentLaunch::same_object(other.item.file, row.item.file)) continue;
+            if (other.position.original.encoding != row.position.original.encoding && other.item.reason == Report::Unsent) {
+                other.selected = false;
+                other.item.reason = Report::EncodingConflict;
+            } else if (other.position.original.encoding == row.position.original.encoding && other.item.reason == Report::EncodingConflict) {
+                other.item.reason = Report::Unsent;
+            }
+        }
+        row.item.reason = Report::Unsent;
+        row.selected = true;
+    }
+
+    // Relative names expand at dispatch. Pack complete tabs first so a late
+    // hit cannot be separated from its document by the editor's batch limits.
+    bool save_positions(const std::string &app, const std::vector<size_t> &indices) {
+        std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> tabs;
+        std::vector<std::vector<size_t>> hits;
+        std::vector<size_t> batch;
+        for (auto i : indices) {
+            auto &row = rows[i];
+            if (!row.selected || row.item.reason != Report::Unsent) {
+                batch.push_back(i);
+                continue;
+            }
+            auto &v = row.item.file;
+            auto [it, fresh] = tabs.try_emplace({v.filesystem, v.inode, v.generation}, hits.size());
+            if (fresh) hits.emplace_back();
+            hits[it->second].push_back(i);
+        }
+        OpenPositionBatch budget;
+        auto flush = [&] {
+            std::sort(batch.begin(), batch.end());
+            if (!save(app, batch)) return false;
+            batch.clear();
+            budget = {};
+            return true;
+        };
+        auto add = [&](size_t i) {
+            auto &row = rows[i];
+            auto &pos = row.position.original;
+            return budget.add(row.item.path, row.item.file, pos.line, pos.column, pos.encoding);
+        };
+        for (const auto &tab : hits) {
+            if (!std::all_of(tab.begin(), tab.end(), add)) {
+                if (errno != E2BIG || (!batch.empty() && !flush())) return false;
+                budget = {};
+                // A single tab can itself exceed the sealed stream limit.
+                for (auto i : tab) {
+                    if (!add(i) && (errno != E2BIG || batch.empty() || !flush() || !add(i))) return false;
+                    batch.push_back(i);
+                }
+            } else batch.insert(batch.end(), tab.begin(), tab.end());
+        }
+        return batch.empty() || flush();
     }
 
     // Persist the reviewed operands, versions and coordinates, not a temporary
@@ -164,6 +260,7 @@ struct LauncherCollectionImport {
         report.name = account.name.c_str();
         report.rooted = report.literal = true;
         report.positioned = positions;
+        report.versioned = versioned;
         report.base = base;
         std::vector<std::string> operands;
         std::string indices;
@@ -171,6 +268,7 @@ struct LauncherCollectionImport {
             auto &row = rows[index];
             operands.push_back(row.record);
             report.items.push_back(row.item);
+            row.position.export_to(report.items.back());
             if (row.selected && row.item.reason == Report::Unsent)
                 indices += (indices.empty() ? "" : ",") + std::to_string(operands.size());
         }
@@ -178,7 +276,8 @@ struct LauncherCollectionImport {
         if (!indices.empty()) {
             auto &args = commands.emplace_back();
             args = {DocumentLaunch::opener, "--retry-report=" + account.name,
-                    "--report-version=" + report.revision(), "--index=" + indices};
+                    "--report-version=" + report.revision()};
+            Recovery::append_indices(args, indices);
             // xdg-open accepts --app ID as two distinct argv elements.
             if (!app.empty()) args.insert(args.end(), {"--app", app});
         }
@@ -194,6 +293,7 @@ struct LauncherCollectionImport {
             return Result::BaseChanged;
         directory = root.version();
         std::map<std::string, Handlers> cache;
+        LauncherPositionReview::Cache decoded;
         std::set<std::string> seen;
         std::map<std::string, std::vector<size_t>> groups;
         std::string primary;
@@ -206,9 +306,9 @@ struct LauncherCollectionImport {
         for (size_t i = 0; i < rows.size() && !stop; ++i) {
             auto &row = rows[i];
             auto &item = row.item;
-            if (applying && (row.outside || item.reason == Report::Duplicate ||
+            if (applying && (row.outside || row.position.unsupported || item.reason == Report::Duplicate ||
                              (!row.selected && item.reason == Report::Unsent))) continue;
-            if (!applying || row.selected) item.reason = inspect(row, root, cache);
+            if (!applying || row.selected) item.reason = inspect(row, root, cache, decoded);
             if (!applying) {
                 if (!positions && item.reason == Report::Unsent && !seen.insert(item.path).second) item.reason = Report::Duplicate;
                 row.selected = item.reason == Report::Unsent;
@@ -222,12 +322,19 @@ struct LauncherCollectionImport {
         }
         if (stop || !current()) return Result::ManifestChanged;
         if (!root.current()) return Result::BaseChanged;
-        if (!applying) handlers = std::move(cache);
-        else {
+        if (!applying) {
+            if (versioned) check_conflicts();
+            handlers = std::move(cache);
+        } else {
             if (!account.account(true)) return Result::ReportError;
             for (auto &[app, indices] : groups) {
-                for (size_t i = 0; i < indices.size(); i += Recovery::max_paths) {
-                    auto end = std::min(indices.size(), i + Recovery::max_paths);
+                if (positions) {
+                    if (!save_positions(app, indices)) return Result::ReportError;
+                    continue;
+                }
+                auto limit = Recovery::file_batch;
+                for (size_t i = 0; i < indices.size(); i += limit) {
+                    auto end = std::min(indices.size(), i + limit);
                     if (!save(app, {indices.begin() + i, indices.begin() + end})) return Result::ReportError;
                 }
             }
