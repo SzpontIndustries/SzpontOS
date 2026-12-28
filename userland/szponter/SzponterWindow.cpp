@@ -350,6 +350,7 @@ static std::vector<ListEntry> wrapped_rows(const std::vector<std::string> &lines
 
 class TrashReport final : public Widget {
 public:
+    std::function<void(size_t)> toggle_open;
     TrashReport() : Widget("TrashReport") {
         add_child(rows);
         add_child(done);
@@ -392,6 +393,7 @@ public:
             if (!groups.empty()) return choose_keeper();
             if (pending.comparison) return toggle_change();
             if (row < 0 || size_t(row) >= line_numbers.size()) return;
+            if (toggle_open) return toggle_open(line_numbers[row]);
             if (pending.usage) {
                 auto line = line_numbers[row];
                 auto index = line - usage_first;
@@ -454,7 +456,7 @@ public:
             std::vector<ListEntry> entries;
             for (auto &line : lines) entries.push_back({line, {}, {}});
             rows->set_entries(std::move(entries), true);
-        } else if (pending.usage || reviewing || !pending.pending_transfers.empty() || !groups.empty() || pending.comparison || pending.operation == Operation::FindLinks) {
+        } else if (toggle_open || pending.usage || reviewing || !pending.pending_transfers.empty() || !groups.empty() || pending.comparison || pending.operation == Operation::FindLinks) {
             int selected = rows->selected();
             auto line = selected >= 0 && size_t(selected) < line_numbers.size() ? line_numbers[selected] : size_t(-1);
             rows->set_entries(wrapped_rows(lines, w - 4 * pad, &line_numbers), true);
@@ -1018,6 +1020,52 @@ struct SzponterWindow::OpenJob {
     bool choose{}, compare{};
     Registry::Result result;
 
+    enum class State { Pending, Rejected, Cancelled, Delivered };
+    struct Outcome {
+        size_t original{}, item{}, line{}, column{}, nano{};
+        std::shared_ptr<const FileItem> source;
+        std::string application, reason;
+        State state{State::Pending};
+        bool marked{}, relocated{};
+        std::shared_ptr<const Document> target{};
+
+        void select(const App &app) {
+            application = app.name;
+            if (!app.id.empty() && app.id != app.name) application += " (" + app.id + ")";
+        }
+
+        void reject(std::string why) {
+            state = State::Rejected;
+            reason = std::move(why);
+        }
+        std::string label() const {
+            std::string text = marked ? "[x] #" : "[ ] #";
+            text += std::to_string(source->record ? source->record : original + 1) + " " +
+                    FileOperations::encode_path(source->full_path);
+            if (line) text += ":" + std::to_string(line) + ":" + std::to_string(column);
+            if (!application.empty()) text += " · " + application;
+            if (state == State::Cancelled) text += " · Cancelled";
+            if (!reason.empty()) text += " · " + reason;
+            return text;
+        }
+    };
+    // Batch entries are outcome indices, not file indices: several positions
+    // from one search result can land on opposite sides of an exec split.
+    std::vector<Outcome> outcomes;
+    std::vector<size_t> active, report_rows;
+    bool retrying{};
+    std::string stopped;
+
+    void prepare() {
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto &item = items[i];
+            active.push_back(outcomes.size());
+            outcomes.push_back({i, i, item.match_line, item.match_column, item.nano_column,
+                                std::make_shared<FileItem>(item), {}, {}});
+        }
+    }
+    bool verify_position(size_t i);
+
     static bool present(const FileItem &item) {
         if (item.version.filesystem) {
             file_version_t now{};
@@ -1030,21 +1078,30 @@ struct SzponterWindow::OpenJob {
     }
 
     void fail(size_t i, const std::string &reason) {
-        failures.push_back(items[i].full_path + ": " + reason);
+        outcomes[active[i]].reject(reason);
         types[i].clear();
     }
 
     void resolve() {
         types.resize(items.size());
+        if (position_source && !DocumentManifest::current(*position_source)) {
+            stopped = "Document list changed. Import it again.";
+            return;
+        }
         for (size_t i = 0; i < items.size() && !cancelled; ++i) {
             const auto &item = items[i];
             if (item.match_line && !item.version.filesystem) {
                 fail(i, "Selection changed. Repeat the search.");
                 continue;
             }
-            if (!present(item)) { fail(i, "File changed or unavailable"); continue; }
+            if (!present(item) || !directory_matches(DocumentManifest::folder(item.full_path), item.parent)) {
+                fail(i, "File or folder changed or unavailable"); continue;
+            }
+            if (retrying && item.match_line && outcomes[active[i]].relocated && !verify_position(i)) {
+                fail(i, "Cannot verify the requested text position"); continue;
+            }
             // Desktop entries are launchable only by explicit single activation.
-            if (!choose && items.size() == 1 && item.type == FileType::DesktopApp) {
+            if (!retrying && !choose && items.size() == 1 && item.type == FileType::DesktopApp) {
                 types[i] = "desktop";
                 handlers[types[i]].app = Registry::load_entry(item.full_path);
                 continue;
@@ -1059,9 +1116,18 @@ struct SzponterWindow::OpenJob {
                     struct stat st{};
                     if (directory_version(target.path.substr(0, slash ? slash : 1), target.parent) &&
                         !szpont_lversion(path, &target.version) && !lstat(path, &st) &&
-                        st.st_dev == item.target_device && st.st_ino == item.target_inode)
+                        st.st_dev == item.target_device && st.st_ino == item.target_inode &&
+                        same_version(item.target_version, target.version))
                         targets.emplace(i, std::move(target));
                 }
+                if (!targets.count(i)) { fail(i, "Cannot verify link target"); continue; }
+                auto &expected = outcomes[active[i]].target;
+                const auto &target = targets.at(i);
+                if (expected && (expected->path != target.path || !same_object(expected->parent, target.parent) ||
+                                 !same_version(expected->version, target.version))) {
+                    fail(i, "Link target or folder changed"); continue;
+                }
+                if (!expected) expected = std::make_shared<Document>(target);
             }
             auto mime = document_mime(item);
             if (mime.empty() || (item.match_line && !text_mime(mime))) {
@@ -1078,7 +1144,10 @@ struct SzponterWindow::OpenJob {
             }
             if (handler.error) fail(i, std::string("Cannot read application associations: ") + strerror(handler.error));
             else if (handler.apps.empty()) fail(i, "No available application for " + mime);
-            else types[i] = mime;
+            else {
+                types[i] = mime;
+                outcomes[active[i]].select(handler.app);
+            }
         }
     }
 
@@ -1134,7 +1203,13 @@ struct SzponterWindow::OpenJob {
 
     bool current(size_t i, const Document &doc, bool guarded) const {
         const auto &item = items[i];
-        if (!present(item)) return false;
+        if (!present(item) || !directory_matches(DocumentManifest::folder(item.full_path), item.parent)) return false;
+        if (item.is_symlink && !compare) {
+            auto target = targets.find(i);
+            char path[PATH_MAX];
+            if (target == targets.end() || !realpath(item.full_path.c_str(), path) || target->second.path != path ||
+                !DocumentManifest::current({path, target->second.version, target->second.parent})) return false;
+        }
         if (!guarded && !item.match_line) return true;
         if (item.is_symlink) {
             char path[PATH_MAX];
@@ -1156,24 +1231,24 @@ struct SzponterWindow::OpenJob {
         for (size_t n = 0; n < batch.size(); ++n) {
             if (cancelled) return false;
             // Consecutive hits expanded from one search result share a snapshot.
-            auto i = batch[n];
-            if (!n || batch[n - 1] != i) valid = current(i, documents[n], guarded);
+            auto i = outcomes[batch[n]].item;
+            if (!n || outcomes[batch[n - 1]].item != i) valid = current(i, documents[n], guarded);
             if (!valid) {
-                failures.push_back(documents[n].path + ": File or folder changed or unavailable");
+                outcomes[batch[n]].reject("File or folder changed or unavailable");
                 continue;
             }
             if (kept != n) documents[kept] = std::move(documents[n]);
-            batch[kept++] = i;
+            batch[kept++] = batch[n];
         }
         if (!kept) return true;
         documents.resize(kept);
         batch.resize(kept);
         if (position_source && !DocumentManifest::current(*position_source)) {
-            failures.push_back("Position list changed. Import it again.");
+            stopped = "Document list changed. Import it again.";
             return false;
         }
         if (!directory_matches(cwd, directory)) {
-            failures.push_back("Folder replaced. Select again.");
+            stopped = "Folder replaced. Select again.";
             return false;
         }
         if (cancelled) return false;
@@ -1191,14 +1266,13 @@ struct SzponterWindow::OpenJob {
                         {batch.begin() + mid, batch.end()});
         }
         for (size_t n = 0; n < kept; ++n) {
-            auto i = batch[n];
+            auto &row = outcomes[batch[n]];
+            auto i = row.item;
             if (pid < 0) {
-                const auto &doc = documents[n];
-                auto point = doc.line ? ":" + std::to_string(doc.line) + ":" + std::to_string(doc.column) : "";
-                failures.push_back(doc.path + point + ": " + app.name + ": " +
-                    (error == ECANCELED ? "Document or folder changed. Select again." : strerror(error)));
+                row.reject(error == ECANCELED ? "Document or folder changed. Select again." : strerror(error));
                 continue;
             }
+            row.state = State::Delivered;
             ++opened;
             const auto &handler = handlers.at(types[i]);
             if (handler.remember && handler.app.id == app.id) choices[types[i]] = app.id;
@@ -1206,7 +1280,7 @@ struct SzponterWindow::OpenJob {
         return true;
     }
 
-    bool append_matches(size_t i, Document doc, const std::function<bool(const Document &)> &append);
+    bool append_matches(size_t i, Document doc, const std::function<bool(const Document &, size_t)> &append);
 
     void launch() {
         if (position_source) {
@@ -1214,12 +1288,14 @@ struct SzponterWindow::OpenJob {
             for (const auto &item : items) {
                 file_version_t parent{};
                 if (!present(item) || !directory_version(DocumentManifest::folder(item.full_path), parent) ||
-                    !same_version(item.parent, parent)) {
-                    failures.push_back(item.full_path + ": Document or folder changed. Import again.");
+                    !(item.match_line ? same_version(item.parent, parent) : same_object(item.parent, parent))) {
+                    stopped = "Document or folder changed. Import again.";
                     return;
                 }
             }
-            if (!failures.empty()) return;
+            if (std::any_of(active.begin(), active.end(), [&](size_t index) {
+                    return outcomes[index].state == State::Rejected;
+                })) { stopped = "Collection validation failed. Retry verified records separately."; return; }
         }
         // Re-resolve the chosen ID, but retain the association version displayed
         // by the chooser for the later compare-and-publish operation.
@@ -1245,14 +1321,20 @@ struct SzponterWindow::OpenJob {
             if (types[i].empty()) continue;
             const auto &handler = handlers.at(types[i]);
             const App *app = &handler.app;
+            auto &row = outcomes[active[i]];
             if (app->exec.empty()) { fail(i, "Application unavailable"); continue; }
-            if (items[i].record && app->position_format() == Format::Unsupported) {
+            row.select(*app);
+            if ((items[i].record || (retrying && items[i].match_line)) && app->position_format() == Format::Unsupported) {
                 fail(i, "Choose an application supporting document positions.");
                 continue;
             }
             if (items[i].match_line && !items[i].nano_column && app->position_format() == Format::Nano) {
                 if (fallback == Fallback::Ask) { ++incompatible; continue; }
-                if (fallback == Fallback::Skip) { fail(i, "Skipped: nano positions require UTF-8"); continue; }
+                if (fallback == Fallback::Skip) {
+                    fail(i, "Skipped: nano positions require UTF-8");
+                    row.state = State::Cancelled;
+                    continue;
+                }
                 auto [it, inserted] = editors.try_emplace(types[i]);
                 if (inserted) {
                     auto editor = std::find_if(handler.apps.begin(), handler.apps.end(), [](const App &candidate) {
@@ -1266,10 +1348,16 @@ struct SzponterWindow::OpenJob {
                     }
                 }
                 app = &it->second;
+                row.application = "SzpontEdit";
                 if (app->exec.empty()) { fail(i, "SzpontEdit unavailable for this document"); continue; }
+                row.select(*app);
             }
             Key key{app->desktop_file, app->exec, app->path, app->try_exec, app->terminal, items[i].match_line != 0};
             auto [entry, fresh] = group_index.try_emplace(key, groups.size());
+            if (retrying && !fresh && entry->second + 1 != groups.size()) {
+                entry->second = groups.size();
+                fresh = true;
+            }
             if (fresh) groups.emplace_back();
             auto &group = groups[entry->second];
             group.app = app;
@@ -1317,22 +1405,22 @@ struct SzponterWindow::OpenJob {
                     doc.column = format == Format::Nano ? item.nano_column : item.match_column;
                 }
                 if (stream) {
-                    if (!append_matches(i, std::move(doc), [&](const Document &point) {
+                    if (!append_matches(i, std::move(doc), [&](const Document &point, size_t slot) {
                         auto add = [&] { return positions.add(point.path, point.version, point.line, point.column); };
                         if (!add()) {
                             if (errno == E2BIG && !batch.empty() && !flush()) return false;
                             if (!add()) {
-                                failures.push_back(point.path + ": Invalid document position");
+                                outcomes[slot].reject("Invalid document position");
                                 return true;
                             }
                         }
                         documents.push_back(point);
-                        batch.push_back(i);
+                        batch.push_back(slot);
                         return true;
                     })) return;
                 } else {
                     documents.push_back(std::move(doc));
-                    batch.push_back(i);
+                    batch.push_back(active[i]);
                     if (batch.size() == limit && !flush()) return;
                 }
             }
@@ -1346,8 +1434,8 @@ struct SzponterWindow::OpenJob {
         else if (step == Step::Resolve) resolve();
         else {
             incompatible = 0;
-            if (position_source && !DocumentManifest::current(*position_source))
-                failures.push_back("Position list changed. Import it again.");
+            if (!compare && position_source && !DocumentManifest::current(*position_source))
+                stopped = "Document list changed. Import it again.";
             else if (compare) launch_comparison();
             else launch();
         }
@@ -1990,6 +2078,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (!closing_ && !executor_.active()) run_properties(true);
     });
     report_->done->on_click.connect([this] {
+        open_report_.reset();
+        report_->toggle_open = {};
         if (report_->reviewing) release_cut({});
         report_->reviewing = false;
         report_->stop_balance();
@@ -2034,8 +2124,15 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         report_->done->on_click();
         run_comparison(std::move(scan));
     });
-    report_->undo_confirmed->on_click.connect([this] { recover_operation(Operation::Rollback); });
+    report_->undo_confirmed->on_click.connect([this] {
+        if (!open_report_) return recover_operation(Operation::Rollback);
+        auto job = open_report_;
+        if (job->step != OpenJob::Step::Save || !valid_open(*job)) return;
+        report_->done->on_click();
+        queue_open(std::move(job)); // Only compare and publish defaults again.
+    });
     report_->redirect->on_click.connect([this] {
+        if (open_report_) return locate_open();
         if (!report_->pending.pending_transfers.empty()) return redirect_transfer();
         if (report_->pending.operation == Operation::PreviewLinks) return choose_link_destination();
         if (report_->pending.operation == Operation::ResumeRename) return recover_operation(Operation::RollbackRename);
@@ -2045,6 +2142,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     report_->folder->on_return_pressed.connect([this](const std::string &) { report_->redirect->on_click(); });
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
+        if (open_report_) return retry_open(false);
         if (report_->pending.usage) return usage_action(false);
         if (report_->reviewing) {
             auto request = std::move(report_->pending);
@@ -2100,6 +2198,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         } else if (!request.items.empty()) run_trash_action(std::move(request));
     });
     report_->discard->on_click.connect([this] {
+        if (open_report_) return retry_open(true);
         if (report_->pending.usage) return usage_action(true);
         if (report_->reviewing) {
             auto &job = report_->pending;
@@ -2310,7 +2409,13 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     open_with_btn_->on_click.connect([this]() { open_selection(true); });
     compare_action_.on_click.connect([this]() { open_selection(false, true); });
     chooser_->cancel->on_click.connect([this]() {
+        auto job = choosing_;
         cancel_open();
+        if (job && job->navigation == navigation_ && !closing_) {
+            job->cancelled = true;
+            job->id = open_id_;
+            report_open(std::move(job));
+        }
     });
     chooser_->programs->on_activated.connect([this](int) { chooser_->open->on_click(); });
     chooser_->open->on_click.connect([this]() {
@@ -2322,6 +2427,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         auto job = std::move(choosing_);
         handler.app = std::move(handler.apps[index]);
         handler.remember = choice.remember->is_checked();
+        for (size_t i = 0; i < job->types.size(); ++i)
+            if (job->types[i] == job->prompts.back()) job->outcomes[job->active[i]].select(handler.app);
         job->prompts.pop_back();
         if (!job->prompts.empty()) return show_apps(std::move(job));
         job->step = OpenJob::Step::Launch;
@@ -3609,18 +3716,42 @@ bool SzponterWindow::sort_ready(Scan &scan) {
     return false;
 }
 
+bool SzponterWindow::OpenJob::verify_position(size_t i) {
+    auto check = std::make_unique<Search>();
+    check->launch_cancelled = &cancelled;
+    check->documents.push_back(items[i]);
+    check->documents.front().record = 1;
+    check->validate_positions();
+    if (check->documents.empty()) return false;
+    outcomes[active[i]].nano = items[i].nano_column = check->documents.front().nano_column;
+    return true;
+}
+
 bool SzponterWindow::OpenJob::append_matches(size_t i, Document doc,
-                                             const std::function<bool(const Document &)> &append) {
+                                             const std::function<bool(const Document &, size_t)> &append) {
     auto page = items[i].occurrences;
     // Imported records and explicit panel selections already denote one exact hit.
-    if (!page || items[i].record) return append(doc);
+    if (!page || items[i].record) return append(doc, active[i]);
+    bool first = true;
     std::unique_ptr<Search> replay;
     for (;;) {
         for (const auto &hit : page->hits) {
             if (cancelled) return false;
             doc.line = hit.line;
             doc.column = hit.column;
-            if (!append(doc)) return false;
+            size_t slot = active[i];
+            if (!first) {
+                auto row = outcomes[slot];
+                row.state = State::Pending;
+                row.reason.clear();
+                slot = outcomes.size();
+                outcomes.push_back(std::move(row));
+            }
+            first = false;
+            outcomes[slot].line = hit.line;
+            outcomes[slot].column = hit.column;
+            outcomes[slot].nano = hit.nano_column;
+            if (!append(doc, slot)) return false;
         }
         if (!page->more) return true;
         // Continue after the preview, retaining only one bounded page of coordinates.
@@ -3634,7 +3765,7 @@ bool SzponterWindow::OpenJob::append_matches(size_t i, Document doc,
         auto next = items[i];
         if (replay->query.empty() || replay->query.size() > Search::max_query ||
             !replay->content_matches(AT_FDCWD, next)) {
-            failures.push_back(doc.path + ": Cannot verify remaining matches. Repeat the search.");
+            if (!cancelled) failures.push_back(doc.path + ": Cannot verify remaining matches. Repeat the search.");
             return !cancelled;
         }
         page = next.occurrences;
@@ -3826,6 +3957,7 @@ void SzponterWindow::accept_collection(std::shared_ptr<Search> job) {
     }
     stop_search();
     collection_ = true;
+    if (!job->recheck) collection_source_ = job->source;
     position_source_ = job->position_source;
     refresh_results_ = false;
     error_.clear();
@@ -4026,6 +4158,7 @@ void SzponterWindow::toggle_search() {
     } else {
         collection_ = false;
         position_source_.reset();
+        collection_source_.reset();
         recursive_ = false;
         if (restore_search_hidden_) {
             restore_search_hidden_ = false;
@@ -5156,11 +5289,11 @@ void SzponterWindow::begin_open(std::vector<FileItem> items, bool choose, bool c
     job->items = std::move(items);
     job->search_text = trim(search_->text());
     job->exact = match_case_;
-    if (std::any_of(job->items.begin(), job->items.end(), [](const auto &item) { return item.record; }))
-        job->position_source = position_source_;
+    if (collection_) job->position_source = collection_source_;
     job->choose = choose;
     job->compare = compare;
     if (compare) job->step = OpenJob::Step::Launch;
+    else job->prepare();
     error_.clear();
     queue_open(std::move(job));
 }
@@ -5172,7 +5305,13 @@ bool SzponterWindow::valid_open(const OpenJob &job) const {
 
 void SzponterWindow::queue_open(std::shared_ptr<OpenJob> job) {
     if (closing_ || job->id != open_id_) return;
-    if (!valid_open(*job)) return paste_status("The selected file or folder was replaced.");
+    auto failed = [&](std::string why) {
+        if (job->compare) return paste_status(why);
+        if (job->step == OpenJob::Step::Save) return report_open(job, "Defaults not saved: " + why);
+        job->stopped = std::move(why);
+        report_open(job);
+    };
+    if (!valid_open(*job)) return failed("The selected file or folder was replaced.");
     // At most one worker and one pending snapshot. Never wait for a stale scan on input.
     if (opening_) {
         queued_open_ = std::move(job);
@@ -5180,7 +5319,7 @@ void SzponterWindow::queue_open(std::shared_ptr<OpenJob> job) {
     }
     if (open_event_ < 0) {
         open_event_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (open_event_ < 0) return paste_status(std::string("Cannot watch application lookup: ") + strerror(errno));
+        if (open_event_ < 0) return failed(std::string("Cannot watch application lookup: ") + strerror(errno));
         Application::instance()->watch_fd(open_event_, [this] { finish_open(); });
     }
     job->event = open_event_;
@@ -5191,7 +5330,7 @@ void SzponterWindow::queue_open(std::shared_ptr<OpenJob> job) {
         if (!rc) rc = pthread_create(&job->thread, &attr, OpenJob::run, job.get());
         pthread_attr_destroy(&attr);
     }
-    if (rc) return paste_status(std::string("Cannot start application worker: ") + strerror(rc));
+    if (rc) return failed(std::string("Cannot start application worker: ") + strerror(rc));
     opening_ = std::move(job);
     update(status_);
 }
@@ -5203,9 +5342,11 @@ void SzponterWindow::finish_open() {
     pthread_join(job->thread, nullptr);
     update(status_);
     if (queued_open_) return queue_open(std::move(queued_open_));
-    if (closing_ || job->cancelled || job->id != open_id_) return;
+    if (closing_ || job->id != open_id_) return;
+    if (job->cancelled || (job->step == OpenJob::Step::Resolve && !job->stopped.empty()))
+        return report_open(std::move(job));
     if (job->step == OpenJob::Step::Resolve) {
-        if (!valid_open(*job)) return paste_status("The selected folder was replaced.");
+        if (!valid_open(*job)) { job->stopped = "Folder replaced. Select again."; return report_open(job); }
         if (!job->prompts.empty()) {
             if (!editing_name() && !dialog_->is_visible() && !documents_->is_visible() && !report_->is_visible())
                 show_apps(std::move(job));
@@ -5215,7 +5356,7 @@ void SzponterWindow::finish_open() {
         return queue_open(std::move(job));
     }
     if (job->step == OpenJob::Step::Launch && job->incompatible) {
-        if (!valid_open(*job)) return paste_status("The selected folder was replaced.");
+        if (!valid_open(*job)) { job->stopped = "Folder replaced. Select again."; return report_open(job); }
         if (editing_name() || dialog_->is_visible() || documents_->is_visible() || report_->is_visible())
             return paste_status("Nano positions require UTF-8. Retry with Open With.");
         return dialog_->present("Nano positions require UTF-8",
@@ -5227,46 +5368,36 @@ void SzponterWindow::finish_open() {
         job->step = OpenJob::Step::Save;
         return queue_open(std::move(job));
     }
-    // A stale manifest stops all remaining groups with one diagnostic.
-    size_t failed = job->position_source ? job->items.size() - job->opened : job->failures.size();
-    std::string summary = "Opened: " + std::to_string(job->opened) + ", failed: " + std::to_string(failed);
-    if (job->compare) summary = job->opened ? "Comparison requested" : "Cannot compare the selected files";
+    std::string preference;
     if (job->step == OpenJob::Step::Save) {
         using Status = OpenJob::Registry::UpdateStatus;
         auto &result = job->result;
         switch (result.status) {
         case Status::Conflict:
-            if (!result.current.valid() || dialog_->is_visible() || documents_->is_visible() || editing_name() || report_->is_visible())
-                return paste_status(summary + ". Default changed elsewhere. Your choice was not saved.");
-            job->versions[result.mime] = std::move(result.current);
-            paste_status(summary);
-            return dialog_->present("Default changed elsewhere",
-                "Replace the new default for " + result.mime + " with " + job->handlers.at(result.mime).app.name + "?", "Replace default",
-                [this, job] { queue_open(job); }); // Save only; the document is already open.
+            preference = "Default changed elsewhere. Your choice was not saved.";
+            if (result.current.valid()) {
+                job->versions[result.mime] = result.current;
+                preference += " Replace the new default for " + result.mime + " with " + job->handlers.at(result.mime).app.name + "?";
+            }
+            break;
         case Status::Failed:
-            summary += std::string(". Cannot save defaults: ") + strerror(result.error);
+            preference = std::string("Cannot save defaults: ") + strerror(result.error);
             break;
         case Status::PublishedUnsynced:
-            summary += std::string(". Defaults changed but sync failed: ") + strerror(result.error);
+            preference = std::string("Defaults changed but sync failed: ") + strerror(result.error);
             break;
         case Status::Indeterminate:
-            summary += ". Could not verify the saved defaults. Reopen settings to check.";
+            preference = "Could not verify the saved defaults. Reopen settings to check.";
             break;
         case Status::Published:
         case Status::Unchanged:
-            summary += ". Defaults saved";
             break;
         }
     }
-    if (!job->opened && job->items.size() == 1 && !job->failures.empty()) return paste_status(job->failures.front());
-    paste_status(summary);
-    if (!job->failures.empty() && !editing_name() && !dialog_->is_visible() && !documents_->is_visible() && !report_->is_visible()) {
-        FileOperations::Result report;
-        report.detail = summary;
-        report.report = std::move(job->failures);
-        show_report(std::move(report), {});
-    }
+    report_open(std::move(job), std::move(preference));
 }
+
+#include "OpenRecovery.inc"
 
 void SzponterWindow::show_apps(std::shared_ptr<OpenJob> job) {
     auto &choice = *chooser_;
@@ -6712,6 +6843,9 @@ void SzponterWindow::prompt_trash_action(bool empty) {
 }
 
 void SzponterWindow::show_report(FileOperations::Result result, FileOperations::Request retry) {
+    open_report_.reset();
+    report_->toggle_open = {};
+    report_->undo_confirmed->set_text("Undo confirmed");
     terminal_plan_.reset();
     bool recovery = result.recovery.id != 0;
     if (result.usage) {
@@ -6767,7 +6901,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         if (item.source_retained) result.report.push_back("Source retained; no automatic removal: " + item.source.path);
         if (item.sync_failed) result.report.push_back("Sync unconfirmed; publication will not be repeated: " + item.destination);
     }
-    if (chooser_->is_visible()) chooser_->cancel->on_click();
+    if (chooser_->is_visible()) cancel_open();
     report_->summary = std::move(result.detail);
     report_->groups = std::move(result.duplicates);
     report_->lines = std::move(result.report);
@@ -7460,6 +7594,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
 
     if (report_->is_visible()) {
         if (key == XK_Escape) report_->done->on_click();
+        else if (open_report_ && key == XK_space) report_->rows->on_activated(report_->rows->selected());
         else if (!report_->groups.empty()) {
             if (key == XK_k || key == XK_K) report_->choose_keeper(0);
             else if (key == XK_j || key == XK_J) report_->choose_keeper(1);
@@ -7500,7 +7635,9 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
         }
         if (queued_open_ || (opening_ && !opening_->cancelled && opening_->step != OpenJob::Step::Save) ||
             (pending_created_.filesystem && created_open_id_ && created_open_id_ == open_id_)) {
-            cancel_open();
+            if (opening_ && !queued_open_ && !opening_->compare && opening_->id == open_id_)
+                opening_->cancelled = true;
+            else cancel_open();
             update(status_);
             event.accept();
             return;

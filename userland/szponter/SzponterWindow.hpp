@@ -199,6 +199,7 @@ private:
     SzpontUI::TimerId manifest_timer_{};
     bool collection_{};
     std::optional<SzpontUI::FilePicker::OpenFile> position_source_;
+    std::optional<SzpontUI::FilePicker::OpenFile> collection_source_;
     SzpontUI::Button import_list_{"Import .files0 or .positions0…"};
     SzpontUI::Button transfer_list_{"Copy or move .files0…"};
     SzpontUI::Button collect_files_{"Collect documents from folders…"};
@@ -252,6 +253,10 @@ private:
     void open_selection(bool choose, bool compare = false);
     struct OpenJob;
     std::shared_ptr<OpenJob> opening_, queued_open_, choosing_;
+    std::shared_ptr<OpenJob> open_report_;
+    void report_open(std::shared_ptr<OpenJob> job, std::string preference = {});
+    void retry_open(bool choose);
+    void locate_open();
     unsigned long open_id_{};
     int open_event_{-1};
     void begin_open(std::vector<FileItem> items, bool choose, bool compare = false);
