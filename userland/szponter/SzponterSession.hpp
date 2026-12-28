@@ -271,11 +271,11 @@ inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
                 auto disk = lookup_view(published.views, key);
                 if (local.fields & Sort) {
                     if (!combine(original.by, edit.by, disk.by, local.by)) {
-                        const char *labels[] = {tr("Name", "Nazwa"), tr("Size", "Rozmiar"), tr("Modified", "Zmiana"), tr("Type", "Typ")};
+                        const Message labels[] = {tr("Name", "Nazwa"), tr("Size", "Rozmiar"), tr("Modified", "Zmiana"), tr("Type", "Typ")};
                         Choice choice{};
                         if (!review.decide({tr("Sort order", "Kolejność sortowania"), {}, {}, false,
-                                            std::string(labels[unsigned(edit.by)]) + " · " + key.path,
-                                            std::string(labels[unsigned(disk.by)]) + " · " + key.path}, choice))
+                                            labels[unsigned(edit.by)] + " · " + key.path,
+                                            labels[unsigned(disk.by)] + " · " + key.path}, choice))
                             return ProfileSave::Conflict;
                         if (choice == Choice::Disk) local.by = disk.by;
                     }

@@ -125,10 +125,10 @@ inline bool combine_history(const Location &base, const Location &local, const L
 
 enum class Choice { Local, Disk, Both };
 struct Conflict {
-    std::string title;
+    Message title;
     Workspace local, disk;
     bool both{};
-    std::string local_detail, disk_detail;
+    Message local_detail, disk_detail;
 };
 
 // Answers refer to one immutable local batch and one exact disk revision.

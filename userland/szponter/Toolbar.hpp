@@ -10,7 +10,7 @@ namespace Szponter {
 using namespace SzpontUI;
 
 class ToolHint : public Widget {
-    std::string label_;
+    Message label_;
     TimerId timer_{};
 public:
     ToolHint() { set_visible(false); }
@@ -19,14 +19,17 @@ public:
         if (timer_) Application::instance()->cancel_timer(std::exchange(timer_, 0));
         set_visible(false);
     }
-    void show_for(Button &source, bool keyboard) {
+    void show_for(LocalButton &source, bool keyboard) {
         hide();
         timer_ = Application::instance()->set_timeout(keyboard ? 0 : 380, [this, &source] {
             timer_ = 0;
             if (!source.is_visible() || !window() || (!source.is_hovered() && !source.is_focused())) return;
-            label_ = source.text();
+            label_ = source.caption();
             BitmapSurface scratch(1, 1);
-            int w = std::min(window()->width(), Painter(scratch).measure_text(label_, current_theme().caption_font()).width + ui_px(20));
+            Painter painter(scratch);
+            auto font = current_theme().caption_font();
+            int w = std::min(window()->width(), ui_px(20) + std::max(
+                painter.measure_text(label_.en, font).width, painter.measure_text(label_.pl, font).width));
             Rect r = source.bounds();
             int h = ui_px(28), y = r.bottom() + ui_px(4);
             if (y + h > window()->height()) y = r.y - h - ui_px(4);
@@ -42,7 +45,7 @@ public:
     }
 };
 
-class ToolButton : public Button {
+class ToolButton : public LocalButton {
     const Segment *lines_{};
     size_t count_{};
     BitmapSurface image_;
@@ -78,8 +81,8 @@ class ToolButton : public Button {
     }
 public:
     template<size_t N>
-    ToolButton(ToolHint &hint, std::string name, const Segment (&icon)[N])
-        : Button(std::move(name)), lines_(icon), count_(N), hint_(hint) {}
+    ToolButton(ToolHint &hint, Message name, const Segment (&icon)[N])
+        : LocalButton(std::move(name)), lines_(icon), count_(N), hint_(hint) {}
     template<size_t N> void set_icon(const Segment (&icon)[N]) {
         lines_ = icon;
         count_ = N;

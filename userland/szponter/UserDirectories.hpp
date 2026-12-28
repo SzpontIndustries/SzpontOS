@@ -14,7 +14,7 @@
 
 namespace Szponter::UserDirectories {
 
-using Places = std::vector<std::pair<std::string, std::string>>;
+using Places = std::vector<std::pair<size_t, std::string>>;
 struct Spec { const char *key, *label, *pl; };
 inline constexpr Spec specs[] = {
     {"DESKTOP", "Desktop", "Pulpit"}, {"DOCUMENTS", "Documents", "Dokumenty"},
@@ -211,7 +211,7 @@ class Monitor {
             // Multiple XDG roles may share a single sidebar shortcut.
             if (!strcmp(specs[i].key, "TEMPLATES")) templates = target;
             if (seen.insert(target).second)
-                out.emplace_back(polish() ? specs[i].pl : specs[i].label, std::move(target));
+                out.emplace_back(i, std::move(target));
         }
         return settings_matches(path_.c_str(), &expected) && attached(parent);
     }

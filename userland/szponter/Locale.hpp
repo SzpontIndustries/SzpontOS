@@ -1,34 +1,54 @@
 #pragma once
 
 #include <cerrno>
-#include <cstdlib>
+#include <SzpontUI/Theme/Theme.hpp>
 #include <cstring>
 #include <string>
 #include <string_view>
 
 namespace Szponter {
 
-// Match FilePicker's message locale, independently of X11's LC_CTYPE.
-// The login environment is shared by all windows and operation workers.
 inline bool polish() {
-    static const bool selected = [] {
-        for (auto key : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
-            const char *value = std::getenv(key);
-            if (value && *value) return std::string_view(value) == "pl_PL.UTF-8";
-        }
-        return false;
-    }();
-    return selected;
+    return SzpontUI::ThemeManager::instance().region()->messages == "pl_PL.UTF-8";
 }
 
-// Select literals before interpolating paths, application names or user text.
+// Keep both renderings across worker handoffs. Plain strings are opaque data:
+// even a filename identical to a translated label is copied verbatim.
+struct Message {
+    std::string en, pl;
+    Message() = default;
+    Message(const char *data) : en(data), pl(data) {}
+    Message(std::string data) : en(data), pl(std::move(data)) {}
+    Message(std::string english, std::string polish_text)
+        : en(std::move(english)), pl(std::move(polish_text)) {}
+    const std::string &text() const { return polish() ? pl : en; }
+    operator const std::string &() const { return text(); }
+    operator std::string_view() const { return text(); }
+    bool operator==(const Message &other) const { return en == other.en && pl == other.pl; }
+    void set_mark(bool marked) {
+        if (en.size() < 3 || pl.size() < 3 || en.front() != '[' || pl.front() != '[') return;
+        en[1] = pl[1] = marked ? 'x' : ' ';
+    }
+    bool empty() const { return en.empty() && pl.empty(); }
+    void clear() { en.clear(); pl.clear(); }
+    Message &operator+=(const Message &part) {
+        en += part.en;
+        pl += part.pl;
+        return *this;
+    }
+    friend Message operator+(Message left, const Message &right) {
+        left += right;
+        return left;
+    }
+};
+
 template<size_t N, size_t M>
-inline const char *tr(const char (&en)[N], const char (&pl)[M]) {
-    return polish() ? pl : en;
+inline Message tr(const char (&en)[N], const char (&pl)[M]) {
+    return {en, pl};
 }
 
 // Only scan the template. A filename containing e.g. "%2" is always opaque.
-inline std::string message_text(std::string_view pattern, std::string_view first,
+inline std::string interpolate(std::string_view pattern, std::string_view first,
                                 std::string_view second = {}) {
     std::string result;
     result.reserve(pattern.size() + first.size() + second.size());
@@ -41,8 +61,11 @@ inline std::string message_text(std::string_view pattern, std::string_view first
     return result;
 }
 
-inline const char *error_text(int code) {
-    if (!polish()) return strerror(code);
+inline Message message_text(const Message &pattern, std::string_view first, std::string_view second = {}) {
+    return {interpolate(pattern.en, first, second), interpolate(pattern.pl, first, second)};
+}
+
+inline const char *polish_error(int code) {
     switch (code) {
         case ENOENT: return "Nie ma takiego pliku ani katalogu";
         case EACCES: return "Brak uprawnień";
@@ -70,5 +93,7 @@ inline const char *error_text(int code) {
         default: return strerror(code);
     }
 }
+
+inline Message error_text(int code) { return {strerror(code), polish_error(code)}; }
 
 } // namespace Szponter

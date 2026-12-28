@@ -61,7 +61,7 @@ inline bool current(const File &file) {
            !szpont_lversion(file.path.c_str(), &now) && matches(now, file.version);
 }
 
-inline int load(const File &source, std::vector<Record> &files, std::string &issue) {
+inline int load(const File &source, std::vector<Record> &files, Message &issue) {
     if (!current(source)) return EAGAIN;
     int fd = open(source.path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
     if (fd < 0) return errno;
@@ -99,7 +99,7 @@ inline int load(const File &source, std::vector<Record> &files, std::string &iss
         if (files.size() == max_paths) return EFBIG;
         Record record{};
         record.ordinal = files.size() + 1;
-        auto invalid = [&](const char *reason) {
+        auto invalid = [&](const Message &reason) {
             issue = tr("Record ", "Wpis ") + std::to_string(record.ordinal) + ": " + reason;
             return EINVAL;
         };

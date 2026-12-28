@@ -50,7 +50,7 @@ public:
             last_ = job_->result;
             bool readable = last_ == ProfileSave::Saved || last_ == ProfileSave::PublishedUnsynced;
             if (last_ == ProfileSave::Conflict) report_conflict();
-            else if (!readable) fprintf(stderr, tr("szponter: could not recover session; preserving saved workspace\n", "szponter: nie odzyskano sesji; zachowano zapisany obszar roboczy\n"));
+            else if (!readable) fprintf(stderr, tr("szponter: could not recover session; preserving saved workspace\n", "szponter: nie odzyskano sesji; zachowano zapisany obszar roboczy\n").text().c_str());
             base_ = std::move(job_->original);
             profile_ = std::move(job_->loaded);
             job_.reset();
@@ -63,13 +63,13 @@ public:
                 const auto &path = request->open_parent ? request->parent_path : hit.path;
                 const auto &expected = request->open_parent ? hit.parent : hit.version;
                 if (int error = open(path, &expected, request)) {
-                    fprintf(stderr, tr("szponter: cannot open approved directory '%s': %s\n", "szponter: nie można otworzyć zatwierdzonego katalogu '%s': %s\n"), path.c_str(), error_text(error));
+                    fprintf(stderr, tr("szponter: cannot open approved directory '%s': %s\n", "szponter: nie można otworzyć zatwierdzonego katalogu '%s': %s\n").text().c_str(), path.c_str(), error_text(error).text().c_str());
                     return app_.quit(Launch::stale_result);
                 }
             } else if (argc > 1) {
                 for (int i = 1; i < argc; ++i) {
                     if (int error = open(argv[i]))
-                        fprintf(stderr, tr("szponter: cannot open directory '%s': %s\n", "szponter: nie można otworzyć katalogu '%s': %s\n"), argv[i], error_text(error));
+                        fprintf(stderr, tr("szponter: cannot open directory '%s': %s\n", "szponter: nie można otworzyć katalogu '%s': %s\n").text().c_str(), argv[i], error_text(error).text().c_str());
                 }
                 if (windows_.empty()) return app_.quit(1);
             } else if (profile_.restore && !space.windows.empty()) {
@@ -84,7 +84,17 @@ public:
                 if (closing_.empty()) flush(false);
             });
         });
+        auto &regions = ThemeManager::instance().region_changed;
+        bool pl = polish();
+        auto connection = regions.connect([this, &pl](const auto &region) {
+            bool next = region->messages == "pl_PL.UTF-8";
+            if (pl == next) return;
+            pl = next;
+            if (first_) first_->refresh_language();
+            for (auto &[id, window] : windows_) window->refresh_language();
+        });
         int result = app_.exec();
+        regions.disconnect(connection);
         app_.cancel_timer(timer_);
         if (close_timer_) app_.cancel_timer(close_timer_);
         if (grace_) app_.cancel_timer(grace_);
@@ -271,7 +281,7 @@ private:
     }
 
     void report_conflict() {
-        fprintf(stderr, tr("szponter: session recovery conflict: invalid journal, changed profile or replaced directory; will retry\n", "szponter: konflikt odzyskiwania sesji: błędny dziennik, zmieniony profil lub podmieniony katalog; próba zostanie ponowiona\n"));
+        fprintf(stderr, tr("szponter: session recovery conflict: invalid journal, changed profile or replaced directory; will retry\n", "szponter: konflikt odzyskiwania sesji: błędny dziennik, zmieniony profil lub podmieniony katalog; próba zostanie ponowiona\n").text().c_str());
     }
 
     void committed(Session::Job &job) {
@@ -422,7 +432,7 @@ int main(int argc, char *argv[]) {
     bool approved = Launch::DirectoryRequest::requested(argc, argv);
     if (approved && (!request.parse(argc, argv) ||
         (!request.selection_fd.empty() && !RevealSelection::receive(request, selection)))) {
-        fprintf(stderr, tr("szponter: invalid directory request\n", "szponter: błędne żądanie otwarcia katalogu\n"));
+        fprintf(stderr, tr("szponter: invalid directory request\n", "szponter: błędne żądanie otwarcia katalogu\n").text().c_str());
         return Launch::stale_result;
     }
     Application app(argc, argv);

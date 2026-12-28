@@ -1,4 +1,5 @@
 #pragma once
+#include "Locale.hpp"
 
 #include <string>
 #include <vector>
@@ -79,7 +80,7 @@ struct Comparison {
     };
     struct Row {
         Side sides[2];
-        std::string status;
+        Message status;
         bool selectable{}, selected{};
         unsigned from{}; // Source side, also for a missing directory's creation.
         bool skip{}, marked{}; // Explicit omission and transient group membership.
@@ -103,7 +104,7 @@ enum class PropertyState { Success, Denied, Changed, Skipped, Cancelled, Failed 
 struct PropertyEntry {
     Properties item;
     file_version_t parent{};
-    std::string problem, outcome;
+    Message problem, outcome;
     PropertyState state{PropertyState::Skipped};
     bool editable{};
 };
@@ -131,7 +132,7 @@ struct Conflict {
     bool folders{};
     Content content{};
     std::string encoding{};
-    std::vector<std::string> preview{};
+    std::vector<Message> preview{};
     bool keep_only{};
     bool reversible_move{};
 };
@@ -179,12 +180,14 @@ struct Capacity {
 struct HistoryEntry {
     unsigned long id{}, revision{};
     size_t count{};
-    std::string label{};
+    Message label{};
+    std::string rename_directory{};
 };
 
 struct PendingTransfer {
     Source source; // Version observed at review, never inferred from a name on retry.
-    std::string target, issue;
+    std::string target;
+    Message issue;
     bool selected{}, changed{}, redirectable{};
     bool split_merge{};
     std::shared_ptr<TransferPlan> replacement{};
@@ -200,7 +203,7 @@ struct LinkProposal {
 struct Result {
     bool ok{false};
     int error{0};
-    std::string detail;
+    Message detail;
     bool conflict{false};
     bool published{false};
     bool partial{false};
@@ -208,7 +211,7 @@ struct Result {
     bool cleanup_failed{false};
     std::vector<std::string> published_paths{};
     file_version_t emptied{};
-    std::vector<std::string> report{};
+    std::vector<Message> report{};
     file_version_t created{};
     std::string published_name{};
     bool sync_failed{};

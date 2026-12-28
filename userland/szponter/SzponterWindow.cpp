@@ -42,6 +42,22 @@ using FileOperations::Decision;
 
 namespace {
 
+// FilePicker translates its own controls. Its caller-supplied caption can
+// contain a directory, so keep it separate from the picker's literal catalog.
+class LocalPicker final : public FilePicker {
+    Message caption_;
+    ConnectionId connection_;
+public:
+    LocalPicker(Message caption, bool save, const std::string &initial, SzpontUI::Window *parent)
+        : FilePicker(caption.en, save, initial, parent), caption_(std::move(caption)) {
+        set_title(caption_);
+        connection_ = ThemeManager::instance().region_changed.connect([this](const auto &) {
+            set_title(caption_);
+        });
+    }
+    ~LocalPicker() override { ThemeManager::instance().region_changed.disconnect(connection_); }
+};
+
 constexpr char private_files[] = "application/x-szponter-file-v1";
 constexpr char search_cut[] = "application/x-szponter-search-cut-v1";
 constexpr char gnome_files[] = "x-special/gnome-copied-files";
@@ -183,11 +199,11 @@ std::string file_size(size_t bytes) {
     return text;
 }
 
-std::string space_text(FileOperations::SpaceState state, bool known, size_t required, size_t available) {
+Message space_text(FileOperations::SpaceState state, bool known, size_t required, size_t available) {
     using FileOperations::SpaceState;
     if (state == SpaceState::None) return {};
     if (!known) return tr("Space statistics unavailable", "Brak statystyk miejsca");
-    return std::string(state == SpaceState::Shortage ? tr("Insufficient space · ", "Za mało miejsca · ") : "") +
+    return Message(state == SpaceState::Shortage ? tr("Insufficient space · ", "Za mało miejsca · ") : "") +
            message_text(tr("~%1 needed · %2 available", "Potrzeba ~%1 · dostępne %2"),
                         file_size(required), file_size(available));
 }
@@ -262,7 +278,7 @@ public:
             char date[32];
             auto modified = localtime_r(&when, &local) && strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local)
                 ? std::string(date) : std::to_string(when);
-            auto type = folders ? std::string(tr("Folder", "Katalog")) : std::to_string(doc.size) + tr(" bytes", " bajtów");
+            auto type = folders ? tr("Folder", "Katalog") : std::to_string(doc.size) + tr(" bytes", " bajtów");
             painter.draw_text({x, y + ui_px(26), w, ui_px(26)}, type + tr(" · Modified ", " · Zmieniono ") + modified,
                               theme.default_font(), theme.text_secondary());
         }
@@ -278,13 +294,13 @@ public:
     }
 
     bool folders{};
-    std::shared_ptr<Button> buttons[5]{std::make_shared<Button>(tr("Cancel", "Anuluj")), std::make_shared<Button>(tr("Skip", "Pomiń")),
-                                      std::make_shared<Button>(tr("Keep both", "Zachowaj oba")), std::make_shared<Button>(tr("Replace", "Zastąp")),
-                                      std::make_shared<Button>(tr("Skip all byte-identical files in this transfer", "Pomiń wszystkie identyczne bajtowo pliki w tym transferze"))};
+    std::shared_ptr<LocalButton> buttons[5]{std::make_shared<LocalButton>(tr("Cancel", "Anuluj")), std::make_shared<LocalButton>(tr("Skip", "Pomiń")),
+                                      std::make_shared<LocalButton>(tr("Keep both", "Zachowaj oba")), std::make_shared<LocalButton>(tr("Replace", "Zastąp")),
+                                      std::make_shared<LocalButton>(tr("Skip all byte-identical files in this transfer", "Pomiń wszystkie identyczne bajtowo pliki w tym transferze"))};
 private:
     Rect card;
-    std::string title, summary;
-    std::vector<std::string> preview;
+    Message title, summary;
+    std::vector<Message> preview;
     FileOperations::Document documents[2];
 };
 
@@ -323,19 +339,19 @@ public:
 
     Rect card;
     std::string filename;
-    std::shared_ptr<ListBox> programs{std::make_shared<ListBox>()};
-    std::shared_ptr<Switch> remember{std::make_shared<Switch>()};
-    std::shared_ptr<Button> cancel{std::make_shared<Button>(tr("Cancel", "Anuluj"))};
-    std::shared_ptr<Button> open{std::make_shared<Button>(tr("Open", "Otwórz"))};
+    std::shared_ptr<LocalList> programs{std::make_shared<LocalList>()};
+    std::shared_ptr<LocalSwitch> remember{std::make_shared<LocalSwitch>()};
+    std::shared_ptr<LocalButton> cancel{std::make_shared<LocalButton>(tr("Cancel", "Anuluj"))};
+    std::shared_ptr<LocalButton> open{std::make_shared<LocalButton>(tr("Open", "Otwórz"))};
 };
 
-static std::vector<ListEntry> wrapped_rows(const std::vector<std::string> &lines, int width,
+static std::vector<ListEntry> wrapped_rows(const std::vector<Message> &lines, int width,
                                            std::vector<size_t> *line_numbers = nullptr) {
     std::vector<ListEntry> entries;
     if (line_numbers) line_numbers->clear();
     int columns = std::max(8, width / ui_px(12));
     for (size_t index = 0; index < lines.size(); ++index) {
-        const auto &line = lines[index];
+        const auto &line = lines[index].text();
         size_t at = 0;
         auto chunk = [&] {
             size_t start = at;
@@ -423,7 +439,7 @@ public:
             if (index >= pending.pending_transfers.size()) return;
             auto &choice = pending.pending_transfers[index];
             choice.selected = !choice.selected;
-            lines[index + 1][1] = choice.selected ? 'x' : ' ';
+            lines[index + 1].set_mark(choice.selected);
             arrange(bounds());
             update();
         });
@@ -478,7 +494,7 @@ public:
                 auto first = std::lower_bound(line_numbers.begin(), line_numbers.end(), line);
                 rows->set_selected(int(first - line_numbers.begin()));
             }
-        } else rows->set_entries(wrapped_rows(lines, w - 4 * pad));
+        } else rows->set_entries(wrapped_rows(lines, w - 4 * pad), true);
     }
 
     std::vector<FileOperations::DiskUsage::Branch> &usage_rows() {
@@ -514,11 +530,11 @@ public:
                 (entry.folder ? "/" : "") + (entry.errors ? tr(" · incomplete", " · niepełne") : "") +
                 (entry.links > 1 ? tr(" · names: ", " · nazw: ") + std::to_string(entry.links) + tr(" (reclaim 0 B)", " (odzysk 0 B)") : ""));
         }
-        lines[usage_first - 1] = std::string(usage_files ? tr("Files (one name each): ", "Pliki (po jednej nazwie): ") : tr("Branches: ", "Gałęzie: ")) +
+        lines[usage_first - 1] = Message(usage_files ? tr("Files (one name each): ", "Pliki (po jednej nazwie): ") : tr("Branches: ", "Gałęzie: ")) +
             std::to_string(entries.size()) + " / " + std::to_string(usage_files ? usage.files.count : usage.largest.count) +
             " · top " + std::to_string(FileOperations::DiskUsage::Ranking::limit) + tr(" in both rankings", " obu rankingów") +
             (usage_logical ? tr(" · on disk / logical ↓", " · na dysku / logicznie ↓") : tr(" · on disk ↓ / logical", " · na dysku ↓ / logicznie")) + tr(" · Enter selects", " · Enter zaznacza");
-        summary = std::string(usage.errors ? tr("Partial scan", "Skan częściowy") : tr("Disk usage", "Zajętość")) + tr(" · selected: ", " · zaznaczono: ") + std::to_string(marked);
+        summary = Message(usage.errors ? tr("Partial scan", "Skan częściowy") : tr("Disk usage", "Zajętość")) + tr(" · selected: ", " · zaznaczono: ") + std::to_string(marked);
         if (usage_files && marked) summary += tr(" · after emptying Trash: ~", " · po opróżnieniu Kosza: ~") + file_size(bytes);
     }
 
@@ -554,7 +570,7 @@ public:
             if (row.skip) ++omitted;
             if (index++ / page_size != page) continue;
             bool enabled = row.selectable || (recovery && row.state == FileOperations::Comparison::State::Pending);
-            std::string prefix = enabled ? row.marked ? "[x] " : "[ ] " : "· ";
+            Message prefix = enabled ? row.marked ? "[x] " : "[ ] " : "· ";
             if (row.skip) prefix += tr("Skip · ", "Pomiń · ");
             else if (row.selected || row.state == FileOperations::Comparison::State::Done)
                 prefix += row.from ? "B → A · " : "A → B · ";
@@ -615,9 +631,9 @@ public:
                 auto &c = result.capacity;
                 if (result.second_capacity.state != SpaceState::None) {
                     auto describe = [](const char *label, const Capacity &pool) {
-                        std::string text = label;
+                        Message text = label;
                         if (pool.state == SpaceState::Shortage) text += tr("No space · ", "Brak miejsca · ");
-                        text += pool.blocks_known ? file_size(pool.required) + " / " + file_size(pool.available) : tr("Space unknown", "Miejsce nieznane");
+                        text += pool.blocks_known ? Message(file_size(pool.required)) + " / " + file_size(pool.available) : tr("Space unknown", "Miejsce nieznane");
                         return text + tr(" · Inodes: ", " · I-węzły: ") + (pool.nodes_known ? std::to_string(pool.nodes) + "/" + std::to_string(pool.free_nodes) : "?");
                     };
                     balance = describe("A: ", c);
@@ -750,12 +766,12 @@ public:
     }
 
     Rect card;
-    std::string summary;
-    std::vector<std::string> lines;
+    Message summary;
+    std::vector<Message> lines;
     std::vector<FileOperations::DuplicateGroup> groups;
     std::vector<size_t> line_numbers;
     std::vector<FileOperations::DuplicateGroup> deferred_groups;
-    std::vector<std::string> duplicate_log;
+    std::vector<Message> duplicate_log;
     size_t reclaimable{};
     unsigned long duplicate_recovery{};
     bool confirming_duplicates{};
@@ -764,27 +780,27 @@ public:
     bool reviewing{};
     std::vector<FileOperations::Comparison::Row *> changes;
     size_t page{};
-    std::shared_ptr<Button> earlier{std::make_shared<Button>("‹")};
-    std::shared_ptr<Button> later{std::make_shared<Button>("›")};
-    std::shared_ptr<Button> direction{std::make_shared<Button>()};
-    std::shared_ptr<Button> decision[3]{std::make_shared<Button>("A → B"), std::make_shared<Button>("B → A"),
-                                        std::make_shared<Button>(tr("Skip", "Pomiń"))};
-    std::shared_ptr<Button> rescan{std::make_shared<Button>(tr("Compare again", "Porównaj ponownie"))};
-    std::shared_ptr<Button> recalculate{std::make_shared<Button>(tr("Recalculate", "Przelicz"))};
-    std::shared_ptr<Button> undo_confirmed{std::make_shared<Button>(tr("Undo confirmed", "Cofnij potwierdzone"))};
+    std::shared_ptr<LocalButton> earlier{std::make_shared<LocalButton>("‹")};
+    std::shared_ptr<LocalButton> later{std::make_shared<LocalButton>("›")};
+    std::shared_ptr<LocalButton> direction{std::make_shared<LocalButton>()};
+    std::shared_ptr<LocalButton> decision[3]{std::make_shared<LocalButton>("A → B"), std::make_shared<LocalButton>("B → A"),
+                                        std::make_shared<LocalButton>(tr("Skip", "Pomiń"))};
+    std::shared_ptr<LocalButton> rescan{std::make_shared<LocalButton>(tr("Compare again", "Porównaj ponownie"))};
+    std::shared_ptr<LocalButton> recalculate{std::make_shared<LocalButton>(tr("Recalculate", "Przelicz"))};
+    std::shared_ptr<LocalButton> undo_confirmed{std::make_shared<LocalButton>(tr("Undo confirmed", "Cofnij potwierdzone"))};
     FileOperations::Executor probe;
     TimerId balance_timer{};
     bool has_selection{}, balance_ready{}, restart_probe{};
-    std::string balance, resources;
+    Message balance, resources;
     std::vector<std::pair<size_t, size_t>> documents;
     FileOperations::Request pending{};
     bool recheck{};
     std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> done{std::make_shared<Button>(tr("Close", "Zamknij"))};
-    std::shared_ptr<Button> retry{std::make_shared<Button>(tr("Retry failed", "Ponów nieudane"))};
-    std::shared_ptr<Button> discard{std::make_shared<Button>(tr("Forget undo", "Usuń z historii"))};
-    std::shared_ptr<TextBox> folder{std::make_shared<TextBox>()};
-    std::shared_ptr<Button> redirect{std::make_shared<Button>(tr("Change destination", "Zmień cel"))};
+    std::shared_ptr<LocalButton> done{std::make_shared<LocalButton>(tr("Close", "Zamknij"))};
+    std::shared_ptr<LocalButton> retry{std::make_shared<LocalButton>(tr("Retry failed", "Ponów nieudane"))};
+    std::shared_ptr<LocalButton> discard{std::make_shared<LocalButton>(tr("Forget undo", "Usuń z historii"))};
+    std::shared_ptr<LocalInput> folder{std::make_shared<LocalInput>()};
+    std::shared_ptr<LocalButton> redirect{std::make_shared<LocalButton>(tr("Change destination", "Zmień cel"))};
 };
 
 class PropertyPanel final : public Widget {
@@ -796,7 +812,7 @@ public:
         previous->on_click.connect([this] { if (first) { first -= page_size; refresh(); } });
         next->on_click.connect([this] { if (first + page_size < entries.size()) { first += page_size; refresh(); } });
         for (int i = 0; i < 9; ++i) {
-            bits[i] = std::make_shared<Button>("");
+            bits[i] = std::make_shared<LocalButton>("");
             bits[i]->on_click.connect([this, i] {
                 edit.cycle(0400 >> i);
                 update_apply();
@@ -826,7 +842,7 @@ public:
         if (!entry.outcome.empty()) lines.push_back(entry.outcome);
         if (!entry.problem.empty()) lines.push_back(entry.problem);
         if (!mode) return;
-        const char *type = S_ISDIR(mode) ? tr("Folder", "Katalog") : S_ISREG(mode) ? tr("Regular file", "Plik zwykły") : S_ISLNK(mode) ? tr("Symbolic link", "Dowiązanie symboliczne") :
+        Message type = S_ISDIR(mode) ? tr("Folder", "Katalog") : S_ISREG(mode) ? tr("Regular file", "Plik zwykły") : S_ISLNK(mode) ? tr("Symbolic link", "Dowiązanie symboliczne") :
             S_ISCHR(mode) ? tr("Character device", "Urządzenie znakowe") : S_ISBLK(mode) ? tr("Block device", "Urządzenie blokowe") : S_ISFIFO(mode) ? tr("Pipe", "Potok") : tr("Socket", "Gniazdo");
         auto date = [](time_t t) -> std::string {
             struct tm local{};
@@ -846,7 +862,7 @@ public:
             if (i % 3 == 2 && (mode & (04000 >> (i / 3))))
                 rights[i] = i == 8 ? (enabled ? 't' : 'T') : (enabled ? 's' : 'S');
         }
-        lines.push_back(std::string(tr("Type: ", "Typ: ")) + type + tr(" · Links: ", " · Dowiązania: ") + std::to_string(st.st_nlink));
+        lines.push_back(tr("Type: ", "Typ: ") + type + tr(" · Links: ", " · Dowiązania: ") + std::to_string(st.st_nlink));
         if (S_ISLNK(mode)) lines.push_back(tr("Target: ", "Cel: ") + item.target);
         if (!S_ISDIR(mode)) lines.push_back(tr("Size: ", "Rozmiar: ") + std::to_string(st.st_size) + " B");
         lines.push_back(tr("Owner: ", "Właściciel: ") + owner + tr("   Group: ", "   Grupa: ") + group);
@@ -911,7 +927,7 @@ public:
         }
         int top = card.y + ui_px(44) + (progress.empty() ? 0 : ui_px(26));
         rows->set_bounds({x, top, inner, std::max(1, y - top)});
-        rows->set_entries(wrapped_rows(lines, inner - 2 * pad));
+        rows->set_entries(wrapped_rows(lines, inner - 2 * pad), true);
     }
 
     void on_paint(Painter &painter) override {
@@ -922,7 +938,7 @@ public:
         painter.draw_text({x, card.y + ui_px(6), w, ui_px(36)}, tr("Properties", "Właściwości"), theme.title_font(), theme.text_primary());
         painter.draw_text({x, card.y + ui_px(40), w, ui_px(26)}, progress, theme.default_font(),
                           issue.empty() ? theme.text_primary() : theme.danger());
-        const char *labels[] = {tr("Owner", "Właściciel"), tr("Group", "Grupa"), tr("Others", "Pozostali")};
+        const Message labels[] = {tr("Owner", "Właściciel"), tr("Group", "Grupa"), tr("Others", "Pozostali")};
         if (edit.eligible) for (int i = 0; i < 3; ++i) {
             auto rect = bits[i * 3]->bounds();
             painter.draw_text({x, rect.y, ui_px(106), rect.height}, labels[i], theme.default_font(), theme.text_primary());
@@ -934,18 +950,18 @@ public:
     size_t first{};
     unsigned long generation{};
     FileOperations::Source directory;
-    std::shared_ptr<Button> previous{std::make_shared<Button>("<")}, next{std::make_shared<Button>(">")};
+    std::shared_ptr<LocalButton> previous{std::make_shared<LocalButton>("<")}, next{std::make_shared<LocalButton>(">")};
     std::vector<PropertyEntry> entries;
-    std::shared_ptr<Button> links{std::make_shared<Button>(tr("Find links…", "Znajdź dowiązania…"))};
+    std::shared_ptr<LocalButton> links{std::make_shared<LocalButton>(tr("Find links…", "Znajdź dowiązania…"))};
     PermissionEdit edit;
     bool scanning{};
-    std::string progress, issue, notice;
-    std::vector<std::string> lines;
+    Message progress, issue, notice;
+    std::vector<Message> lines;
     std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> bits[9];
-    std::shared_ptr<Button> stop{std::make_shared<Button>(tr("Cancel", "Anuluj"))};
-    std::shared_ptr<Button> apply{std::make_shared<Button>(tr("Apply permissions", "Zastosuj prawa"))};
-    std::shared_ptr<Button> done{std::make_shared<Button>(tr("Close", "Zamknij"))};
+    std::shared_ptr<LocalButton> bits[9];
+    std::shared_ptr<LocalButton> stop{std::make_shared<LocalButton>(tr("Cancel", "Anuluj"))};
+    std::shared_ptr<LocalButton> apply{std::make_shared<LocalButton>(tr("Apply permissions", "Zastosuj prawa"))};
+    std::shared_ptr<LocalButton> done{std::make_shared<LocalButton>(tr("Close", "Zamknij"))};
 };
 
 struct SzponterWindow::Navigation {
@@ -1068,7 +1084,7 @@ struct SzponterWindow::OpenJob {
     std::vector<std::string> types, prompts;
     Registry::Versions versions;
     Registry::Choices choices;
-    std::vector<std::string> failures;
+    std::vector<Message> failures;
     size_t opened{};
     pthread_t thread{};
     int event{-1};
@@ -1080,7 +1096,8 @@ struct SzponterWindow::OpenJob {
     struct Outcome {
         size_t original{}, item{}, line{}, column{}, nano{};
         std::shared_ptr<const FileItem> source;
-        std::string application, reason;
+        std::string application;
+        Message reason;
         State state{State::Pending};
         bool marked{}, relocated{};
         std::shared_ptr<const Document> target{};
@@ -1090,12 +1107,12 @@ struct SzponterWindow::OpenJob {
             if (!app.id.empty() && app.id != app.name) application += " (" + app.id + ")";
         }
 
-        void reject(std::string why) {
+        void reject(Message why) {
             state = State::Rejected;
             reason = std::move(why);
         }
-        std::string label() const {
-            std::string text = marked ? "[x] #" : "[ ] #";
+        Message label() const {
+            Message text = marked ? "[x] #" : "[ ] #";
             text += std::to_string(source->record ? source->record : original + 1) + " " +
                     FileOperations::encode_path(source->full_path);
             if (line) text += ":" + std::to_string(line) + ":" + std::to_string(column);
@@ -1110,7 +1127,7 @@ struct SzponterWindow::OpenJob {
     std::vector<Outcome> outcomes;
     std::vector<size_t> active, report_rows;
     bool retrying{};
-    std::string stopped;
+    Message stopped;
 
     void prepare() {
         for (size_t i = 0; i < items.size(); ++i) {
@@ -1133,7 +1150,7 @@ struct SzponterWindow::OpenJob {
         return !stat(item.full_path.c_str(), &now) && now.st_dev == item.target_device && now.st_ino == item.target_inode;
     }
 
-    void fail(size_t i, const std::string &reason) {
+    void fail(size_t i, const Message &reason) {
         outcomes[active[i]].reject(reason);
         types[i].clear();
     }
@@ -1198,7 +1215,7 @@ struct SzponterWindow::OpenJob {
                     if (choose) prompts.push_back(mime);
                 }
             }
-            if (handler.error) fail(i, std::string(tr("Cannot read application associations: ", "Nie można odczytać skojarzeń aplikacji: ")) + error_text(handler.error));
+            if (handler.error) fail(i, tr("Cannot read application associations: ", "Nie można odczytać skojarzeń aplikacji: ") + error_text(handler.error));
             else if (handler.apps.empty()) fail(i, tr("No available application for ", "Brak dostępnej aplikacji dla ") + mime);
             else {
                 types[i] = mime;
@@ -1212,7 +1229,7 @@ struct SzponterWindow::OpenJob {
         bool images = false;
         for (const auto &item : items) {
             if (cancelled) return;
-            auto reject = [&](const char *reason) { failures.push_back(item.full_path + ": " + reason); };
+            auto reject = [&](const Message &reason) { failures.push_back(item.full_path + ": " + reason); };
             if (access(item.full_path.c_str(), R_OK)) return reject(error_text(errno));
             if (item.broken_symlink || !S_ISREG(item.mode)) return reject(tr("Expected a readable regular file.", "Wymagany czytelny plik zwykły."));
             file_version_t parent{};
@@ -1253,7 +1270,7 @@ struct SzponterWindow::OpenJob {
         if (position_source && !DocumentManifest::current(*position_source)) failures.push_back(tr("Position list changed. Import it again.", "Lista pozycji zmieniła się. Importuj ponownie."));
         else if (!directory_matches(cwd, directory)) failures.push_back(tr("Folder replaced. Select again.", "Katalog podmieniony. Wybierz ponownie."));
         else if (!SzpontDesktop::DocumentLaunch::attach(args, pair) || App::launch_command(std::move(args), cwd) < 0)
-            failures.push_back(std::string(images ? tr("Cannot start SzpontView: ", "Nie można uruchomić SzpontView: ") : tr("Cannot start SzpontEdit: ", "Nie można uruchomić SzpontEdit: ")) + error_text(errno));
+            failures.push_back(Message(images ? tr("Cannot start SzpontView: ", "Nie można uruchomić SzpontView: ") : tr("Cannot start SzpontEdit: ", "Nie można uruchomić SzpontEdit: ")) + error_text(errno));
         else opened = 2;
     }
 
@@ -1511,7 +1528,7 @@ struct SzponterWindow::Repair {
         Session::Directory old, target;
         size_t window{}, index{};
         bool available{}, bookmark{}, tree{}, enabled{}, checked{};
-        std::string label, status;
+        Message label, status;
     };
     std::vector<Row> rows;
     std::string preferred, root;
@@ -1522,12 +1539,13 @@ struct SzponterWindow::Repair {
     bool saved_session{};
     void survey(const DirectoryBookmarks::Bookmarks &marks);
     void map();
-    void execute(DirectoryBookmarks::Job &job);
-    void transfer(DirectoryBookmarks::Job &job);
+    void execute(BookmarkEdit &job);
+    void transfer(BookmarkEdit &job);
 };
 
 struct SzponterWindow::BookmarkEdit : DirectoryBookmarks::Job {
     std::shared_ptr<Repair> repair;
+    Message notice;
     pthread_t thread{};
     std::atomic<bool> done{};
 
@@ -1535,9 +1553,9 @@ struct SzponterWindow::BookmarkEdit : DirectoryBookmarks::Job {
         auto &edit = *static_cast<BookmarkEdit *>(arg);
         try {
             if (edit.repair) edit.repair->execute(edit);
-            else edit.execute();
+            else { edit.execute(); edit.notice = std::move(edit.error); }
         }
-        catch (const std::bad_alloc &) { edit.loaded = false; edit.error = tr("Out of memory", "Brak pamięci"); }
+        catch (const std::bad_alloc &) { edit.loaded = false; edit.notice = tr("Out of memory", "Brak pamięci"); }
         edit.done = true;
         return nullptr;
     }
@@ -1547,15 +1565,16 @@ struct SzponterWindow::BookmarkEdit : DirectoryBookmarks::Job {
 class SavedSearchPanel final : public Widget {
     using Job = SavedSearches::Job;
     using Definition = SavedSearches::Definition;
-    using Btn = std::shared_ptr<Button>;
-    Btn create = std::make_shared<Button>(tr("New from here", "Nowe tutaj")), save = std::make_shared<Button>(tr("Save", "Zapisz")),
-        remove = std::make_shared<Button>(tr("Delete…", "Usuń…")), bind = std::make_shared<Button>(tr("Use this folder…", "Użyj tego katalogu…")),
-        contents = std::make_shared<Button>(tr("Document text", "Tekst dokumentu")), exact = std::make_shared<Button>(tr("Match case", "Uwzględnij wielkość liter")),
-        hidden = std::make_shared<Button>(tr("Include hidden", "Uwzględnij ukryte"));
-    std::shared_ptr<TextBox> name = std::make_shared<TextBox>(), query = std::make_shared<TextBox>();
+    using Btn = std::shared_ptr<LocalButton>;
+    Btn create = std::make_shared<LocalButton>(tr("New from here", "Nowe tutaj")), save = std::make_shared<LocalButton>(tr("Save", "Zapisz")),
+        remove = std::make_shared<LocalButton>(tr("Delete…", "Usuń…")), bind = std::make_shared<LocalButton>(tr("Use this folder…", "Użyj tego katalogu…")),
+        contents = std::make_shared<LocalButton>(tr("Document text", "Tekst dokumentu")), exact = std::make_shared<LocalButton>(tr("Match case", "Uwzględnij wielkość liter")),
+        hidden = std::make_shared<LocalButton>(tr("Include hidden", "Uwzględnij ukryte"));
+    std::shared_ptr<LocalInput> name = std::make_shared<LocalInput>(), query = std::make_shared<LocalInput>();
     SavedSearches::Catalog catalog;
     Definition here, draft;
-    std::string original, message;
+    std::string original;
+    Message message;
     Rect card, note, location;
     Job::Action confirmation{Job::Load};
     std::unique_ptr<Job> job;
@@ -1609,7 +1628,7 @@ class SavedSearchPanel final : public Widget {
         if (finished->loaded) {
             ready = true;
             catalog = std::move(finished->entries);
-            std::vector<ListEntry> list;
+            std::vector<LocalRow> list;
             int selected = -1;
             for (const auto &[key, d] : catalog) {
                 if (key == finished->name) selected = int(list.size());
@@ -1658,8 +1677,8 @@ class SavedSearchPanel final : public Widget {
     }
 
 public:
-    Btn run = std::make_shared<Button>(tr("Run saved", "Uruchom zapisane")), close = std::make_shared<Button>(tr("Close", "Zamknij"));
-    std::shared_ptr<ListBox> rows = std::make_shared<ListBox>();
+    Btn run = std::make_shared<LocalButton>(tr("Run saved", "Uruchom zapisane")), close = std::make_shared<LocalButton>(tr("Close", "Zamknij"));
+    std::shared_ptr<LocalList> rows = std::make_shared<LocalList>();
     SavedSearchPanel() : Widget("SavedSearchPanel") {
         add_child(rows); add_child(name); add_child(query);
         for (auto &b : {create, save, remove, bind, contents, exact, hidden, run, close}) add_child(b);
@@ -1684,7 +1703,7 @@ public:
     const Definition *selected() const {
         return !job && ready && !original.empty() ? &catalog.at(original) : nullptr;
     }
-    void notify(std::string text) { message = std::move(text); update(); }
+    void notify(Message text) { message = std::move(text); update(); }
     void open(Definition current) {
         here = std::move(current);
         ready = false;
@@ -1742,12 +1761,12 @@ public:
     std::map<size_t, Mark> marked;
     size_t number{};
     Rect card;
-    std::string caption;
-    std::shared_ptr<ListBox> rows = std::make_shared<ListBox>();
-    std::shared_ptr<Button> prev = std::make_shared<Button>(tr("Prev page", "Poprz. strona")), next = std::make_shared<Button>(tr("Next page", "Nast. strona")),
-        open = std::make_shared<Button>(tr("Open", "Otwórz")), choose = std::make_shared<Button>(tr("Open with…", "Otwórz za pomocą…")),
-        mark = std::make_shared<Button>(tr("Mark", "Zaznacz")), save = std::make_shared<Button>(tr("Export hit…", "Eksportuj trafienie…")),
-        close = std::make_shared<Button>(tr("Close", "Zamknij"));
+    Message caption;
+    std::shared_ptr<LocalList> rows = std::make_shared<LocalList>();
+    std::shared_ptr<LocalButton> prev = std::make_shared<LocalButton>(tr("Prev page", "Poprz. strona")), next = std::make_shared<LocalButton>(tr("Next page", "Nast. strona")),
+        open = std::make_shared<LocalButton>(tr("Open", "Otwórz")), choose = std::make_shared<LocalButton>(tr("Open with…", "Otwórz za pomocą…")),
+        mark = std::make_shared<LocalButton>(tr("Mark", "Zaznacz")), save = std::make_shared<LocalButton>(tr("Export hit…", "Eksportuj trafienie…")),
+        close = std::make_shared<LocalButton>(tr("Close", "Zamknij"));
 
     OccurrencePanel() : Widget("Occurrences") {
         add_child(rows);
@@ -1817,13 +1836,13 @@ public:
     }
 
     Rect card;
-    std::string title;
+    Message title;
     std::vector<size_t> indices;
-    std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> retry{std::make_shared<Button>(tr("Retry", "Ponów"))};
-    std::shared_ptr<Button> replace{std::make_shared<Button>(tr("Choose folder…", "Wybierz katalog…"))};
-    std::shared_ptr<Button> forget{std::make_shared<Button>(tr("Forget…", "Zapomnij…"))};
-    std::shared_ptr<Button> done{std::make_shared<Button>(tr("Close", "Zamknij"))};
+    std::shared_ptr<LocalList> rows{std::make_shared<LocalList>()};
+    std::shared_ptr<LocalButton> retry{std::make_shared<LocalButton>(tr("Retry", "Ponów"))};
+    std::shared_ptr<LocalButton> replace{std::make_shared<LocalButton>(tr("Choose folder…", "Wybierz katalog…"))};
+    std::shared_ptr<LocalButton> forget{std::make_shared<LocalButton>(tr("Forget…", "Zapomnij…"))};
+    std::shared_ptr<LocalButton> done{std::make_shared<LocalButton>(tr("Close", "Zamknij"))};
 };
 
 class SessionPanel final : public Widget {
@@ -1863,31 +1882,31 @@ public:
     }
 
     Rect card;
-    std::string title, detail;
+    Message title, detail;
     bool reviewing{};
-    std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> resume{std::make_shared<Button>(tr("Return to work", "Wróć do pracy"))};
-    std::shared_ptr<Button> retry{std::make_shared<Button>(tr("Retry", "Ponów"))};
-    std::shared_ptr<Button> both{std::make_shared<Button>(tr("Keep both", "Zachowaj oba"))};
-    std::shared_ptr<Button> cancel{std::make_shared<Button>(tr("Cancel", "Anuluj"))};
+    std::shared_ptr<LocalList> rows{std::make_shared<LocalList>()};
+    std::shared_ptr<LocalButton> resume{std::make_shared<LocalButton>(tr("Return to work", "Wróć do pracy"))};
+    std::shared_ptr<LocalButton> retry{std::make_shared<LocalButton>(tr("Retry", "Ponów"))};
+    std::shared_ptr<LocalButton> both{std::make_shared<LocalButton>(tr("Keep both", "Zachowaj oba"))};
+    std::shared_ptr<LocalButton> cancel{std::make_shared<LocalButton>(tr("Cancel", "Anuluj"))};
 };
 
 void SzponterWindow::show_session_review(const Session::Conflict &conflict, size_t number) {
     auto &panel = *session_panel_;
-    std::vector<ListEntry> rows;
-    auto describe = [&](std::string side, const Session::Workspace &space, const std::string &detail) {
+    std::vector<LocalRow> rows;
+    auto describe = [&](Message side, const Session::Workspace &space, const Message &detail) {
         if (space.windows.empty())
-            rows.push_back({side, detail.empty() ? tr("Window closed", "Okno zamknięte") : FileOperations::encode_path(detail), ""});
+            rows.push_back({side, detail.empty() ? tr("Window closed", "Okno zamknięte") : Message(FileOperations::encode_path(detail.en), FileOperations::encode_path(detail.pl)), ""});
         for (size_t i = 0; i < space.windows.size(); ++i) {
             auto &window = space.windows[i];
             for (size_t j = 0; j < window.history.size(); ++j) {
                 auto &entry = window.history[j];
-                std::string label = side + " #" + std::to_string(i + 1);
+                Message label = side + " #" + std::to_string(i + 1);
                 if (space.active == i && space.windows.size() > 1) label += tr(" · active", " · aktywne");
                 if (window.index == j) label += tr(" · current", " · bieżące");
                 if (entry.deferred) label += tr(" · unavailable", " · niedostępne");
                 label += " · " + FileOperations::encode_path(entry.path);
-                std::string selected = std::to_string(entry.selection.size()) + tr(" selected · object ", " zazn. · obiekt ") +
+                Message selected = std::to_string(entry.selection.size()) + tr(" selected · object ", " zazn. · obiekt ") +
                     std::to_string(entry.identity.filesystem) + ":" + std::to_string(entry.identity.inode) +
                     ":" + std::to_string(entry.identity.generation);
                 rows.push_back({label, selected, ":folder"});
@@ -2072,7 +2091,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     documents_ = std::make_shared<DocumentConflict>();
     hint_ = std::make_shared<ToolHint>();
     menu_ = std::make_shared<ActionMenu>();
-    auto tool = [this](const char *label, const auto &icon) {
+    auto tool = [this](Message label, const auto &icon) {
         return std::make_shared<ToolButton>(*hint_, label, icon);
     };
     back_ = tool(tr("Back  Alt+Left", "Wstecz  Alt+Left"), icons::back);
@@ -2358,7 +2377,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             if (!drag) return open ? open_item(item) : select_row(index);
             if (collection_ || in_trash() || !current_directory()) return;
             std::vector<FileOperations::Source> sources;
-            std::string error;
+            Message error;
             if (!prepare_drag_selection(sources, error)) return paste_status(error);
             std::vector<std::string> paths;
             paths.reserve(sources.size());
@@ -2617,8 +2636,8 @@ void SzponterWindow::Repair::map() {
     }
 }
 
-void SzponterWindow::Repair::execute(DirectoryBookmarks::Job &job) {
-    auto &error = job.error;
+void SzponterWindow::Repair::execute(BookmarkEdit &job) {
+    auto &error = job.notice;
     if (job.account != geteuid()) { error = tr("Account changed.", "Konto zmienione."); return; }
     if (stage == Map) {
         if (!Session::confirm(destination, true)) { error = tr("Destination changed or unavailable.", "Cel zmieniony lub niedostępny."); return; }
@@ -2631,8 +2650,8 @@ void SzponterWindow::Repair::execute(DirectoryBookmarks::Job &job) {
     if (stage == Survey) survey(job.entries);
 }
 
-void SzponterWindow::Repair::transfer(DirectoryBookmarks::Job &job) {
-    auto &error = job.error;
+void SzponterWindow::Repair::transfer(BookmarkEdit &job) {
+    auto &error = job.notice;
     // Hold both locks in a fixed order from snapshot through publication. A
     // pending session intent belongs to normal recovery, never supersede it.
     ProfileIO::ProfileFile session(Session::name()), marks("bookmarks-" + std::to_string(job.account));
@@ -2709,10 +2728,11 @@ void SzponterWindow::Repair::transfer(DirectoryBookmarks::Job &job) {
             // before the guarded session rename. Compensate only our own revision.
             auto data = Session::encode(profile);
             auto result = session.publish([&](FILE *out) { return fwrite(data.data(), 1, data.size(), out) == data.size(); },
-                publish_marks, error, [&](int fd, const std::string &) {
+                publish_marks, job.error, [&](int fd, const std::string &) {
                     Session::Profile check;
                     return !fversion(fd, &staged) && Session::load(fd, check) && Session::encode(check) == data;
                 });
+            error = std::move(job.error);
             if (result != ProfileSave::Saved && result != ProfileSave::PublishedUnsynced) {
                 if (published_marks && result != ProfileSave::Indeterminate) {
                     auto state = marks.snapshot([&](int fd, const std::string &) {
@@ -2757,7 +2777,7 @@ void SzponterWindow::render_repair(size_t index) {
         return paste_status(tr("No bookmarks or saved session locations.", "Brak zakładek lub zapisanych lokalizacji sesji."));
     }
     bool preview = repair_->stage == Repair::Map;
-    std::vector<ListEntry> entries;
+    std::vector<LocalRow> entries;
     size_t count = 0;
     for (auto &row : repair_->rows) {
         auto title = FileOperations::encode_path(row.old.path);
@@ -2808,7 +2828,7 @@ void SzponterWindow::repair_action(int action) {
         plan->root = plan->preferred = row.old.path;
         if (plan->rows.front().tree) plan->rows.erase(plan->rows.begin());
         panel.done->on_click();
-        manifest_picker_ = std::make_shared<FilePicker>(tr("New root for ", "Nowa baza dla ") + FileOperations::encode_path(plan->root),
+        manifest_picker_ = std::make_shared<LocalPicker>(tr("New root for ", "Nowa baza dla ") + FileOperations::encode_path(plan->root),
                                                        false, unavailable_ ? home_dir_ : current_path_, this);
         manifest_picker_->choose_directory().connect([this, plan](const std::string &path, file_version_t id) {
             if (closing_ || bookmark_edit_ || plan->stage != Repair::Survey || !Session::valid(path) || !Session::usable(id))
@@ -2881,7 +2901,7 @@ void SzponterWindow::show_locations() {
     panel.replace->set_text(tr("Review repairs…", "Przejrzyj naprawy…"));
     panel.forget->set_text(tr("Forget…", "Zapomnij…"));
     panel.indices.clear();
-    std::vector<ListEntry> rows;
+    std::vector<LocalRow> rows;
     for (size_t i = 0; i < saved.history.size(); ++i) {
         const auto &entry = saved.history[i];
         if (!entry.deferred) continue;
@@ -3024,10 +3044,10 @@ void SzponterWindow::refresh_bookmarks() {
 
 void SzponterWindow::rebuild_places(const std::string &selected) {
     shortcuts_ = {{tr("Home", "Dom"), home_dir_, ":folder"}, {tr("Trash", "Kosz"), trash_root_ + "/files", ":folder"}};
-    for (const auto &[label, path] : user_places_) {
+    for (const auto &[index, path] : user_places_) {
         if (trash_for(path).empty() &&
             std::find(bookmarks_.begin(), bookmarks_.end(), path) == bookmarks_.end())
-            shortcuts_.push_back({label, path, ":folder"});
+            shortcuts_.push_back({Message(UserDirectories::specs[index].label, UserDirectories::specs[index].pl), path, ":folder"});
     }
     if (home_dir_ != "/") shortcuts_.push_back({tr("Filesystem", "System plików"), "/", ":folder"});
     for (const auto &root : volume_trashes_) {
@@ -3035,7 +3055,7 @@ void SzponterWindow::rebuild_places(const std::string &selected) {
         if (root.find("/.Trash/") != std::string::npos) label += tr(" (shared site)", " (wspólny)");
         shortcuts_.push_back({label, root + "/files", ":folder"});
     }
-    std::vector<ListEntry> place_entries;
+    std::vector<LocalRow> place_entries;
     place_entries.reserve(shortcuts_.size() + bookmarks_.size());
     for (const auto &item : shortcuts_) {
         place_entries.push_back({item.label, {}, item.icon});
@@ -3136,14 +3156,14 @@ void SzponterWindow::start_bookmarks(std::unique_ptr<BookmarkEdit> edit) {
         if (plan && plan->stage == Repair::Apply) {
             finish_repair(plan->saved_session ? &plan->revision : nullptr,
                           plan->saved_session ? &plan->profile.workspace : nullptr);
-            if (completed->error.empty()) paste_status(tr("Selected locations repaired.", "Naprawiono wybrane lokalizacje."));
-        } else if (plan && completed->error.empty() && !closing_ && !dialog_->is_visible()) {
+            if (completed->notice.empty()) paste_status(tr("Selected locations repaired.", "Naprawiono wybrane lokalizacje."));
+        } else if (plan && completed->notice.empty() && !closing_ && !dialog_->is_visible()) {
             repair_ = plan;
             size_t index = 0;
             while (index < plan->rows.size() && plan->rows[index].old.path != plan->preferred) ++index;
             render_repair(index < plan->rows.size() ? index : 0);
         }
-        if (!completed->error.empty()) paste_status(completed->error);
+        if (!completed->notice.empty()) paste_status(completed->notice);
     });
 }
 
@@ -3207,7 +3227,7 @@ std::string SzponterWindow::resolve_path(const std::string &path) const {
 }
 
 bool SzponterWindow::prepare_drag_selection(std::vector<FileOperations::Source> &sources,
-                                            std::string &error) const {
+                                            Message &error) const {
     if (selected_.empty()) {
         error = tr("Select a file or folder to drag.", "Wybierz plik lub katalog do przeciągnięcia.");
         return false;
@@ -3546,8 +3566,8 @@ struct SzponterWindow::Search {
     std::optional<DocumentManifest::File> position_source;
     std::map<std::string, std::shared_ptr<const OccurrencePage>> matches;
     std::vector<FileItem> documents;
-    std::vector<std::string> failures;
-    std::string message;
+    std::vector<Message> failures;
+    Message message;
     bool recheck{}, sync_failed{}, relative_export{};
     std::shared_ptr<FileOperations::ManifestTransfer> transfer;
     bool move_manifest{};
@@ -3558,7 +3578,7 @@ struct SzponterWindow::Search {
         if (destination) return publish_manifest();
         if (source) {
             if (int rc = M::load(*source, paths, message)) {
-                if (message.empty()) message = std::string(tr("Cannot read document list: ", "Nie można odczytać listy dokumentów: ")) + error_text(rc);
+                if (message.empty()) message = tr("Cannot read document list: ", "Nie można odczytać listy dokumentów: ") + error_text(rc);
                 return;
             }
             if (M::positioned(source->path)) position_source = source;
@@ -3604,9 +3624,9 @@ struct SzponterWindow::Search {
             auto &file = record.file;
             auto &path = file.path;
             if (!record.line && !seen.insert(path).second) continue;
-            auto reject = [&](const std::string &reason) {
+            auto reject = [&](const Message &reason) {
                 bool escape = !Utf8::valid(path) || path.find_first_of("\r\n\t") != std::string::npos;
-                auto label = record.ordinal ? tr("Record ", "Wpis ") + std::to_string(record.ordinal) + ": " : std::string{};
+                auto label = record.ordinal ? tr("Record ", "Wpis ") + std::to_string(record.ordinal) + ": " : Message{};
                 failures.push_back(label + reason + ": " + (escape ? FileOperations::encode_path(path) : path));
             };
             if (relative) {
@@ -4063,7 +4083,7 @@ void SzponterWindow::sync_view_controls() {
     else mode_->set_icon(icons::grid);
     mode_->set_text(grid_ ? tr("List view", "Lista") : tr("Grid view", "Siatka"));
     hidden_btn_->set_style(show_hidden_ ? ButtonStyle::Primary : ButtonStyle::Default);
-    const char *labels[] = {tr("Sort: Name", "Sortuj: nazwa"), tr("Sort: Size", "Sortuj: rozmiar"), tr("Sort: Modified", "Sortuj: zmiana"), tr("Sort: Type", "Sortuj: typ")};
+    const Message labels[] = {tr("Sort: Name", "Sortuj: nazwa"), tr("Sort: Size", "Sortuj: rozmiar"), tr("Sort: Modified", "Sortuj: zmiana"), tr("Sort: Type", "Sortuj: typ")};
     sort_btn_->set_text(labels[static_cast<size_t>(order_.by)]);
     direction_btn_->set_text(order_.descending ? tr("Descending", "Malejąco") : tr("Ascending", "Rosnąco"));
     if (order_.descending) direction_btn_->set_icon(icons::descending);
@@ -4264,7 +4284,7 @@ void SzponterWindow::review_project(std::shared_ptr<Search> job) {
     const auto first = report.report.size();
     const auto prefix = draft.prefix();
     for (const auto &record : draft.files) {
-        std::string label = record.directory ? tr("[x] Folder: ", "[x] Katalog: ") : tr("[x] File: ", "[x] Plik: ");
+        Message label = record.directory ? tr("[x] Folder: ", "[x] Katalog: ") : tr("[x] File: ", "[x] Plik: ");
         report.report.push_back(label + FileOperations::encode_path(record.file.path.substr(prefix)));
     }
     job->included.assign(draft.files.size(), true);
@@ -4279,7 +4299,7 @@ void SzponterWindow::review_project(std::shared_ptr<Search> job) {
         if (!review_ || line < first || line - first >= review_->included.size()) return;
         auto &marks = review_->included;
         marks[line - first].flip();
-        report_->lines[line][1] = marks[line - first] ? 'x' : ' ';
+        report_->lines[line].set_mark(marks[line - first]);
         const auto count = std::count(marks.begin(), marks.end(), true);
         report_->summary = tr("Selected: ", "Wybrane: ") + std::to_string(count) + " / " + std::to_string(marks.size()) +
                            tr(" · rejected: ", " · odrzucone: ") + std::to_string(review_->failures.size());
@@ -4338,7 +4358,7 @@ void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool all)
     auto title = positions ? (job->plan->relative ? tr("Save relative matches", "Zapisz trafienia względne") : tr("Save absolute matches", "Zapisz trafienia bezwzględne")) :
         save ? (job->plan->relative ? tr("Save relative .files0", "Zapisz względny .files0") : tr("Save absolute .files0", "Zapisz bezwzględny .files0")) :
         all ? tr("Collect documents", "Zbierz dokumenty") : job->transfer ? tr("Transfer .files0", "Transfer .files0") : tr("Import .files0 or .positions0", "Importuj .files0 lub .positions0");
-    manifest_picker_ = std::make_shared<FilePicker>(title, save, positions ? "matches.positions0" : save ? "documents.files0" : "", this);
+    manifest_picker_ = std::make_shared<LocalPicker>(title, save, positions ? "matches.positions0" : save ? "documents.files0" : "", this);
     if (save) {
         paste_status({});
         manifest_picker_->set_save_requirements({job->plan->bytes.size()});
@@ -4383,7 +4403,7 @@ void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool all)
 void SzponterWindow::pick_manifest_root(std::shared_ptr<Search> job, bool destination) {
     if (closing_ || manifest_ || request_ || executor_.active() || job->generation != navigation_)
         return paste_status(tr("View changed. Choose again.", "Widok zmieniony. Wybierz ponownie."));
-    manifest_picker_ = std::make_shared<FilePicker>(destination ? tr("Choose destination folder", "Wybierz katalog docelowy") : tr("Choose source base folder", "Wybierz katalog bazowy źródeł"),
+    manifest_picker_ = std::make_shared<LocalPicker>(destination ? tr("Choose destination folder", "Wybierz katalog docelowy") : tr("Choose source base folder", "Wybierz katalog bazowy źródeł"),
                                                    false, current_path_, this);
     manifest_picker_->choose_directory().connect([this, job, destination](const std::string &path, file_version_t v) {
         if (protected_path(path) || !v.filesystem) return paste_status(tr("Choose an available, unprotected folder.", "Wybierz dostępny, niechroniony katalog."));
@@ -4416,7 +4436,7 @@ void SzponterWindow::start_manifest(std::shared_ptr<Search> job) {
         attempt->exporting = true;
         job = std::move(attempt);
     }
-    if (int rc = job->start()) return paste_status(std::string(tr("Cannot process document list: ", "Nie można przetworzyć listy dokumentów: ")) + error_text(rc));
+    if (int rc = job->start()) return paste_status(tr("Cannot process document list: ", "Nie można przetworzyć listy dokumentów: ") + error_text(rc));
     manifest_ = std::move(job);
     paste_status(tr("Checking document list… · Esc to cancel", "Sprawdzanie listy… · Esc anuluje"));
     manifest_timer_ = Application::instance()->set_interval(60, [this] { finish_manifest(); });
@@ -4531,7 +4551,7 @@ void OccurrencePanel::toggle_mark() {
 
 void OccurrencePanel::refresh_rows(int selected) {
     const auto &matches = *item.occurrences;
-    std::vector<ListEntry> entries;
+    std::vector<LocalRow> entries;
     for (const auto &hit : matches.hits) {
         auto title = std::to_string(number * OccurrencePage::limit + entries.size() + 1) +
             tr(" · Line ", " · Wiersz ") + std::to_string(hit.line) + ":" + std::to_string(hit.column);
@@ -4586,7 +4606,7 @@ void SzponterWindow::change_page(bool back) {
     page_job_->prepare(trim(search_->text()));
     if (int rc = page_job_->start()) {
         page_job_.reset();
-        panel.caption = std::string(tr("Cannot read matches: ", "Nie można odczytać trafień: ")) + error_text(rc);
+        panel.caption = tr("Cannot read matches: ", "Nie można odczytać trafień: ") + error_text(rc);
         return panel.update();
     }
     panel.caption = tr("Checking document and loading matches… · Esc to cancel", "Sprawdzanie dokumentu i wczytywanie trafień… · Esc anuluje");
@@ -4766,7 +4786,7 @@ void SzponterWindow::poll_search() {
         job_->prepare(trim(search_->text()));
         if (int rc = job_->start()) {
             job_.reset();
-            paste_status(std::string(tr("Cannot start search: ", "Nie można rozpocząć wyszukiwania: ")) + error_text(rc));
+            paste_status(tr("Cannot start search: ", "Nie można rozpocząć wyszukiwania: ") + error_text(rc));
         }
     }
     bool done = !job_ || job_->done.load();
@@ -4787,7 +4807,7 @@ void SzponterWindow::poll_search() {
     if (scan_) {
         if (!sort_ready(*scan_)) return;
         if (scan_->error) {
-            paste_status(std::string(tr("Cannot sort results: ", "Nie można posortować wyników: ")) + error_text(scan_->error));
+            paste_status(tr("Cannot sort results: ", "Nie można posortować wyników: ") + error_text(scan_->error));
             stop_search();
             return;
         }
@@ -5364,15 +5384,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     } else if (!same_dir && search_->text() == next->search) search_->set_text({});
     if (path_->text() == next->input) path_->set_text(current_path_);
     restore_location();
-    std::string label;
-    if (current_path_ == "/") label = tr("Filesystem", "System plików");
-    else if (in_trash()) {
-        auto volume = FileOperations::trash_volume(trash_for(current_path_));
-        label = volume.empty() ? tr("Trash", "Kosz") : tr("Trash: ", "Kosz: ") + volume;
-    }
-    else if (current_path_ == home_dir_) label = tr("Home", "Dom");
-    else label = current_path_.substr(current_path_.find_last_of('/') + 1);
-    set_title(label + " — Szponter");
+    refresh_title();
 
     if (!next->launch_selection.empty()) {
         // Only the winning scan consumes the launch. With no preferred cursor,
@@ -5420,6 +5432,71 @@ void SzponterWindow::restore_location() {
     bookmark_state();
 }
 
+void SzponterWindow::refresh_title() {
+    std::string label;
+    if (current_path_ == "/") label = tr("Filesystem", "System plików");
+    else if (in_trash()) {
+        auto volume = FileOperations::trash_volume(trash_for(current_path_));
+        label = volume.empty() ? tr("Trash", "Kosz") : tr("Trash: ", "Kosz: ") + volume;
+    }
+    else if (current_path_ == home_dir_) label = tr("Home", "Dom");
+    else label = current_path_.substr(current_path_.find_last_of('/') + 1);
+    set_title(label + " — Szponter");
+}
+
+ListEntry SzponterWindow::file_row(const FileItem &entry, bool trash) const {
+    std::string icon = ":file";
+    std::string detail = entry.broken_symlink ? tr("Broken or cyclic link", "Uszkodzone lub cykliczne dowiązanie") :
+                         (entry.is_symlink ? tr("Link · ", "Dowiązanie · ") : "") + file_size(entry.size);
+    switch (entry.type) {
+        case FileType::Directory:
+            icon = ":folder";
+            detail = entry.is_symlink ? tr("Folder (link)", "Katalog (dowiązanie)") : tr("Folder", "Katalog");
+            break;
+        case FileType::Image: icon = "szpontview"; break;
+        case FileType::Text: icon = "szpontedit"; break;
+        case FileType::DesktopApp: icon = "szpont"; break;
+        case FileType::Executable: icon = "szponterm"; break;
+        default: break;
+    }
+    if (trash) detail = entry.restore.original.empty() ? tr("Original location unavailable", "Pierwotna lokalizacja niedostępna") : Message(entry.restore.original);
+    if (collection_) detail = entry.full_path;
+    else if (recursive_) detail = entry.full_path.substr(current_path_ == "/" ? 1 : current_path_.size() + 1);
+    if (entry.match_line) detail = tr("Line ", "Wiersz ") + std::to_string(entry.match_line) + ":" +
+        std::to_string(entry.match_column) + ": " + entry.excerpt + "  —  " + detail;
+    if (!entry.match_encoding.empty()) detail = tr("Import as ", "Importuj jako ") + entry.match_encoding + " · " + detail;
+    if (entry.occurrences) detail = std::to_string(entry.occurrences->hits.size()) +
+        (entry.occurrences->more ? "+" : "") + (entry.occurrences->hits.size() == 1 ? tr(" match", " traf.") : tr(" matches", " traf.")) +
+        " (F6) · " + detail;
+    if (collection_ && (!Utf8::valid(detail) || detail.find_first_of("\r\n\t") != std::string::npos))
+        return {FileOperations::encode_path(entry.name), FileOperations::encode_path(detail), icon};
+    return {entry.name, detail, icon};
+}
+
+void SzponterWindow::refresh_language() {
+    // Repaint the installed snapshot, even if a different navigation or search
+    // is pending. In particular do not re-filter, select, poll or resolve jobs.
+    if (!current_path_.empty()) refresh_title();
+    std::vector<ListEntry> rows;
+    rows.reserve(visible_.size());
+    bool trash = in_trash();
+    for (auto index : visible_) {
+        const auto &entry = files_[index];
+        rows.push_back(file_row(entry, trash));
+        if (selected_.count(entry.row_key())) rows.back().title = "[+] " + rows.back().title;
+    }
+    list_->set_entries(std::move(rows), true);
+    for (auto &list : {places_, template_list_, searches_->rows, occurrences_->rows,
+                       chooser_->programs, session_panel_->rows, locations_panel_->rows})
+        list->refresh_language();
+    if (name_edit_ == NameEdit::Link)
+        link_preview_->set_entries(wrapped_rows({tr("Target: ", "Cel: ") + link_text_}, link_preview_->width() - ui_px(32)), true);
+    if (report_->is_visible()) report_->arrange(report_->bounds());
+    if (properties_->is_visible()) properties_->arrange(properties_->bounds());
+    dialog_->refresh_language();
+    update();
+}
+
 void SzponterWindow::update_filter(const std::string &select_name, bool preserve_view, const std::string &top) {
     std::vector<ListEntry> rows;
     visible_.clear();
@@ -5439,20 +5516,6 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         if (!query.empty() && lower(entry.name).find(query) == std::string::npos &&
             lower(entry.restore.original).find(query) == std::string::npos) continue;
 
-        std::string icon = ":file";
-        std::string detail = entry.broken_symlink ? tr("Broken or cyclic link", "Uszkodzone lub cykliczne dowiązanie") :
-                             (entry.is_symlink ? tr("Link · ", "Dowiązanie · ") : "") + file_size(entry.size);
-        switch (entry.type) {
-            case FileType::Directory:
-                icon = ":folder";
-                detail = entry.is_symlink ? tr("Folder (link)", "Katalog (dowiązanie)") : tr("Folder", "Katalog");
-                break;
-            case FileType::Image: icon = "szpontview"; break;
-            case FileType::Text: icon = "szpontedit"; break;
-            case FileType::DesktopApp: icon = "szpont"; break;
-            case FileType::Executable: icon = "szponterm"; break;
-            default: break;
-        }
         auto key = entry.row_key();
         if (key == anchor_) anchor_visible = true;
         if (key == top) first = static_cast<int>(rows.size());
@@ -5462,18 +5525,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         if ((!select_name.empty() && entry.name == select_name) || (select_name.empty() && key == cursor_)) {
             target_sel = static_cast<int>(rows.size());
         }
-        if (trash) detail = entry.restore.original.empty() ? tr("Original location unavailable", "Pierwotna lokalizacja niedostępna") : entry.restore.original;
-        if (collection_) detail = entry.full_path;
-        else if (recursive_) detail = entry.full_path.substr(current_path_ == "/" ? 1 : current_path_.size() + 1);
-        if (entry.match_line) detail = tr("Line ", "Wiersz ") + std::to_string(entry.match_line) + ":" +
-            std::to_string(entry.match_column) + ": " + entry.excerpt + "  —  " + detail;
-        if (!entry.match_encoding.empty()) detail = tr("Import as ", "Importuj jako ") + entry.match_encoding + " · " + detail;
-        if (entry.occurrences) detail = std::to_string(entry.occurrences->hits.size()) +
-            (entry.occurrences->more ? "+" : "") + (entry.occurrences->hits.size() == 1 ? tr(" match", " traf.") : tr(" matches", " traf.")) +
-            " (F6) · " + detail;
-        if (collection_ && (!Utf8::valid(detail) || detail.find_first_of("\r\n\t") != std::string::npos))
-            rows.push_back({FileOperations::encode_path(entry.name), FileOperations::encode_path(detail), icon});
-        else rows.push_back({entry.name, detail, icon});
+        rows.push_back(file_row(entry, trash));
         visible_.push_back(i);
     }
 
@@ -5554,7 +5606,7 @@ void SzponterWindow::repair_links(bool selected) {
         if (scan.sources.empty()) return paste_status(tr("Select symbolic links first.", "Najpierw zaznacz dowiązania symboliczne."));
         return map_links(std::move(scan));
     }
-    manifest_picker_ = std::make_shared<FilePicker>(tr("Search for broken links under…", "Szukaj uszkodzonych dowiązań w…"), false, current_path_, this);
+    manifest_picker_ = std::make_shared<LocalPicker>(tr("Search for broken links under…", "Szukaj uszkodzonych dowiązań w…"), false, current_path_, this);
     manifest_picker_->choose_directory().connect([this, scan, nav = navigation_](const std::string &root, file_version_t v) mutable {
         if (closing_ || nav != navigation_ || waiting_ || request_ || executor_.active() || report_->is_visible()) return;
         if (protected_path(root)) return paste_status(tr("Choose a folder outside Trash.", "Wybierz katalog poza koszem."));
@@ -5591,7 +5643,7 @@ void SzponterWindow::choose_link_destination() {
     auto scan = std::move(report_->pending);
     scan.old_prefix = prefix;
     report_->done->on_click();
-    manifest_picker_ = std::make_shared<FilePicker>(tr("Choose the moved folder", "Wybierz przeniesiony katalog"), false, current_path_, this);
+    manifest_picker_ = std::make_shared<LocalPicker>(tr("Choose the moved folder", "Wybierz przeniesiony katalog"), false, current_path_, this);
     manifest_picker_->choose_directory().connect([this, scan = std::move(scan), nav = navigation_](const std::string &path, file_version_t v) mutable {
         if (closing_ || nav != navigation_ || request_ || waiting_ || executor_.active() || report_->is_visible()) return;
         if (protected_path(path) || path == scan.old_prefix) return paste_status(tr("Choose a different folder outside Trash.", "Wybierz inny katalog poza koszem."));
@@ -5631,7 +5683,7 @@ void SzponterWindow::repair_link(const FileItem &item) {
     cancel_open();
     char text[256];
     auto n = readlink(item.full_path.c_str(), text, sizeof(text));
-    if (n < 0) return paste_status(std::string(tr("Cannot read link: ", "Nie można odczytać dowiązania: ")) + error_text(errno));
+    if (n < 0) return paste_status(tr("Cannot read link: ", "Nie można odczytać dowiązania: ") + error_text(errno));
     if (!n || size_t(n) == sizeof(text)) return paste_status(tr("Invalid or oversized link target.", "Błędny lub zbyt długi cel dowiązania."));
     FileOperations::Request repair{Operation::RepairLink, item.full_path, {}, item.version, item.parent};
     repair.previous_link.assign(text, n);
@@ -5639,14 +5691,14 @@ void SzponterWindow::repair_link(const FileItem &item) {
     auto pick = [this, repair, nav = navigation_](bool folder) {
         if (closing_ || nav != navigation_ || request_ || waiting_ || executor_.active() || manifest_ ||
             (manifest_picker_ && manifest_picker_->is_visible())) return;
-        manifest_picker_ = std::make_shared<FilePicker>(folder ? tr("Choose target folder", "Wybierz katalog docelowy") : tr("Choose one document", "Wybierz jeden dokument"),
+        manifest_picker_ = std::make_shared<LocalPicker>(folder ? tr("Choose target folder", "Wybierz katalog docelowy") : tr("Choose one document", "Wybierz jeden dokument"),
                                                         false, current_path_, this);
         if (folder) {
             manifest_picker_->choose_directory().connect([this, repair, nav](const std::string &path, file_version_t v) mutable {
                 repair.destination = path;
                 repair.target_version = v;
                 if (!directory_version(DocumentManifest::folder(path), repair.target_parent))
-                    return paste_status(std::string(tr("Cannot inspect target folder: ", "Nie można sprawdzić katalogu docelowego: ")) + error_text(errno));
+                    return paste_status(tr("Cannot inspect target folder: ", "Nie można sprawdzić katalogu docelowego: ") + error_text(errno));
                 preview_link(repair, nav);
             });
         } else {
@@ -5792,7 +5844,7 @@ void SzponterWindow::act_on_project(ProjectAction action) {
     using App = SzpontDesktop::XdgApp;
     const char *option = action == ProjectAction::Import ? "--import-project" : "--open-project";
     if (App::launch_command({"/usr/bin/szpontview", option, project->folder}, {}, App::LaunchMode::Detached) < 0)
-        return paste_status(std::string(tr("Could not start SzpontView: ", "Nie można uruchomić SzpontView: ")) + error_text(errno));
+        return paste_status(tr("Could not start SzpontView: ", "Nie można uruchomić SzpontView: ") + error_text(errno));
     error_.clear();
     update(status_);
 }
@@ -5831,7 +5883,7 @@ void SzponterWindow::open_windows(bool selected) {
     }
     if (in_trash()) return paste_status(tr("Restore folders before opening them.", "Przed otwarciem przywróć katalogi."));
     bool found = false;
-    std::string failure;
+    Message failure;
     for (auto row : visible_) {
         const auto &item = files_[row];
         auto it = selected_.find(item.full_path);
@@ -5914,7 +5966,7 @@ bool SzponterWindow::valid_open(const OpenJob &job) const {
 
 void SzponterWindow::queue_open(std::shared_ptr<OpenJob> job) {
     if (closing_ || job->id != open_id_) return;
-    auto failed = [&](std::string why) {
+    auto failed = [&](Message why) {
         if (job->compare) return paste_status(why);
         if (job->step == OpenJob::Step::Save) return report_open(job, tr("Defaults not saved: ", "Nie zapisano ustawień domyślnych: ") + why);
         job->stopped = std::move(why);
@@ -5928,7 +5980,7 @@ void SzponterWindow::queue_open(std::shared_ptr<OpenJob> job) {
     }
     if (open_event_ < 0) {
         open_event_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (open_event_ < 0) return failed(std::string(tr("Cannot watch application lookup: ", "Nie można śledzić wyszukiwania aplikacji: ")) + error_text(errno));
+        if (open_event_ < 0) return failed(tr("Cannot watch application lookup: ", "Nie można śledzić wyszukiwania aplikacji: ") + error_text(errno));
         Application::instance()->watch_fd(open_event_, [this] { finish_open(); });
     }
     job->event = open_event_;
@@ -5939,7 +5991,7 @@ void SzponterWindow::queue_open(std::shared_ptr<OpenJob> job) {
         if (!rc) rc = pthread_create(&job->thread, &attr, OpenJob::run, job.get());
         pthread_attr_destroy(&attr);
     }
-    if (rc) return failed(std::string(tr("Cannot start application worker: ", "Nie można uruchomić obsługi aplikacji: ")) + error_text(rc));
+    if (rc) return failed(tr("Cannot start application worker: ", "Nie można uruchomić obsługi aplikacji: ") + error_text(rc));
     opening_ = std::move(job);
     update(status_);
 }
@@ -5977,7 +6029,7 @@ void SzponterWindow::finish_open() {
         job->step = OpenJob::Step::Save;
         return queue_open(std::move(job));
     }
-    std::string preference;
+    Message preference;
     if (job->step == OpenJob::Step::Save) {
         using Status = OpenJob::Registry::UpdateStatus;
         auto &result = job->result;
@@ -5990,10 +6042,10 @@ void SzponterWindow::finish_open() {
             }
             break;
         case Status::Failed:
-            preference = std::string(tr("Cannot save defaults: ", "Nie można zapisać ustawień domyślnych: ")) + error_text(result.error);
+            preference = tr("Cannot save defaults: ", "Nie można zapisać ustawień domyślnych: ") + error_text(result.error);
             break;
         case Status::PublishedUnsynced:
-            preference = std::string(tr("Defaults changed but sync failed: ", "Zmieniono ustawienia, błąd synchronizacji: ")) + error_text(result.error);
+            preference = tr("Defaults changed but sync failed: ", "Zmieniono ustawienia, błąd synchronizacji: ") + error_text(result.error);
             break;
         case Status::Indeterminate:
             preference = tr("Could not verify the saved defaults. Reopen settings to check.", "Nie można potwierdzić zapisu. Sprawdź ponownie ustawienia.");
@@ -6008,7 +6060,7 @@ void SzponterWindow::finish_open() {
 
 // The worker owns the outcomes until join. The report retains the whole set,
 // including unchecked failures, across successive selective retries.
-void SzponterWindow::report_open(std::shared_ptr<OpenJob> job, std::string preference) {
+void SzponterWindow::report_open(std::shared_ptr<OpenJob> job, Message preference) {
     using State = OpenJob::State;
     FileOperations::Result report;
     if (job->compare) {
@@ -6057,7 +6109,7 @@ void SzponterWindow::report_open(std::shared_ptr<OpenJob> job, std::string prefe
             if (!open_report_ || line >= open_report_->report_rows.size()) return;
             auto &row = open_report_->outcomes[open_report_->report_rows[line]];
             row.marked = !row.marked;
-            report_->lines[line][1] = row.marked ? 'x' : ' ';
+            report_->lines[line].set_mark(row.marked);
             report_->arrange(report_->bounds());
             report_->update();
         };
@@ -6121,7 +6173,7 @@ void SzponterWindow::locate_open() {
         (manifest_picker_ && manifest_picker_->is_visible())) return;
     auto line = report_->line_numbers[selected];
     if (line >= open_report_->report_rows.size()) return;
-    manifest_picker_ = std::make_shared<FilePicker>(tr("Locate moved document", "Znajdź przeniesiony dokument"), false, "", this);
+    manifest_picker_ = std::make_shared<LocalPicker>(tr("Locate moved document", "Znajdź przeniesiony dokument"), false, "", this);
     manifest_picker_->set_multiple(true); // on_paths includes both approved versions.
     std::weak_ptr<OpenJob> owner = open_report_;
     manifest_picker_->on_paths.connect([this, owner, line](const std::vector<FilePicker::OpenFile> &files) {
@@ -6166,11 +6218,11 @@ void SzponterWindow::show_apps(std::shared_ptr<OpenJob> job) {
     const auto &mime = job->prompts.back();
     const auto &handler = job->handlers.at(mime);
     choice.filename = job->items.size() == 1 ? job->items.front().name : std::to_string(handler.count) + " × " + mime;
-    std::vector<ListEntry> entries;
+    std::vector<LocalRow> entries;
     int selected = 0;
     for (const auto &app : handler.apps) {
         if (app.id == handler.app.id) selected = static_cast<int>(entries.size());
-        entries.push_back({app.name, app.id == handler.app.id ? tr("Default", "Domyślna") : app.id, app.icon});
+        entries.push_back({app.name, app.id == handler.app.id ? tr("Default", "Domyślna") : Message(app.id), app.icon});
     }
     choice.programs->set_entries(std::move(entries));
     choice.programs->set_selected(selected);
@@ -6206,7 +6258,7 @@ struct SzponterWindow::TerminalPlan {
             ? path : FileOperations::encode_path(path);
     }
 
-    std::string check(const SzponterWindow &window, Location &location) const {
+    Message check(const SzponterWindow &window, Location &location) const {
         const char *path = location.path.c_str();
         char resolved[PATH_MAX];
         if (!realpath(path, resolved)) return error_text(errno);
@@ -6248,7 +6300,7 @@ void SzponterWindow::open_terminal(bool selection) {
     std::map<std::string, file_version_t> parents;
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> identities;
     bool failed = false;
-    auto fail = [&](const std::string &path, const std::string &reason) {
+    auto fail = [&](const std::string &path, const Message &reason) {
         failed = true;
         preview.report.push_back(reason + ": " + TerminalPlan::display(path));
     };
@@ -6300,7 +6352,7 @@ void SzponterWindow::open_terminal(bool selection) {
     else if (unsupported)
         preview.detail = tr("Multiple tabs require Szponterm. Select one location.", "Wiele kart wymaga Szponterm. Wybierz jedną lokalizację.");
     else preview.detail = plan->native ? tr("Szponterm — tabs: ", "Szponterm — liczba kart: ") + std::to_string(plan->tabs.size())
-                                       : "Terminal: " + TerminalPlan::display(plan->program);
+                                       : Message("Terminal: ") + TerminalPlan::display(plan->program);
     show_report(std::move(preview), {});
     if (failed || unsupported) return;
     terminal_plan_ = std::move(plan);
@@ -6326,7 +6378,7 @@ void SzponterWindow::launch_terminal(std::shared_ptr<TerminalPlan> plan) {
         for (const auto &path : plan->tabs) args.push_back("--working-directory=" + path);
     }
     if (SzpontDesktop::XdgApp::launch_command(std::move(args), plan->tabs.front()) < 0) {
-        error_ = std::string(tr("Could not launch terminal: ", "Nie można uruchomić terminala: ")) + error_text(errno);
+        error_ = tr("Could not launch terminal: ", "Nie można uruchomić terminala: ") + error_text(errno);
         update();
     }
 }
@@ -6347,7 +6399,7 @@ void SzponterWindow::find_hard_links() {
     auto entry = properties_->entries.front();
     dismiss_properties();
     if (protected_path(entry.item.source.path)) return paste_status(tr("Choose a file outside Trash.", "Wybierz plik poza Koszem."));
-    manifest_picker_ = std::make_shared<FilePicker>(tr("Find links in folder…", "Szukaj dowiązań w katalogu…"), false, current_path_, this);
+    manifest_picker_ = std::make_shared<LocalPicker>(tr("Find links in folder…", "Szukaj dowiązań w katalogu…"), false, current_path_, this);
     manifest_picker_->choose_directory().connect([this, entry, nav = navigation_](const std::string &root, file_version_t version) {
         if (closing_ || waiting_ || executor_.active() || nav != navigation_ || report_->is_visible()) return;
         if (protected_path(root)) return paste_status(tr("Choose a folder outside Trash.", "Wybierz katalog poza Koszem."));
@@ -6420,7 +6472,7 @@ void SzponterWindow::dismiss_properties() {
     update();
 }
 
-static std::string measurement_text(const FileOperations::Progress &p) {
+static Message measurement_text(const FileOperations::Progress &p) {
     return std::to_string(p.total_entries.load()) + tr(" entries · file data: ", " wpisów · dane plików: ") + std::to_string(p.total_bytes.load()) + " B";
 }
 
@@ -6500,7 +6552,7 @@ void SzponterWindow::measure_properties(unsigned long generation) {
         auto &view = *properties_;
         if (!view.is_visible() || generation != view.generation) return;
         view.scanning = false;
-        view.progress = std::string(result.ok ? tr("Total: ", "Razem: ") : result.error == ECANCELED ? tr("Cancelled: ", "Anulowano: ") : tr("Partial result: ", "Niepełny wynik: ")) +
+        view.progress = Message(result.ok ? tr("Total: ", "Razem: ") : result.error == ECANCELED ? tr("Cancelled: ", "Anulowano: ") : tr("Partial result: ", "Niepełny wynik: ")) +
                         measurement_text(executor_.progress());
         if (!result.ok && result.error != ECANCELED) view.issue = result.detail;
         view.refresh();
@@ -6533,7 +6585,7 @@ void SzponterWindow::reveal_name(const std::string &name) {
     if (lower(name).find(lower(trim(search_->text()))) == std::string::npos) search_->set_text({});
 }
 
-void SzponterWindow::refresh_operation(std::string message, const std::string &select, file_version_t created) {
+void SzponterWindow::refresh_operation(Message message, const std::string &select, file_version_t created) {
     if (request_) { dirty_ = true; return; }
     pending_select_ = select;
     pending_created_ = created;
@@ -6549,7 +6601,7 @@ bool SzponterWindow::capture_selection(const FileItem &item, Selection &target) 
     target = {item.full_path, navigation_};
     if (!directory_version(current_path_, target.directory) ||
         szpont_lversion(item.full_path.c_str(), &target.source)) {
-        refresh_operation(std::string(tr("Cannot inspect selection: ", "Nie można sprawdzić zaznaczenia: ")) + error_text(errno));
+        refresh_operation(tr("Cannot inspect selection: ", "Nie można sprawdzić zaznaczenia: ") + error_text(errno));
         return false;
     }
     if (!same_object(directory_, target.directory) || !same_object(item.version, target.source)) {
@@ -6613,7 +6665,7 @@ void SzponterWindow::run_template_save(FileOperations::Request request) {
 
 void SzponterWindow::show_templates(FileOperations::Result result, bool activate) {
     templates_.clear();
-    std::vector<ListEntry> rows{{tr("Empty document", "Pusty dokument"), "text/plain · 0 B", ":file"}};
+    std::vector<LocalRow> rows{{tr("Empty document", "Pusty dokument"), "text/plain · 0 B", ":file"}};
     if (!result.ok) result.templates.clear();
     for (auto &doc : result.templates) {
         const auto &path = doc.file.path;
@@ -6768,7 +6820,7 @@ void SzponterWindow::finish_name_edit() {
         end_name_edit();
         return start_operation({Operation::Rename, edit_target_.path, full, edit_target_.source, edit_target_.directory},
             [this, name](auto result, auto, bool current) {
-                std::string message;
+                Message message;
                 if (result.published && !result.ok) message = tr("Renamed; durability uncertain: ", "Nazwa zmieniona, trwałość niepewna: ") + result.detail;
                 else if (!result.ok) message = (result.conflict ? tr("Rename conflict: ", "Konflikt nazw: ") : tr("Rename failed: ", "Nie zmieniono nazwy: ")) + result.detail;
                 if (current) refresh_operation(message, result.published ? name : "");
@@ -6825,7 +6877,7 @@ void SzponterWindow::finish_name_edit() {
             if (current && result.error != ECANCELED) begin_name_edit(mode, name);
             return paste_status(result.error == EEXIST && !result.cleanup_failed ? tr("Name already exists. Choose another name.", "Nazwa już istnieje. Wybierz inną.") : result.detail);
         }
-        std::string message;
+        Message message;
         if (result.sync_failed) message = tr("Created; durability uncertain: ", "Utworzono, trwałość niepewna: ") + result.detail;
         else if (!result.ok) message = tr("Created; cannot verify new item: ", "Utworzono, nie można sprawdzić nowego elementu: ") + result.detail;
         if (!current || !same_view) {
@@ -6886,7 +6938,7 @@ SzponterWindow::~SzponterWindow() {
     X11Backend::instance().cancel_pastes(this);
 }
 
-void SzponterWindow::paste_status(const std::string &message) {
+void SzponterWindow::paste_status(const Message &message) {
     error_ = message;
     update(status_);
 }
@@ -6952,7 +7004,7 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
     auto operation = request.operation;
     if (int error = executor_.start(std::move(request))) {
         release_cut({});
-        return paste_status(std::string(tr("Cannot start file operation: ", "Nie można rozpocząć operacji na plikach: ")) + error_text(error));
+        return paste_status(tr("Cannot start file operation: ", "Nie można rozpocząć operacji na plikach: ") + error_text(error));
     }
     active_operation_ = operation;
     operation_navigation_ = navigation_;
@@ -7014,7 +7066,7 @@ void SzponterWindow::poll_operation() {
         if (properties_->scanning) {
             properties_->progress = (p.stop ? tr("Cancelling… ", "Anulowanie… ") : operation_label_ + "… ") +
                 (active_operation_ == Operation::Measure ? measurement_text(p) :
-                 std::to_string(p.item.load()) + " / " + std::to_string(p.count));
+                 Message(std::to_string(p.item.load())) + " / " + std::to_string(p.count));
             properties_->update();
             return;
         }
@@ -7038,7 +7090,7 @@ void SzponterWindow::poll_operation() {
             }
         }
         cancel_operation_->set_enabled(!p.stop && (p.count || (p.gate == FileOperations::Gate::Open && phase != Phase::Cleanup)));
-        const char *action = phase == Phase::Cleanup ? tr("cleaning up", "porządkowanie") : p.cancelled() ? tr("cancelling", "anulowanie") :
+        Message action = phase == Phase::Cleanup ? tr("cleaning up", "porządkowanie") : p.cancelled() ? tr("cancelling", "anulowanie") :
             phase == Phase::Scanning ? tr("scanning", "skanowanie") : phase == Phase::Copying ? tr("copying", "kopiowanie") :
             phase == Phase::ComparingConflict ? tr("comparing conflicting files", "porównywanie kolidujących plików") :
             phase == Phase::ComparingStage ? tr("checking temporary copy", "sprawdzanie kopii tymczasowej") :
@@ -7197,14 +7249,14 @@ bool SzponterWindow::receive_drop(const std::vector<std::string> &paths) {
         dialog_->is_visible() || documents_->is_visible() || chooser_->is_visible() || report_->is_visible() || properties_->is_visible())
         return false;
 
-    auto reject = [this](const std::string &message) {
+    auto reject = [this](const Message &message) {
         paste_status(message);
         return false;
     };
     if (protected_path(current_path_)) return reject(tr("Cannot copy into Trash.", "Nie można kopiować do kosza."));
     FileOperations::Request batch{Operation::Copy, {}, current_path_};
     if (!directory_version(batch.destination, batch.directory))
-        return reject(std::string(tr("Cannot inspect destination: ", "Nie można sprawdzić celu: ")) + error_text(errno));
+        return reject(tr("Cannot inspect destination: ", "Nie można sprawdzić celu: ") + error_text(errno));
     if (!same_object(directory_, batch.directory)) return reject(tr("Copy cancelled: destination folder was replaced.", "Kopiowanie anulowane: podmieniony katalog docelowy."));
 
     // Freeze available URI identities. An unidentified batch member must
@@ -7262,7 +7314,7 @@ void SzponterWindow::redirect_transfer() {
     auto &request = report_->pending;
     if (!request.can_redirect || executor_.active() || closing_) return;
     auto folder = report_->folder->text();
-    auto reject = [this](const std::string &message) {
+    auto reject = [this](const Message &message) {
         report_->summary = message;
         report_->folder->set_focus();
         update();
@@ -7346,9 +7398,9 @@ void SzponterWindow::choose_clipboard_document(Paste request, X11Backend::Select
 
 void SzponterWindow::pick_clipboard_target(ClipboardSnapshot snapshot, std::string initial) {
     bool png = snapshot->format == X11Backend::png_format;
-    std::string title = png ? tr("PNG image", "Obraz PNG") : tr("UTF-8 text", "Tekst UTF-8");
+    Message title = png ? tr("PNG image", "Obraz PNG") : tr("UTF-8 text", "Tekst UTF-8");
     title += " · " + std::to_string(snapshot->bytes.size()) + tr(" B · Save from clipboard", " B · Zapisz ze schowka");
-    manifest_picker_ = std::make_shared<FilePicker>(title, true, initial, this);
+    manifest_picker_ = std::make_shared<LocalPicker>(title, true, initial, this);
     manifest_picker_->set_save_extension(png ? ".png" : ".txt");
     manifest_picker_->set_save_requirements({snapshot->bytes.size()});
     manifest_picker_->on_save().connect([this, snapshot](const FilePicker::SaveTarget &target) {
@@ -7397,7 +7449,7 @@ void SzponterWindow::paste_clipboard(const std::string &requested_name, bool doc
     else {
         request.navigation = navigation_;
         if (!directory_version(current_path_, request.directory))
-            return paste_status(std::string(tr("Cannot inspect destination: ", "Nie można sprawdzić celu: ")) + error_text(errno));
+            return paste_status(tr("Cannot inspect destination: ", "Nie można sprawdzić celu: ") + error_text(errno));
         if (!same_object(directory_, request.directory)) return unavailable();
     }
     waiting_ = true;
@@ -7495,7 +7547,7 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
             struct stat existing{};
             if (current && !result.published && !result.cleanup_failed && result.error == EEXIST && !chooser_->is_visible() &&
                 !lstat(destination.c_str(), &existing)) return show_conflict(offer, name);
-            std::string message;
+            Message message;
             if (result.skipped) message = tr("Skipped: ", "Pominięto: ") + name;
             else if (result.ok) message = (offer.cut ? tr("Moved: ", "Przeniesiono: ") : tr("Copied: ", "Skopiowano: ")) + result.published_name;
             else if (result.sync_failed && result.source_retained) message = tr("Published; sync failed, source retained: ", "Opublikowano, błąd synchronizacji, zachowano źródło: ") + result.detail;
@@ -7529,7 +7581,7 @@ void SzponterWindow::prompt_delete_selected() {
 void SzponterWindow::choose_directory() {
     if (request_ || closing_ || waiting_ || executor_.active() || editing_name() || recursive_ || manifest_ ||
         (manifest_picker_ && manifest_picker_->is_visible()) || protected_path(current_path_) || !current_directory()) return;
-    manifest_picker_ = std::make_shared<FilePicker>(tr("Compare with folder…", "Porównaj z katalogiem…"), false, current_path_, this);
+    manifest_picker_ = std::make_shared<LocalPicker>(tr("Compare with folder…", "Porównaj z katalogiem…"), false, current_path_, this);
     manifest_picker_->choose_directory().connect([this, base = current_path_, version = directory_]
                                                  (const std::string &path, file_version_t other) {
         if (closing_ || waiting_ || executor_.active() || report_->is_visible() || base != current_path_ ||
@@ -7623,12 +7675,12 @@ void SzponterWindow::usage_action(UsageAction action) {
     if (files.empty() && index < entries.size()) files.push_back(entries[index]);
     if (files.empty()) return;
     FileOperations::Source root{job.source, job.directory};
-    auto message = files.size() == 1 ? FileOperations::encode_path(files.front().source.path) :
+    auto message = files.size() == 1 ? Message(FileOperations::encode_path(files.front().source.path)) :
                    tr("Selected items: ", "Zaznaczone elementy: ") + std::to_string(files.size());
     if (usage.errors) message += tr(" · partial scan", " · skan częściowy");
     report_->done->on_click();
     if (action == UsageAction::Move) {
-        manifest_picker_ = std::make_shared<FilePicker>(tr("Move to folder…", "Przenieś do katalogu…"), false, root.path, this);
+        manifest_picker_ = std::make_shared<LocalPicker>(tr("Move to folder…", "Przenieś do katalogu…"), false, root.path, this);
         manifest_picker_->choose_directory().connect([this, files = std::move(files), root, nav = navigation_]
                                                      (const std::string &path, file_version_t version) {
             if (path.empty() || protected_path(path)) return paste_status(tr("Choose a folder outside Trash.", "Wybierz katalog poza Koszem."));
@@ -7828,10 +7880,10 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     bool recovery = result.recovery.id != 0;
     if (result.usage) {
         auto &u = *result.usage;
-        std::string space = u.known ? tr("Available: ", "Dostępne: ") + file_size(u.available) + " / " + file_size(u.total) : tr("Free space unknown", "Wolne miejsce nieznane");
+        Message space = u.known ? tr("Available: ", "Dostępne: ") + file_size(u.available) + " / " + file_size(u.total) : tr("Free space unknown", "Wolne miejsce nieznane");
         if (u.known && u.measured_before) {
             bool gain = u.available >= u.before;
-            space += std::string(tr(" · change: ", " · zmiana: ")) + (gain ? "+" : "−") +
+            space += tr(" · change: ", " · zmiana: ") + (gain ? "+" : "−") +
                      std::to_string(gain ? u.available - u.before : u.before - u.available) + " B";
         }
         result.report.insert(result.report.begin(), space);
@@ -7849,12 +7901,12 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     if (transfer) retry = std::move(*result.remaining);
     if (!report_->reviewing && (transfer || result.error == ENOSPC || result.capacity.state != FileOperations::SpaceState::None)) {
         const auto &c = result.capacity;
-        std::vector<std::string> lines;
+        std::vector<Message> lines;
         auto space = space_text(c.state, c.blocks_known, c.required, c.available);
         if (!space.empty()) lines.push_back(tr("At planning time: ", "Podczas planowania: ") + space);
         if (c.blocks_known) lines.push_back(tr("Blocks (", "Bloki (") + std::to_string(c.unit) + tr(" B) estimated: ", " B) oszacowano: ") +
             std::to_string(c.blocks) + tr(", available: ", ", dostępne: ") + std::to_string(c.free_blocks));
-        if (c.nodes_known) lines.push_back(std::string(c.node_shortage ? tr("Insufficient inodes. ", "Za mało i-węzłów. ") : "") +
+        if (c.nodes_known) lines.push_back(Message(c.node_shortage ? tr("Insufficient inodes. ", "Za mało i-węzłów. ") : "") +
             tr("Inodes needed: ", "Potrzebne i-węzły: ") + std::to_string(c.nodes) + tr(", available: ", ", dostępne: ") + std::to_string(c.free_nodes));
         else if (c.blocks_known) lines.push_back(tr("Inodes needed: ", "Potrzebne i-węzły: ") + std::to_string(c.nodes) + tr(", available: unknown", ", dostępne: nieznane"));
         if (transfer) lines.push_back(message_text(result.error == ENOSPC
@@ -7892,7 +7944,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     bool tree = report_->pending.operation == Operation::DirectoryTree;
     bool project = report_->pending.operation == Operation::PreviewProject;
     report_->done->set_text(preview || tree || project ? tr("Edit", "Edytuj") : tr("Close", "Zamknij"));
-    const char *resume = !result.ok ? tr("Recheck", "Sprawdź ponownie") : result.recovery_review ? tr("Review conflicts", "Przejrzyj konflikty") : tr("Resume", "Wznów");
+    Message resume = !result.ok ? tr("Recheck", "Sprawdź ponownie") : result.recovery_review ? tr("Review conflicts", "Przejrzyj konflikty") : tr("Resume", "Wznów");
     if (result.rename_recovery) resume = result.ok ? tr("Finish", "Dokończ") : tr("Recheck", "Sprawdź ponownie");
     if (result.trash_recovery && !report_->recheck) resume = tr("Retry pending", "Ponów oczekujące");
     report_->retry->set_text(recovery ? resume : history ? tr("Undo selected", "Cofnij zaznaczone") : preview ? tr("Rename", "Zmień nazwy") : transfer || undo ? tr("Retry remaining", "Ponów pozostałe") : tr("Retry failed", "Ponów nieudane"));
@@ -7937,8 +7989,8 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->earlier->set_visible(false);
     report_->later->set_visible(false);
     report_->direction->set_visible(comparing);
-    const char *directions[] = {"A → B", "B → A", tr("Skip", "Pomiń")};
-    const char *choices[] = {tr("K: Keep folder", "K: Zachowaj katalog"), tr("J: One per folder", "J: Po jednej z katalogu"), tr("P: Skip group", "P: Pomiń grupę")};
+    const Message directions[] = {"A → B", "B → A", tr("Skip", "Pomiń")};
+    const Message choices[] = {tr("K: Keep folder", "K: Zachowaj katalog"), tr("J: One per folder", "J: Po jednej z katalogu"), tr("P: Skip group", "P: Pomiń grupę")};
     for (unsigned i = 0; i < 3; ++i) {
         report_->decision[i]->set_text(report_->groups.empty() ? directions[i] : choices[i]);
         report_->decision[i]->set_visible(comparing || !report_->groups.empty());
@@ -7951,7 +8003,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         auto &job = report_->pending;
         report_->recheck = false;
         bool split = false;
-        std::vector<std::string> choices{tr("Double-click or press Enter to toggle. Recheck after fixing permissions.", "Dwuklik lub Enter zmienia zaznaczenie. Po naprawie uprawnień sprawdź ponownie.")};
+        std::vector<Message> choices{tr("Double-click or press Enter to toggle. Recheck after fixing permissions.", "Dwuklik lub Enter zmienia zaznaczenie. Po naprawie uprawnień sprawdź ponownie.")};
         for (const auto &row : job.pending_transfers) {
             choices.push_back(std::string(row.selected ? "[x] " : "[ ] ") + FileOperations::encode_path(row.source.path) +
                 " → " + FileOperations::encode_path(row.target) + (row.issue.empty() ? "" : " · " + row.issue) +
@@ -8081,7 +8133,7 @@ void SzponterWindow::recover_operation(Operation action) {
         if (request.operation == Operation::ResumeTrash || request.operation == Operation::StopTrash)
             return run_trash_action(std::move(request));
         bool rename = request.operation == Operation::ResumeRename || request.operation == Operation::RollbackRename;
-        bool here = !rename || current_path_ == request.history_entry.label;
+        bool here = !rename || current_path_ == request.history_entry.rename_directory;
         start_operation(std::move(request), [this, here](auto result, auto, bool current) {
             if (result.recovery.id && !result.rename_recovery) {
                 if (current && result.published) refresh_operation(result.detail);
@@ -8153,7 +8205,7 @@ void SzponterWindow::run_trash_action(FileOperations::Request request) {
         ((operation == Operation::ResumeTrash || operation == Operation::StopTrash) && report_->duplicate_recovery &&
          report_->duplicate_recovery == request.history_entry.id);
     start_operation(std::move(request), [this, operation, root, directory, duplicates](auto result, auto, bool current) {
-        std::string message;
+        Message message;
         if (operation == Operation::Trash || operation == Operation::ResumeTrash || operation == Operation::StopTrash) refresh_trashes();
         undo_btn_->set_enabled(!undo_history_.empty() && !editing_name());
         if (duplicates) {

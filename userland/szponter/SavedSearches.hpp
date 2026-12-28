@@ -109,7 +109,8 @@ inline bool load(int fd, Catalog &out) {
 
 struct Job {
     enum Action { Load, Save, Remove, Rebind } action{Load};
-    std::string original, name, message;
+    std::string original, name;
+    Message message;
     Definition expected, proposed;
     Catalog entries;
     pthread_t thread{};
@@ -126,6 +127,7 @@ struct Job {
             return;
         }
         Catalog next;
+        std::string error;
         auto result = ProfileIO::update_profile(profile, entries, load, [&](Catalog &current) {
             // Merge unrelated edits, but never overwrite a renamed or replaced row.
             if (!original.empty()) {
@@ -144,7 +146,8 @@ struct Job {
             }
             next = std::move(current);
             return ProfileSave::Saved;
-        }, [&](FILE *f) { return write_catalog(f, next); }, message);
+        }, [&](FILE *f) { return write_catalog(f, next); }, error);
+        if (message.empty()) message = std::move(error);
         loaded = result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced;
         if (result == ProfileSave::PublishedUnsynced) message = tr("Published, but disk sync failed. Durability unconfirmed.", "Opublikowano, ale synchronizacja nie powiodła się. Trwałość niepotwierdzona.");
         else if (result == ProfileSave::Indeterminate) message = tr("Save uncertain. Reopen to check. ", "Zapis niepewny. Otwórz ponownie, aby sprawdzić. ") + message;

@@ -87,9 +87,9 @@ inline void preview(Conflict &conflict, std::string_view a, std::string_view b, 
         while (pos < std::min(left.size(), right.size()) && left[pos] == right[pos]) ++pos;
         size_t start = pos > 16 ? pos - 16 : 0;
         while (start && SzpontUI::Utf8::continuation(left[start])) --start;
-        auto show = [&](const char *side, std::string_view row) {
-            std::string s = side + std::to_string(n) + ": ";
-            if (row.empty()) return s + "[EOF]";
+        auto show = [&](const Message &side, std::string_view row) {
+            std::string s = std::to_string(n) + ": ";
+            if (row.empty()) return side + s + "[EOF]";
             if (start) s += "…";
             size_t i = start;
             for (; i < row.size() && i < start + 96; i = SzpontUI::Utf8::next(row, i)) {
@@ -98,7 +98,7 @@ inline void preview(Conflict &conflict, std::string_view a, std::string_view b, 
                 else if (row[i] == '\f') s += "\\f";
                 else s += row.substr(i, SzpontUI::Utf8::next(row, i) - i);
             }
-            return i < row.size() ? s + "…" : s;
+            return side + (i < row.size() ? s + "…" : s);
         };
         conflict.preview.push_back(show(tr("Incoming ", "Przychodzący "), left));
         conflict.preview.push_back(show(tr("Existing ", "Istniejący "), right));

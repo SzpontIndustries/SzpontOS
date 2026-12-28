@@ -76,6 +76,16 @@ public:
     void present(std::string title, std::string message, std::string action,
                  std::function<void()> callback, std::string alternative = {},
                  std::function<void()> alternate_callback = {});
+    // Refresh an existing prompt without moving focus or replacing its decisions.
+    void set_labels(std::string title, std::string message, std::string action,
+                    std::string alternative, std::string cancel) {
+        title_ = std::move(title);
+        message_ = std::move(message);
+        confirm_->set_text(std::move(action));
+        alternative_->set_text(std::move(alternative));
+        cancel_->set_text(std::move(cancel));
+        update();
+    }
     void dismiss();
     void arrange(Rect bounds) override;
     Signal<> on_dismissed;

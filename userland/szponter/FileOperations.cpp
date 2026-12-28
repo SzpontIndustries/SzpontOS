@@ -88,13 +88,13 @@ bool decode_path(const std::string &encoded, std::string &path) {
 
 namespace {
 
-Result fail(int error, const char *where) {
-    const char *reason = error == EAGAIN ? tr("file or folder changed", "plik lub katalog zmieniony") :
+Result fail(int error, const Message &where) {
+    Message reason = error == EAGAIN ? tr("file or folder changed", "plik lub katalog zmieniony") :
                          error == EACCES ? tr("permission denied", "brak uprawnień") : error == EPERM ? tr("operation not permitted", "operacja niedozwolona") :
                          error == EROFS ? tr("read-only filesystem", "system plików tylko do odczytu") :
                          error == ENOSPC ? tr("no space left on device", "brak miejsca na urządzeniu") :
                          error == ELOOP ? tr("unexpected symbolic link", "nieoczekiwane dowiązanie symboliczne") : error_text(error);
-    return {false, error, std::string(where) + ": " + reason,
+    return {false, error, where + ": " + reason,
             error == EAGAIN || error == EEXIST || error == ENOTEMPTY || error == ELOOP ||
             error == ENOENT || error == ENOTDIR};
 }
@@ -1013,7 +1013,7 @@ struct TransferLog {
         std::shared_ptr<TransferPlan> plan{std::make_shared<TransferPlan>()};
         bool skipped{}, removing{};
         size_t remaining{};
-        std::string issue{};
+        Message issue{};
         std::shared_ptr<TransferPlan> replacement{};
         std::vector<Source> changed_leaves{};
     };
@@ -3655,7 +3655,7 @@ Result execute_transfer(Progress &p, const Request &request, const Source &sourc
         }
     }
     result.partial = result.published && !result.ok;
-    result.detail = std::string(result.error == ECANCELED ? tr("Cancelled. ", "Anulowano. ") : uncertain ? tr("Unverified publication. ", "Niezweryfikowana publikacja. ") :
+    result.detail = Message(result.error == ECANCELED ? tr("Cancelled. ", "Anulowano. ") : uncertain ? tr("Unverified publication. ", "Niezweryfikowana publikacja. ") :
         result.error ? tr("Merge stopped. ", "Scalanie zatrzymane. ") : tr("Merge complete. ", "Scalanie ukończone. ")) +
         (local || (moving && !result.source_retained) ? tr("Moved ", "Przeniesiono ") : tr("Copied ", "Skopiowano ")) + std::to_string(copied) + tr(", skipped ", ", pominięto ") + std::to_string(skipped) +
         (partly_removed ? tr(", source partly removed.", ", źródło częściowo usunięte.") : local || (moving && !result.source_retained) ? "." : tr(", sources retained.", ", zachowano źródła."));
@@ -3847,7 +3847,7 @@ Result undo_group(Progress &p, const Receipts &items) {
         else if (r.sync_failed && !r.source_retained && !r.partial) ++uncertain;
         summary.error = r.error;
         summary.conflict |= r.conflict;
-        std::string state = r.conflict ? tr("Conflict: ", "Konflikt: ") : r.partial ? tr("Partially removed: ", "Częściowo usunięto: ") : "";
+        Message state = r.conflict ? tr("Conflict: ", "Konflikt: ") : r.partial ? tr("Partially removed: ", "Częściowo usunięto: ") : "";
         if (r.published) state = r.source_retained ? tr("Restored; destination retained: ", "Przywrócono, zachowano cel: ") :
                                  r.partial ? tr("Restored; destination partly removed: ", "Przywrócono, cel częściowo usunięty: ") :
                                  r.sync_failed ? tr("Undone; durability uncertain: ", "Cofnięto, trwałość niepewna: ") : tr("Applied with errors: ", "Zastosowano z błędami: ");
@@ -3861,7 +3861,7 @@ Result undo_group(Progress &p, const Receipts &items) {
     summary.ok = done == items.size();
     summary.partial = summary.published && !summary.ok;
     if (!summary.ok && p.stop && !summary.error) summary.error = ECANCELED;
-    summary.detail = std::string(p.stop && !summary.ok ? tr("Cancelled. ", "Anulowano. ") : "") + tr("Undone ", "Cofnięto ") +
+    summary.detail = Message(p.stop && !summary.ok ? tr("Cancelled. ", "Anulowano. ") : "") + tr("Undone ", "Cofnięto ") +
         std::to_string(done + uncertain) + "/" + std::to_string(items.size());
     if (uncertain) summary.detail += tr("; durability uncertain: ", "; trwałość niepewna: ") + std::to_string(uncertain);
     if (!summary.receipts.empty()) summary.detail += tr("; remaining: ", "; pozostało: ") + std::to_string(summary.receipts.size());
@@ -4032,7 +4032,7 @@ Result transfer_group(Progress &p, Request &request) {
         summary.report.push_back(tr("Not processed: ", "Nie przetworzono: ") + std::to_string(remaining));
     summary.partial = summary.published && !summary.ok;
     if (!summary.ok && p.stop && !summary.error) summary.error = ECANCELED;
-    summary.detail = std::string(p.stop && !summary.ok ? tr("Cancelled. ", "Anulowano. ") : "") +
+    summary.detail = Message(p.stop && !summary.ok ? tr("Cancelled. ", "Anulowano. ") : "") +
         (duplicating ? tr("Duplicated ", "Powielono ") : moving ? tr("Moved ", "Przeniesiono ") : tr("Copied ", "Skopiowano ")) +
         std::to_string(done + uncertain) + "/" + std::to_string(request.sources.size()) + tr(", skipped ", ", pominięto ") + std::to_string(skipped) +
         tr(", failed ", ", błędy ") + std::to_string(failed);
@@ -4391,7 +4391,7 @@ Result property_batch(Progress &progress, Request &request) {
     if (stopped) result.error = ECANCELED;
     result.ok = !(denied || changed || failed || stopped);
     result.partial = !result.ok && (success || result.published);
-    result.detail = std::string(apply ? tr("Saved: ", "Zapisano: ") : tr("Read: ", "Odczytano: ")) + std::to_string(success) +
+    result.detail = Message(apply ? tr("Saved: ", "Zapisano: ") : tr("Read: ", "Odczytano: ")) + std::to_string(success) +
         tr(" · denied: ", " · odmowy: ") + std::to_string(denied) + tr(" · changed: ", " · zmienione: ") + std::to_string(changed) +
         tr(" · errors: ", " · błędy: ") + std::to_string(failed) + tr(" · skipped: ", " · pominięto: ") + std::to_string(skipped) +
         tr(" · cancelled: ", " · anulowano: ") + std::to_string(stopped);
@@ -4707,7 +4707,7 @@ Result directory_tree(Progress &progress, const Request &request) {
             missing = true;
             if (!r.ok) r.report.push_back(tr("First not created: ", "Pierwszy nieutworzony: ") + level.name);
         }
-        const char *label = level.created ? (!level.identity.filesystem ? tr("Created, uncertain identity: ", "Utworzono, niepewna tożsamość: ") :
+        Message label = level.created ? (!level.identity.filesystem ? tr("Created, uncertain identity: ", "Utworzono, niepewna tożsamość: ") :
             level.needs_sync ? tr("Created, save unconfirmed: ", "Utworzono, zapis niepotwierdzony: ") : tr("Created: ", "Utworzono: ")) :
             level.identity.filesystem ? tr("Exists: ", "Istnieje: ") : preview && !r.ok ? tr("Unverified: ", "Niezweryfikowany: ") : tr("To create: ", "Do utworzenia: ");
         r.report.push_back(label + level.name);
@@ -5145,7 +5145,7 @@ struct LinkScan {
         return reserved_trash_path(path) || (!req.trash_root.empty() && inside(path, req.trash_root));
     }
 
-    void skip(const std::string &path, const std::string &reason) {
+    void skip(const std::string &path, const Message &reason) {
         if (++skipped <= 512) result.report.push_back(tr("Skipped: ", "Pominięto: ") + repair_label(path) + " · " + repair_label(reason));
     }
 
@@ -5257,7 +5257,7 @@ struct LinkScan {
         if (!check(req.destination, destination_version).ok) return fail(EAGAIN, tr("New folder changed during scan", "Nowy katalog zmieniony podczas skanowania"));
         if (limited) result.report.push_back(tr("Incomplete scan: limit of 256 links or 32768 entries reached.", "Niepełny skan: limit 256 dowiązań lub 32768 wpisów."));
         if (skipped > 512) result.report.push_back(tr("Only the first 512 skipped paths are listed.", "Pokazano tylko 512 pierwszych pominiętych ścieżek."));
-        result.detail = std::string(limited ? tr("Partial preview", "Częściowy podgląd") : tr("Preview", "Podgląd")) + tr(" · ready: ", " · gotowe: ") +
+        result.detail = Message(limited ? tr("Partial preview", "Częściowy podgląd") : tr("Preview", "Podgląd")) + tr(" · ready: ", " · gotowe: ") +
             std::to_string(result.repairs.size()) + tr(" · skipped: ", " · pominięto: ") + std::to_string(skipped);
         return std::move(result);
     }
@@ -5314,7 +5314,7 @@ Result repair_group(Progress &p, UndoJournal &journal, const Request &req, unsig
     result.published = changed != 0;
     result.ok = changed == count && !result.error;
     result.partial = !result.ok && result.published;
-    result.detail = std::string(result.error == ECANCELED ? tr("Cancelled · ", "Anulowano · ") : "") +
+    result.detail = Message(result.error == ECANCELED ? tr("Cancelled · ", "Anulowano · ") : "") +
         (undo ? tr("Restored: ", "Przywrócono: ") : tr("Repaired: ", "Naprawiono: ")) + std::to_string(changed) + " / " + std::to_string(count);
     return result;
 }
@@ -5327,7 +5327,7 @@ struct UndoGroup {
     Receipts transfers;
 
     HistoryEntry describe() const {
-        std::string label;
+        Message label;
         if (!trash.empty()) label = tr("Trash: ", "Kosz: ") + trash.front().target.original;
         else {
             auto &r = *transfers.front();
@@ -5834,7 +5834,7 @@ Result select_branches(Progress &p, Request &request, TransferPlan &plan, Result
         const auto &path = tree[i].suffix;
         std::string indent(std::min<size_t>(c.depth, 12) * 2, ' ');
         auto label = encode_path(i ? path.substr(path.rfind('/') + 1) : request.sources.front().path);
-        auto row = [&](bool expand, bool state, std::string text) {
+        auto row = [&](bool expand, bool state, Message text) {
             if (path == focus && disclosure == expand) request.review_focus = rows.size();
             rows.push_back({path, expand, state});
             report.report.push_back(indent + text);
@@ -6785,7 +6785,7 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
         };
         auto r = inspect();
         if (p.stop || r.error == ECANCELED) return cancelled();
-        std::string status;
+        Message status;
         if (!r.ok && deferrable && (access_failure(r.error) || changed_source) && fits(target)) {
             if (!complete_tree) plan.tree.clear();
             if (!complete_plan || !plan.unfinished()) plan.steps.clear(); // Never archive a prefix of a merge plan.
@@ -6827,7 +6827,7 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
         }
         if (result.capacity.state != SpaceState::Shortage) result.capacity = c;
         auto usage = [](bool known, size_t needed, size_t free) {
-            if (!known) return std::string(tr("unknown", "nieznane"));
+            if (!known) return tr("unknown", "nieznane");
             return std::to_string(needed) + " / " + std::to_string(free) + (needed > free ? tr(" (insufficient)", " (za mało)") : "");
         };
         result.report.insert(result.report.begin(), tr("FS ", "System plików ") + std::to_string(fs) + tr(" · peak / available · blocks", " · szczyt / dostępne · bloki") +
@@ -6860,7 +6860,7 @@ Result collection_review(Request &request, TransferLog &log, Result r) {
     if (!request.branch_rows.empty())
         r.report.insert(r.report.begin() + 1, tr("Enter or double-click to toggle a branch or expand folders. [~] = partial. Unchecked branches stay pending.", "Enter lub dwuklik zaznacza gałąź lub rozwija katalogi. [~] = część. Odznaczone gałęzie pozostaną oczekujące."));
     if (request.manifest) {
-        r.report.insert(r.report.begin(), std::string(request.operation == Operation::Move ? tr("Move", "Przenieś") : tr("Copy", "Kopiuj")) +
+        r.report.insert(r.report.begin(), Message(request.operation == Operation::Move ? tr("Move", "Przenieś") : tr("Copy", "Kopiuj")) +
             (request.manifest->flatten ? tr(" · flatten: ", " · spłaszcz: ") : tr(" · keep tree: ", " · zachowaj drzewo: ")) + encode_path(request.manifest->base.path));
     } else if (request.sources.size() > 1) {
         if (request.held.empty()) request.held.resize(request.sources.size());
@@ -7774,7 +7774,7 @@ Result recovery_report(TransferLog &log, Result r) {
             }
             if (s.done && (!s.replace.filesystem || s.protected_target)) ++r.recovery.count;
             auto state = publication_state(s);
-            r.report.push_back(std::string(state == PublicationState::NeedsSync ? tr("Sync required: ", "Wymagana synchronizacja: ") :
+            r.report.push_back(Message(state == PublicationState::NeedsSync ? tr("Sync required: ", "Wymagana synchronizacja: ") :
                 state == PublicationState::Ambiguous ? tr("Unconfirmed: ", "Niepotwierdzone: ") : s.done ? tr("Published: ", "Opublikowano: ") :
                 s.skipped ? tr("Skipped: ", "Pominięto: ") : tr("Pending: ", "Oczekuje: ")) + branch_path(item, s));
             if (!s.done && s.ready) r.report.push_back(tr("Staged: ", "Przygotowano: ") + std::to_string(s.ready) + "/" + std::to_string(s.end - s.index));
@@ -7782,7 +7782,7 @@ Result recovery_report(TransferLog &log, Result r) {
             if (!s.scratch.empty()) r.report.push_back(tr("Temporary document: ", "Dokument tymczasowy: ") + s.scratch);
             if ((split || plan.split_tail) && !s.done && !s.skipped) {
                 for (size_t i = s.index; i < s.end; ++i)
-                    r.report.push_back(std::string(i - s.index < s.ready ? tr("  staged ", "  przygotowano ") : "  + ") +
+                    r.report.push_back(Message(i - s.index < s.ready ? tr("  staged ", "  przygotowano ") : "  + ") +
                         encode_path(plan.tree[i].suffix) + " · " + std::to_string(payload(plan.tree[i])) + " B");
             }
         }
@@ -7877,7 +7877,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
                         file_version_t actual{};
                         if (szpont_lversion(path.c_str(), &actual) ||
                             !(e.shared_parent || s.folder.filesystem ? same_object(actual, e.staged) : same(actual, e.staged)))
-                            return recovery_report(log, fail(EAGAIN, (tr("Published branch changed: ", "Opublikowana gałąź zmieniona: ") + encode_path(path)).c_str()));
+                            return recovery_report(log, fail(EAGAIN, tr("Published branch changed: ", "Opublikowana gałąź zmieniona: ") + encode_path(path)));
                     }
                 }
                 continue;
@@ -8086,7 +8086,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
             return r;
         }
         if (log.error || r.sync_failed || r.cleanup_failed) r.remaining.reset();
-        if (log.error) { r.error = log.error; r.detail = tr("Transfer checkpoint failed: ", "Błąd zapisu postępu transferu: ") + std::string(error_text(log.error)); }
+        if (log.error) { r.error = log.error; r.detail = tr("Transfer checkpoint failed: ", "Błąd zapisu postępu transferu: ") + error_text(log.error); }
         r.ok = false;
         if (!log.error && !r.remaining && !r.cleanup_failed) {
             auto report = recovery_report(log, std::move(r));
@@ -8446,7 +8446,7 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
         summary.report.push_back((complete ? tr("Completed: ", "Ukończono: ") : r.published ? tr("Published; pending sync: ", "Opublikowano, oczekuje na synchronizację: ") : tr("Pending: ", "Oczekuje: ")) + label);
     }
     auto pending = log.steps.size() - done;
-    summary.detail = std::string(log.restoring ? tr("Restored: ", "Przywrócono: ") : tr("Trashed: ", "W koszu: ")) + std::to_string(done) +
+    summary.detail = Message(log.restoring ? tr("Restored: ", "Przywrócono: ") : tr("Trashed: ", "W koszu: ")) + std::to_string(done) +
                      tr(", pending: ", ", oczekuje: ") + std::to_string(pending);
     summary.partial = done && pending;
     // Return untouched duplicate choices to the preview for editing. A
@@ -8594,7 +8594,7 @@ Result replace_link(Progress &p, UndoJournal &journal, const Receipt &receipt, c
             r.published = true;
             r.created = stage.version;
             r.sync_failed = !r.ok;
-            r.detail = std::string(req ? tr("Link repaired.", "Naprawiono dowiązanie.") : tr("Original link restored.", "Przywrócono pierwotne dowiązanie.")) +
+            r.detail = Message(req ? tr("Link repaired.", "Naprawiono dowiązanie.") : tr("Original link restored.", "Przywrócono pierwotne dowiązanie.")) +
                        (r.ok ? "" : tr(" Durability uncertain: ", " Trwałość niepewna: ") + r.detail);
             return r;
         }
@@ -8793,7 +8793,7 @@ Result change_hard_link(Progress &p, UndoJournal &journal, Receipt &item, unsign
             r.published = true;
             r.created = stage.version;
             r.sync_failed = !r.ok;
-            r.detail = std::string(split ? tr("Independent copy created.", "Utworzono niezależną kopię.") : tr("Link restored.", "Przywrócono dowiązanie.")) +
+            r.detail = Message(split ? tr("Independent copy created.", "Utworzono niezależną kopię.") : tr("Link restored.", "Przywrócono dowiązanie.")) +
                        (r.ok ? "" : tr(" Save unconfirmed: ", " Nie potwierdzono zapisu: ") + r.detail);
             return r;
         }
@@ -9240,13 +9240,14 @@ struct RenameJournal {
     Result report(Result r) const {
         r.rename_recovery = true;
         r.recovery = {id, cursor + 1, moves.size(), plan.destination};
+        r.recovery.rename_directory = plan.destination;
         if (r.ok) r.detail = tr("Unfinished rename: ", "Niedokończona zmiana nazw: ") + plan.destination;
         else r.report.push_back(r.detail);
         r.report.push_back(tr("Journal: ", "Dziennik: ") + path());
         if (r.ok) r.report.push_back(tr("Confirmed steps: ", "Potwierdzone kroki: ") + std::to_string(cursor) + "/" + std::to_string(2 * moves.size()));
         for (size_t rank = 0; rank < moves.size(); ++rank) {
             auto i = moves[rank];
-            std::string status;
+            Message status;
             if (r.ok) status = cursor <= rank ? "Źródło: " : cursor <= moves.size() + rank ? tr("Temporary: ", "Tymczasowa: ") : tr("Target: ", "Cel: ");
             r.report.push_back(status + plan.sources[i].path + " → " + temporary[i] + " → " + plan.rename_targets[i]);
         }
@@ -9426,7 +9427,7 @@ Result compare_directories(Progress &p, const Request &req) {
             const auto &a = row.sides[0], &b = row.sides[1];
             bool missing = !a.mode || !b.mode;
             auto mode = a.mode ? a.mode : b.mode;
-            std::string only = !a.mode ? tr("B only", "Tylko B") : !b.mode ? tr("A only", "Tylko A") : "";
+            Message only = !a.mode ? tr("B only", "Tylko B") : !b.mode ? tr("A only", "Tylko A") : "";
             if (S_ISLNK(a.mode) || S_ISLNK(b.mode)) {
                 row.status = (missing ? only + ": " : "") + (S_ISLNK(a.mode) && S_ISLNK(b.mode) ? tr("Links", "Dowiązania") :
                     S_ISLNK(a.mode) ? tr("Link A", "Dowiązanie A") : tr("Link B", "Dowiązanie B"));
@@ -9529,7 +9530,7 @@ Result check_comparison_fence(TransferLog &log, const std::string &destination) 
 // Reopen each component against its listing identity. Only create missing
 // ancestors of selected files, and pin those identities for later siblings.
 Result comparison_parent(Progress &p, UndoJournal &journal, unsigned side, const std::string &relative,
-                         bool create, file_version_t &parent, std::vector<std::string> &report) {
+                         bool create, file_version_t &parent, std::vector<Message> &report) {
     auto &data = *journal.comparison;
     auto &root = data.roots[side];
     Request base{Operation::DirectoryTree, {}, root.path, {}, root.version};
@@ -9655,7 +9656,7 @@ Result recompare(Progress &p, Request &req, UndoJournal &journal) {
 }
 
 Result sync_document(Progress &p, UndoJournal &journal, const std::string &path, Comparison::Row &row,
-                     std::vector<std::string> &report) {
+                     std::vector<Message> &report) {
     auto &data = *journal.comparison;
     auto &log = journal.active;
     unsigned from = row.from, to = 1 - from;
