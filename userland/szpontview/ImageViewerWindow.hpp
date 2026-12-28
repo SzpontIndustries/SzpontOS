@@ -678,6 +678,7 @@ private:
     void drain_events();
     void synchronize(bool notified);
     bool fail(const Message &context, const Message &reason);
+    Message current_label() const;
     bool fail(const std::string &path, const Message &reason) { return fail(Message(filename_only(path)), reason); }
     bool request_render();
     void receive_render();

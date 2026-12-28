@@ -1197,11 +1197,29 @@ void ImageViewerWindow::discard_profile(bool closing) {
     update();
 }
 
+// A suggested copy name is UI text until the first edit. After that even
+// undoing back to the original spelling must preserve the user's history.
+class CollectionCopyName final : public TextBox, public Localized {
+    Message suggestion_;
+    bool edited_{};
+public:
+    explicit CollectionCopyName(Message base) : suggestion_(base + tr(" copy")) {
+        translate(polish());
+        on_text_changed.connect([this](const auto &) { edited_ = true; });
+    }
+    void translate(bool pl) override {
+        if (edited_) return;
+        auto next = suggestion_.render(pl);
+        if (next.size() > name_limit) next.clear();
+        if (next != text()) set_text(std::move(next));
+    }
+};
+
 struct ImageViewerWindow::ConflictWindow : ViewerWindow {
     ImageViewerWindow &viewer;
     std::shared_ptr<ProfileTask> pending, probe;
     std::shared_ptr<const ProfileTask> local;
-    std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
+    std::shared_ptr<CollectionCopyName> name;
     std::shared_ptr<ViewLabel> hint = std::make_shared<ViewLabel>("");
 
     ConflictWindow(ImageViewerWindow &owner, std::shared_ptr<ProfileTask> read)
@@ -1246,8 +1264,7 @@ struct ImageViewerWindow::ConflictWindow : ViewerWindow {
             column(356, changed ? tr("Renamed or reused · ") + disk->named.name : tr("Disk · ") + title, *disk, disk->files);
         } else place(std::make_shared<ViewLabel>(review.damaged ? tr("Disk · damaged slot") : tr("Disk · removed or cleared")), 356, 40, 332);
         place(std::make_shared<ViewLabel>(tr("Copy name")), 12, 268, 108);
-        const std::string copy_base = review.legacy ? "Resume list" : review.name;
-        name->set_text(copy_base.size() + 5 <= name_limit ? copy_base + " copy" : "");
+        name = std::make_shared<CollectionCopyName>(title);
         place(name, 124, 268, 564);
         place(hint, 12, 304, 676);
         hint->set_text(pending->recovery_error ? tr("Recovery failed: check free space and permissions. Local copy kept in memory.") :

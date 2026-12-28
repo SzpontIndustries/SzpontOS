@@ -16,23 +16,32 @@ namespace SzpontView {
 // windows. Publish the language before notifying controls. Decoder diagnostics
 // may read the flag but never access the theme or emit signals on a worker.
 class ViewerLocale {
-    std::atomic<bool> polish_;
-    SzpontUI::ConnectionId connection_;
+    std::atomic<bool> polish_{false};
+    uint64_t revision_{};
+    SzpontUI::ConnectionId connection_{};
 
-    static bool is_polish(const SzpontUI::ThemeManager::Region &region) {
-        return region && region->messages == "pl_PL.UTF-8";
+    ViewerLocale() { sync_profile(); }
+    ~ViewerLocale() {
+        if (connection_) SzpontUI::ThemeManager::instance().region_changed.disconnect(connection_);
     }
-    ViewerLocale() : polish_(is_polish(SzpontUI::ThemeManager::instance().region())) {
-        connection_ = SzpontUI::ThemeManager::instance().region_changed.connect([this](auto region) {
-            const bool next = is_polish(region);
-            if (polish_.exchange(next) != next) changed(next);
-        });
+    // UI thread only. Read the installed snapshot, not a possibly superseded
+    // signal argument. ThemeManager also resolves explicit LC_* overrides.
+    void sync_profile() {
+        auto region = SzpontUI::ThemeManager::instance().region();
+        if (!region || region->messages.empty() || region->revision <= revision_) return;
+        revision_ = region->revision;
+        const bool next = region->messages == "pl_PL.UTF-8";
+        if (polish_.exchange(next) != next) changed(next);
     }
-    ~ViewerLocale() { SzpontUI::ThemeManager::instance().region_changed.disconnect(connection_); }
 public:
     static ViewerLocale &instance() {
         static ViewerLocale locale;
         return locale;
+    }
+    void follow_profile() {
+        if (!connection_) connection_ = SzpontUI::ThemeManager::instance().region_changed.connect(
+            [this](const auto &) { sync_profile(); });
+        sync_profile();
     }
     bool polish() const { return polish_.load(); }
     SzpontUI::Signal<bool> changed;
@@ -132,6 +141,7 @@ inline std::string_view translated(std::string_view key) {
         {" columns × ", " kol. × "},
         {" confirmed · ", " potwierdzono · "},
         {" copies · est./free: ", " kopii · szac./wolne: "},
+        {" copy", " — kopia"},
         {" edit states", " stanów edycji"},
         {" edited of ", " po edycji z "},
         {" edited · ", " po edycji · "},
@@ -1576,6 +1586,11 @@ inline const char *error_text(int error, bool pl) {
         case ENAMETOOLONG: return "Nazwa pliku za długa";
         case ELOOP: return "Zbyt wiele dowiązań symbolicznych";
         case E2BIG: return "Za dużo danych";
+        case EBADF: return "Nieprawidłowy deskryptor pliku";
+        case EINTR: return "Operacja przerwana";
+        case ENOSYS: return "Funkcja niedostępna";
+        case EOPNOTSUPP: return "Operacja nieobsługiwana";
+        case EOVERFLOW: return "Wartość poza zakresem";
         }
     }
     return std::strerror(error);

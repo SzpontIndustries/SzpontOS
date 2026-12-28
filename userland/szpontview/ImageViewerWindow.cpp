@@ -1510,7 +1510,7 @@ void ImageViewerWindow::choose_reference() try {
     });
     picker_->show();
 } catch (const std::bad_alloc &) {
-    fail(current_file_, tr("Not enough memory for file picker"));
+    fail(current_label(), tr("Not enough memory for file picker"));
 }
 
 void ImageViewerWindow::begin_comparison(bool disk, const FilePicker::OpenFile *choice) try {
@@ -1523,7 +1523,7 @@ void ImageViewerWindow::begin_comparison(bool disk, const FilePicker::OpenFile *
     pair->label = tr("Original");
     if (disk || choice) {
         if (disk && current_->detached()) {
-            fail(current_file_, tr("No linked disk file; use Compare…"));
+            fail(current_label(), tr("No linked disk file; use Compare…"));
             return;
         }
         pair->reference = std::make_shared<Document>();
@@ -1541,7 +1541,7 @@ void ImageViewerWindow::begin_comparison(bool disk, const FilePicker::OpenFile *
     show_comparison(std::move(pair));
 } catch (const std::bad_alloc &) {
     end_comparison();
-    fail(current_file_, tr("Not enough memory for comparison"));
+    fail(current_label(), tr("Not enough memory for comparison"));
 }
 
 void ImageViewerWindow::show_comparison(std::unique_ptr<Comparison> pair) {
@@ -2313,6 +2313,8 @@ struct ImageViewerWindow::BatchWindow final : ViewerWindow {
     }
     void load_record() {
         prior_rows.clear();
+        if (!pages) set_title((originals ? tr("Copy originals") : tr("Batch PNG")) +
+                              " · " + tr("Group ") + std::to_string(journal.index() + 1));
         message->set_text(tr("Looking for a saved batch…"));
         operation = Operation::Load;
         blocked = running = preview = false;
@@ -4746,7 +4748,7 @@ void ImageViewerWindow::choose_transfer(bool folder) try {
             ui->close();
             if (export_png) choose_export({}, request);
             else send_transfer(request);
-        } catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory for selection")); }
+        } catch (const std::bad_alloc &) { fail(current_label(), tr("Not enough memory for selection")); }
     };
     options->action->on_click.connect([select] { select(false); });
     options->secondary->on_click.connect([select] { select(true); });
@@ -4760,11 +4762,11 @@ void ImageViewerWindow::choose_transfer(bool folder) try {
     });
     transfer_window_ = options;
     options->show();
-} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory for selection")); }
+} catch (const std::bad_alloc &) { fail(current_label(), tr("Not enough memory for selection")); }
 
 void ImageViewerWindow::send_transfer(std::shared_ptr<Transfer> request, std::string app) try {
     if (!transfer_current(*request) || transfer_busy_ || exporting_)
-        return (void)fail(current_file_, tr("Image changed or busy; select again"));
+        return (void)fail(current_label(), tr("Image changed or busy; select again"));
     const bool discover = !request->folder && app.empty();
     status_.clear();
     notice_ = discover ? tr("Finding compatible applications…") : tr("Opening selection…");
@@ -4791,7 +4793,7 @@ void ImageViewerWindow::send_transfer(std::shared_ptr<Transfer> request, std::st
         } else if (!discover) {
             notice_ = request->folder ? tr("Opened containing folders") : tr("Opened selection");
             update();
-        } else if (!transfer_current(*request)) fail(current_file_, tr("Document changed; select again"));
+        } else if (!transfer_current(*request)) fail(current_label(), tr("Document changed; select again"));
         else if (request->apps.empty()) fail(tr("Open with"), tr("No other application supports the selection"));
         else {
             std::vector<ViewEntry> rows;
@@ -4811,7 +4813,7 @@ void ImageViewerWindow::send_transfer(std::shared_ptr<Transfer> request, std::st
     });
     transfer_busy_ = true;
     update();
-} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory to open selection")); }
+} catch (const std::bad_alloc &) { fail(current_label(), tr("Not enough memory to open selection")); }
 
 void ImageViewerWindow::choose_sheet() try {
     stop_slides();
@@ -4846,7 +4848,7 @@ void ImageViewerWindow::choose_sheet() try {
     });
     sheet_window_ = options;
     options->show();
-} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory for contact sheet")); }
+} catch (const std::bad_alloc &) { fail(current_label(), tr("Not enough memory for contact sheet")); }
 
 void ImageViewerWindow::pin_sources(std::shared_ptr<Files> files, uint64_t ticket, Window &window,
                                     std::function<void(int)> ready) {
@@ -4874,7 +4876,7 @@ void ImageViewerWindow::pin_sources(std::shared_ptr<Files> files, uint64_t ticke
 void ImageViewerWindow::save_sheet(std::shared_ptr<const Files> files, PngSheet layout,
                                    uint64_t ticket) try {
     if (refresh_blocked() || pending_sync_ || ticket != worker_->generation)
-        return (void)fail(current_file_, tr("Collection changed; reopen sheet options"));
+        return (void)fail(current_label(), tr("Collection changed; reopen sheet options"));
     auto job = std::make_shared<Export>();
     job->single = true;
     job->picker_title = tr("Save contact sheet");
@@ -4886,7 +4888,7 @@ void ImageViewerWindow::save_sheet(std::shared_ptr<const Files> files, PngSheet 
     job->document = current_;
     job->displayed = displayed_;
     submit_export(job);
-} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory for contact sheet")); }
+} catch (const std::bad_alloc &) { fail(current_label(), tr("Not enough memory for contact sheet")); }
 
 struct ImageViewerWindow::PresetWindow final : ViewerWindow {
     using Catalog = std::vector<std::pair<std::string, Preset>>;
@@ -5353,7 +5355,7 @@ void ImageViewerWindow::choose_presets() try {
     // Share the resize dialog's edit and navigation guards.
     resize_options_ = std::make_shared<PresetWindow>(*this);
     resize_options_->show();
-} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory for presets")); }
+} catch (const std::bad_alloc &) { fail(current_label(), tr("Not enough memory for presets")); }
 
 void ImageViewerWindow::choose_batch(std::optional<Preset> preset, bool originals) try {
     stop_slides();
@@ -5382,7 +5384,7 @@ void ImageViewerWindow::choose_batch(std::optional<Preset> preset, bool original
     batch_window_ = std::make_shared<BatchWindow>(*this, std::move(files), destination, selected, preset, originals);
     batch_window_->show();
 } catch (const std::bad_alloc &) {
-    fail(current_file_, tr("Not enough memory for batch export"));
+    fail(current_label(), tr("Not enough memory for batch export"));
 }
 
 void ImageViewerWindow::choose_resize() try {
@@ -5398,7 +5400,7 @@ void ImageViewerWindow::choose_resize() try {
         [this, ticket = worker_->generation.load(), initial](PngSize size, bool nearest, bool apply) {
             if (worker_->stopping || exporting_ || confirm_->is_visible() || (picker_ && picker_->is_visible())) return;
             if (ticket != worker_->generation || loading_ || pasting_ || !(initial == painted_.frame())) {
-                fail(current_file_, tr("Image changed; choose the size again"));
+                fail(current_label(), tr("Image changed; choose the size again"));
                 return;
             }
             previewing_ = !apply && size.valid();
@@ -5437,7 +5439,7 @@ void ImageViewerWindow::choose_resize() try {
     });
     resize_options_->show();
 } catch (const std::bad_alloc &) {
-    fail(current_file_, tr("Not enough memory to resize image"));
+    fail(current_label(), tr("Not enough memory to resize image"));
 }
 
 void ImageViewerWindow::scan_png() {
@@ -5448,7 +5450,7 @@ void ImageViewerWindow::scan_png() {
         return 0;
     }, [this, count](int error) {
         if (!error) png_count_ = *count;
-        recovery_button_->set_text(png_count_ ? "PNG · " + std::to_string(png_count_) : tr("PNG log"));
+        recovery_button_->set_text(png_count_ ? tr("PNG log") + " · " + std::to_string(png_count_) : tr("PNG log"));
         update();
     });
 }
@@ -5539,7 +5541,8 @@ void ImageViewerWindow::review_png(unsigned first) {
                     (job->recipe ? tr("\nSource or target changed. Files kept.") : tr("\nPNG missing, changed or incomplete. Files kept.")), tr("Next"), next, tr("Forget…"), forget);
             else if (job->journal.version.filesystem)
                 confirm_->present(tr("Unverified PNG export"), tr("Files kept. Use Resume for unsaved edits."), tr("Next"), next, tr("Forget…"), forget);
-            else confirm_->present(tr("Unreadable PNG record"), tr("Files kept. Use Resume for unsaved edits."), tr("Next"), next);
+            else confirm_->present(tr("Unreadable PNG record") + " #" + std::to_string(job->journal.slot + 1),
+                                   tr("Files kept. Use Resume for unsaved edits."), tr("Next"), next);
             return;
         }
         auto options = [this, job, next] {
@@ -5578,7 +5581,8 @@ void ImageViewerWindow::review_backup(std::shared_ptr<Export> job, int error) {
     using Undo = ExportUndoJournal;
     auto next = [this, job] { review_png(job->journal.slot + 1); };
     if (!job->undo.phase || !job->journal.version.filesystem) {
-        confirm_->present(tr("Unreadable PNG history"), tr("Files kept."), tr("Next"), next);
+        confirm_->present(tr("Unreadable PNG history") + " #" + std::to_string(job->journal.slot + 1),
+                          tr("Files kept."), tr("Next"), next);
         return;
     }
     auto remove = [this, job] {
@@ -5855,7 +5859,7 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed, std::shared
     Message title = !layout ? tr("Save Copy as PNG") :
                         layout->mode == PngComparison::Beside ? tr("Save Side by side as PNG") :
                         layout->mode == PngComparison::Wipe ? tr("Save Wipe as PNG") : tr("Save Difference as PNG");
-    if (transfer && !transfer_current(*transfer)) return (void)fail(current_file_, tr("Image changed; reopen PNG export"));
+    if (transfer && !transfer_current(*transfer)) return (void)fail(current_label(), tr("Image changed; reopen PNG export"));
     auto job = std::make_shared<Export>();
     job->picker_title = title;
     job->suggested = name + (layout ? "-comparison.png" : "-copy.png");
@@ -5886,7 +5890,7 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed, std::shared
     }
     submit_export(job);
 } catch (const std::bad_alloc &) {
-    fail(current_file_, tr("Not enough memory for PNG export"));
+    fail(current_label(), tr("Not enough memory for PNG export"));
 }
 
 void ImageViewerWindow::submit_export(const std::shared_ptr<Export> &job) {
@@ -6804,6 +6808,12 @@ void ImageViewerWindow::request_index() {
         drop_watch();
         fail(directory_, tr("Not enough memory to index folder"));
     }
+}
+
+Message ImageViewerWindow::current_label() const {
+    if (current_ && current_->clipboard_owner) return tr("Clipboard");
+    if (current_ && current_->restored && !current_->recovered_source) return tr("Recovered image");
+    return filename_only(current_file_);
 }
 
 bool ImageViewerWindow::fail(const Message &context, const Message &reason) {
@@ -7738,7 +7748,7 @@ bool ImageViewerWindow::open_approved(const Collection &files) try {
     for (const auto &file : files) selection->push_back({file, {}});
     return open_selection(selection, OpenMode::Selection);
 } catch (const std::bad_alloc &) {
-    return fail(current_file_, tr("Not enough memory for image collection"));
+    return fail(current_label(), tr("Not enough memory for image collection"));
 }
 
 bool ImageViewerWindow::open_files(const std::vector<std::string> &paths) try {
@@ -7941,7 +7951,7 @@ bool ImageViewerWindow::request_render() try {
     loading_.reset();
     view_ = painted_;
     stop_slides();
-    return fail(current_file_, tr("Not enough memory for preview"));
+    return fail(current_label(), tr("Not enough memory for preview"));
 }
 
 void ImageViewerWindow::receive_render() try {
@@ -8135,7 +8145,7 @@ void ImageViewerWindow::receive_render() try {
             job->error = tr("Comparison file changed before display");
         if (!job->error && !pair.ready && pair.launched_pair && !current_->matches_path()) {
             end_comparison();
-            fail(current_file_, tr("Comparison source changed before display"));
+            fail(current_label(), tr("Comparison source changed before display"));
             return;
         }
         if (job->error) {
@@ -8207,6 +8217,7 @@ void ImageViewerWindow::receive_render() try {
         view_ = painted_;
         is_dragging_ = false;
         if (doc.clipboard_owner || (doc.importing && doc.importing->clipboard)) fail(tr("Clipboard"), job->error);
+        else if (doc.mode == OpenMode::Recover && !doc.recovered_source) fail(tr("Recovered image"), job->error);
         else fail(doc.path, job->error);
         if (job->restoring && !doc.restored) fail(tr("recovery"), tr("Cannot verify snapshot; kept for later"));
         if (slide) {
@@ -8399,7 +8410,7 @@ void ImageViewerWindow::receive_render() try {
     loading_.reset();
     view_ = painted_;
     stop_slides();
-    fail(current_file_, tr("Not enough memory to display image"));
+    fail(current_label(), tr("Not enough memory to display image"));
 }
 
 void ImageViewerWindow::review_change() try {
@@ -8410,7 +8421,7 @@ void ImageViewerWindow::review_change() try {
     source.collection = current_->collection ? current_->collection : current_->single_choice;
     source.position = current_->position;
     resolve_conflict(source);
-} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory to review changes")); }
+} catch (const std::bad_alloc &) { fail(current_label(), tr("Not enough memory to review changes")); }
 
 void ImageViewerWindow::confirm_rebase(bool keep) try {
     if (!comparison_ || !comparison_->rebase || exporting_ || confirm_->is_visible() ||
@@ -8453,9 +8464,9 @@ void ImageViewerWindow::confirm_rebase(bool keep) try {
                 // checks again after decoding and immediately before commit.
                 start_open(path, files, position, keep ? OpenMode::Rebase :
                            current_->collection ? OpenMode::Reapprove : OpenMode::Exact, 0, 0, {}, &expected, true);
-            } catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory to apply edits")); }
+            } catch (const std::bad_alloc &) { fail(current_label(), tr("Not enough memory to apply edits")); }
         });
-} catch (const std::bad_alloc &) { fail(current_file_, tr("Not enough memory to review edits")); }
+} catch (const std::bad_alloc &) { fail(current_label(), tr("Not enough memory to review edits")); }
 
 void ImageViewerWindow::resolve_conflict(const Document &doc) {
     stop_slides();
@@ -8569,7 +8580,7 @@ void ImageViewerWindow::toggle_slides() {
         if (loading_) cancel_open();
         play_button_->set_text(tr("Resume F6"));
     } else {
-        if (needs_resolution()) { fail(current_file_, tr("Save changes before starting slideshow")); return; }
+        if (needs_resolution()) { fail(current_label(), tr("Save changes before starting slideshow")); return; }
         if (slides_blocked() || navigation_pending_) return;
         if (!image_count() && !index_pending_) { fail(directory_, tr("No images in folder")); return; }
         if (playback_ == Playback::Stopped) {
@@ -9268,7 +9279,7 @@ void ImageViewerWindow::synchronize(bool notified) try {
         folder_order_.clear();
         worker_->retire(folder_images_);
         layout_strip(false);
-        if (!missing_) fail(current_file_, tr("Folder unavailable; showing last image"));
+        if (!missing_) fail(current_label(), tr("Folder unavailable; showing last image"));
         missing_ = true;
         return;
     }
@@ -9295,7 +9306,7 @@ void ImageViewerWindow::synchronize(bool notified) try {
     Snapshot now;
     if (!now.lookup(current_file_)) {
         if (!missing_ && !index_pending_ && errno == ENOENT) request_index();
-        if (!missing_) fail(current_file_, tr("File removed or unavailable; showing last image"));
+        if (!missing_) fail(current_label(), tr("File removed or unavailable; showing last image"));
         missing_ = true;
         return;
     }
@@ -9306,7 +9317,7 @@ void ImageViewerWindow::synchronize(bool notified) try {
     observed_ = now;
     missing_ = false;
     if (needs_resolution() || painted_.history.last) {
-        if (!now.matches(displayed_)) fail(current_file_, tr("Source changed; F5: review edits · Ctrl+S: save old PNG"));
+        if (!now.matches(displayed_)) fail(current_label(), tr("Source changed; F5: review edits · Ctrl+S: save old PNG"));
         return;
     }
     start_open(current_file_, current_->collection ? current_->collection : current_->single_choice,
@@ -9687,7 +9698,7 @@ void ImageViewerWindow::language_changed(bool pl) {
     // not move the canvas under a crop drag or supersede a worker revision.
     int reserved = pad;
     for (size_t i = 0; i < controls_.size(); ++i) {
-        const bool wide = i + 1 == controls_.size() || i + 1 == compare_button_;
+        const bool wide = i + 1 == controls_.size() || i + 1 == compare_button_ || controls_[i] == recovery_button_;
         const bool compact = i == 3 || i == 4;
         int slot = ui_px(compact ? 34 : wide || i == 23 || i >= compare_button_ + 5 ? 166 : i >= 16 ? 116 : 80);
         int w = pl ? slot : ui_px(compact ? 34 : wide ? 138 : i >= 16 ? 94 : 62);
@@ -9819,8 +9830,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     }
     if (caption.empty() && current_) {
         const auto size = painted_.frame().region().size;
-        caption = (current_->clipboard_owner ? tr("Clipboard") :
-                   current_->restored && !current_->recovered_source ? tr("Recovered image") : filename_only(current_file_)) + "   ·   " +
+        caption = current_label() + "   ·   " +
                   (painted_.frame().cropped(current_->original.oriented_size()) ? tr("Crop: ") : "") +
                   std::to_string(size.width) + " × " + std::to_string(size.height) + tr(" px   ·   Zoom ") +
                   std::to_string(static_cast<int>(painted_.zoom * 100)) + "%";

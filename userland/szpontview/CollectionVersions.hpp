@@ -176,7 +176,7 @@ struct ImageViewerWindow::Versions : ViewerWindow {
     std::shared_ptr<Request> data;
     std::shared_ptr<ViewList> list = std::make_shared<ViewList>();
     std::shared_ptr<ViewLabel> hint = std::make_shared<ViewLabel>("");
-    std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
+    std::shared_ptr<CollectionCopyName> name;
 
     Versions(ImageViewerWindow &owner, std::shared_ptr<Request> request)
         : ViewerWindow(640, 448, tr("Versions · ") +
@@ -204,7 +204,7 @@ struct ImageViewerWindow::Versions : ViewerWindow {
             button(tr("Collections"), 170, 150, [this] { close(); viewer.browse_collections(); });
         } else {
             place(std::make_shared<ViewLabel>("#" + std::to_string(data->selected.deletion) + tr(" · New name")), 12, 356, 180);
-            name->set_text(data->current.name + " copy");
+            name = std::make_shared<CollectionCopyName>(data->current.slot < 0 ? tr("Resume list") : data->current.name);
             place(name, 196, 356, 432);
             button(tr("Open copy"), 12, 116, [this] { apply(Library::Open); });
             button(tr("Restore as…"), 136, 130, [this] { apply(Library::Create); });
