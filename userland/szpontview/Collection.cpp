@@ -440,15 +440,20 @@ struct ImageViewerWindow::CollectionJournal {
         return result == ProfileSave::Saved ? 0 : EIO;
     }
 
+    int read_archive(File &file, const NamedList &row, Archive &item, bool exclusive) const {
+        if (row.slot < 0 || row.slot >= library_slots || !row.deletion) return EINVAL;
+        if (file.open_locked(exclusive) != ProfileRead::Loaded || file.snapshot([&](int fd, const std::string &) {
+                return item.read(fd, row.slot);
+            }) != ProfileRead::Loaded || !exact(item.row.version, row.version) || item.row.deletion != row.deletion)
+            return EEXIST;
+        return 0;
+    }
+
     int from_trash(ProfileTask &task) {
         trash = task.archived;
-        if (trash.slot < 0 || trash.slot >= library_slots || !trash.deletion) return EINVAL;
         File file(bin(trash.slot));
         Archive item;
-        if (file.open_locked(true) != ProfileRead::Loaded || file.snapshot([&](int fd, const std::string &) {
-                return item.read(fd, trash.slot);
-            }) != ProfileRead::Loaded || !exact(item.row.version, trash.version) || item.row.deletion != trash.deletion)
-            return EEXIST;
+        if (int error = read_archive(file, trash, item, true)) return error;
         if (task.operation == Library::Purge) {
             auto source = root + "/" + bin(trash.slot) + ".conf";
             for (int retry = 0; retry < 4; ++retry) {
@@ -791,8 +796,8 @@ int ImageViewerWindow::ProfileTask::scan() {
 // serialized nonce: even a byte-for-byte replacement is a different version.
 int ImageViewerWindow::ProfileTask::run() {
     int result = execute();
-    if (action == Action::Read || clear || operation == Library::Rename || operation == Library::Restore ||
-        operation == Library::Purge || session->historical) return result;
+    if (action == Action::Read || clear || archived.deletion || operation == Library::Rename || session->historical)
+        return result;
     if (result == EEXIST && !original && !recovery) recovery_error = persist(false);
     if (!result && recovery) {
         action = Action::Sync;
@@ -830,6 +835,19 @@ int ImageViewerWindow::ProfileTask::execute() {
     CollectionJournal journal;
     if (int error = journal.recover(action == Action::Read)) return error;
     if (operation == Library::Trash) return journal.browse(*this);
+    // A selection is a normal Create/Update. Never set journal.trash here:
+    // SVJ2 would consume the source on commit (including restart replay).
+    if (archived.deletion && (operation == Library::Browse ||
+        (writing && (operation == Library::Create || operation == Library::Update)))) {
+        CollectionJournal::Archive item;
+        CollectionJournal::File archive(journal.bin(archived.slot));
+        if (int error = journal.read_archive(archive, archived, item, false)) return error;
+        if (operation == Library::Browse) {
+            std::string label, payload;
+            if (!unwrap(item.bytes, label, payload) || label != archived.name || !session->decode(payload) ||
+                session->files.empty() || session->damaged_edits) return EINVAL;
+        }
+    }
     if (writing && (operation == Library::Restore || operation == Library::Purge)) {
         int error = journal.from_trash(*this);
         if (error || operation == Library::Purge) return error;
@@ -984,6 +1002,25 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
     if (error == EAGAIN) {
         try { submit_profile(task); return; }
         catch (const std::bad_alloc &) { error = ENOMEM; }
+    }
+    if (task->archived.deletion && (task->operation == Library::Create || task->operation == Library::Update)) {
+        const auto &name = task->session->named.name;
+        if (error) {
+            if (task->action == Action::Sync) fail(name, "Published; reopen Collections to finish sync");
+            else if (task->action == Action::Verify) fail(name, "Publication uncertain; reopen Collections to verify");
+            else {
+                const std::string reason = !task->message.empty() ? task->message :
+                    error == EEXIST ? "Source or destination changed; reopen Trash" : strerror(error);
+                fail(name, "Not published · " + reason);
+            }
+        } else {
+            // The open canvas still represents its old revision. Do not advance
+            // its CAS baseline or a later save could overwrite the merged edits.
+            status_.clear();
+            notice_ = "Saved: " + name + " · Trash kept · Open from Collections";
+            update();
+        }
+        return;
     }
     if (task->session->historical) {
         if (error) {
@@ -1328,6 +1365,7 @@ void ImageViewerWindow::read_profile(bool resume, bool startup) try {
 } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to read profile"); }
 
 #include "CollectionVersions.hpp"
+#include "CollectionTrashSelection.hpp"
 
 struct ImageViewerWindow::LibraryWindow : Window {
     // Row identity is the saved index, not the path (duplicates are legal).
@@ -1536,6 +1574,15 @@ struct ImageViewerWindow::LibraryWindow : Window {
             purge->on_click.connect([this] { choose_trash(false, true); });
             place(purge, 298, 310, 230);
             place(switch_list, 12, 354, 150);
+            auto images = std::make_shared<Button>("Recover images…");
+            images->on_click.connect([this] {
+                int i = list->selected();
+                if (i < 0 || size_t(i) >= rows.size() || !rows[i].count)
+                    return hint->set_text("Select a readable trash entry first.");
+                close();
+                viewer.inspect_trash(rows[i]);
+            });
+            place(images, 170, 354, 240);
             set_focused_widget(name.get());
             return;
         }

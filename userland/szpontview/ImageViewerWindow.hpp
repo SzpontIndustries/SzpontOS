@@ -249,6 +249,10 @@ private:
     uint64_t worker_ticket() const;
     uint64_t worker_revision() const;
     struct LibraryWindow;
+    struct TrashSelection;
+    void inspect_trash(const NamedList &row);
+    bool check_trash_source(const Entry &entry, uint64_t ticket);
+    void preview_trash_merge(const NamedList &archive, std::shared_ptr<Session> incoming);
     struct Versions;
     struct Project;
     std::shared_ptr<Project> project_;
