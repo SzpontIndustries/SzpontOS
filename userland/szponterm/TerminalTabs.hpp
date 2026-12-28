@@ -29,6 +29,7 @@ class TerminalTabs;
 struct ClosedTabQueue;
 struct HistoryOperation;
 struct RestoreOperation;
+struct DocumentSetImport;
 enum class HistoryEdit;
 struct LayoutIds {
     uint64_t next_id{};
@@ -66,6 +67,8 @@ public:
     TerminalTabs(SzpontUI::Window &window, Workspace &workspace);
     ~TerminalTabs() override;
     void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {}, int completion = -1);
+    void open_documents(const std::string &path, bool positions, const std::string &base,
+                        const std::string &title = {}, file_version_t expected = {});
     void open_directories(const std::vector<std::string> &paths,
                           const std::vector<std::string> &command = {}, const std::string &title = {});
     void restore_session(const std::string &title = {}, const std::string &set = {}, bool startup = false,
@@ -107,6 +110,13 @@ private:
     void start_tab(const std::vector<std::string> &command, const std::string &title,
                    SessionDirectory directory, HistoryEntry reopening = {}, int completion = -1);
     void restore_next();
+    void choose_documents(bool positions);
+    void review_documents(int index = 0);
+    void select_document(int index);
+    void next_document();
+    size_t document_capacity() const;
+    std::shared_ptr<SzpontUI::FilePicker> document_picker_;
+    std::shared_ptr<DocumentSetImport> preview_, launching_;
     void retry_tab(Tab tab);
     void choose_directory(Tab retry = {});
     void launch_saved(Tab tab, std::string error = {});

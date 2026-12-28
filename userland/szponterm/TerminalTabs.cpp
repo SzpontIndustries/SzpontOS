@@ -1,4 +1,5 @@
 #include "TerminalTabs.hpp"
+#include "DocumentSetImport.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../szpontdesktop/include/NanoCompletion.hpp"
 #include <sys/wait.h>
@@ -1977,8 +1978,18 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
         if (index < static_cast<int>(tabs_.size())) switch_tab(index);
         else if (index == static_cast<int>(tabs_.size())) reopen_tab();
         else if (index == static_cast<int>(tabs_.size()) + 1) show_history();
+        else if (index == static_cast<int>(tabs_.size()) + 2) choose_documents(false);
+        else if (index == static_cast<int>(tabs_.size()) + 3) choose_documents(true);
     });
     name_input_->set_visible(false);
+    repairs_ = std::make_shared<ListBox>();
+    repairs_->set_visible(false);
+    repairs_->set_wants_tab(true);
+    repairs_->on_activated.connect([this](int index) {
+        if (preview_) select_document(index);
+        else select_repair(index);
+    });
+    dialog_->add_child(repairs_);
     name_input_->set_placeholder("Automatic title");
     dialog_->add_child(name_input_);
     name_input_->on_return_pressed.connect([this](const std::string &name) {
@@ -1990,6 +2001,7 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
     });
     dialog_->on_dismissed.connect([this] {
         if (repairs_) repairs_->set_visible(false);
+        preview_.reset();
         repair_job_.reset();
         // Cancelling the prompt cannot strand a batch waiting for its write.
         if (auto queue = workspace_.history; queue && (waiting_history_ ||
@@ -2431,12 +2443,6 @@ void TerminalTabs::repair_restore(Job job) {
 void TerminalTabs::review_directories(Job job, int selected) {
     bool importing = job->edit == SessionWrite::Edit::Preview;
     bool joining = job->restore.joining;
-    if (!repairs_) {
-        repairs_ = std::make_shared<ListBox>();
-        repairs_->set_wants_tab(true);
-        repairs_->on_activated.connect([this](int index) { select_repair(index); });
-        dialog_->add_child(repairs_);
-    }
     if (!dialog_->is_visible()) {
         add_child(dialog_);
         dialog_->arrange({0, 0, width(), height()});
@@ -3555,6 +3561,150 @@ bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generati
     return true;
 }
 
+void TerminalTabs::choose_documents(bool positions) {
+    hide_sessions();
+    if (session_busy()) return session_notice("Finish the pending session operation first.");
+    auto cwd = current()->working_directory();
+    document_picker_ = std::make_shared<FilePicker>(positions ? "Open positions0 in nano" : "Open files0 in nano",
+        false, cwd.empty() ? home_directory() : cwd, &window_);
+    document_picker_->set_multiple(true);
+    document_picker_->on_paths.connect([weak = weak_from_this(), positions](const auto &files) {
+        auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+        if (!self || self->closing_window_ || self->dialog_->is_visible() || self->session_busy()) return;
+        if (files.size() != 1) return self->session_notice("Select one document list.");
+        auto file = files.front();
+        auto parent = file.path.substr(0, std::max<size_t>(1, file.path.rfind('/')));
+        self->name_input_->set_placeholder("Blank for absolute paths or terminal directory");
+        self->name_input_->set_text(parent);
+        self->name_input_->set_visible(true);
+        self->submit_input_ = [owner = self.get(), file, positions](std::string base) {
+            owner->open_documents(file.path, positions, base, {}, file.version);
+        };
+        self->dialog_->present("Base folder for relative paths (blank for absolute)", "", "Review",
+            [owner = self.get(), submit = self->submit_input_] { submit(owner->name_input_->text()); });
+        self->name_input_->set_focus();
+    });
+    document_picker_->show();
+}
+
+size_t TerminalTabs::document_capacity() const {
+    size_t used = 0;
+    for (const auto &[owner, window] : workspace_.windows)
+        if (!owner->closing_window_ && owner->set_ == set_)
+            used += owner->all_panes().size() + bool(owner->pending_);
+    return max_tabs - std::min(used, max_tabs);
+}
+
+void TerminalTabs::open_documents(const std::string &path, bool positions, const std::string &base,
+                                  const std::string &title, file_version_t expected) {
+    if (closing_window_ || dialog_->is_visible() || session_busy()) return;
+    auto draft = std::make_shared<DocumentSetImport>();
+    draft->list = path;
+    draft->title = title;
+    draft->base.path = base.empty() ? (tabs_.empty() ? "." : current()->working_directory()) : base;
+    auto problem = prepare_directory(draft->base);
+    if (!problem.empty()) return launch_error("Base folder: " + problem);
+    std::string bytes;
+    if (!read_snapshot(path, draft->version, bytes, DocumentSetImport::byte_limit, false) ||
+        (expected.filesystem && !same_version(expected, draft->version)))
+        return launch_error("Document list unreadable, changed or larger than 512 KiB.");
+    problem = draft->parse(bytes, positions, !base.empty());
+    if (!problem.empty()) return launch_error(problem);
+    preview_ = std::move(draft);
+    review_documents();
+}
+
+void TerminalTabs::review_documents(int index) {
+    if (!dialog_->is_visible()) {
+        add_child(dialog_);
+        dialog_->arrange({0, 0, width(), height()});
+        dialog_->present("Open documents in nano", "", "Cancel", {});
+    }
+    auto &draft = *preview_;
+    size_t selected = 0, unavailable = 0;
+    for (auto &row : draft.rows) {
+        selected += row.selected;
+        unavailable += !row.error.empty();
+    }
+    auto capacity = document_capacity();
+    std::vector<ListEntry> entries;
+    entries.push_back({"Open " + std::to_string(selected) + " in nano", (selected > capacity ? "Tab limit · " : "") +
+                       std::to_string(capacity) + " free", {}});
+    entries.push_back({"Clear selection", "Select a row to toggle", {}});
+    entries.push_back({"Select first position per file", std::to_string(unavailable) + " unavailable", {}});
+    entries.push_back({"Base: " + draft.base.path, {}, {}});
+    entries.push_back({"Cancel", {}, {}});
+    size_t n = 0;
+    for (const auto &row : draft.rows) {
+        auto label = std::to_string(++n) + (row.selected ? " [x] " : " [ ] ");
+        if (!row.position.empty()) label += row.position + "  ";
+        entries.push_back({label + row.source, row.error.empty() && row.duplicate ? "Same file" : row.error, {}});
+    }
+    repairs_->arrange({0, 0, width(), height()});
+    repairs_->set_entries(std::move(entries), index != 0);
+    repairs_->set_selected(index);
+    repairs_->set_visible(true);
+    repairs_->set_focus();
+}
+
+void TerminalTabs::select_document(int index) {
+    auto draft = preview_;
+    if (index < 0 || index == 3) return;
+    if (index == 4) return dialog_->dismiss();
+    if (index == 0) {
+        size_t count = std::count_if(draft->rows.begin(), draft->rows.end(), [](auto &r) { return r.selected; });
+        if (!count || count > document_capacity() || session_busy()) return review_documents();
+        dialog_->dismiss();
+        launching_ = std::move(draft);
+        return next_document();
+    }
+    if (index <= 2) {
+        for (auto &row : draft->rows) row.selected = index == 2 && !row.duplicate && row.error.empty();
+    } else {
+        if (size_t(index - 5) >= draft->rows.size()) return;
+        auto &row = draft->rows[index - 5];
+        if (!row.error.empty()) return;
+        row.selected = !row.selected;
+        if (row.selected) for (auto &other : draft->rows)
+            if (&other != &row && other.key() == row.key()) other.selected = false;
+    }
+    review_documents(index);
+}
+
+void TerminalTabs::next_document() {
+    auto &batch = *launching_;
+    while (!close_after_spawn_ && batch.cursor < batch.rows.size()) {
+        auto &row = batch.rows[batch.cursor++];
+        if (!row.selected) continue;
+        file_version_t token{};
+        char resolved[PATH_MAX];
+        if (!document_capacity()) row.error = "Tab limit reached";
+        else if (!DocumentSetImport::inspect(batch.list, token) || !same_version(token, batch.version))
+            row.error = "Document list changed";
+        else if (check_directory(batch.base) != Location::Ready) row.error = "Base folder changed";
+        else if (!realpath(row.source.c_str(), resolved) || row.path != resolved ||
+                 !DocumentSetImport::inspect(row.path, token) || !same_version(token, row.version))
+            row.error = "File changed or unavailable";
+        if (!row.error.empty()) {
+            if (!batch.failed++) batch.failure = "#" + std::to_string(batch.cursor) + ": " + row.error;
+            std::fprintf(stderr, "szponterm: record %zu: %s\n", batch.cursor, row.error.c_str());
+            continue;
+        }
+        std::vector<std::string> args{"/bin/nano", "--"};
+        if (!row.position.empty()) args.push_back(row.position);
+        args.push_back(row.path);
+        auto title = batch.title.empty() ? row.path.substr(row.path.rfind('/') + 1) : batch.title;
+        return start_tab(args, title, batch.base);
+    }
+    auto done = std::move(launching_);
+    if (close_after_spawn_) {
+        close_after_spawn_ = false;
+        return close_window();
+    }
+    if (done->failed) launch_error("Opened " + std::to_string(done->opened) + ", failed " +
+        std::to_string(done->failed) + ". First failure: " + done->failure);
+}
+
 void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title, int completion) {
     if (closing_window_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty() || !reopening_.empty()) {
         if (completion >= 0) {
@@ -3991,12 +4141,31 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
     tab->arrange({0, top, width(), std::max(0, height() - top)});
     pending_ = tab;
     std::optional<file_version_t> approved;
-    if (reopening || merging_) approved = directory.identity;
+    if (reopening || merging_ || launching_) approved = directory.identity;
     tab->start_async(command, title, directory.path, [weak = weak_from_this(), shell = command.empty(),
                                                       reopening, directory, receipt](bool ok) mutable {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || !self->pending_) return;
         auto tab = std::move(self->pending_);
+        if (auto batch = self->launching_) {
+            if (ok) {
+                ++batch->opened;
+                self->attach_tab(std::move(tab), false);
+                return self->next_document();
+            }
+            auto error = tab->start_error().empty() ? "Nano launch failed" : tab->start_error();
+            if (!batch->failed++) batch->failure = "#" + std::to_string(batch->cursor) + ": " + error;
+            std::fprintf(stderr, "szponterm: record %zu: %s\n", batch->cursor, error.c_str());
+            // Immediate PTY failures must not recurse through the entire list.
+            self->pending_ = std::move(tab);
+            Application::instance()->set_timeout(0, [weak] {
+                auto owner = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+                if (!owner || !owner->launching_) return;
+                owner->pending_.reset();
+                owner->next_document();
+            });
+            return;
+        }
         // The widget (and its PTY) can move between panes and windows.
         if (receipt && !ok) receipt->finish(NanoCompletion::Failed);
         if (receipt && ok) {
@@ -4531,6 +4700,7 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
     bool removed = unlink_pane(index, view);
     if (tabs_.empty()) {
         set_window_attention(false);
+        if (launching_ || preview_) return;
         pending_.reset();
         retire(0);
         dialog_->dismiss();
@@ -4646,6 +4816,8 @@ void TerminalTabs::refresh_sessions() {
     }
     entries.push_back({"Reopen Closed Tab  Ctrl+Shift+T", {}, {}});
     entries.push_back({"Closed Tab History…", {}, {}});
+    entries.push_back({"Open files0 in nano…", {}, {}});
+    entries.push_back({"Open positions0 in nano…", {}, {}});
     sessions_->set_entries(std::move(entries), sessions_->is_visible());
 }
 
@@ -4681,7 +4853,7 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
     const int items = !folder_sources_.empty() ? int(folder_sources_.size()) + 1 :
                       !pane_targets_.empty() ? int(pane_targets_.size()) : transcript_ ? transcript_->rows() :
                       closed_tabs_ ? int(closed_tabs_->entries.size()) + (closed_tabs_->entries.empty() ? 1 : 4) + int(closed_tabs_->enabled) :
-                      !menu_job_ ? count + 2 :
+                      !menu_job_ ? count + 4 :
                       menu_job_->key.empty() ? int(menu_job_->catalog.sets.size()) + 3 : 4;
     const int rows = std::min({items, 12, std::max(1, (height() - top) / row)});
     const int menu_w = std::min(width(), ui_px(closed_tabs_ || transcript_ || !pane_targets_.empty() || !folder_sources_.empty() ? 620 : 340));

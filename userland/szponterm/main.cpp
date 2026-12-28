@@ -71,6 +71,8 @@ int main(int argc, char *argv[]) {
     std::string disp_name;
     std::string custom_title;
     std::string session_set;
+    std::string collection, base;
+    bool positions = false;
     std::vector<std::string> directories;
     std::vector<std::string> exec_cmd;
     const char *setting = getenv("SZPONTERM_RESTORE");
@@ -79,7 +81,21 @@ int main(int argc, char *argv[]) {
     int completion = -1;
 
     for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--nano-completion-fd")) {
+        std::string option = argv[i];
+        auto equal = option.find('=');
+        option.resize(equal == option.npos ? option.size() : equal);
+        if (option == "--files0-from" || option == "--positions0-from" || option == "--base-directory") {
+            bool folder = option == "--base-directory";
+            auto &target = folder ? base : collection;
+            const char *value = equal != option.npos ? argv[i] + equal + 1 :
+                (i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : nullptr);
+            if (!target.empty() || !value || !*value) {
+                std::fprintf(stderr, "szponterm: specify one document list and at most one base directory\n");
+                return 1;
+            }
+            target = value;
+            if (!folder) positions = option == "--positions0-from";
+        } else if (!strcmp(argv[i], "--nano-completion-fd")) {
             if (completion >= 0 || ++i == argc || (completion = NanoCompletion::receive_fd(argv[i])) < 0) return 1;
         } else if (strcmp(argv[i], "-display") == 0 && i + 1 < argc) {
             disp_name = argv[++i];
@@ -127,7 +143,12 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    const bool isolated = !directories.empty() || !exec_cmd.empty();
+    if ((!base.empty() && collection.empty()) || (!collection.empty() &&
+        (!directories.empty() || !exec_cmd.empty() || completion >= 0 || (explicit_restore && restore)))) {
+        std::fprintf(stderr, "Usage: szponterm [--base-directory DIR] (--files0-from FILE | --positions0-from FILE)\n");
+        return 1;
+    }
+    const bool isolated = !collection.empty() || !directories.empty() || !exec_cmd.empty();
     if (completion >= 0 && (!directories.empty() || exec_cmd.empty() || exec_cmd.front() != "/bin/nano")) return 1;
     if (isolated && explicit_restore && restore) {
         std::fprintf(stderr, "szponterm: --working-directory and -e cannot be used with --restore or --session\n");
@@ -160,7 +181,8 @@ int main(int argc, char *argv[]) {
     workspace.isolated = isolated;
     auto *terminal = workspace.create(custom_title);
     if (!terminal) return 1;
-    if (!directories.empty()) terminal->open_directories(directories, exec_cmd, custom_title);
+    if (!collection.empty()) terminal->open_documents(collection, positions, base, custom_title);
+    else if (!directories.empty()) terminal->open_directories(directories, exec_cmd, custom_title);
     else if (workspace.isolated || !restore || (!custom_title.empty() && !explicit_restore))
         terminal->add_tab(exec_cmd, custom_title, completion);
     else terminal->restore_session(custom_title, session_set, true);
