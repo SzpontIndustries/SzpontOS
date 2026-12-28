@@ -15,6 +15,7 @@
 #include "szpontedit_session_relocation.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../szpontdesktop/include/NanoCompletion.hpp"
+#include "../szpontdesktop/include/XdgApp.hpp"
 #ifdef __szpontos__
 // The C++ toolchain also exposes bits/regex.h on its include path.
 #include "../../libc/include/regex.h"
@@ -1350,6 +1351,7 @@ public:
     void shutdown();
     void add(std::optional<Buffer> fragment = {}, bool recovered = false);
     void track_nano(pid_t pid, unsigned long owner);
+    void reveal_active();
     void choose_source(Editor &target);
     void search_tabs(Editor &editor, bool preview);
     void bookmarks(int direction);
@@ -1425,6 +1427,13 @@ private:
     void check_collection();
     void submit_collection(std::optional<FilePicker::SaveTarget> target = {});
     void finish_collection(FileJob &job);
+    void reveal_tabs(const std::vector<unsigned long> &ids, bool overview);
+    void launch_reveal(FileJob &job);
+    void finish_reveal(std::string message, bool error);
+    std::unique_ptr<RevealRequest> reveal_;
+    bool reveal_overview_{};
+    pid_t reveal_pid_{};
+    TimerId reveal_timer_{};
     void pick_collection(bool save);
     void pick_import();
     void scan_import(bool accepting);
@@ -1565,7 +1574,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id, BufferHistory::Budget &budget)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), history_(budget), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_host_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
@@ -1814,6 +1823,7 @@ public:
             io_.submit(request(Operation::CheckMove));
         });
         nano_->on_click.connect([this]() { edit_in_nano(); });
+        reveal_file_->on_click.connect([this]() { tabs_.reveal_active(); });
         undo_->on_click.connect([this]() { if (document_->preview) page(true); else history(false); });
         redo_->on_click.connect([this]() { if (document_->preview) page(false); else history(true); });
         mark_button_->on_click.connect([this]() { tabs_.toggle_bookmark(); });
@@ -2130,8 +2140,8 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, insert_, recent_, pair_, versions_, reload_, save_, save_as_, move_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
-            int w = button == move_ ? ui_px(166) : button == recent_ || button == pair_ || button == mark_button_ || button == marks_button_ ? ui_px(142) :
+        for (auto &button : {new_, open_, insert_, recent_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
+            int w = button == move_ ? ui_px(166) : button == recent_ || button == pair_ || button == mark_button_ || button == marks_button_ || button == reveal_file_ ? ui_px(142) :
                     button == defaults_ || button == versions_ || button == cleanup_ || button == insert_ || button == nano_ ? ui_px(114) :
                     button == save_as_ || button == wrap_ || button == numbers_ || button == indent_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
@@ -2817,6 +2827,7 @@ private:
         case Operation::SkipBatch:
         case Operation::EndBatch:
         case Operation::Collection:
+        case Operation::Reveal:
         case Operation::SearchTabs:
         case Operation::RecoverProfile:
         case Operation::LoadPreferences:
@@ -4404,6 +4415,7 @@ private:
     std::shared_ptr<Button> save_{std::make_shared<Button>("Save")};
     std::shared_ptr<Button> save_as_{std::make_shared<Button>("Save as")};
     std::shared_ptr<Button> move_{std::make_shared<Button>("Rename / Move…")};
+    std::shared_ptr<Button> reveal_file_{std::make_shared<Button>("Show in folder")};
     std::shared_ptr<Button> nano_{std::make_shared<Button>("Edit in nano")};
     struct NanoWatch {
         std::string path;
@@ -4884,6 +4896,11 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
         check_collection();
     });
     collection_->check->on_click.connect([this]() { check_collection(); });
+    collection_->reveal->on_click.connect([this]() {
+        if (!collecting() || collection_->source || collection_->plan.progress || collection_->confirm->is_visible() ||
+            (collection_->picker && collection_->picker->is_visible())) return;
+        reveal_tabs(collection_->plan.order, true);
+    });
     collection_->save->on_click.connect([this]() { save_collection(); });
     collection_->load->on_click.connect([this]() { pick_import(); });
     collection_->write->on_click.connect([this]() {
@@ -5027,6 +5044,10 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
             }
             if (job->op == Operation::Collection) {
                 finish_collection(*job);
+                continue;
+            }
+            if (job->op == Operation::Reveal) {
+                launch_reveal(*job);
                 continue;
             }
             if (job->op == Operation::CommitRelocation) {
@@ -5557,6 +5578,8 @@ static void reap_dispatcher(pid_t pid) {
 }
 
 void EditorTabs::shutdown() {
+    if (reveal_timer_) Application::instance()->cancel_timer(std::exchange(reveal_timer_, 0));
+    if (reveal_pid_) reap_dispatcher(std::exchange(reveal_pid_, 0));
     if (nano_timer_) Application::instance()->cancel_timer(std::exchange(nano_timer_, 0));
     for (auto &launcher : launchers_) reap_dispatcher(launcher.first);
     launchers_.clear();
@@ -5876,6 +5899,116 @@ bool EditorTabs::activate_clipboard(const FilePicker::OpenFile &file) {
     return false;
 }
 
+void EditorTabs::reveal_active() {
+    if (!blocked()) reveal_tabs({window_.editor->id_}, false);
+}
+
+void EditorTabs::reveal_tabs(const std::vector<unsigned long> &ids, bool overview) {
+    if (reveal_ || collection_->revealing || ids.empty()) {
+        if (!overview && window_.editor) window_.editor->status("Already locating documents…");
+        return;
+    }
+    auto job = std::make_unique<FileJob>(Operation::Reveal, 0, 0);
+    job->reveal = std::make_unique<RevealRequest>();
+    for (auto id : ids) {
+        auto *tab = source(id);
+        const char *problem = !tab || tab->closing_ ? "Tab is no longer available" :
+                              tab->conflict_ ? "Conflict needs review" :
+                              tab->saving_ ? "Save in progress" : nullptr;
+        job->reveal->entries.push_back({id, tab ? tab->document_ : nullptr, problem});
+    }
+    reveal_overview_ = overview;
+    collection_->revealing = true;
+    if (overview) {
+        collection_->reveal_problems.clear();
+        collection_->reveal_message = "Checking document locations…";
+        collection_->refresh();
+    } else window_.editor->status("Checking document location…");
+    io_.submit(std::move(job));
+}
+
+void EditorTabs::launch_reveal(FileJob &job) {
+    reveal_ = std::move(job.reveal);
+    if (!job.error.empty()) return finish_reveal(job.error, true);
+    if (!reveal_->ready) return finish_reveal("No documents to locate.", true);
+
+    // The user can edit or switch tabs while the worker checks the paths.
+    // Buffer edits are fine; a different binding or a new conflict is not.
+    bool changed = false;
+    for (auto &entry : reveal_->entries) {
+        if (entry.problem) continue;
+        auto *tab = source(entry.owner);
+        if (tab && !tab->closing_ && !tab->conflict_ && !tab->saving_ && tab->document_ == entry.document) continue;
+        entry.problem = "Tab changed while checking location";
+        changed = true;
+    }
+    if (changed) {
+        auto retry = std::make_unique<FileJob>(Operation::Reveal, 0, 0);
+        retry->reveal = std::make_unique<RevealRequest>();
+        retry->reveal->entries = std::move(reveal_->entries);
+        reveal_.reset();
+        return io_.submit(std::move(retry));
+    }
+
+    namespace Launch = SzpontDesktop::DocumentLaunch;
+    char folder_arg[] = "--show-in-folder", files_arg[] = "--files0-from=-";
+    char *argv[] = {const_cast<char *>(Launch::opener), folder_arg, files_arg, nullptr};
+    const int input = reveal_->input;
+    reveal_pid_ = fork();
+    if (!reveal_pid_) {
+        if (dup2(input, STDIN_FILENO) < 0) _exit(127);
+        close(input);
+        execv(Launch::opener, argv);
+        _exit(127);
+    }
+    close(std::exchange(reveal_->input, -1));
+    if (reveal_pid_ < 0) {
+        reveal_pid_ = 0;
+        return finish_reveal("Cannot start xdg-open.", true);
+    }
+    reveal_timer_ = Application::instance()->set_interval(100, [this]() {
+        int code{};
+        auto result = waitpid(reveal_pid_, &code, WNOHANG);
+        if (!result || (result < 0 && errno == EINTR)) return;
+        reveal_pid_ = 0;
+        Application::instance()->cancel_timer(std::exchange(reveal_timer_, 0));
+        if (result < 0 || !WIFEXITED(code)) return finish_reveal("File manager launch not confirmed.", true);
+        using namespace SzpontDesktop::XdgCli;
+        switch (WEXITSTATUS(code)) {
+        case 0:
+            return finish_reveal("Sent to file manager: " + std::to_string(reveal_->ready), false);
+        case PartialLaunch:
+        case Launch::partial_stale_result:
+            return finish_reveal("Only some folders opened. Check the file manager.", true);
+        case DocumentError:
+        case Launch::stale_result:
+            return finish_reveal("A file or folder changed or is unavailable.", true);
+        case AssociationError:
+            return finish_reveal("No file manager available for folders.", true);
+        default:
+            return finish_reveal("Could not show documents in the file manager.", true);
+        }
+    });
+}
+
+void EditorTabs::finish_reveal(std::string message, bool error) {
+    size_t skipped = 0;
+    const char *first_problem = nullptr;
+    for (const auto &entry : reveal_->entries) {
+        if (!entry.problem) continue;
+        if (!skipped++) first_problem = entry.problem;
+        if (reveal_overview_) collection_->reveal_problems[entry.owner] = entry.problem;
+    }
+    if (reveal_overview_) {
+        if (skipped) message = "Skipped " + std::to_string(skipped) + " · " + message;
+        collection_->reveal_message = message;
+    } else if (first_problem) message = first_problem;
+    reveal_.reset();
+    collection_->revealing = false;
+    if (collecting() && !collection_->source && !collection_->plan.progress) collection_->refresh();
+    if (window_.editor) window_.editor->status(std::move(message), error || skipped);
+}
+
 void EditorTabs::show_collection() {
     if (!ready_for_file_list()) return;
     add_child(collection_);
@@ -5891,6 +6024,8 @@ void EditorTabs::hide_collection() {
     remove_child(collection_);
     collection_->plan.tabs.clear();
     collection_->source.reset();
+    collection_->reveal_message.clear();
+    collection_->reveal_problems.clear();
     collection_->set_preview({});
     window_.editor->focus_editor();
     update();

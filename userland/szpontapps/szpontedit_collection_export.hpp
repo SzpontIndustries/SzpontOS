@@ -3,6 +3,7 @@
 #include "szpontedit_file_list.hpp"
 #include <SzpontUI/SzpontUI.hpp>
 #include <algorithm>
+#include <map>
 
 namespace SzpontEdit {
 
@@ -76,6 +77,10 @@ public:
     FileList preview;
     std::vector<std::string> notes;
     std::shared_ptr<Button> load{std::make_shared<Button>("Import list…")};
+    std::shared_ptr<Button> reveal{std::make_shared<Button>("Show selected in folder")};
+    bool revealing{};
+    std::string reveal_message;
+    std::map<unsigned long, const char *> reveal_problems;
     std::shared_ptr<SzpontUI::ListBox> list{std::make_shared<SzpontUI::ListBox>()};
     std::shared_ptr<SzpontUI::DialogPanel> confirm{std::make_shared<SzpontUI::DialogPanel>()};
     std::shared_ptr<SzpontUI::FilePicker> picker;
@@ -88,7 +93,7 @@ public:
 
     CollectionPanel() : Widget("CollectionPanel") {
         add_child(list);
-        for (auto button : {toggle, all, base, absolute, save, check, write, back, load}) add_child(button);
+        for (auto button : {toggle, all, base, absolute, save, check, write, back, load, reveal}) add_child(button);
         add_child(confirm);
         confirm->on_dismissed.connect([this]() { focus_list(); });
         list->on_activated.connect([this](int index) { mark(index); });
@@ -139,6 +144,8 @@ public:
         const bool busy = bool(plan.progress);
         load->set_enabled(!busy);
         for (auto button : {base, absolute, save, check}) button->set_visible(!source);
+        reveal->set_visible(!source);
+        reveal->set_enabled(!busy && !revealing && !plan.order.empty());
         if (source) return refresh_import(std::move(note));
         bool unsaved = false, invalid = plan.order.empty() || plan.order.size() > session_limit;
         std::vector<SzpontUI::ListEntry> rows;
@@ -147,7 +154,9 @@ public:
             bool selected = it != plan.order.end();
             std::string title = selected ? "#" + std::to_string(it - plan.order.begin() + 1) + "  " : "—  ";
             if (entry.unsaved) title += "Unsaved · ";
-            if (!entry.problem.empty()) title += entry.problem + " · ";
+            auto failure = reveal_problems.find(entry.owner);
+            if (failure != reveal_problems.end()) title += std::string(failure->second) + " · ";
+            else if (!entry.problem.empty()) title += entry.problem + " · ";
             const auto &path = entry.document->path;
             title += path.empty() ? "Untitled " + std::to_string(entry.owner) : display_path(path.substr(path.rfind('/') + 1));
             rows.push_back({title, display_path(entry.record.empty() ? path : entry.record), ":file"});
@@ -172,7 +181,9 @@ public:
         int gap = ui_px(6), row = ThemeManager::instance().control_height();
         int w = (width() - 5 * gap) / 4, y = height() - 2 * (row + gap);
         load->set_bounds({width() - gap - w, 0, w, row});
-        list->set_bounds({gap, 2 * row, width() - 2 * gap, std::max(1, y - gap - 2 * row)});
+        int list_y = (source ? 2 : 3) * row;
+        reveal->set_bounds({width() - gap - w, 2 * row, w, row});
+        list->set_bounds({gap, list_y, width() - 2 * gap, std::max(1, y - gap - list_y)});
         int i = 0;
         for (auto button : {toggle, all, base, absolute, save, check, write, back}) {
             button->set_bounds({gap + (i % 4) * (w + gap), y + (i / 4) * (row + gap), w, row});
@@ -189,6 +200,8 @@ public:
         painter.draw_text({gap, 0, width() - 3 * gap - load->width(), row}, message, theme.default_font(), theme.text_primary());
         painter.draw_text({gap, row, width() - 2 * gap, row}, source ? display_path(source->path) : plan.folder.empty() ? "Absolute paths" :
             "Relative paths · Open the list from: " + display_path(plan.folder), theme.default_font(), theme.text_primary());
+        if (!source) painter.draw_text({gap, 2 * row, width() - 3 * gap - reveal->width(), row},
+            reveal_message, theme.default_font(), theme.text_primary());
     }
 };
 

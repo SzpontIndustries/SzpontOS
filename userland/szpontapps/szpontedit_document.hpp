@@ -453,6 +453,19 @@ struct CollectionExport {
     std::shared_ptr<ExportProgress> progress;
 };
 
+struct RevealRequest {
+    struct Entry {
+        unsigned long owner;
+        std::shared_ptr<const Document> document;
+        const char *problem{};
+    };
+    std::vector<Entry> entries;
+    int input{-1};
+    size_t ready{};
+    ~RevealRequest();
+    void prepare(std::string &error);
+};
+
 struct SaveBatch;
 enum class MoveResult { Ready, Conflict, Cancelled, Failed, Partial, SyncPending, Moved, Kept };
 struct MoveRequest {
@@ -463,7 +476,7 @@ struct MoveRequest {
     std::shared_ptr<Document> rebound;
 };
 enum class Operation { CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, CheckRescue, PublishRescue,
-                       Page, EditRange, Export, Collection, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
+                       Page, EditRange, Export, Collection, Reveal, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument,
                        LoadSession, PreviewRelocation, CommitRelocation, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
@@ -494,6 +507,7 @@ struct FileJob {
     std::shared_ptr<RangeExport> range;
     MoveRequest move;
     std::unique_ptr<CollectionExport> collection;
+    std::unique_ptr<RevealRequest> reveal;
     std::shared_ptr<SaveBatch> batch;
     size_t batch_index{};
     std::string batch_error;

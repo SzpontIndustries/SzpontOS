@@ -24,6 +24,7 @@
 #include <sys/file.h>
 #include <sys/statfs.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -5657,6 +5658,60 @@ void move_document(FileJob &job) {
 }
 } // namespace
 
+RevealRequest::~RevealRequest() {
+    if (input >= 0) close(input);
+}
+
+void RevealRequest::prepare(std::string &error) {
+    // Prepare the whole payload before exec: no pipe backpressure or partial list.
+    constexpr size_t max_bytes = 512 * 1024; // xdg-open --files0-from limit
+    std::string bytes;
+    for (auto &entry : entries) {
+        if (entry.problem) continue;
+        const auto &doc = *entry.document;
+        const auto &path = doc.path;
+        if (path.empty()) entry.problem = "Document has no file name";
+        else if (path.front() != '/' || path.size() >= PATH_MAX || path.find('\0') != path.npos)
+            entry.problem = "Invalid document path";
+        else if (doc.unresolved || doc.sync_pending || doc.publication_barrier)
+            entry.problem = "Save resolution pending";
+        else switch (doc.inspect().change) {
+        case DiskChange::Unchanged: break;
+        case DiskChange::Deleted: entry.problem = "File was deleted"; break;
+        case DiskChange::Unavailable: entry.problem = "File is unavailable"; break;
+        case DiskChange::Folder: entry.problem = "Folder changed or is unavailable"; break;
+        default: entry.problem = "Disk change needs review"; break;
+        }
+        if (entry.problem) continue;
+        if (path.size() + 1 > max_bytes - bytes.size()) {
+            error = "Selection too large for xdg-open. Choose fewer documents.";
+            return;
+        }
+        bytes += path;
+        bytes += '\0';
+        ++ready;
+    }
+    if (bytes.empty()) return;
+
+    input = memfd_create("szpontedit-reveal", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    auto fail = [&]() { error = "Cannot prepare file locations for xdg-open."; };
+    if (input < 0) return fail();
+    if (input == STDIN_FILENO) {
+        int copy = fcntl(input, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (copy < 0) return fail();
+        close(input);
+        input = copy;
+    }
+    for (size_t offset = 0; offset < bytes.size();) {
+        auto n = write(input, bytes.data() + offset, bytes.size() - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return fail();
+        offset += n;
+    }
+    constexpr unsigned long seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+    if (fcntl(input, F_ADD_SEALS, seals) < 0 || lseek(input, 0, SEEK_SET) < 0) fail();
+}
+
 void FileJob::run() {
     if (external && !(base->inspect() == *external)) {
         error = "Disk changed again. Review disk changes again.";
@@ -5729,6 +5784,8 @@ void FileJob::run() {
     case Operation::Collection:
         result = export_collection(*this);
         break;
+    case Operation::Reveal:
+        return reveal->prepare(error);
     case Operation::Export: {
         if (!base || !base->preview || !selection || !range || range->first >= range->end)
             error = "Invalid preview range.";
