@@ -135,7 +135,7 @@ private:
                         const std::string &base, const std::string &title, file_version_t expected);
     void insert_documents(const DocumentSetImport &draft);
     void scan_documents(std::shared_ptr<DocumentSetImport> draft);
-    void scan_conflict(std::shared_ptr<DocumentSetImport> original, size_t record, int index, std::string path);
+    void recheck_document(std::shared_ptr<DocumentSetImport> original, size_t record, int index, std::string path);
     void review_conflict(int index);
     void select_conflict(int index);
     void open_editor_batch(DocumentSetImport &draft);

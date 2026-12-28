@@ -34,13 +34,22 @@ struct DocumentSetImport {
     enum class Result { Unattempted, Opened, Failed, Conflict, Resolved };
     struct Row {
         std::string source, path, position, error;
-        std::string directory, encoding, context;
+        std::string directory, hint, encoding, context;
         size_t nano_column{};
         bool bom{}, in_editor{}, non_ascii{}, unsafe_breaks{}, zero_width_hit{};
         file_version_t version{}, parent{};
         long line{}, column{};
         bool selected{}, duplicate{}, another_position{}, verified{};
         Result result{Result::Unattempted};
+        std::string version_error(const file_version_t &current) const {
+            if (!SzpontDesktop::DocumentLaunch::same_object(version, current)) return "Document replaced";
+            return version.changes == current.changes ? "" : "Document changed";
+        }
+        void conflict(std::string reason) {
+            error = std::move(reason);
+            result = Result::Conflict;
+            selected = false;
+        }
         bool selectable(bool report) const {
             return verified && !duplicate && (result == Result::Resolved ||
                 (report ? result == Result::Failed : error.empty() && result == Result::Unattempted));
@@ -96,18 +105,22 @@ struct DocumentSetImport {
 
     static bool metadata(std::string_view field, Row &row) {
         auto colon = field.find(':');
+        // An empty hint requests automatic decoding, not an unversioned record.
         if (colon == field.npos || field.size() != colon + 65 ||
-            !SzpontDesktop::DocumentLaunch::position_encoding(field.substr(0, colon))) return false;
-        row.encoding = field.substr(0, colon);
+            (colon && !SzpontDesktop::DocumentLaunch::position_encoding(field.substr(0, colon)))) return false;
+        const auto hint = field.substr(0, colon);
         field.remove_prefix(colon + 1);
-        auto &v = row.version;
+        file_version_t v{};
         for (auto word : {&v.filesystem, &v.inode, &v.generation, &v.changes}) {
             auto end = field.data() + 16;
             auto result = std::from_chars(field.data(), end, *word, 16);
             if (result.ec != std::errc{} || result.ptr != end) return false;
             field.remove_prefix(16);
         }
-        return v.filesystem && v.generation;
+        if (!v.filesystem || !v.generation) return false;
+        row.hint = hint;
+        row.version = v;
+        return true;
     }
 
     static bool coordinate(std::string_view field, long &value) {
@@ -135,8 +148,8 @@ struct DocumentSetImport {
     std::string parse(std::string_view bytes, bool positions, bool rooted) {
         namespace Launch = SzpontDesktop::DocumentLaunch;
         positioned = positions;
-        bool encoded = positions && !bytes.empty() && !bytes.front();
-        if (encoded) {
+        const bool versioned = positions && !bytes.empty() && !bytes.front();
+        if (versioned) {
             if (bytes.substr(0, Launch::position_header.size()) != Launch::position_header)
                 return "Invalid position metadata";
             bytes.remove_prefix(Launch::position_header.size());
@@ -152,7 +165,7 @@ struct DocumentSetImport {
             if (cancelled) return {};
             if (rows.size() == record_limit) return "Document list exceeds 1024 records.";
             std::string_view name, line, column, details;
-            if (!take(name) || (positions && (!take(line) || !take(column))) || (encoded && !take(details)))
+            if (!take(name) || (positions && (!take(line) || !take(column))) || (versioned && !take(details)))
                 return "Incomplete NUL record #" + std::to_string(rows.size() + 1);
             auto &row = rows.emplace_back();
             if (name.empty() || name.size() >= PATH_MAX || !SzpontUI::Utf8::valid(std::string(name)) ||
@@ -167,7 +180,7 @@ struct DocumentSetImport {
                     continue;
                 }
                 row.position = "+" + std::to_string(row.line) + "," + std::to_string(row.column);
-                if (encoded && !metadata(details, row)) {
+                if (versioned && !metadata(details, row)) {
                     row.error = "Invalid position metadata";
                     continue;
                 }
@@ -177,15 +190,15 @@ struct DocumentSetImport {
                 continue;
             }
             if (name.front() != '/') row.source = base.path + (base.path == "/" ? "" : "/") + row.source;
-            resolve(row, rooted, encoded);
+            resolve(row, rooted, versioned);
         }
         return rows.empty() ? "Empty document list." : "";
     }
 
-    void resolve(Row &row, bool confined, bool encoded) const {
+    void resolve(Row &row, bool confined, bool versioned) const {
         char resolved[PATH_MAX];
         if (!realpath(row.source.c_str(), resolved)) {
-            row.error = "Unavailable";
+            row.conflict("Document inaccessible");
             return;
         }
         row.path = resolved;
@@ -197,12 +210,10 @@ struct DocumentSetImport {
         else if (confined && base.path != "/" && row.path.find(base.path + "/") != 0)
             row.error = "Outside base directory";
         else if (szpont_lversion(row.directory.c_str(), &row.parent) || !row.parent.filesystem ||
-                 !row.parent.generation) row.error = "Cannot verify parent folder";
-        else if (!inspect(row.path, current)) row.error = "Not a readable file";
-        else if (encoded && (!SzpontDesktop::DocumentLaunch::same_object(current, row.version) ||
-                             current.changes != row.version.changes)) {
-            row.error = "File changed or unavailable";
-            row.result = Result::Conflict;
+                 !row.parent.generation) row.conflict("Cannot verify parent folder");
+        else if (!inspect(row.path, current)) row.conflict("Document inaccessible");
+        else if (versioned) {
+            if (auto error = row.version_error(current); !error.empty()) row.conflict(error);
         } else row.version = current;
     }
 
@@ -215,8 +226,7 @@ struct DocumentSetImport {
         start.line = start.column = 1;
         start.position = "+1,1";
         resolve(start, rooted, false);
-        if (start.error.empty() && SzpontDesktop::DocumentLaunch::same_object(start.version, old.version) &&
-            start.version.changes == old.version.changes) start.encoding = old.encoding;
+        if (start.error.empty() && old.version_error(start.version).empty()) start.hint = old.hint;
         if (original->positioned && (old.line != 1 || old.column != 1)) {
             Row hit = start;
             hit.line = old.line;
@@ -285,7 +295,13 @@ struct DocumentSetImport {
 
     std::string scan(int fd, size_t size, const Hits &hits) {
         namespace Legacy = SzpontDesktop::LegacyText;
-        const auto hint = hits.front()->encoding;
+        std::string_view hint;
+        bool automatic = false;
+        for (auto row : hits) {
+            if (row->hint.empty()) automatic = true;
+            else if (!hint.empty() && hint != row->hint) return "Conflicting encodings";
+            else hint = row->hint;
+        }
         if (size > read_budget) return "Document batch read limit reached";
         // Never reinterpret a broken UTF-8 sequence as a Polish code page.
         // Only versioned SZPOS1 metadata can authorize legacy conversion.
@@ -316,7 +332,10 @@ struct DocumentSetImport {
                 if (cancelled) return {};
                 ssize_t count = pread(fd, data + got, n - got, offset + got);
                 if (count < 0 && errno == EINTR) continue;
-                if (count <= 0) return "Not a readable file";
+                if (count <= 0) {
+                    for (auto row : hits) row->conflict("Document inaccessible");
+                    return {};
+                }
                 got += count;
                 read_budget -= count;
             }
@@ -328,7 +347,7 @@ struct DocumentSetImport {
                     block.substr(0, 4) == std::string_view("\0\0\xfe\xff", 4)) return "Unsupported encoding: UTF-32";
                 wide = SzpontDesktop::Utf16::has_bom(block);
                 bool bom = wide || block.substr(0, 3) == "\xef\xbb\xbf";
-                std::string encoding = bom || hint.empty() ? "UTF-8" : hint;
+                std::string_view encoding = bom || automatic ? "UTF-8" : hint;
                 if (wide) encoding = data[0] == '\xff' ? "UTF-16LE" : "UTF-16BE";
                 if (!hint.empty() && encoding != hint) return "Conflicting encodings";
                 little = encoding == "UTF-16LE";
@@ -388,29 +407,25 @@ struct DocumentSetImport {
                 return std::tie(a->line, a->column) < std::tie(b->line, b->column);
             });
             const auto &first = *hits.front();
-            auto current = [&](int fd) {
+            auto check = [&](int fd) -> std::string {
                 file_version_t token{};
-                return !fversion(fd, &token) && SzpontDesktop::DocumentLaunch::same_object(first.version, token) &&
-                       first.version.changes == token.changes;
+                if (fversion(fd, &token)) return "Document inaccessible";
+                return first.version_error(token);
             };
             int fd = open(first.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY);
             struct stat st{};
-            bool stale = fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || !current(fd);
+            std::string problem = fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0
+                ? "Document inaccessible" : check(fd);
             std::string error;
-            for (auto row : hits) {
-                if (row->version.changes != first.version.changes) stale = true;
-                if (row->encoding != first.encoding) error = "Conflicting encodings";
-            }
-            if (!stale && error.empty()) {
+            for (auto row : hits) if (problem.empty()) problem = first.version_error(row->version);
+            if (problem.empty()) {
                 if (size_t(st.st_size) > document_limit) error = "Document exceeds 16 MiB";
                 else error = scan(fd, st.st_size, hits);
+                problem = check(fd);
             }
-            if (fd >= 0) {
-                if (!current(fd)) stale = true;
-                close(fd);
-            }
+            if (fd >= 0) close(fd);
             for (auto row : hits) {
-                if (stale) { row->error = "File changed or unavailable"; row->result = Result::Conflict; }
+                if (!problem.empty()) row->conflict(problem);
                 else if (!error.empty()) row->error = error;
             }
         }

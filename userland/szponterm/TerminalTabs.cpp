@@ -4230,7 +4230,7 @@ bool Workspace::editing_in_nano(const file_version_t &version, const std::string
 }
 
 static std::string document_list_error(const DocumentSetImport &draft);
-static bool current_document(const DocumentSetImport::Row &row);
+static std::string document_error(const DocumentSetImport::Row &row);
 
 void TerminalTabs::load_documents(DocumentTarget target, const std::string &path, bool positions,
                                   const std::string &base, const std::string &title, file_version_t expected) {
@@ -4267,10 +4267,8 @@ void TerminalTabs::scan_documents(std::shared_ptr<DocumentSetImport> draft) {
             d.analyze();
             for (auto &row : d.rows) {
                 if (d.cancelled) break;
-                if (row.error.empty() && !current_document(row)) {
-                    row.error = "File changed or unavailable";
-                    row.result = DocumentSetImport::Result::Conflict;
-                    row.selected = false;
+                if (row.error.empty()) {
+                    if (auto error = document_error(row); !error.empty()) row.conflict(error);
                 }
             }
             d.problem = document_list_error(d);
@@ -4295,7 +4293,6 @@ void TerminalTabs::scan_documents(std::shared_ptr<DocumentSetImport> draft) {
         Application::instance()->cancel_timer(self->scan_timer_);
         self->scan_timer_ = 0;
         pthread_join(draft->worker, nullptr);
-        if (draft->original) draft->original->read_budget = draft->read_budget;
         if (self->closing_window_) return;
         if (draft->cancelled) {
             if (draft->original && !self->dialog_->is_visible()) {
@@ -4318,13 +4315,15 @@ static std::string document_list_error(const DocumentSetImport &draft) {
     return {};
 }
 
-static bool current_document(const DocumentSetImport::Row &row) {
+static std::string document_error(const DocumentSetImport::Row &row) {
     file_version_t token{};
     char resolved[PATH_MAX];
-    return realpath(row.source.c_str(), resolved) && row.path == resolved &&
-           !szpont_lversion(row.directory.c_str(), &token) &&
-           SzpontDesktop::DocumentLaunch::same_object(row.parent, token) &&
-           DocumentSetImport::inspect(row.path, token) && same_version(token, row.version);
+    if (!realpath(row.source.c_str(), resolved)) return "Document inaccessible";
+    if (row.path != resolved) return "Document replaced";
+    if (szpont_lversion(row.directory.c_str(), &token)) return "Cannot verify parent folder";
+    if (!SzpontDesktop::DocumentLaunch::same_object(row.parent, token)) return "Document replaced";
+    if (!DocumentSetImport::inspect(row.path, token)) return "Document inaccessible";
+    return row.version_error(token);
 }
 
 namespace {
@@ -4354,7 +4353,7 @@ bool exec_editor(const DocumentSetImport &draft, const EditorGroup &group, char 
         if (!draft.current_list() || !draft.current_base() || chdir(draft.base.path.c_str()) ||
             szpont_lversion(".", &version) ||
             !SzpontDesktop::DocumentLaunch::same_object(draft.base.identity, version)) fail();
-        for (auto row : group) if (!current_document(*row)) fail();
+        for (auto row : group) if (!document_error(*row).empty()) fail();
         int null = open("/dev/null", O_RDWR);
         if (null < 0) fail();
         for (int fd = STDERR_FILENO; fd >= 0; --fd) {
@@ -4410,14 +4409,14 @@ void TerminalTabs::open_editor_batch(DocumentSetImport &draft) {
     auto problem = document_list_error(draft);
     group.erase(std::remove_if(group.begin(), group.end(), [&](auto row) {
         row->selected = false;
-        if (problem.empty() && current_document(*row)) {
+        auto error = problem.empty() ? document_error(*row) : problem;
+        if (error.empty()) {
             if (!workspace_.editing_in_nano(row->version, row->path)) return false;
             row->result = Result::Failed;
             row->error = "Already open in nano";
             return true;
         }
-        row->result = Result::Conflict;
-        row->error = problem.empty() ? "File changed or unavailable" : problem;
+        row->conflict(error);
         return true;
     }), group.end());
     if (group.empty()) return;
@@ -4426,9 +4425,8 @@ void TerminalTabs::open_editor_batch(DocumentSetImport &draft) {
     for (auto row : group) {
         row->error.clear();
         if (sent) row->result = Result::Opened;
-        else if (!problem.empty() || !current_document(*row)) {
-            row->result = Result::Conflict;
-            row->error = problem.empty() ? "File changed or unavailable" : problem;
+        else if (auto error = problem.empty() ? document_error(*row) : problem; !error.empty()) {
+            row->conflict(error);
         } else {
             row->result = Result::Failed;
             row->error = "Launch failed";
@@ -4487,8 +4485,8 @@ void TerminalTabs::insert_documents(const DocumentSetImport &draft) {
     for (size_t i = 0; i < draft.rows.size(); ++i) {
         const auto &row = draft.rows[i];
         if (!row.selected) continue;
-        if (!row.selectable(false) || !current_document(row))
-            return session_notice("#" + std::to_string(i + 1) + ": " + msg("File changed or unavailable"));
+        auto issue = row.selectable(false) ? document_error(row) : "Document inaccessible";
+        if (!issue.empty()) return session_notice("#" + std::to_string(i + 1) + ": " + diagnostic(issue));
         paths.push_back(row.path);
     }
     auto error = document_list_error(draft);
@@ -4507,12 +4505,14 @@ void TerminalTabs::insert_documents(const DocumentSetImport &draft) {
     if (!view->paste_paths(paths)) session_notice(msg("Path insertion failed"));
 }
 
-void TerminalTabs::scan_conflict(std::shared_ptr<DocumentSetImport> original, size_t record, int index,
-                                 std::string path) {
+void TerminalTabs::recheck_document(std::shared_ptr<DocumentSetImport> original, size_t record, int index,
+                                    std::string path) {
+    if (record >= original->rows.size() || original->rows[record].result != DocumentSetImport::Result::Conflict) return;
     if (dialog_->is_visible()) dialog_->dismiss();
     auto scan = std::make_shared<DocumentSetImport>();
     scan->original = original;
-    scan->read_budget = original->read_budget;
+    // An explicit recheck reads just one file, even if the initial batch exhausted its budget.
+    scan->read_budget = DocumentSetImport::document_limit;
     scan->record = record;
     scan->return_index = index;
     scan->list = original->list;
@@ -4539,14 +4539,15 @@ void TerminalTabs::scan_conflict(std::shared_ptr<DocumentSetImport> original, si
 static std::string conflict_barrier(const DocumentSetImport &scan, const DocumentSetImport::Row &candidate) {
     if (!scan.problem.empty()) return scan.problem;
     if (!candidate.error.empty()) return candidate.error;
-    if (!candidate.verified) return "File changed or unavailable";
+    if (!candidate.verified) return "Document inaccessible";
     const auto &original = *scan.original;
     for (const auto &other : original.rows) {
         if (other.result == DocumentSetImport::Result::Opened &&
             (other.path == candidate.path || other.key() == candidate.key())) return "Already open";
-        if (other.selectable(original.report) && other.key() == candidate.key() &&
-            (!original.positioned || (other.line == candidate.line && other.column == candidate.column)))
-            return "Duplicate";
+        if (!other.selectable(original.report) || other.key() != candidate.key()) continue;
+        if (other.version.changes == candidate.version.changes && other.encoding != candidate.encoding)
+            return "Conflicting encodings";
+        if (!original.positioned || (other.line == candidate.line && other.column == candidate.column)) return "Duplicate";
     }
     return {};
 }
@@ -4560,7 +4561,11 @@ void TerminalTabs::review_conflict(int index) {
         dialog_->present(msg("Review current document"), "", msg("Cancel"), {});
     }
     auto describe = [](const auto &row) {
-        return row.encoding + (row.bom ? " BOM" : "") + " · " + std::to_string(row.version.inode) +
+        if (!row.version.filesystem) return std::string(tr("Unavailable"));
+        auto encoding = row.encoding.empty() ? row.hint : row.encoding;
+        if (encoding.empty()) encoding = tr("Automatic");
+        return encoding + (row.bom ? " BOM" : "") + " · " + std::to_string(row.version.filesystem) +
+               ":" + std::to_string(row.version.inode) +
                ":" + std::to_string(row.version.generation) + ":" + std::to_string(row.version.changes);
     };
     std::vector<ListEntry> entries{
@@ -4572,8 +4577,13 @@ void TerminalTabs::review_conflict(int index) {
     if (!scan.problem.empty()) entries.push_back({reason_text(scan.problem), {}, {}});
     else {
         const auto &current = scan.rows.front();
-        entries.push_back({tr("Current version: ") + folder_label(current.path),
-                           current.error.empty() ? describe(current) : reason_text(current.error), {}});
+        auto details = current.error.empty() ? describe(current) : reason_text(current.error);
+        if (current.error.empty() && old.version.filesystem) {
+            auto change = old.version_error(current.version);
+            if (!change.empty()) details = reason_text(change) + " · " + details;
+        }
+        entries.push_back({tr("Current version: ") + folder_label(current.path.empty() ? current.source : current.path),
+                           std::move(details), {}});
         for (const auto &row : scan.rows) {
             auto error = conflict_barrier(scan, row);
             if (!error.empty()) entries.push_back({row.position + " · " + reason_text(error), row.context, {}});
@@ -4606,14 +4616,14 @@ void TerminalTabs::select_conflict(int index) {
         return back();
     }
     if (session_busy()) return;
-    if (index == 1) return scan_conflict(original, scan->record, scan->return_index, scan->replacement);
+    if (index == 1) return recheck_document(original, scan->record, scan->return_index, scan->replacement);
     if (index == 2) {
         dialog_->dismiss();
         set_input_hint(msg("Absolute path or path relative to base"));
         name_input_->set_text(scan->replacement);
         name_input_->set_visible(true);
         submit_input_ = [this, scan](std::string path) {
-            scan_conflict(scan->original, scan->record, scan->return_index, std::move(path));
+            recheck_document(scan->original, scan->record, scan->return_index, std::move(path));
         };
         dialog_->present(msg("Locate moved file…"), msg("Base: ") + original->base.path, msg("Review"),
                          [this, submit = submit_input_] { submit(name_input_->text()); }, msg("Back"), back);
@@ -4625,7 +4635,7 @@ void TerminalTabs::select_conflict(int index) {
     auto &old = original->rows[scan->record];
     if (old.result != DocumentSetImport::Result::Conflict || !conflict_barrier(*scan, candidate).empty()) return;
     scan->problem = document_list_error(*original);
-    if (scan->problem.empty() && !current_document(candidate)) scan->problem = "File changed or unavailable";
+    if (scan->problem.empty()) scan->problem = document_error(candidate);
     if (!scan->problem.empty()) return review_conflict(1);
     if (!original->positioned) {
         candidate.line = candidate.column = 0;
@@ -4700,7 +4710,7 @@ void TerminalTabs::review_documents(int index) {
         auto status = reason_text(row.error);
         if (row.result == Result::Opened) status = tr("Opened");
         else if (row.result == Result::Conflict) {
-            label += tr("Resolve conflict… ");
+            label += tr("Recheck document… ");
             status = tr("Conflict: ") + status;
         }
         else if (row.result == Result::Resolved) status = tr("Version accepted");
@@ -4725,7 +4735,7 @@ void TerminalTabs::review_documents(int index) {
             if (row.verified && !row.context.empty()) status += " · " + row.context;
         }
         label += folder_label(row.source);
-        if (row.version.filesystem && row.source != row.path) label += " → " + row.path;
+        if (!row.path.empty() && row.version.filesystem && row.source != row.path) label += " → " + row.path;
         entries.push_back({std::move(label), status, {}});
     }
     repairs_->arrange({0, 0, width(), height()});
@@ -4774,7 +4784,7 @@ void TerminalTabs::select_document(int index) {
         if (record >= draft->rows.size()) return;
         auto &row = draft->rows[record];
         if (row.result == DocumentSetImport::Result::Conflict && !session_busy())
-            return scan_conflict(draft, record, index, row.source);
+            return recheck_document(draft, record, index, row.source);
         if (!row.selectable(draft->report)) return;
         row.selected = !row.selected;
     }
@@ -4804,7 +4814,7 @@ void TerminalTabs::next_document() {
         if (!row.selected || row.in_editor || !row.selectable(batch.report)) continue;
         row.selected = false;
         row.error = document_list_error(batch);
-        if (row.error.empty() && !current_document(row)) row.error = "File changed or unavailable";
+        if (row.error.empty()) row.error = document_error(row);
         if (!row.error.empty()) {
             row.result = DocumentSetImport::Result::Conflict;
             std::fprintf(stderr, "szponterm: record %zu: %s\n", batch.cursor, row.error.c_str());
@@ -5349,7 +5359,7 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
                 return self->next_document();
             }
             row.error = document_list_error(*batch);
-            if (row.error.empty() && !current_document(row)) row.error = "File changed or unavailable";
+            if (row.error.empty()) row.error = document_error(row);
             if (!row.error.empty()) row.result = DocumentSetImport::Result::Conflict;
             else {
                 row.result = DocumentSetImport::Result::Failed;
