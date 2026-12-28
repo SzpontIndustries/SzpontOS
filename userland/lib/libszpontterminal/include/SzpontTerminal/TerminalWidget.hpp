@@ -112,14 +112,15 @@ private:
     void search_review_key(uint32_t key);
     void begin_export(std::optional<TerminalSession::ExportRange> range);
     void pick_export(std::optional<TerminalSession::ExportRange> range, std::string text);
-    void pick_destination(std::shared_ptr<ExportJob> job);
+    void pick_destination(std::shared_ptr<ExportJob> job, std::string suggestion = {});
     void review_append(std::shared_ptr<ExportJob> job);
     void choose_export_format(std::shared_ptr<ExportJob> job, bool endings = false);
     void cancel_export();
     void start_export(std::shared_ptr<ExportJob> job);
     void confirm_export();
     void review_export();
-    void retry_export(const std::shared_ptr<ExportJob> &job, bool relocate);
+    enum class ExportRetry { SameName, Elsewhere };
+    void retry_export(const std::shared_ptr<ExportJob> &job, ExportRetry choice);
     void find_export(bool startup);
     std::string export_cursor_;
     void focus_input();
@@ -128,7 +129,7 @@ private:
     std::shared_ptr<SzpontUI::DialogPanel> replace_dialog_;
     std::shared_ptr<ExportJob> exporting_;
     std::shared_ptr<ExportJob> transcript_replace_;
-    // Only attempts known not to have published can start a new save.
+    // Uncertain publication permits a separate copy, never a blind overwrite.
     std::shared_ptr<ExportJob> failed_export_;
     std::shared_ptr<ExportJob> unresolved_export_;
     bool export_needs_review() const { return failed_export_ || unresolved_export_; }
