@@ -3069,6 +3069,7 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Button> recheck{std::make_shared<Button>(picker_text("Check again"))};
     PickerCollections saved_sets;
     bool sets_busy{}, sets_loaded{};
+    std::shared_ptr<std::atomic<bool>> import_stop;
     std::shared_ptr<ListBox> set_list{std::make_shared<NavigationInput<ListBox>>()};
     std::shared_ptr<TextBox> set_name{std::make_shared<NavigationInput<TextBox>>()};
     std::shared_ptr<Button> reload_sets{std::make_shared<Button>(picker_text("Reload sets"))};
@@ -3668,7 +3669,12 @@ struct FilePicker::Content : Widget {
         });
         set_review->copy->on_click.connect([this] {
             if (!set_review->organizing) return resolve_set(CollectionEdit::Create);
-            if (set_review->previewed && set_review->importing()) return resolve_set(CollectionEdit::Import);
+            if (set_review->previewed && set_review->importing()) {
+                if (set_review->positions()) return resolve_set(CollectionEdit::Import);
+                for (auto &row : set_review->edit.inputs)
+                    if (row.set.empty()) row.included = false;
+                return set_review->show_plan(set_review->list->selected());
+            }
             int i = set_review->list->selected();
             if (i >= 0 && !set_review->previewed) set_review->name->set_text(set_review->names[i]);
         });
@@ -4220,6 +4226,13 @@ struct FilePicker::Content : Widget {
                  picker_text("Reading document sets…") : picker_text("Saving document sets…");
         if (set_review->is_visible()) {
             set_review->set_waiting(true);
+            if (edit->operation == CollectionEdit::Import && edit->preview && !edit->import.report) {
+                auto type = size_t(types->selected());
+                if (type < filters.size()) edit->import.filter = filters[type];
+                import_stop = edit->import.stop = std::make_shared<std::atomic<bool>>(false);
+                set_review->cancel->set_enabled(true);
+                set_review->cancel->set_focus();
+            }
             set_review->message = status;
             set_review->update();
         }
@@ -4315,6 +4328,11 @@ struct FilePicker::Content : Widget {
     }
 
     void dismiss_set_review() {
+        if (import_stop) {
+            import_stop->store(true);
+            set_review->cancel->set_enabled(false);
+            return;
+        }
         if (sets_busy || !set_review->is_visible()) return;
         picker.set_focus_scope(nullptr);
         picker.set_focused_widget(nullptr);
@@ -4370,7 +4388,15 @@ struct FilePicker::Content : Widget {
 
     void receive_sets(CollectionEdit &edit) {
         sets_busy = false;
+        bool cancelled = import_stop && import_stop->load();
+        import_stop.reset();
+        edit.import.stop.reset();
         if (set_review->is_visible()) set_review->set_waiting(false);
+        if (cancelled) {
+            dismiss_set_review();
+            update_collection_buttons();
+            return;
+        }
         if (!files->multiple_ || !io || io->account != geteuid() || io->account != getuid()) return;
         if (edit.preview && edit.state == ProfileSave::Saved) {
             if (set_review->is_visible() && set_review->organizing) {
@@ -4398,10 +4424,12 @@ struct FilePicker::Content : Widget {
             auto &added = edit.documents;
             for (const auto &entry : collection) {
                 auto it = std::find_if(added.begin(), added.end(), [&](const auto &doc) {
-                    return doc.path == entry.document.path;
+                    return doc.path == entry.document.path ||
+                           PickerIdentity::same(doc.approved.file.object, entry.document.approved.file.object);
                 });
                 if (it == added.end()) continue;
-                if (!CollectionEdit::same(*it, entry.document)) {
+                if (it->path == entry.document.path ? !CollectionEdit::same(*it, entry.document) :
+                    !PickerCollectionImport::same_alias_revision(entry.document.approved.file, it->approved.file)) {
                     set_review->message = picker_text("Revision conflict: exclude conflicting entries or repair the sets first.");
                     set_review->update();
                     update_collection_buttons();

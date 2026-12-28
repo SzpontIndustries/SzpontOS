@@ -154,6 +154,7 @@ struct CollectionEdit {
         std::string locations{};
         size_t hits{};
         bool collision{};
+        bool discovered{};
 
         int check(Reader read_version) const {
             DocumentVersion now;
@@ -192,7 +193,7 @@ struct CollectionEdit {
             selected_hits += row.hits;
             auto [it, added] = positions.emplace(row.doc.path, documents.size());
             bool alias = false;
-            if (added && import.report && !row.issue) {
+            if (added && operation == Import && !row.issue) {
                 auto key = PickerCollectionImport::identity(row.doc.approved.file);
                 if (!row.set.empty()) target.emplace(key, documents.size());
                 else if (auto found = target.find(key); found != target.end()) {
@@ -213,7 +214,8 @@ struct CollectionEdit {
             }
         }
         error.clear();
-        if (conflicts) error = picker_text("Revision conflict: exclude conflicting entries or repair the sets first.");
+        if (import.limited) error = picker_text("Scan limit reached (2048 entries, 128 folders, 16 levels). Narrow the list and preview again.");
+        else if (conflicts) error = picker_text("Revision conflict: exclude conflicting entries or repair the sets first.");
         else if (operation == Import && selected == duplicates) error = picker_text("No new readable documents selected. Go back to repair paths.");
         else if (!selected) error = picker_text("Select documents to transfer.");
         else if (documents.size() > FilePicker::collection_limit) error = picker_text("Too many documents. Exclude some entries.");
@@ -244,7 +246,7 @@ struct CollectionEdit {
             }
         }
         if (import.current()) return true;
-        error = picker_text("List changed. Go back and preview again.");
+        error = picker_text("List or folder changed. Go back and preview again.");
         return false;
     }
 
@@ -287,6 +289,7 @@ struct CollectionEdit {
                     auto &row = inputs.back();
                     row.hits = record.hits;
                     row.collision = record.collision;
+                    row.discovered = record.discovered;
                     if (record.hits) row.locations = picker_text("Hits: ") + std::to_string(record.hits) + " · " + record.first +
                         (record.hits > 3 ? ", …" : "");
                     if (record.alias_count) row.locations += picker_text(" · Aliases: ") + std::to_string(record.alias_count);

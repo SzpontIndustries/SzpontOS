@@ -13,6 +13,15 @@ struct PickerCollectionImport {
     size_t remapped{}, collisions{};
     struct Alias { size_t document; DocumentVersion approved; };
     std::map<std::string, Alias> aliases{};
+    bool expand{}, limited{};
+    std::optional<FilePicker::Filter> filter{};
+    std::shared_ptr<std::atomic<bool>> stop{};
+    bool cancelled() const { return stop && stop->load(); }
+    std::map<std::string, PickerIdentity> folders{};
+    std::vector<std::string> reviewed{};
+    struct Skip { std::string path; const char *reason; };
+    std::vector<Skip> skipped{};
+    size_t direct{}, discovered{};
 
     using Key = std::tuple<uint64_t, uint64_t, uint64_t>;
     using Index = std::map<Key, size_t>;
@@ -30,6 +39,11 @@ struct PickerCollectionImport {
 
     bool current() const {
         auto epoch = szpont_tree_epoch();
+        for (const auto &[path, expected] : folders) {
+            PickerIdentity now;
+            if (cancelled() || CollectionRelocation::directories(parent_dir(path)) ||
+                now.read(path, -1, false) || !expected.same_revision(now)) return false;
+        }
         PickerIdentity parent;
         auto directory = parent_dir(source);
         return version.filesystem && !CollectionRelocation::directories(directory) &&
@@ -52,6 +66,7 @@ struct PickerCollectionImport {
         size_t hits{};
         std::string first{};
         bool collision{};
+        bool discovered{};
     };
     struct Hit {
         size_t document;
@@ -106,7 +121,7 @@ struct PickerCollectionImport {
             if (n <= 0) return false;
             total += n;
         }
-        error = picker_text("List changed. Preview again.");
+        error = picker_text("List or folder changed. Go back and preview again.");
         if (fversion(file.fd, &held) || !picker_revision(version, held) || !file.finish() || !current() ||
             (!snapshot.empty() && snapshot != bytes)) return false;
         snapshot = std::move(bytes);
@@ -123,6 +138,7 @@ struct PickerCollectionImport {
             return true;
         };
         for (size_t number = 1; offset < snapshot.size(); ++number) {
+            if (cancelled()) return false;
             if (number > (report ? max_hits : FilePicker::collection_limit)) {
                 error = picker_text("Too many records in the list.");
                 return false;
@@ -142,7 +158,9 @@ struct PickerCollectionImport {
             auto original = record.empty() || record.front() == '/' ? record : join_path(root, record);
             auto path = original;
             bool safe = Move::safe(original) && original != "/";
-            if (safe && !from.empty() && Move::below(original, from)) {
+            if (safe && !report && expand && original == from) {
+                path = to;
+            } else if (safe && !from.empty() && Move::below(original, from)) {
                 path = join_path(to, original.substr(from.size() + (from != "/")));
                 safe = Move::safe(path);
             }
@@ -178,12 +196,20 @@ struct PickerCollectionImport {
     }
 
     template<class Reader>
-    static int inspect(const std::string &path, DocumentVersion &now, Reader read_version) {
+    static int inspect(const std::string &path, DocumentVersion &now, Reader read_version,
+                       PickerIdentity *entry = nullptr) {
         auto epoch = szpont_tree_epoch();
         if (int rc = CollectionRelocation::directories(parent_dir(path))) return rc;
+        if (entry) {
+            if (int rc = entry->read(path, -1, false)) return rc;
+            if (epoch != szpont_tree_epoch()) return EAGAIN;
+            if (S_ISDIR(entry->type)) return EISDIR;
+        }
         if (int rc = read_version(path, now, false)) return rc;
         return epoch == szpont_tree_epoch() ? 0 : EAGAIN;
     }
+
+#include "PickerDirectoryImport.hpp"
 
     // Resolve each distinct spelling once. Replay the preview's grouping on
     // commit so a replaced alias can never become a newly selected document.
@@ -191,7 +217,11 @@ struct PickerCollectionImport {
     bool group(std::vector<Record> &paths, std::vector<Hit> &hits, bool preview, Reader reader,
                std::string &error) {
         if (!report) {
-            if (preview) for (auto &path : paths) path.issue = inspect(path.resolved, path.approved, reader);
+            if (preview) return scan_files(paths, reader, error);
+            // load() already verified the exact manifest and every directory.
+            // Replay only the reviewed spellings, never select new children.
+            paths.clear();
+            for (const auto &path : reviewed) paths.push_back({{}, path});
             return true;
         }
         Index identities;
