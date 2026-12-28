@@ -106,7 +106,6 @@ struct DocumentVersion {
     PickerIdentity file, parent;
     bool same_parent(const DocumentVersion &v) const { return parent == v.parent && picker_revision(parent.link, v.parent.link); }
 };
-struct CollectedDocument { std::string path; DocumentVersion approved; };
 struct CollectionIssue { const char *reason{}; std::optional<DocumentVersion> observed; };
 #include "../lib/libszpontui/src/Widgets/PickerCollections.hpp"
 } // namespace Native

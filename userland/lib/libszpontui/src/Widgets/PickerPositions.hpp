@@ -18,14 +18,14 @@ void PickerCollectionImport::verify_positions(std::vector<Record> &rows, std::ve
         };
         if (row.issue) { reject(Hit::Unreadable); continue; }
         std::string hint;
-        bool conflict = false, pending = false;
+        bool conflict = false, pending = false, automatic = false;
         for (auto hit : group) {
             if (versioned && !picker_revision(hit->expected, file.object)) {
                 hit->state = Hit::Stale;
                 continue;
             }
             pending = true;
-            if (hit->encoding.empty()) continue;
+            if (hit->encoding.empty()) { automatic = true; continue; }
             if (!hint.empty() && hint != hit->encoding) conflict = true;
             hint = hit->encoding;
         }
@@ -62,7 +62,10 @@ void PickerCollectionImport::verify_positions(std::vector<Record> &rows, std::ve
         bool le = data.substr(0, 2) == "\xff\xfe", be = data.substr(0, 2) == "\xfe\xff";
         bool utf8 = data.substr(0, 3) == "\xef\xbb\xbf";
         std::string encoding = le ? "UTF-16LE" : be ? "UTF-16BE" : utf8 || hint.empty() ? "UTF-8" : hint;
-        if (!hint.empty() && hint != encoding) { reject(Hit::InvalidText); continue; }
+        if ((!hint.empty() && hint != encoding) || (automatic && !le && !be && encoding != "UTF-8")) {
+            reject(Hit::InvalidText);
+            continue;
+        }
         data.remove_prefix(le || be ? 2 : utf8 ? 3 : 0);
         if (encoding == "UTF-8" && !Utf8::valid(data)) { reject(Hit::InvalidText); continue; }
         using Codec = DocumentPreview::Encoding;

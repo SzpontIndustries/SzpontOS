@@ -971,11 +971,6 @@ struct DocumentVersion {
     }
 };
 
-struct CollectedDocument {
-    std::string path;
-    DocumentVersion approved;
-};
-
 struct CollectionIssue {
     const char *reason{};
     std::optional<DocumentVersion> observed; // Exactly the revision offered for review.
@@ -2521,6 +2516,7 @@ struct PickerIO {
                     return error;
                 job.issues[i].reason = document_error(error);
             } else if (!doc.approved.same_parent(current) || (job.export_plan && job.export_plan->source.report &&
+                       !job.export_plan->source.from_collection &&
                        (job.export_plan->phase == PickerExportPlan::Planned ||
                         !PickerIdentity::same(job.export_plan->parent, current.parent.object)) &&
                        !doc.approved.parent.same_revision(current.parent)))
@@ -2529,7 +2525,7 @@ struct PickerIO {
                 job.issues[i] = {picker_text("File replaced"), current};
             else if (!doc.approved.file.same_revision(current.file))
                 job.issues[i] = {picker_text("File changed"), current};
-            else job.paths.push_back({doc.path, current.file.object, current.parent.object});
+            else job.paths.push_back({doc.path, current.file.object, current.parent.object, doc.positions});
         }
         if (job.project && (!PickerCollectionImport::check_folders(job.project->folders, [&] {
                 return generation != job.generation;
@@ -2538,6 +2534,8 @@ struct PickerIO {
             return job.relocation->scan(job.documents, job.issues, job.filter, read_document,
                                          [&] { return generation != job.generation; });
         }
+        if (!job.review_only && epoch != szpont_tree_epoch() && std::any_of(job.documents.begin(), job.documents.end(),
+                [](const auto &doc) { return !doc.positions.empty(); })) return EAGAIN;
         job.accepted = !job.review_only && job.paths.size() == job.documents.size();
         return 0;
     }
@@ -3613,7 +3611,9 @@ struct FilePicker::Content : Widget {
                 update();
                 return;
             }
-            collection[index].document.approved = *collection[index].issue.observed;
+            auto &doc = collection[index].document;
+            if (!doc.approved.file.same_revision(collection[index].issue.observed->file)) doc.positions.clear();
+            doc.approved = *collection[index].issue.observed;
             collection[index].issue = {};
             if (!unresolved()) status.clear();
             refresh_collection(index);
@@ -4297,7 +4297,11 @@ struct FilePicker::Content : Widget {
         if (!panel.receive(std::move(job.issues))) return;
         std::vector<CollectedDocument> added;
         for (size_t i = panel.prefix; i < panel.documents.size(); ++i)
-            if (panel.included[i]) added.push_back({panel.documents[i].path, panel.version(i)});
+            if (panel.included[i]) {
+                added.push_back(panel.documents[i]);
+                if (!added.back().approved.file.same_revision(panel.version(i).file)) added.back().positions.clear();
+                added.back().approved = panel.version(i);
+            }
         for (size_t i = 0; i < panel.prefix; ++i) collection[i].issue = panel.issues[i];
         dismiss_append();
         append_documents(added);
@@ -4414,8 +4418,19 @@ struct FilePicker::Content : Widget {
             for (const auto &entry : collection) panel.documents.push_back(entry.document);
             panel.title = picker_text("Export current list");
         }
+        if (!positions && std::any_of(panel.documents.begin(), panel.documents.end(),
+                [](const auto &doc) { return !doc.positions.empty(); })) {
+            PickerExportPlan plan;
+            plan.collect_hits(panel.documents);
+            panel.source = std::move(plan.source);
+            panel.source.report = std::all_of(panel.documents.begin(), panel.documents.end(),
+                [](const auto &doc) { return !doc.positions.empty(); });
+        }
+        panel.hits_only->set_checked(panel.source.report);
+        panel.portable->set_checked(false);
         panel.base->set_text(panel.source.to.empty() ? panel.source.base : panel.source.to);
-        panel.target->set_text(pending_export ? std::string{} : positions ? positions->output : join_path(directory, "documents.files0"));
+        panel.target->set_text(pending_export ? std::string{} : positions ? positions->output :
+                               join_path(directory, panel.source.report ? "selected.positions0" : "documents.files0"));
         panel.skip->set_checked(false);
         panel.reset();
         panel.set_visible(true);
@@ -4439,7 +4454,10 @@ struct FilePicker::Content : Widget {
             plan.writing = true;
         } else {
             if (panel.recovery) plan.ticket = panel.recovery->ticket;
-            else plan.source = panel.source;
+            else if (panel.source.report) {
+                plan.source = panel.source;
+                plan.portable = panel.portable->is_checked();
+            }
             plan.catalogue = panel.catalogue;
             plan.target = panel.target->text();
             plan.base = panel.base->text();
@@ -4496,7 +4514,11 @@ struct FilePicker::Content : Widget {
         if (!io || sets_busy || !panel.is_visible()) return;
         if (panel.organizing) {
             if (!sets_loaded) return;
-            if (auto request = panel.request(op)) submit_set(std::move(request));
+            if (auto request = panel.request(op)) {
+                if (request->working() && request->preview)
+                    for (const auto &entry : collection) request->working_base.push_back(entry.document);
+                submit_set(std::move(request));
+            }
             return;
         }
         auto edit = std::make_unique<CollectionEdit>();
@@ -4567,30 +4589,24 @@ struct FilePicker::Content : Widget {
         }
         if (installed && edit.working()) {
             auto &added = edit.documents;
-            for (const auto &entry : collection) {
-                auto it = std::find_if(added.begin(), added.end(), [&](const auto &doc) {
-                    return doc.path == entry.document.path ||
-                           PickerIdentity::same(doc.approved.file.object, entry.document.approved.file.object);
-                });
-                if (it == added.end()) continue;
-                if (it->path == entry.document.path ? !CollectionEdit::same(*it, entry.document) :
-                    !PickerCollectionImport::same_alias_revision(entry.document.approved.file, it->approved.file)) {
-                    set_review->message = picker_text("Revision conflict: exclude conflicting entries or repair the sets first.");
-                    set_review->update();
-                    update_collection_buttons();
-                    return;
-                }
-                added.erase(it);
-            }
-            if (added.empty() || collection.size() + added.size() > collection_limit) {
-                set_review->message = added.empty() ? picker_text("No new readable documents selected. Go back to repair paths.") :
-                    picker_text("Too many documents. Exclude some entries.");
+            if (edit.working_base.size() != collection.size() || !std::equal(collection.begin(), collection.end(),
+                    edit.working_base.begin(), [](const auto &entry, const auto &doc) {
+                        return CollectionEdit::same(entry.document, doc);
+                    })) {
+                set_review->message = picker_text("List changed. Go back and preview again.");
                 set_review->update();
                 update_collection_buttons();
                 return;
             }
+            size_t focus = collection.size();
+            for (size_t i = 0; i < collection.size(); ++i) {
+                if (collection[i].document.positions != added[i].positions) focus = std::min(focus, i);
+                collection[i].document.positions = std::move(added[i].positions);
+            }
+            added.erase(added.begin(), added.begin() + collection.size());
             dismiss_set_review();
-            append_documents(added);
+            if (!added.empty()) append_documents(added);
+            else refresh_collection(int(focus));
             collected->set_focus();
             return;
         }
@@ -4740,6 +4756,8 @@ struct FilePicker::Content : Widget {
         for (const auto &entry : collection) {
             const auto &name = entry.document.path;
             std::string detail = parent_dir(name);
+            if (!entry.document.positions.empty()) detail = picker_text("Hits: ") +
+                std::to_string(entry.document.positions.size()) + " · " + entry.document.positions.front().encoding + " · " + detail;
             if (entry.issue.reason) detail = std::string(entry.issue.reason) + " · " + detail;
             if (reviewing_move()) {
                 const auto &row = relocation->rows[entries.size()];

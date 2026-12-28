@@ -1,6 +1,18 @@
 #pragma once
 
-// Included alongside CollectedDocument. Keep the full approval, including
+// FilePicker and Settings share the same native document format.
+struct CollectedDocument {
+    std::string path;
+    DocumentVersion approved;
+    std::vector<FilePicker::OpenPosition> positions{};
+
+    static bool encoding(std::string_view name) {
+        return name == "UTF-8" || name == "UTF-16LE" || name == "UTF-16BE" ||
+               name == "Windows-1250" || name == "ISO-8859-2";
+    }
+};
+
+// Keep the full approval, including
 // symlink tokens and stat fallback, rather than just the public OpenFile view.
 struct PickerCollections {
     using Documents = std::vector<CollectedDocument>;
@@ -68,10 +80,28 @@ struct PickerCollections {
             return true;
         }
 
+        // The approval immediately preceding this stream owns its revision.
+        bool positions(CollectedDocument &doc) {
+            uint64_t n = doc.positions.size();
+            if (!number(n) || n > 4096 || (n && !doc.approved.file.object.filesystem)) return false;
+            doc.positions.resize(n);
+            for (auto &hit : doc.positions) {
+                uint64_t flags = hit.versioned | (hit.automatic << 1);
+                if (!number(hit.line) || !hit.line || hit.line > INT64_MAX ||
+                    !number(hit.column) || !hit.column || hit.column > INT64_MAX ||
+                    !text(hit.encoding, 12) || !CollectedDocument::encoding(hit.encoding) ||
+                    hit.encoding != doc.positions.front().encoding || !number(flags) || flags > 3) return false;
+                hit.versioned = flags & 1;
+                hit.automatic = flags & 2;
+            }
+            return true;
+        }
+
         bool process(PickerCollections &data) {
             constexpr uint64_t magic = 0x3153544553505a53ULL; // SZPSETS1
-            uint64_t tag = magic, uid = geteuid(), count = data.sets.size();
-            if (!number(tag) || tag != magic || !number(uid) || uid != geteuid() ||
+            constexpr uint64_t with_hits = 0x3253544553505a53ULL; // SZPSETS2
+            uint64_t tag = with_hits, uid = geteuid(), count = data.sets.size();
+            if (!number(tag) || (tag != magic && tag != with_hits) || !number(uid) || uid != geteuid() ||
                 !number(data.revision) || !data.revision || !number(count) || count > max_sets) return false;
             auto it = data.sets.begin();
             for (size_t i = 0; i < count; ++i) {
@@ -86,7 +116,7 @@ struct PickerCollections {
                 for (auto &doc : docs) {
                     if (!text(doc.path, 255, true) || doc.path.front() != '/' || doc.path.back() == '/' ||
                         !seen.insert(doc.path).second || !identity(doc.approved.file, S_IFREG) ||
-                        !identity(doc.approved.parent, S_IFDIR)) return false;
+                        !identity(doc.approved.parent, S_IFDIR) || (tag == with_hits && !positions(doc))) return false;
                 }
                 if (!reading) ++it;
             }
@@ -124,7 +154,7 @@ struct CollectionEdit {
     std::string name;
     using Documents = PickerCollections::Documents;
     // Empty is unambiguous: the codec forbids empty named sets.
-    Documents base, documents, disk;
+    Documents base, documents, disk, working_base;
     std::set<std::string> unresolved;
     std::vector<bool> local_valid, disk_valid;
     bool review{}, copy{}, accept_disk{};
@@ -132,9 +162,13 @@ struct CollectionEdit {
     ProfileSave state{ProfileSave::Failed};
     std::string error;
 
-    static bool same(const CollectedDocument &a, const CollectedDocument &b) {
+    static bool same_file(const CollectedDocument &a, const CollectedDocument &b) {
         return a.path == b.path && a.approved.same_parent(b.approved) &&
                a.approved.file.same_revision(b.approved.file);
+    }
+
+    static bool same(const CollectedDocument &a, const CollectedDocument &b) {
+        return same_file(a, b) && a.positions == b.positions;
     }
 
     static bool equal(const Documents &a, const Documents &b) {
@@ -174,11 +208,16 @@ struct CollectionEdit {
     // The destination prefix is immutable. Keep original approvals even when
     // unavailable; moving a reference never approves a replacement file.
     void plan() {
-        documents.clear();
+        documents = working_base;
         base.clear(); // remainder of the single move source
         selected = selected_hits = duplicates = unavailable = conflicts = 0;
         std::map<std::string, size_t> positions;
         PickerCollectionImport::Index target;
+        for (size_t i = 0; i < documents.size(); ++i) {
+            positions.emplace(documents[i].path, i);
+            target.emplace(PickerCollectionImport::identity(documents[i].approved.file), i);
+        }
+        bool encoding_conflict = false, too_many = false;
         for (auto &row : inputs) {
             row.duplicate = row.conflict = false;
             unavailable += row.issue != 0;
@@ -191,32 +230,66 @@ struct CollectionEdit {
                 continue;
             }
             selected += working() || row.set != name;
-            for (size_t index : row.hit_indices) selected_hits += import.reviewed_hits[index].included;
+            if (!row.hit_indices.empty()) {
+                row.doc.positions.clear();
+                std::set<std::pair<uint64_t, uint64_t>> seen;
+                for (size_t index : row.hit_indices) {
+                    const auto &hit = import.reviewed_hits[index];
+                    if (!hit.included) continue;
+                    ++selected_hits;
+                    auto point = hit.position();
+                    if (seen.emplace(point.line, point.column).second) row.doc.positions.push_back(std::move(point));
+                }
+            }
             auto [it, added] = positions.emplace(row.doc.path, documents.size());
             bool alias = false;
-            if (added && operation == Import && !row.issue) {
+            if (added && !row.issue) {
                 auto key = PickerCollectionImport::identity(row.doc.approved.file);
-                if (!row.set.empty()) target.emplace(key, documents.size());
-                else if (auto found = target.find(key); found != target.end()) {
+                auto [found, fresh] = target.emplace(key, documents.size());
+                if (!fresh && (row.set.empty() || (row.set != name &&
+                    (!row.doc.positions.empty() || !documents[found->second].positions.empty())))) {
                     // Keep the existing target spelling and its own link approval.
                     it->second = found->second;
                     alias = true;
                 }
             }
             row.position = it->second + 1;
-            if (added && !alias) documents.push_back(row.doc);
-            else if (alias ? PickerCollectionImport::same_alias_revision(documents[it->second].approved.file, row.doc.approved.file)
-                           : same(documents[it->second], row.doc)) {
-                row.duplicate = true;
-                ++duplicates;
-            } else {
+            if (added && !alias) {
+                documents.push_back(row.doc);
+                continue;
+            }
+            auto &prior = documents[it->second];
+            bool compatible = alias ? PickerCollectionImport::same_alias_revision(prior.approved.file, row.doc.approved.file)
+                                    : same_file(prior, row.doc);
+            if (compatible && !prior.positions.empty() && !row.doc.positions.empty() &&
+                prior.positions.front().encoding != row.doc.positions.front().encoding) {
+                compatible = false;
+                encoding_conflict = true;
+            }
+            if (!compatible) {
                 row.conflict = true;
                 ++conflicts;
+                continue;
             }
+            std::map<std::pair<uint64_t, uint64_t>, size_t> seen;
+            for (size_t i = 0; i < prior.positions.size(); ++i)
+                seen.emplace(std::make_pair(prior.positions[i].line, prior.positions[i].column), i);
+            row.duplicate = true;
+            for (const auto &point : row.doc.positions) {
+                auto [pos, fresh] = seen.emplace(std::make_pair(point.line, point.column), prior.positions.size());
+                if (fresh) prior.positions.push_back(point);
+                else if (point.versioned && !prior.positions[pos->second].versioned) prior.positions[pos->second] = point;
+                else continue;
+                row.duplicate = false;
+            }
+            too_many |= prior.positions.size() > PickerCollectionImport::max_hits;
+            duplicates += row.duplicate;
         }
         error.clear();
         if (import.limited) error = picker_text("Scan limit reached (2048 entries, 128 folders, 16 levels). Narrow the list and preview again.");
+        else if (encoding_conflict) error = picker_text("Encoding conflict. Exclude the conflicting document or choose another set.");
         else if (conflicts) error = picker_text("Revision conflict: exclude conflicting entries or repair the sets first.");
+        else if (too_many) error = picker_text("Too many records in the list.");
         else if (operation == Import && selected == duplicates) error = picker_text("No new readable documents selected. Go back to repair paths.");
         else if (!selected) error = picker_text("Select documents to transfer.");
         else if (documents.size() > FilePicker::collection_limit) error = picker_text("Too many documents. Exclude some entries.");

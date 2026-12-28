@@ -134,9 +134,20 @@ public:
     // Consumers must revalidate the listing identity before use.
     Signal<const std::string &, file_version_t> &choose_directory();
     // In collection order. Consumers can check identity again after queued reads.
+    // One-based Unicode scalar positions, bound to the enclosing file version.
+    struct OpenPosition {
+        uint64_t line{}, column{};
+        std::string encoding; // resolved even when the report requested auto detection
+        bool versioned{}, automatic{};
+        bool operator==(const OpenPosition &other) const {
+            return line == other.line && column == other.column && encoding == other.encoding &&
+                   versioned == other.versioned && automatic == other.automatic;
+        }
+    };
     struct OpenFile {
         std::string path;
         file_version_t version, parent;
+        std::vector<OpenPosition> positions{};
     };
     Signal<const std::vector<OpenFile> &> on_paths;
     struct SaveTarget {

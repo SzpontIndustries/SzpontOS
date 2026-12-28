@@ -6,7 +6,7 @@ struct PickerCollectionImport {
     std::string source, base, from, to;
     file_version_t version{};
     PickerIdentity source_parent{};
-    bool report{}, versioned{};
+    bool report{}, versioned{}, from_collection{};
     static constexpr std::string_view header{"\0SZPOS1\0", 8};
     size_t hit_count{}, unique_count{};
     std::string snapshot{};
@@ -101,8 +101,7 @@ struct PickerCollectionImport {
             auto colon = metadata.find(':');
             if (colon == metadata.npos || metadata.size() != colon + 65) return false;
             encoding = metadata.substr(0, colon);
-            if (encoding != "UTF-8" && encoding != "UTF-16LE" && encoding != "UTF-16BE" &&
-                encoding != "Windows-1250" && encoding != "ISO-8859-2") return false;
+            if (!encoding.empty() && !CollectedDocument::encoding(encoding)) return false;
             size_t offset = colon + 1;
             for (auto word : {&expected.filesystem, &expected.inode, &expected.generation, &expected.changes}) {
                 uint64_t value = 0;
@@ -122,6 +121,11 @@ struct PickerCollectionImport {
 
         bool operator==(const Hit &other) const {
             return document == other.document && line == other.line && column == other.column && metadata == other.metadata;
+        }
+
+        FilePicker::OpenPosition position() const {
+            return {strtoull(line.c_str(), nullptr, 10), strtoull(column.c_str(), nullptr, 10),
+                    encoding, !metadata.empty(), metadata.empty() || metadata.front() == ':'};
         }
     };
     std::vector<Hit> reviewed_hits{}, export_hits{};

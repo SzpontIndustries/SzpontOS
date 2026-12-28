@@ -21,9 +21,10 @@ struct PickerDraft {
 
     bool process(PickerCollections::Codec &c, const std::string &scope) {
         constexpr uint64_t magic = 0x3154464152445053ULL;
-        uint64_t tag = magic, uid = geteuid(), count = documents.size();
+        constexpr uint64_t with_hits = 0x3254464152445053ULL;
+        uint64_t tag = with_hits, uid = geteuid(), count = documents.size();
         std::string key = scope;
-        if (!c.number(tag) || tag != magic || !c.number(uid) || uid != geteuid() ||
+        if (!c.number(tag) || (tag != magic && tag != with_hits) || !c.number(uid) || uid != geteuid() ||
             !c.text(key, 8192) || key != scope || !c.text(filter, 4096) ||
             !c.text(folder, 255) || folder.front() != '/' || !c.number(focus) ||
             !c.number(count) || !count || count > FilePicker::collection_limit || focus >= count) return false;
@@ -32,9 +33,10 @@ struct PickerDraft {
         std::set<std::string> seen;
         for (size_t i = 0; i < count; ++i) {
             auto &doc = documents[i];
-            if (!c.text(doc.path, 255) || doc.path.front() != '/' || doc.path.back() == '/' ||
+            if (!c.text(doc.path, 255, true) || doc.path.front() != '/' || doc.path.back() == '/' ||
                 !seen.insert(doc.path).second || !c.identity(doc.approved.file, S_IFREG) ||
-                !c.identity(doc.approved.parent, S_IFDIR) || !c.number(pending[i]) || pending[i] > 1) return false;
+                !c.identity(doc.approved.parent, S_IFDIR) || (tag == with_hits && !c.positions(doc)) ||
+                !c.number(pending[i]) || pending[i] > 1) return false;
         }
         return c.reading ? c.pos == c.bytes.size() : c.bytes.size() <= PickerCollections::max_bytes;
     }

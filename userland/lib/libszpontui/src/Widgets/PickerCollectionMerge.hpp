@@ -224,6 +224,7 @@ struct PickerCollectionMerge : Widget {
             } else if (!edit.error.empty()) return {};
             job->operation = edit.operation;
             job->inputs = edit.inputs;
+            job->working_base = edit.working_base;
             job->name = edit.name;
             return job;
         }
@@ -313,7 +314,7 @@ struct PickerCollectionMerge : Widget {
                 copy->set_visible(true);
                 copy->set_enabled(edit.selected != 0);
                 copy->set_text(picker_text("Export positions"));
-                if (edit.error.empty()) message = picker_text("Sets store documents only. Export keeps selected hits in report order.");
+                if (edit.error.empty()) message = picker_text("Sets merge distinct hits. Export keeps selected hits in report order.");
                 if (edit.import.collisions && (edit.error.empty() || !edit.selected))
                     message = picker_text("Remap collisions are skipped by default. Include only if both paths mean the same document.");
             } else {

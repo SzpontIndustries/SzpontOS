@@ -15,7 +15,33 @@ struct PickerExportPlan {
     PickerCapacity capacity;
     size_t report_bytes{};
     size_t count{};
-    bool skip{}, writing{}, published{};
+    bool skip{}, writing{}, published{}, portable{};
+
+    bool versioned_output() const { return source.versioned && !portable; }
+
+    // A merged collection has no single manifest. Its approved documents
+    // supply the revision for every point, including upgraded legacy hits.
+    void collect_hits(const PickerCollections::Documents &docs) {
+        source.report = source.from_collection = true;
+        for (const auto &doc : docs)
+            for (const auto &point : doc.positions) source.versioned |= point.versioned;
+        for (size_t i = 0; i < docs.size(); ++i) {
+            const auto &v = docs[i].approved.file.object;
+            for (const auto &point : docs[i].positions) {
+                auto &hit = source.export_hits.emplace_back();
+                hit.document = i;
+                hit.line = std::to_string(point.line);
+                hit.column = std::to_string(point.column);
+                hit.encoding = point.encoding;
+                if (source.versioned) {
+                    hit.expected = v;
+                    char token[66];
+                    snprintf(token, sizeof token, ":%016lx%016lx%016lx%016lx", v.filesystem, v.inode, v.generation, v.changes);
+                    hit.metadata = (point.automatic ? std::string{} : point.encoding) + token;
+                }
+            }
+        }
+    }
 
     static int sync(int fd) {
         while (fsync(fd)) if (errno != EINTR) return errno;
@@ -54,12 +80,12 @@ struct PickerExportPlan {
             std::string bytes;
             if (plan.source.report) {
                 bytes.reserve(plan.report_bytes);
-                if (plan.source.versioned) bytes.append(PickerCollectionImport::header);
+                if (plan.versioned_output()) bytes.append(PickerCollectionImport::header);
                 for (const auto &hit : plan.source.export_hits) {
                     bytes.append(plan.records[hit.document]).push_back('\0');
                     bytes.append(hit.line).push_back('\0');
                     bytes.append(hit.column).push_back('\0');
-                    if (plan.source.versioned) bytes.append(hit.metadata).push_back('\0');
+                    if (plan.versioned_output()) bytes.append(hit.metadata).push_back('\0');
                 }
                 if (bytes.size() != plan.report_bytes) return EINVAL;
             } else for (const auto &path : plan.records) if (!path.empty()) bytes.append(path).push_back('\0');
@@ -100,8 +126,8 @@ struct PickerExportPlan {
         }
         if (writing && !picker_revision(destination, existing.object)) return EAGAIN;
         destination = existing.object;
-        if (source.report && (!PickerCollectionImport::positions(target) || target == source.source ||
-            PickerIdentity::same(destination, source.version))) return EINVAL;
+        if (source.report && (!PickerCollectionImport::positions(target) || (!source.from_collection &&
+            (target == source.source || PickerIdentity::same(destination, source.version))))) return EINVAL;
         for (const auto &doc : docs)
             if (target == doc.path || PickerIdentity::same(destination, doc.approved.file.object)) return EINVAL;
         if (!base.empty()) {
@@ -115,13 +141,14 @@ struct PickerExportPlan {
     }
 
     int measure_report() {
-        report_bytes = source.versioned ? PickerCollectionImport::header.size() : 0;
-        if (source.export_hits.empty() || source.export_hits.size() > PickerCollectionImport::max_hits) return EINVAL;
+        report_bytes = versioned_output() ? PickerCollectionImport::header.size() : 0;
+        if (source.export_hits.empty() || (portable && !source.versioned)) return EINVAL;
+        if (source.export_hits.size() > PickerCollectionImport::max_hits) return EFBIG;
         for (const auto &hit : source.export_hits) {
             if (source.versioned != !hit.metadata.empty() || hit.document >= records.size() || records[hit.document].empty() ||
                 !PickerCollectionImport::coordinate(hit.line) || !PickerCollectionImport::coordinate(hit.column)) return EINVAL;
             report_bytes += records[hit.document].size() + hit.line.size() + hit.column.size() + 3;
-            if (source.versioned) report_bytes += hit.metadata.size() + 1;
+            if (versioned_output()) report_bytes += hit.metadata.size() + 1;
             if (report_bytes > PickerCollectionImport::max_report_bytes) return EFBIG;
         }
         return 0;
@@ -136,8 +163,8 @@ struct PickerExportPlan {
         if (int error = verify()) return error;
         if (int error = inspect(profile, docs)) return error;
         // Creating the staged sibling can itself advance the parent revision.
-        if (source.report && (skip || !source.current(phase != Planned &&
-            PickerIdentity::same(parent, source.source_parent.object)))) return EAGAIN;
+        if (source.report && (skip || (!source.from_collection && !source.current(phase != Planned &&
+            PickerIdentity::same(parent, source.source_parent.object))))) return EAGAIN;
         for (size_t i = 0; i < docs.size(); ++i) {
             if (writing && records[i].empty()) continue;
             if (issues[i].reason) {
@@ -162,8 +189,14 @@ struct PickerExportPlan {
         }
         if (source.report) {
             if (int error = measure_report()) return error;
-            if (source.versioned) for (const auto &hit : source.export_hits)
-                if (!picker_revision(hit.expected, docs[hit.document].approved.file.object)) return EAGAIN;
+            std::map<PickerCollectionImport::Key, std::string> interpretations;
+            if (source.versioned) for (const auto &hit : source.export_hits) {
+                const auto &file = docs[hit.document].approved.file;
+                if (!picker_revision(hit.expected, file.object)) return EAGAIN;
+                if (hit.encoding.empty()) continue;
+                auto [it, fresh] = interpretations.emplace(PickerCollectionImport::identity(file), hit.encoding);
+                if (!fresh && it->second != hit.encoding) return EINVAL;
+            }
         }
         // Recovery reuses an already allocated sibling once prepared.
         if (phase == Planned && count) {
@@ -191,6 +224,8 @@ struct PickerCollectionExport : Widget {
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> target{std::make_shared<TextBox>()}, base{std::make_shared<TextBox>()};
     std::shared_ptr<Switch> skip{std::make_shared<Switch>(picker_text("Skip unavailable"))};
+    std::shared_ptr<Switch> portable{std::make_shared<Switch>(picker_text("Omit metadata"))};
+    std::shared_ptr<Switch> hits_only{std::make_shared<Switch>(picker_text("Export hits only (.positions0)"))};
     std::shared_ptr<Button> discard{std::make_shared<Button>(picker_text("Discard"))};
     std::shared_ptr<Button> cancel{std::make_shared<Button>(picker_text("Back"))}, check{std::make_shared<Button>(picker_text("Preview"))},
                             save{std::make_shared<Button>(picker_text("Export"))};
@@ -200,6 +235,18 @@ struct PickerCollectionExport : Widget {
         add_child(target);
         add_child(base);
         add_child(skip);
+        add_child(portable);
+        add_child(hits_only);
+        portable->on_toggled.connect([this](bool) { reset(); });
+        hits_only->on_toggled.connect([this](bool report) {
+            source.report = report;
+            skip->set_checked(false);
+            portable->set_checked(false);
+            auto folder = parent_dir(target->text());
+            target->set_text(join_path(folder, report ? "selected.positions0" : "documents.files0"));
+            reset();
+            set_waiting(false);
+        });
         add_child(discard);
         discard->set_visible(false);
         for (auto &button : {cancel, check, save}) add_child(button);
@@ -218,7 +265,8 @@ struct PickerCollectionExport : Widget {
         list->set_entries({}, true);
         save->set_enabled(false);
         save->set_text(picker_text("Export"));
-        message = picker_text("Preview to check document versions and the destination.");
+        message = portable->is_checked() ? picker_text("Portable export removes encoding and revision checks. Preview again.") :
+                  picker_text("Preview to check document versions and the destination.");
         update();
     }
 
@@ -229,6 +277,10 @@ struct PickerCollectionExport : Widget {
         base->set_enabled(!value && !recovery && !needs_review);
         skip->set_enabled(!value && !recovery && !needs_review && !source.report);
         skip->set_visible(!recovery && !source.report);
+        portable->set_visible(!recovery && !needs_review && source.report && source.versioned);
+        portable->set_enabled(!value);
+        hits_only->set_visible(!recovery && !needs_review && source.from_collection);
+        hits_only->set_enabled(!value);
         discard->set_visible(bool(recovery));
         discard->set_enabled(!value);
         check->set_text(needs_review ? picker_text("Review again") : picker_text("Preview"));
@@ -266,6 +318,7 @@ struct PickerCollectionExport : Widget {
         if (!error && plan.request == Plan::Review) {
             source = plan.source;
             title = source.report ? picker_text("Recover positions0 export") : picker_text("Recover files0 export");
+            if (source.versioned) title += plan.portable ? picker_text(" · Without metadata") : " · SZPOS1";
             target->set_text(plan.target);
             base->set_text(plan.base);
             skip->set_checked(plan.skip);
@@ -303,6 +356,7 @@ struct PickerCollectionExport : Widget {
             show_hits();
             message = picker_text("Hits: ") + std::to_string(plan.source.export_hits.size()) + " · " +
                       std::to_string(plan.report_bytes) + " B";
+            if (plan.source.versioned) message += plan.portable ? picker_text(" · Without metadata") : " · SZPOS1";
             if (plan.destination.filesystem) message += picker_text(" · Replace existing file?");
             save->set_text(plan.destination.filesystem ? picker_text("Replace") : picker_text("Export"));
             preview = std::move(plan);
@@ -328,6 +382,8 @@ struct PickerCollectionExport : Widget {
             target->set_enabled(false);
             base->set_enabled(false);
             skip->set_enabled(false);
+            portable->set_enabled(false);
+            hits_only->set_enabled(false);
         }
         update();
     }
@@ -341,11 +397,13 @@ struct PickerCollectionExport : Widget {
             x -= w + gap;
         }
         skip->set_bounds({gap, y, x - gap, h});
+        portable->set_bounds(skip->bounds());
         discard->set_bounds(skip->bounds());
         int label = ui_px(92);
         target->set_bounds({label, ui_px(46), width() - label - gap, h});
         base->set_bounds({label, target->bounds().bottom() + gap, target->width(), h});
         int top = base->bounds().bottom() + ui_px(36);
+        hits_only->set_bounds({gap, base->bounds().bottom(), width() - gap * 2, ui_px(36)});
         list->set_bounds({gap, top, width() - gap * 2, y - top - ui_px(48)});
     }
 
@@ -356,7 +414,7 @@ struct PickerCollectionExport : Widget {
         p.draw_text({x, 0, w, ui_px(46)}, title, theme.title_font(), theme.text_primary());
         p.draw_text({x, target->bounds().y, ui_px(80), target->height()}, picker_text("List file"), theme.default_font(), theme.text_primary());
         p.draw_text({x, base->bounds().y, ui_px(80), base->height()}, picker_text("Relative to"), theme.default_font(), theme.text_primary());
-        draw_message(p, {x, base->bounds().bottom(), w, ui_px(36)},
+        if (!hits_only->is_visible()) draw_message(p, {x, base->bounds().bottom(), w, ui_px(36)},
                     source.report ? picker_text("After moving the project: szpontedit --base-directory=DIR --positions0-from=FILE") :
                         picker_text("Relative paths: run grep from this folder; pass it to xdg-open as --base-directory."),
                     theme.caption_font(), theme.text_secondary(), 2);

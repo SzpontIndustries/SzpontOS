@@ -15,11 +15,13 @@ struct PickerExportRecovery : private PickerJournal {
     bool process(PickerCollections::Codec &c, Plan &p, Documents &docs) const {
         constexpr uint64_t files = 0x315850454b505a53ULL, positions = 0x325850454b505a53ULL;
         constexpr uint64_t versioned = 0x335850454b505a53ULL;
-        uint64_t tag = p.source.versioned ? versioned : p.source.report ? positions : files;
+        constexpr uint64_t extended = 0x345850454b505a53ULL;
+        uint64_t tag = p.source.from_collection || p.portable ? extended :
+                       p.source.versioned ? versioned : p.source.report ? positions : files;
         uint64_t uid = profile.account, phase = p.phase, relative = !p.base.empty();
         uint64_t skip = p.skip, n = docs.size();
         auto home = profile.pinned;
-        if (!c.number(tag) || (tag != files && tag != positions && tag != versioned) || !c.number(uid) || uid != profile.account ||
+        if (!c.number(tag) || (tag != files && tag != positions && tag != versioned && tag != extended) || !c.number(uid) || uid != profile.account ||
             !c.version(home) || !PickerIdentity::same(home, profile.pinned) ||
             !c.number(phase) || phase > Plan::Installed || !c.text(p.target, 255, true) ||
             !CollectionRelocation::safe(p.target) || p.target == "/" || !c.version(p.parent) ||
@@ -29,7 +31,14 @@ struct PickerExportRecovery : private PickerJournal {
             !c.number(skip) || skip > 1 || !c.number(n) || !n ||
             n > (tag != files ? PickerCollectionImport::max_hits : FilePicker::collection_limit)) return false;
         p.source.report = tag != files;
-        p.source.versioned = tag == versioned;
+        if (tag == extended) {
+            uint64_t flags = p.source.from_collection | (p.source.versioned << 1) | (p.portable << 2);
+            if (!c.number(flags) || flags > 7 || (!(flags & 1) && flags != 6) ||
+                ((flags & 4) && !(flags & 2))) return false;
+            p.source.from_collection = flags & 1;
+            p.source.versioned = flags & 2;
+            p.portable = flags & 4;
+        } else p.source.versioned = tag == versioned;
         p.phase = Plan::Phase(phase);
         p.skip = skip;
         if (phase != Plan::Planned) {
@@ -61,11 +70,12 @@ struct PickerExportRecovery : private PickerJournal {
         if (p.source.report) {
             auto &src = p.source;
             uint64_t hits = src.export_hits.size();
-            if (skip || p.catalogue.filesystem || !PickerCollectionImport::positions(p.target) ||
-                !c.text(src.source, 255, true) || !CollectionRelocation::safe(src.source) || src.source == p.target ||
+            if (skip || !PickerCollectionImport::positions(p.target)) return false;
+            if (!src.from_collection && (p.catalogue.filesystem || !c.text(src.source, 255, true) ||
+                !CollectionRelocation::safe(src.source) || src.source == p.target ||
                 !c.version(src.version) || !src.version.filesystem || PickerIdentity::same(src.version, p.destination) ||
-                !c.identity(src.source_parent, S_IFDIR) || !c.number(hits) || !hits ||
-                hits > PickerCollectionImport::max_hits) return false;
+                !c.identity(src.source_parent, S_IFDIR))) return false;
+            if (!c.number(hits) || !hits || hits > PickerCollectionImport::max_hits) return false;
             src.export_hits.resize(hits);
             for (auto &hit : src.export_hits) {
                 uint64_t index = hit.document;
@@ -219,7 +229,8 @@ struct PickerExportRecovery : private PickerJournal {
                 }
             }
             if (p.records != old.records || p.base != old.base || !picker_revision(p.catalogue, old.catalogue)) return EAGAIN;
-            if (p.source.report != old.source.report || p.source.export_hits != old.source.export_hits) return EAGAIN;
+            if (p.portable != old.portable || p.source.from_collection != old.source.from_collection ||
+                p.source.report != old.source.report || p.source.export_hits != old.source.export_hits) return EAGAIN;
             p.source = old.source;
             p.writing = true;
         } else if (state == ProfileRead::Unreadable) return EACCES;

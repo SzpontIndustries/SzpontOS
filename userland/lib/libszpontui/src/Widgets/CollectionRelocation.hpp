@@ -84,7 +84,9 @@ struct CollectionRelocation {
             if (applying) {
                 if (!row.version || !row.version->same_parent(current) ||
                     !row.version->file.same_revision(current.file)) return EAGAIN;
-                doc = {row.path, current};
+                if (!doc.approved.file.same_revision(current.file)) doc.positions.clear();
+                doc.path = row.path;
+                doc.approved = current;
             } else {
                 row.version = current;
                 row.selected = doc.approved.same_parent(current) && doc.approved.file.same_revision(current.file);
