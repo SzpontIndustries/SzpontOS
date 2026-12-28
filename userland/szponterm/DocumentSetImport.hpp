@@ -27,6 +27,10 @@ struct DocumentTarget {
 
 struct DocumentSetImport {
     static constexpr size_t byte_limit = 512 * 1024, record_limit = 1024;
+    // Never approve a prefix: a binary tail or a later encoding error can
+    // change how the editor interprets the entire file. Charge retries too.
+    static constexpr size_t document_limit = 16 * 1024 * 1024;
+    size_t read_budget = 64 * 1024 * 1024;
     enum class Result { Unattempted, Opened, Failed, Conflict };
     struct Row {
         std::string source, path, position, error;
@@ -43,7 +47,7 @@ struct DocumentSetImport {
         auto key() const { return std::make_tuple(version.filesystem, version.inode, version.generation); }
     };
     DocumentTarget target;
-    std::string list, list_directory, title;
+    std::string list, list_directory, base_source, title;
     file_version_t version{}, list_parent{};
     SessionDirectory base;
     std::vector<Row> rows;
@@ -52,6 +56,14 @@ struct DocumentSetImport {
     std::atomic<bool> cancelled{}, done{};
     pthread_t worker{};
     std::string problem;
+
+    bool current_base() const {
+        char resolved[PATH_MAX];
+        file_version_t token{};
+        return realpath(base_source.c_str(), resolved) && base.path == resolved &&
+               !szpont_lversion(resolved, &token) &&
+               SzpontDesktop::DocumentLaunch::same_object(base.identity, token);
+    }
 
     bool current_list() const {
         file_version_t token{};
@@ -197,7 +209,11 @@ struct DocumentSetImport {
                 after.emplace_back(row, 32);
             }
         }
-        void finish() { visit(editor.end_column(), nano.end_column()); }
+        void finish() {
+            visit(editor.end_column(), nano.end_column());
+            // A past-EOL hit must not hide the first hit on the next line.
+            while (next < hits.size() && size_t(hits[next]->line) == line) ++next;
+        }
         void push(unsigned cp) {
             if (next == hits.size() && after.empty()) return;
             if (cr && cp == '\n') { cr = false; return; }
@@ -221,9 +237,15 @@ struct DocumentSetImport {
         namespace Legacy = SzpontDesktop::LegacyText;
         const auto hint = hits.front()->encoding;
         std::string encoding;
-        bool bom = false, retry = false, io_error = false;
-        size_t polish = 0;
+        bool bom = false, retry = false, binary = false;
+        std::string failure;
+        size_t polish = 0, last_line = 0;
         auto decode = [&](const Legacy::CodePage *page) {
+            if (cancelled || !failure.empty() || binary) return false;
+            if (size > read_budget) {
+                failure = "Document batch read limit reached";
+                return false;
+            }
             const bool explicit_page = page && !hint.empty();
             Szponter::DocumentDecoder decoder(explicit_page ? nullptr : page);
             Context context(hits);
@@ -241,17 +263,24 @@ struct DocumentSetImport {
                 auto data = decoder.data();
                 size_t n = std::min(size - offset, decoder.block_size - 2);
                 for (size_t got = 0; got < n;) {
+                    if (cancelled) return false;
                     ssize_t count = pread(fd, data + got, n - got, offset + got);
                     if (count < 0 && errno == EINTR) continue;
-                    if (count <= 0) { io_error = true; return false; }
+                    if (count <= 0) { failure = "Not a readable file"; return false; }
                     got += count;
+                    read_budget -= count;
                 }
                 size_t prefix = 0;
                 if (!offset) {
                     std::string_view block(data, n);
+                    if (block.substr(0, 4) == std::string_view("\xff\xfe\0\0", 4) ||
+                        block.substr(0, 4) == std::string_view("\0\0\xfe\xff", 4)) {
+                        failure = "Unsupported encoding: UTF-32";
+                        return false;
+                    }
                     bool wide = SzpontDesktop::Utf16::has_bom(block);
                     bom = wide || block.substr(0, 3) == "\xef\xbb\xbf";
-                    if (page && bom) return false;
+                    if (page && bom) { failure = "Conflicting encodings"; return false; }
                     if (wide) encoding = data[0] == '\xff' ? "UTF-16LE" : "UTF-16BE";
                     else if (!bom && (hint == "UTF-16LE" || hint == "UTF-16BE")) {
                         // The shared decoder expects a signature even for explicitly tagged raw UTF-16.
@@ -260,9 +289,16 @@ struct DocumentSetImport {
                         memmove(data + 2, data, n);
                         memcpy(data, hint == "UTF-16LE" ? "\xff\xfe" : "\xfe\xff", 2);
                     }
-                    if (!hint.empty() && encoding != hint) return false;
+                    if (!hint.empty() && encoding != hint) { failure = "Conflicting encodings"; return false; }
                 }
                 offset += n;
+                if (encoding != "UTF-16LE" && encoding != "UTF-16BE" &&
+                    std::any_of(data, data + n, [](unsigned char c) {
+                        return c < 128 && !SzpontDesktop::Utf16::text_scalar(c);
+                    })) {
+                    binary = true;
+                    return false;
+                }
                 if (explicit_page) {
                     for (unsigned char c : std::string_view(data, n)) if (!emit(page->decode(c))) return false;
                 } else if (!decoder.consume(n + prefix, offset == size, emit)) {
@@ -271,6 +307,7 @@ struct DocumentSetImport {
                 }
             } while (offset < size);
             if (positioned) context.finish();
+            last_line = context.line;
             return true;
         };
         bool valid = decode(hint == "Windows-1250" ? &Legacy::windows1250 :
@@ -281,20 +318,28 @@ struct DocumentSetImport {
             valid = decode(&Legacy::iso88592);
             if (windows && (!valid || score >= polish)) valid = decode(&Legacy::windows1250);
         }
-        if (io_error) return "Not a readable file";
-        if (!valid) return "Binary data or unsupported encoding";
+        if (!failure.empty()) return failure;
+        if (binary) return "Binary data";
+        if (!valid) return "Unsupported encoding or malformed text";
         for (auto row : hits) {
             row->encoding = encoding;
             row->bom = bom;
-            if (positioned && !row->nano_column) row->error = "Invalid line or column";
+            if (positioned && !row->nano_column)
+                row->error = size_t(row->line) > last_line ? "Line outside document" : "Column outside line";
         }
         return {};
     }
 
     void analyze() {
-        std::map<decltype(rows.front().key()), Hits> groups;
-        for (auto &row : rows) if (row.error.empty()) groups[row.key()].push_back(&row);
-        for (auto &[key, hits] : groups) {
+        // Spend the shared budget in manifest order rather than inode order.
+        std::map<decltype(rows.front().key()), size_t> indices;
+        std::vector<Hits> groups;
+        for (auto &row : rows) if (row.error.empty()) {
+            auto [it, fresh] = indices.emplace(row.key(), groups.size());
+            if (fresh) groups.emplace_back();
+            groups[it->second].push_back(&row);
+        }
+        for (auto &hits : groups) {
             if (cancelled) return;
             std::stable_sort(hits.begin(), hits.end(), [](auto a, auto b) {
                 return std::tie(a->line, a->column) < std::tie(b->line, b->column);
@@ -313,7 +358,10 @@ struct DocumentSetImport {
                 if (row->version.changes != first.version.changes) stale = true;
                 if (row->encoding != first.encoding) error = "Conflicting encodings";
             }
-            if (!stale && error.empty()) error = scan(fd, st.st_size, hits);
+            if (!stale && error.empty()) {
+                if (size_t(st.st_size) > document_limit) error = "Document exceeds 16 MiB";
+                else error = scan(fd, st.st_size, hits);
+            }
             if (fd >= 0) {
                 if (!current(fd)) stale = true;
                 close(fd);

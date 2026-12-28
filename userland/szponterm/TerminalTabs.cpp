@@ -4241,6 +4241,7 @@ void TerminalTabs::load_documents(DocumentTarget target, const std::string &path
     draft->list_directory = slash == path.npos ? "." : path.substr(0, slash ? slash : 1);
     draft->title = title;
     draft->base.path = base.empty() ? (tabs_.empty() ? "." : current()->working_directory()) : base;
+    draft->base_source = draft->base.path;
     auto problem = prepare_directory(draft->base);
     if (!problem.empty()) return launch_error(msg("Base folder: ") + diagnostic(problem));
     if (szpont_lversion(draft->list_directory.c_str(), &draft->list_parent) ||
@@ -4254,7 +4255,7 @@ void TerminalTabs::load_documents(DocumentTarget target, const std::string &path
         std::string bytes;
         if (!read_snapshot(d.list, version, bytes, DocumentSetImport::byte_limit, false) || !same_version(version, d.version))
             d.problem = "Document list unreadable, changed or larger than 512 KiB.";
-        else d.problem = d.parse(bytes, d.positioned, d.rooted);
+        else if ((d.problem = document_list_error(d)).empty()) d.problem = d.parse(bytes, d.positioned, d.rooted);
         if (d.problem.empty() && !d.cancelled) {
             d.analyze();
             for (auto &row : d.rows) {
@@ -4292,7 +4293,7 @@ void TerminalTabs::load_documents(DocumentTarget target, const std::string &path
 static std::string document_list_error(const DocumentSetImport &draft) {
     if (!draft.current_list()) return "Document list changed";
     auto base = draft.base;
-    if (check_directory(base) != Location::Ready) return "Base folder changed";
+    if (!draft.current_base() || check_directory(base) != Location::Ready) return "Base folder changed";
     return {};
 }
 
@@ -4302,7 +4303,8 @@ static bool current_document(const DocumentSetImport::Row &row) {
     return realpath(row.source.c_str(), resolved) && row.path == resolved &&
            !szpont_lversion(row.directory.c_str(), &token) &&
            SzpontDesktop::DocumentLaunch::same_object(row.parent, token) &&
-           DocumentSetImport::inspect(row.path, token) && same_version(token, row.version);
+           DocumentSetImport::inspect(row.path, token) && same_version(token, row.version) &&
+           !szpont_lversion(row.path.c_str(), &token) && same_version(token, row.version);
 }
 
 namespace {
@@ -4329,8 +4331,8 @@ bool exec_editor(const DocumentSetImport &draft, const EditorGroup &group, char 
             _exit(127);
         };
         file_version_t version{};
-        if (!draft.current_list() || chdir(draft.base.path.c_str()) ||
-            szpont_lversion(draft.base.path.c_str(), &version) ||
+        if (!draft.current_list() || !draft.current_base() || chdir(draft.base.path.c_str()) ||
+            szpont_lversion(".", &version) ||
             !SzpontDesktop::DocumentLaunch::same_object(draft.base.identity, version)) fail();
         for (auto row : group) if (!current_document(*row)) fail();
         int null = open("/dev/null", O_RDWR);
@@ -4608,7 +4610,10 @@ void TerminalTabs::next_document() {
             row.error = "Tab limit reached";
             continue;
         }
-        std::vector<std::string> args{"/bin/nano", "--"};
+        std::vector<std::string> args{"/bin/nano"};
+        // Match NanoColumn even when the user's nanorc changes tab stops.
+        if (batch.positioned) args.push_back("-T8");
+        args.push_back("--");
         if (batch.positioned) args.push_back("+" + std::to_string(row.line) + "," + std::to_string(row.nano_column));
         args.push_back(row.path);
         auto title = batch.title.empty() ? row.path.substr(row.path.rfind('/') + 1) : batch.title;
