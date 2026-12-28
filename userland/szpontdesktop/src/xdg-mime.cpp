@@ -30,6 +30,9 @@ constexpr const char *usage =
     "       xdg-mime audit [MIME... | --files0-from=FILE]\n"
     "       xdg-mime repair [--dry-run] (--inherit | --replace APPLICATION.desktop)\n"
     "                       (--all | MIME... | --files0-from=FILE)\n"
+    "       xdg-mime repair --plan [--dry-run] [--review] [MIME... | --files0-from=FILE] < PLAN\n"
+    "PLAN uses the backup format below and also accepts MIME=keep. Only broken\n"
+    "local defaults are eligible. Review confirms the entire repair on /dev/tty.\n"
     "FILE contains NUL-terminated literal paths (- for stdin; 4096 paths, 512 KiB max).\n"
     "Collection reports count each input record under its detected MIME type.\n"
     "Repair skips healthy and inherited choices. Effective shows the current opener.\n"
@@ -499,19 +502,19 @@ int export_defaults(const Types &types, const Collection &collection, XdgRegistr
     return output(data);
 }
 
-int read_choices(const Types &types, XdgRegistry::Choices &choices) {
+int read_choices(const Types &types, XdgRegistry::Choices &choices, Types *kept) {
     std::string data;
     char buffer[4096];
     for (;;) {
         ssize_t n = read(STDIN_FILENO, buffer, sizeof(buffer));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) {
-            perror("xdg-mime: read import");
+            perror("xdg-mime: read MIME map");
             return AssociationError;
         }
         if (!n) break;
         if (data.size() + n > max_bytes) {
-            fputs("xdg-mime: import exceeds 64 KiB\n", stderr);
+            fputs("xdg-mime: MIME map exceeds 64 KiB\n", stderr);
             return AssociationError;
         }
         data.append(buffer, n);
@@ -535,7 +538,10 @@ int read_choices(const Types &types, XdgRegistry::Choices &choices) {
         }
         std::string mime(rest.substr(0, eq)), id(rest.substr(eq + 1, end - eq - 1));
         if (!supported(mime)) return AssociationError;
-        if (id == "inherit") id.clear();
+        if (kept && id == "keep") {
+            kept->push_back(mime);
+            id.clear();
+        } else if (id == "inherit") id.clear();
         else if (!parse_id(id)) {
             fprintf(stderr, "xdg-mime: invalid desktop ID on line %u\n", line);
             return Usage;
@@ -631,10 +637,50 @@ int review_choices(XdgRegistry::Choices &choices, const Proposals &plan, const s
     return 0;
 }
 
-int import_defaults(const Types &types, bool preview, bool review, const Collection &collection,
-                    const XdgRegistry::Version &base) {
+enum class Transfer { Export, Import, Repair };
+
+// Handler snapshots in Version compare desktop paths, not edits in place.
+struct RepairGuard {
+    Types types;
+    XdgRegistry::Audit issues;
+    std::map<std::string, file_version_t> entries;
+
+    static int entry_version(const std::string &path, file_version_t &version) {
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+        if (fd < 0) return errno;
+        int error = fversion(fd, &version) ? errno : 0;
+        if (close(fd) && !error) error = errno;
+        return error;
+    }
+
+    int remember(const std::string &path) {
+        auto [it, inserted] = entries.try_emplace(path);
+        if (!inserted) return 0;
+        int error = entry_version(path, it->second);
+        return error ? registry_error(tool, path, error) : 0;
+    }
+
+    int check() const {
+        XdgRegistry::Audit current;
+        auto result = XdgRegistry::audit_defaults(types, current);
+        if (int status = report_update(tool, result)) return status;
+        if (!std::equal(issues.begin(), issues.end(), current.begin(), current.end(), [](const auto &a, const auto &b) {
+                return a.mime == b.mime && a.issue == b.issue && a.stored == b.stored && a.effective == b.effective;
+            })) return registry_error(tool, "repair diagnosis", EAGAIN);
+        for (const auto &[path, expected] : entries) {
+            file_version_t version{};
+            if (entry_version(path, version) || memcmp(&version, &expected, sizeof(version)))
+                return registry_error(tool, path, EAGAIN);
+        }
+        return 0;
+    }
+};
+
+int apply_map(const Types &types, bool repair, bool preview, bool review, const Collection &collection,
+              const XdgRegistry::Version &base) {
     XdgRegistry::Choices choices;
-    if (int error = read_choices(types, choices)) return error;
+    Types kept;
+    if (int error = read_choices(types, choices, repair ? &kept : nullptr)) return error;
     const bool filtered = !collection.counts.empty();
     std::string skipped;
     if (filtered) {
@@ -645,13 +691,35 @@ int import_defaults(const Types &types, bool preview, bool review, const Collect
         }
         for (const auto &[mime, count] : collection.counts) {
             if (!choices.count(mime))
-                skipped += mime + ": documents=" + std::to_string(count) + " skipped (not in backup)\n";
+                skipped += mime + ": documents=" + std::to_string(count) + (repair ? " skipped (not in plan)\n" : " skipped (not in backup)\n");
         }
     }
 
     // Keep the exact handler and profile snapshots used to display each decision.
     XdgRegistry::Versions versions;
     Proposals plan;
+    RepairGuard guard;
+    if (repair && !choices.empty()) {
+        for (const auto &entry : choices) guard.types.push_back(entry.first);
+        auto result = XdgRegistry::audit_defaults(guard.types, guard.issues);
+        if (int status = report_update(tool, result)) return status;
+        for (const auto &mime : guard.types) {
+            auto issue = std::find_if(guard.issues.begin(), guard.issues.end(), [&](const auto &row) { return row.mime == mime; });
+            std::string prefix = mime + ": ";
+            if (filtered) prefix += "documents=" + std::to_string(collection.counts.at(mime)) + " ";
+            if (issue == guard.issues.end()) {
+                skipped += prefix + "skipped (healthy or inherited)\n";
+                choices.erase(mime);
+                continue;
+            }
+            prefix += "stored=" + quoted_id(issue->stored) + " reason=" + reason(issue->issue);
+            prefix += " effective=" + (issue->effective.empty() ? "none" : quoted_id(issue->effective));
+            if (std::find(kept.begin(), kept.end(), mime) != kept.end()) {
+                skipped += prefix + " decision=keep\n";
+                choices.erase(mime);
+            } else plan[mime].before = prefix + " -> ";
+        }
+    }
     bool unavailable = false;
     for (const auto &[mime, id] : choices) {
         auto &version = versions[mime];
@@ -659,13 +727,22 @@ int import_defaults(const Types &types, bool preview, bool review, const Collect
         auto apps = XdgRegistry::scan_applications(mime, version, error);
         if (error || !version.require_profile(base)) return registry_error(tool, mime, error ? error : EAGAIN);
         auto &row = plan[mime];
-        row.before = mime + ": ";
-        if (filtered) row.before += "documents=" + std::to_string(collection.counts.at(mime)) + " ";
-        row.before += current_choice(version) + " -> ";
+        if (!repair) {
+            row.before = mime + ": ";
+            if (filtered) row.before += "documents=" + std::to_string(collection.counts.at(mime)) + " ";
+            row.before += current_choice(version) + " -> ";
+        }
         row.value = display(id);
-        row.available = id.empty() || std::any_of(apps.begin(), apps.end(), [&](const auto &app) {
+        auto handler = std::find_if(apps.begin(), apps.end(), [&](const auto &app) {
             return app.id == id;
         });
+        row.available = id.empty() || handler != apps.end();
+        if (repair && !apps.empty()) {
+            if (int status = guard.remember(apps.front().desktop_file)) return status;
+            if (handler != apps.end()) {
+                if (int status = guard.remember(handler->desktop_file)) return status;
+            }
+        }
         if (!row.available) {
             row.value += " (unavailable)";
             if (!review) {
@@ -682,16 +759,21 @@ int import_defaults(const Types &types, bool preview, bool review, const Collect
     std::string changes;
     for (const auto &[mime, row] : plan) {
         const auto &version = versions.at(mime);
-        if (review || filtered) {
+        auto selected = choices.find(mime);
+        if (repair || review || filtered) {
             XdgRegistry::Version current;
             int error = 0;
-            XdgRegistry::read_only_default(mime, current, error);
+            if (repair && selected != choices.end() && !selected->second.empty() && row.available) {
+                auto apps = XdgRegistry::scan_applications(mime, current, error);
+                if (!error && std::none_of(apps.begin(), apps.end(), [&](const auto &app) {
+                        return app.id == selected->second;
+                    })) return registry_error(tool, mime, EAGAIN);
+            } else XdgRegistry::read_only_default(mime, current, error);
             if (error) return registry_error(tool, mime, error);
             if (!current.require_profile(base) || !current.same_association(version))
                 return registry_error(tool, mime, EAGAIN);
         }
-        auto selected = choices.find(mime);
-        if (filtered) {
+        if (repair || filtered) {
             changes += row.before + row.value;
             if (review) changes += " decision=" + (selected == choices.end() ? std::string("keep") : display(selected->second));
             changes += '\n';
@@ -702,27 +784,33 @@ int import_defaults(const Types &types, bool preview, bool review, const Collect
             changes += row.before + display(id) + "\n";
         }
     }
-    if (filtered) changes += skipped;
+    if (repair || filtered) changes += skipped;
     if (choices.empty() || (preview && changes.empty())) changes += "No changes.\n";
     if (!changes.empty() && output(changes)) return AssociationError;
     if (unavailable) return AssociationError;
     if (preview || choices.empty()) return 0;
+    if (repair) {
+        auto validate = [&] { return collection.recheck() ? Conflict : guard.check(); };
+        return MimeHistory::publish(tool, "repair", choices, versions, validate, &guard.issues);
+    }
     return record_changes("import", choices, versions, &collection);
 }
 
-int transfer(bool importing, int count, char **args) {
+int transfer(Transfer mode, int count, char **args) {
+    const bool importing = mode != Transfer::Export;
     Types types;
     std::string file;
-    bool preview = false, review = false;
+    bool preview = false, review = false, plan = false;
     for (int i = 0; i < count; ++i) {
         std::string arg = args[i];
-        if (importing && !preview && arg == "--dry-run") preview = true;
+        if (mode == Transfer::Repair && !plan && arg == "--plan") plan = true;
+        else if (importing && !preview && arg == "--dry-run") preview = true;
         else if (importing && !review && (arg == "--review" || arg == "--interactive")) review = true;
         else if (file.empty() && types.empty() && arg.compare(0, files_prefix.size(), files_prefix) == 0 &&
                  arg.size() > files_prefix.size()) {
             file = arg.substr(files_prefix.size());
             if (importing && file == "-") {
-                fputs("xdg-mime: import reads the backup from stdin; --files0-from requires a named file\n", stderr);
+                fputs("xdg-mime: MIME map uses stdin; --files0-from requires a named file\n", stderr);
                 return Usage;
             }
         } else if (!file.empty() || arg.empty() || arg.front() == '-' || std::find(types.begin(), types.end(), arg) != types.end()) {
@@ -738,7 +826,7 @@ int transfer(bool importing, int count, char **args) {
     if (importing || !file.empty()) {
         const auto &first = XdgRegistry::document_types().front();
         int error = 0;
-        if (preview) XdgRegistry::read_only_default(first, base, error);
+        if (preview || mode == Transfer::Repair) XdgRegistry::read_only_default(first, base, error);
         else error = XdgRegistry::read_version(first, base);
         if (error) return registry_error(tool, first, error);
     }
@@ -746,7 +834,7 @@ int transfer(bool importing, int count, char **args) {
     if (!file.empty()) {
         if (int error = collection.load(file)) return error;
     }
-    if (importing) return import_defaults(types, preview, review, collection, base);
+    if (importing) return apply_map(types, mode == Transfer::Repair, preview, review, collection, base);
     for (const auto &group : collection.counts) types.push_back(group.first);
     return export_defaults(types.empty() ? XdgRegistry::document_types() : types, collection, std::move(base));
 }
@@ -757,12 +845,18 @@ int main(int argc, char **argv) {
         fputs(usage, stdout);
         return 0;
     }
-    if (argc >= 2 && !strcmp(argv[1], "export")) return transfer(false, argc - 2, argv + 2);
-    if (argc >= 2 && !strcmp(argv[1], "import")) return transfer(true, argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "export")) return transfer(Transfer::Export, argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "import")) return transfer(Transfer::Import, argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "history")) return review_history(false, argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "undo")) return review_history(true, argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "audit")) return inspect(false, argc - 2, argv + 2);
-    if (argc >= 2 && !strcmp(argv[1], "repair")) return inspect(true, argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "repair")) {
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--plan")) continue;
+            return transfer(Transfer::Repair, argc - 2, argv + 2);
+        }
+        return inspect(true, argc - 2, argv + 2);
+    }
     if (argc >= 4 && !strcmp(argv[1], "query")) {
         if (argc == 4 && !strcmp(argv[2], "default")) return query(Query::Default, argv[3]);
         if (argc == 4 && !strcmp(argv[2], "handlers")) return query(Query::Handlers, argv[3]);

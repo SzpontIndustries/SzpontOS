@@ -5,6 +5,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <SzpontSession/SettingsJournal.hpp>
+#include "../lib/libszpontui/src/Widgets/FilePickerLocale.hpp"
 #include <wctype.h>
 #include <set>
 #include <algorithm>
