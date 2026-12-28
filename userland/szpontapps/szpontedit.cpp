@@ -41,6 +41,43 @@ namespace {
 using namespace SzpontUI;
 using namespace SzpontEdit;
 
+struct CollectionScan final : SearchTask {
+    FilePicker::OpenFile source;
+    std::shared_ptr<ExportProgress> progress;
+    FileList selection;
+    bool accepting{};
+    std::string error;
+
+    void run() override {
+        constexpr auto changed = "List changed or unavailable. Import it again.";
+        if (!ClipboardScan::current(source)) {
+            error = changed;
+            return;
+        }
+        if (!accepting) {
+            constexpr std::string_view suffix = ".positions0";
+            bool positioned = source.path.size() >= suffix.size() &&
+                source.path.compare(source.path.size() - suffix.size(), suffix.size(), suffix) == 0;
+            if (auto issue = selection.read_from(source.path, positioned, &source.version, progress.get())) error = issue;
+        } else {
+            // A position can route straight to a live buffer without an Open job.
+            FileList valid;
+            for (size_t i = 0; i < selection.files.size(); ++i) {
+                if (progress->state == ExportProgress::Cancelled) return;
+                auto &file = selection.files[i];
+                if (!ClipboardScan::current(file)) {
+                    valid.problems.push_back({"File or folder changed since preview", display_path(file.path), ":file"});
+                    continue;
+                }
+                valid.files.push_back(std::move(file));
+                if (!selection.positions.empty()) valid.positions.push_back(std::move(selection.positions[i]));
+            }
+            selection = std::move(valid);
+        }
+        if (!ClipboardScan::current(source)) error = changed;
+    }
+};
+
 // regexec limits individual searches. Bound repeated suffix scans too, e.g.
 // a.*b|a on a long line of 'a', and never publish a partial match list.
 static uint64_t search_millis() {
@@ -1057,7 +1094,7 @@ private:
     void finish_clipboard(ClipboardScan &scan);
     void close_clipboard(bool accept);
     bool activate_clipboard(const FilePicker::OpenFile &file);
-    std::shared_ptr<Button> export_tabs_{std::make_shared<Button>("Export list…")};
+    std::shared_ptr<Button> export_tabs_{std::make_shared<Button>("Collections…")};
     std::shared_ptr<CollectionPanel> collection_{std::make_shared<CollectionPanel>()};
     bool collection_saves_{};
     void show_collection();
@@ -1067,6 +1104,9 @@ private:
     void submit_collection(std::optional<FilePicker::SaveTarget> target = {});
     void finish_collection(FileJob &job);
     void pick_collection(bool save);
+    void pick_import();
+    void scan_import(bool accepting);
+    void finish_import(CollectionScan &scan);
     void save_collection();
     void start_saves();
     void submit_search(std::shared_ptr<TabSearch> plan);
@@ -4253,7 +4293,11 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
     });
     collection_->check->on_click.connect([this]() { check_collection(); });
     collection_->save->on_click.connect([this]() { save_collection(); });
-    collection_->write->on_click.connect([this]() { pick_collection(true); });
+    collection_->load->on_click.connect([this]() { pick_import(); });
+    collection_->write->on_click.connect([this]() {
+        if (collection_->source) scan_import(true);
+        else pick_collection(true);
+    });
     add_child(matches_);
     for (auto button : {visit_, toggle_, apply_, dismiss_}) add_child(button);
     show_results(false);
@@ -4388,7 +4432,8 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
                 continue;
             }
             if (job->op == Operation::SearchTabs) {
-                if (auto scan = std::dynamic_pointer_cast<ClipboardScan>(job->search)) finish_clipboard(*scan);
+                if (auto scan = std::dynamic_pointer_cast<CollectionScan>(job->search)) finish_import(*scan);
+                else if (auto scan = std::dynamic_pointer_cast<ClipboardScan>(job->search)) finish_clipboard(*scan);
                 else finish_search(std::static_pointer_cast<TabSearch>(job->search));
                 continue;
             }
@@ -5164,7 +5209,8 @@ void EditorTabs::hide_collection() {
     collection_->set_visible(false);
     remove_child(collection_);
     collection_->plan.tabs.clear();
-    collection_->list->set_entries({});
+    collection_->source.reset();
+    collection_->set_preview({});
     window_.editor->focus_editor();
     update();
 }
@@ -5266,11 +5312,74 @@ void EditorTabs::save_collection() {
     start_saves();
 }
 
+void EditorTabs::pick_import() {
+    auto &panel = *collection_;
+    if (panel.plan.progress || (panel.picker && panel.picker->is_visible())) return;
+    panel.picker = std::make_shared<FilePicker>("Import one .files0 or .positions0 list", false,
+        panel.source ? panel.source->path : "", &window_,
+        std::vector<FilePicker::Filter>{{"Document collections", {".files0", ".positions0"}}});
+    panel.picker->set_multiple(true);
+    panel.picker->on_paths.connect([this](const auto &files) {
+        if (!collecting() || collection_->plan.progress) return;
+        if (files.size() != 1) return collection_->refresh("Choose exactly one collection.");
+        collection_->source = files.front();
+        collection_->set_preview({});
+        scan_import(false);
+    });
+    panel.picker->show();
+}
+
+void EditorTabs::scan_import(bool accepting) {
+    auto &panel = *collection_;
+    if (!collecting() || panel.plan.progress || !panel.source) return;
+    auto scan = std::make_shared<CollectionScan>();
+    scan->source = *panel.source;
+    scan->accepting = accepting;
+    if (accepting) {
+        scan->selection = panel.selected();
+        if (scan->selection.files.empty()) return;
+    }
+    panel.plan.progress = scan->progress = std::make_shared<ExportProgress>();
+    panel.refresh(accepting ? "Verifying selection…" : "Reading collection…");
+    auto job = std::make_unique<FileJob>(Operation::SearchTabs, 0, 0);
+    job->search = std::move(scan);
+    io_.submit(std::move(job));
+}
+
+void EditorTabs::finish_import(CollectionScan &scan) {
+    auto &panel = *collection_;
+    if (!collecting() || panel.plan.progress != scan.progress) return;
+    panel.plan.progress.reset();
+    if (scan.progress->state == ExportProgress::Cancelled) return cancel_collection();
+    if (!scan.error.empty()) {
+        panel.set_preview({});
+        return panel.refresh(scan.error);
+    }
+    if (!scan.accepting) return review_collection(std::move(scan.selection));
+    hide_collection();
+    panel.plan = {};
+    for (auto &problem : scan.selection.problems) failed_opens_.push_back(std::move(problem));
+    open_selected(scan.selection.files, {}, std::move(scan.selection.positions));
+}
+
 void EditorTabs::review_collection(FileList selection) {
     // Startup lists can arrive before LoadPreferences creates the first tab.
     if (!window_.editor) {
         pending_collection_ = std::move(selection);
         return;
+    }
+    if (collecting() && collection_->source) {
+        collection_->set_preview(std::move(selection));
+        const auto &files = collection_->preview.files;
+        for (size_t i = 0; i < files.size(); ++i) {
+            for (const auto &tab : tabs_) {
+                if (!SzpontDesktop::DocumentLaunch::same_object(files[i].version, tab->document_->version)) continue;
+                collection_->notes[i] = tab->dirty() ? "Local edits · " : "Already open · ";
+                break;
+            }
+        }
+        collection_->focus_list();
+        return collection_->refresh();
     }
     auto &panel = *window_.editor->recents_;
     panel.collection = std::move(selection);

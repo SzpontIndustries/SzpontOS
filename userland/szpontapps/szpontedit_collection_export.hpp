@@ -11,9 +11,58 @@ class CollectionPanel final : public SzpontUI::Widget {
     std::shared_ptr<Button> toggle{std::make_shared<Button>("Add / remove")};
     std::shared_ptr<Button> all{std::make_shared<Button>("Select all")};
     std::string message;
+    std::vector<std::vector<bool>> marks;
+    std::vector<std::pair<size_t, size_t>> indices;
+    bool complete{};
+
+    void refresh_import(std::string note) {
+        const bool busy = bool(plan.progress);
+        auto rows = preview.problems;
+        indices.clear();
+        size_t count = 0;
+        complete = !marks.empty();
+        for (size_t i = 0; i < marks.size(); ++i) {
+            const auto &path = preview.files[i].path;
+            auto n = size_t(std::count(marks[i].begin(), marks[i].end(), true));
+            count += n;
+            complete &= n == marks[i].size();
+            indices.emplace_back(i, 0);
+            std::string title = !n ? "[ ] " : n == marks[i].size() ? "[x] " : "[-] ";
+            rows.push_back({title + notes[i] + display_path(path.substr(path.rfind('/') + 1)), display_path(path), ":file"});
+            if (preview.positions.empty()) continue;
+            for (size_t j = 0; j < marks[i].size(); ++j) {
+                auto &p = preview.positions[i][j];
+                indices.emplace_back(i, j + 1);
+                rows.push_back({std::string(marks[i][j] ? "    [x] " : "    [ ] ") + std::to_string(p.line) + ":" +
+                                std::to_string(p.column), display_path(path), ":file"});
+            }
+        }
+        int index = list->selected();
+        bool has_rows = !rows.empty();
+        list->set_entries(std::move(rows), true);
+        if (has_rows) list->restore_selection(index >= 0 && size_t(index) < indices.size() + preview.problems.size() ? index : 0);
+        toggle->set_enabled(!busy && !marks.empty());
+        all->set_enabled(!busy && !marks.empty());
+        all->set_text(complete ? "Clear all" : "Select all");
+        write->set_enabled(!busy && count != 0);
+        write->set_text("Open (" + std::to_string(count) + ")");
+        message = note.empty() ? "Skipped: " + std::to_string(preview.problems.size()) +
+            " · Enter toggles document or position · F4 / Shift+F4 navigates" : std::move(note);
+        update();
+    }
 
     void mark(int index) {
-        if (plan.progress || index < 0 || size_t(index) >= plan.tabs.size()) return;
+        if (plan.progress || index < 0) return;
+        if (source) {
+            size_t row = size_t(index) - preview.problems.size();
+            if (row >= indices.size()) return;
+            auto [i, child] = indices[row];
+            auto &group = marks[i];
+            if (child) group[child - 1].flip();
+            else std::fill(group.begin(), group.end(), std::find(group.begin(), group.end(), false) != group.end());
+            return refresh();
+        }
+        if (size_t(index) >= plan.tabs.size()) return;
         auto id = plan.tabs[index].owner;
         auto &order = plan.order;
         auto it = std::find(order.begin(), order.end(), id);
@@ -23,6 +72,10 @@ class CollectionPanel final : public SzpontUI::Widget {
     }
 public:
     CollectionExport plan;
+    std::optional<SzpontUI::FilePicker::OpenFile> source;
+    FileList preview;
+    std::vector<std::string> notes;
+    std::shared_ptr<Button> load{std::make_shared<Button>("Import list…")};
     std::shared_ptr<SzpontUI::ListBox> list{std::make_shared<SzpontUI::ListBox>()};
     std::shared_ptr<SzpontUI::DialogPanel> confirm{std::make_shared<SzpontUI::DialogPanel>()};
     std::shared_ptr<SzpontUI::FilePicker> picker;
@@ -35,12 +88,16 @@ public:
 
     CollectionPanel() : Widget("CollectionPanel") {
         add_child(list);
-        for (auto button : {toggle, all, base, absolute, save, check, write, back}) add_child(button);
+        for (auto button : {toggle, all, base, absolute, save, check, write, back, load}) add_child(button);
         add_child(confirm);
         confirm->on_dismissed.connect([this]() { focus_list(); });
         list->on_activated.connect([this](int index) { mark(index); });
         toggle->on_click.connect([this]() { mark(list->selected()); });
         all->on_click.connect([this]() {
+            if (source) {
+                for (auto &group : marks) std::fill(group.begin(), group.end(), !complete);
+                return refresh();
+            }
             if (plan.order.size() == plan.tabs.size()) plan.order.clear();
             else for (const auto &entry : plan.tabs)
                 if (std::find(plan.order.begin(), plan.order.end(), entry.owner) == plan.order.end())
@@ -50,6 +107,29 @@ public:
         set_visible(false);
     }
 
+    void set_preview(FileList selection) {
+        preview = std::move(selection);
+        notes.assign(preview.files.size(), {});
+        indices.clear();
+        marks.clear();
+        for (size_t i = 0; i < preview.files.size(); ++i)
+            marks.emplace_back(preview.positions.empty() ? 1 : preview.positions[i].size(), true);
+        list->set_entries({});
+    }
+
+    FileList selected() const {
+        FileList result;
+        for (size_t i = 0; i < marks.size(); ++i) {
+            if (std::find(marks[i].begin(), marks[i].end(), true) == marks[i].end()) continue;
+            result.files.push_back(preview.files[i]);
+            if (preview.positions.empty()) continue;
+            result.positions.emplace_back();
+            for (size_t j = 0; j < marks[i].size(); ++j)
+                if (marks[i][j]) result.positions.back().push_back(preview.positions[i][j]);
+        }
+        return result;
+    }
+
     void focus_list() {
         window()->set_focus_scope(this);
         list->set_focus();
@@ -57,6 +137,9 @@ public:
 
     void refresh(std::string note = {}) {
         const bool busy = bool(plan.progress);
+        load->set_enabled(!busy);
+        for (auto button : {base, absolute, save, check}) button->set_visible(!source);
+        if (source) return refresh_import(std::move(note));
         bool unsaved = false, invalid = plan.order.empty() || plan.order.size() > session_limit;
         std::vector<SzpontUI::ListEntry> rows;
         for (const auto &entry : plan.tabs) {
@@ -88,6 +171,7 @@ public:
         Widget::arrange(bounds);
         int gap = ui_px(6), row = ThemeManager::instance().control_height();
         int w = (width() - 5 * gap) / 4, y = height() - 2 * (row + gap);
+        load->set_bounds({width() - gap - w, 0, w, row});
         list->set_bounds({gap, 2 * row, width() - 2 * gap, std::max(1, y - gap - 2 * row)});
         int i = 0;
         for (auto button : {toggle, all, base, absolute, save, check, write, back}) {
@@ -102,8 +186,8 @@ public:
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         int row = ThemeManager::instance().control_height(), gap = ui_px(6);
-        painter.draw_text({gap, 0, width() - 2 * gap, row}, message, theme.default_font(), theme.text_primary());
-        painter.draw_text({gap, row, width() - 2 * gap, row}, plan.folder.empty() ? "Absolute paths" :
+        painter.draw_text({gap, 0, width() - 3 * gap - load->width(), row}, message, theme.default_font(), theme.text_primary());
+        painter.draw_text({gap, row, width() - 2 * gap, row}, source ? display_path(source->path) : plan.folder.empty() ? "Absolute paths" :
             "Relative paths · Open the list from: " + display_path(plan.folder), theme.default_font(), theme.text_primary());
     }
 };

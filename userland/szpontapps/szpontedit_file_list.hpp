@@ -45,12 +45,13 @@ struct FileList {
     std::vector<std::vector<Position>> positions;
     std::vector<SzpontUI::ListEntry> problems;
 
-    const char *read_from(const std::string &source, bool positioned = false) {
+    const char *read_from(const std::string &source, bool positioned = false,
+                          const file_version_t *picked = nullptr, const ExportProgress *progress = nullptr) {
         const bool input = source == "-";
         int fd = input ? STDIN_FILENO : open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
         if (fd < 0) return "Cannot open file list";
         std::vector<Record> records;
-        auto error = read_records(fd, input, positioned, records);
+        auto error = read_records(fd, input, positioned, records, picked);
         if (!input && close(fd) && !error) error = "Cannot close file list";
         if (error) return error;
 
@@ -68,6 +69,7 @@ struct FileList {
             if (!fresh && it->second != r.position.encoding) it->second.reset();
         }
         for (size_t i = 0; i < records.size(); ++i) {
+            if (progress && progress->state == ExportProgress::Cancelled) return "Import cancelled";
             const auto &[name, location, expected] = records[i];
             if (auto reason = location.encoding && !interpretations.at(key(expected)) ?
                     "Conflicting encodings. Select one interpretation." : verify(name, prefix, location, expected))
@@ -103,11 +105,14 @@ private:
         return result.ec == std::errc{} && result.ptr == end && value && value <= LONG_MAX;
     }
 
-    static const char *read_records(int fd, bool input, bool positioned, std::vector<Record> &records) {
+    static const char *read_records(int fd, bool input, bool positioned, std::vector<Record> &records,
+                                    const file_version_t *picked) {
         struct stat st{};
         file_version_t before{}, after{};
         if (!input && (fstat(fd, &st) || !S_ISREG(st.st_mode) || fversion(fd, &before)))
             return "Expected a readable regular file list";
+        if (picked && (!SzpontDesktop::DocumentLaunch::same_object(*picked, before) || picked->changes != before.changes))
+            return "File list changed. Choose it again.";
         Record record;
         std::string field;
         char block[4096];
