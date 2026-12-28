@@ -599,7 +599,8 @@ public:
         theme.appearance_changed.disconnect(profile_connection_);
     }
 
-    bool initialize() {
+    bool initialize(bool safe_display) {
+        safe_display_ = safe_display;
         if (!wm_.initialize()) return false;
         clipboard_.initialize();
         display_atom_ = XInternAtom(backend_.display(), X11Backend::display_atom, False);
@@ -1696,7 +1697,9 @@ private:
     }
 
     void load_display(Modes modes) {
-        if (trial_owner_ || logout_ != Logout::Idle) return;
+        // Keep Xorg's working modes across hotplug, without blocking emergency
+        // output recovery, geometry updates or explicit Settings previews.
+        if (safe_display_ || trial_owner_ || logout_ != Logout::Idle) return;
         auto observed = topology(modes);
         auto now = std::chrono::steady_clock::now();
         // Only a different layout renews the budget. While settling, require
@@ -2027,8 +2030,19 @@ private:
         if (!trial_owner_) return;
         app_.cancel_timer(trial_timer_);
         DisplayReply result = DisplayReply::Reverted;
-        if (keep) result = trial_valid() ? trial_profile_->commit(trial_change_.target, trial_modes_, [this] { return trial_valid(); })
-                                         : DisplayReply::Rejected;
+        if (keep) {
+            auto valid = [this] { return trial_valid(); };
+            if (!valid()) result = DisplayReply::Rejected;
+            else if (safe_display_) {
+                // Replace stale routes for this topology together. Other docks
+                // retain their profiles; only a durable save ends safe mode.
+                result = trial_profile_->commit_layout(trial_modes_, valid);
+                if (result == DisplayReply::Kept) {
+                    topology_ = topology(trial_modes_);
+                    safe_display_ = false;
+                }
+            } else result = trial_profile_->commit(trial_change_.target, trial_modes_, valid);
+        }
         if (result != DisplayReply::Kept && !restore_display(trial_change_)) {
             recover_screen();
             if (result == DisplayReply::Reverted || result == DisplayReply::Rejected || result == DisplayReply::SaveFailed)
@@ -3304,6 +3318,7 @@ private:
     std::vector<DisplayMode> trial_modes_;
     Size trial_size_{};
     std::string topology_;
+    bool safe_display_{};
     bool settling_{};
     std::chrono::steady_clock::time_point settle_at_{};
     X11Backend &backend_;
@@ -3443,6 +3458,9 @@ int main(int argc, char **argv) {
     signal(SIGQUIT, SIG_IGN);
     signal(SIGTSTP, SIG_IGN);
     signal(SIGCHLD, SIG_DFL);
+    // The greeter appends this one-shot option after any positional X display.
+    const bool safe_display = argc > 1 && !strcmp(argv[argc - 1], "--safe-display");
+    if (safe_display) argv[--argc] = nullptr;
     const char *display = argc > 1 ? argv[1] : getenv("DISPLAY");
     if (!display || !*display) display = ":0";
     setenv("DISPLAY", display, 1);
@@ -3453,7 +3471,7 @@ int main(int argc, char **argv) {
     auto &backend = SzpontUI::X11Backend::instance();
     if (!backend.display()) return 1;
     DesktopSession session(app, backend, baseline, ready_fd);
-    if (!session.initialize()) {
+    if (!session.initialize(safe_display)) {
         fputs("[szpontdesktop] Could not claim the X11 root window.\n", stderr);
         return 1;
     }

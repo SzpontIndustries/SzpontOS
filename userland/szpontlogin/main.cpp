@@ -275,10 +275,25 @@ public:
     LoginView(SzpontUI::Window &window, LoginConfig config, LoginLanguage language, const char *system_layout)
         : Widget("Login"), window_(window), config_(std::move(config)), tr(language), system_layout_(system_layout) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 theme_, power_, installer_, accounts_, password_, layout_, system_only_, sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
+                 theme_, power_, installer_, accounts_, password_, layout_, system_only_, safe_display_, sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
             add_child(item);
         }
 
+        const auto &command = config_.session_command;
+        size_t start = command.find_first_not_of(" \t");
+        while (start != std::string::npos) {
+            size_t end = command.find_first_of(" \t", start);
+            session_args_.push_back(command.substr(start, end - start));
+            if (end == std::string::npos) break;
+            start = command.find_first_not_of(" \t", end);
+        }
+        if (session_args_.empty()) session_args_.push_back("/usr/bin/szpontdesktop");
+        system_only_->on_toggled.connect([this](bool checked) {
+            if (checked) safe_display_->set_checked(false);
+        });
+        safe_display_->on_toggled.connect([this](bool checked) {
+            if (checked) system_only_->set_checked(false);
+        });
         if (config_.title == "Welcome to SzpontOS")
             config_.title = tr("Welcome to SzpontOS", "Witaj w SzpontOS");
         // DialogPanel supplies its own cancel button, independent of the action label.
@@ -343,7 +358,8 @@ public:
         const int gutter = std::clamp(width() / 22, 18, 68);
         const bool wide = width() >= 980 && height() >= 500;
         const int card_width = std::min(width() - gutter * 2, 418);
-        const int card_height = std::min(height() - 150, 457);
+        const int extra = safe_display_->is_visible() ? 26 : 0;
+        const int card_height = std::min(height() - 150, 457 + extra);
         int card_x = wide ? std::min(width() - card_width - gutter, width() * 7 / 10 - card_width / 2)
                           : (width() - card_width) / 2;
         int card_y = wide ? (height() - card_height) / 2 : (height() - card_height) / 2 + 25;
@@ -351,13 +367,14 @@ public:
         int inner_x = card_.x + 24;
         int inner_width = card_.width - 48;
         int input_height = ThemeManager::instance().control_height() + 4;
-        const int form_y = card_.bottom() - input_height * 2 - 94;
-        const int list_y = card_.y + (card_height < 390 ? 82 : 136);
+        const int form_y = card_.bottom() - input_height * 2 - 94 - extra;
+        const int list_y = card_.y + (card_height < 390 + extra ? 82 : 136);
         accounts_->set_bounds({inner_x, list_y, inner_width, form_y - list_y - 9});
         password_->set_bounds({inner_x, form_y, inner_width - 92, input_height});
         layout_->set_bounds({inner_x + inner_width - 84, form_y, 84, input_height});
         system_only_->set_bounds({inner_x, form_y + input_height + 10, inner_width, 24});
-        sign_in_->set_bounds({inner_x, form_y + input_height + 44, inner_width, input_height});
+        safe_display_->set_bounds({inner_x, form_y + input_height + 36, inner_width, 24});
+        sign_in_->set_bounds({inner_x, form_y + input_height + 44 + extra, inner_width, input_height});
         console_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
         theme_->set_bounds({gutter, height() - 55, 140, 35});
         installer_->set_bounds({width() / 2 - 100, height() - 55, 200, 35});
@@ -434,9 +451,14 @@ public:
         focus_login();
     }
 
+    void reset_session_options() {
+        system_only_->set_checked(false);
+        safe_display_->set_checked(false);
+    }
+
     void install() {
         if (!installer_->is_visible() || busy() || dialog_->is_visible() || restart_->is_visible()) return;
-        system_only_->set_checked(false);
+        reset_session_options();
         password_->clear();
         session_ = fork();
         if (!session_) {
@@ -461,7 +483,7 @@ public:
         }
         if (dialog_->is_visible()) { dialog_->dismiss(); return; }
         if (restart_->is_visible()) { power_->on_click(); return; }
-        system_only_->set_checked(false);
+        reset_session_options();
         password_->clear();
         if (!users_.empty()) password_->set_focus();
     }
@@ -508,7 +530,7 @@ protected:
                           config_.title, theme.title_font(), theme.text_primary());
         painter.draw_text({avatar.right() + 12, avatar.y + 26, card_.right() - avatar.right() - 34, 22},
                           config_.session_name, theme.caption_font(), theme.text_secondary());
-        if (!users_.empty() && (users_.size() == 1 || card_.height >= 390)) {
+        if (!users_.empty() && (users_.size() == 1 || card_.height >= (safe_display_->is_visible() ? 416 : 390))) {
             painter.draw_text({card_.x + 24, card_.y + 83, card_.width - 48, 30},
                               users_[selected_].display_name, theme.title_font(), theme.text_primary());
             painter.draw_text({card_.x + 24, card_.y + 113, card_.width - 48, 20},
@@ -587,8 +609,9 @@ private:
         accounts_->set_entries(std::move(list));
         accounts_->set_selected(static_cast<int>(selected_));
         accounts_->set_visible(users_.size() > 1);
-        system_only_->set_checked(false);
+        reset_session_options();
         system_only_->set_visible(!users_.empty());
+        safe_display_->set_visible(!users_.empty() && desktop_native_client(session_args_.front().c_str()));
         password_->set_visible(!users_.empty());
         sign_in_->set_visible(!users_.empty());
         console_->set_visible(users_.empty());
@@ -598,7 +621,7 @@ private:
         if (busy() || index < 0 || static_cast<size_t>(index) >= users_.size() || selected_ == static_cast<size_t>(index))
             return;
         selected_ = static_cast<size_t>(index);
-        system_only_->set_checked(false);
+        reset_session_options();
         password_->clear();
         set_status({});
         update(card_);
@@ -617,11 +640,14 @@ private:
         });
     }
 
+    enum class SessionMode { Personal, System, SafeDisplay };
+
     void sign_in() {
         if (busy() || users_.empty() || console_requested_ || dialog_->is_visible() || restart_->is_visible()) return;
         // Consume the choice for this attempt, including pipe/fork failures.
-        const bool system_only = system_only_->is_checked();
-        system_only_->set_checked(false);
+        const auto mode = system_only_->is_checked() ? SessionMode::System :
+                          safe_display_->is_checked() ? SessionMode::SafeDisplay : SessionMode::Personal;
+        reset_session_options();
         int reply[2];
         if (pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) return restore_form(Phase::Failed);
         const int connection = ConnectionNumber(X11Backend::instance().display());
@@ -629,7 +655,7 @@ private:
         if (session_ == 0) {
             close(reply[0]);
             close(connection);
-            start_session(reply[1], system_only);
+            start_session(reply[1], mode);
         }
         close(reply[1]);
         if (session_ < 0) {
@@ -650,7 +676,7 @@ private:
         if (n != sizeof(message)) _exit(125);
     }
 
-    [[noreturn]] void start_session(int reply, bool system_only) {
+    [[noreturn]] void start_session(int reply, SessionMode mode) {
         auto fail = [reply](Reply reason) {
             send_reply(reply, reason);
             _exit(125);
@@ -679,28 +705,19 @@ private:
         // an explicit temporary login skips even the first journal inspection.
         const char *home = getenv("HOME");
         session_update_t activated{};
-        if (!home || *home != '/' || (system_only ? settings_system_session() : recover_profile(home, activated)))
+        if (!home || *home != '/' || (mode == SessionMode::System ? settings_system_session() : recover_profile(home, activated)))
             fail(Reply::Failed);
 
-        std::vector<std::string> arguments;
-        const auto &command = config_.session_command;
-        size_t start = command.find_first_not_of(" \t");
-        while (start != std::string::npos) {
-            size_t end = command.find_first_of(" \t", start);
-            arguments.push_back(command.substr(start, end - start));
-            if (end == std::string::npos) break;
-            start = command.find_first_not_of(" \t", end);
-        }
-        if (arguments.empty()) arguments.push_back("/usr/bin/szpontdesktop");
+        const bool desktop = desktop_native_client(session_args_.front().c_str());
+        if (desktop && mode == SessionMode::SafeDisplay) session_args_.push_back("--safe-display");
         std::vector<char *> argv;
-        for (auto &argument : arguments) argv.push_back(argument.data());
+        for (auto &argument : session_args_) argv.push_back(argument.data());
         argv.push_back(nullptr);
         // Only the native session implements the desktop result protocol.
-        const bool desktop = desktop_native_client(argv.front());
         send_reply(reply, desktop ? Reply::ExecutingDesktop : Reply::Executing);
         auto watch = profile_watch_client(&activated, reply, desktop);
         execvp(argv.front(), argv.data());
-        if (arguments.front() == "/usr/bin/szpontdesktop") {
+        if (session_args_.front() == "/usr/bin/szpontdesktop") {
             argv[0] = const_cast<char *>("/bin/szpontdesktop");
             execvp(argv.front(), argv.data());
         }
@@ -711,6 +728,7 @@ private:
 
     void restore_form(Phase reason) {
         phase_ = Phase::Idle;
+        reset_session_options();
         sign_in_->set_enabled(true);
         password_->clear();
         if (reason == Phase::Failed) {
@@ -820,6 +838,7 @@ private:
 
     SzpontUI::Window &window_;
     LoginConfig config_;
+    std::vector<std::string> session_args_;
     const LoginLanguage tr;
     const std::string system_layout_;
     std::string active_layout_;
@@ -832,6 +851,8 @@ private:
     std::shared_ptr<TextBox> password_{std::make_shared<TextBox>()};
     std::shared_ptr<CheckBox> system_only_{std::make_shared<CheckBox>(
         tr("Use system settings for this session only", "Ustawienia systemowe tylko na tę sesję"))};
+    std::shared_ptr<CheckBox> safe_display_{std::make_shared<CheckBox>(
+        tr("Skip saved display modes this session", "Pomiń zapisane tryby ekranów w tej sesji"))};
     std::shared_ptr<Button> sign_in_{std::make_shared<Button>(tr("Sign in", "Zaloguj się"))};
     std::shared_ptr<Button> restart_{std::make_shared<Button>(tr("Restart", "Uruchom ponownie"))};
     std::shared_ptr<Button> power_off_{std::make_shared<Button>(tr("Power off", "Wyłącz"))};
