@@ -185,7 +185,9 @@ public:
                const SettingsTransfer::Workspaces::Snapshot *workspaces = nullptr,
                const SettingsTransfer::Bookmarks::Snapshot *bookmarks = nullptr,
                const SettingsTransfer::Launcher::Snapshot *searches = nullptr,
-               const SettingsTransfer::Bindings::Snapshot *keys = nullptr) {
+               const SettingsTransfer::Bindings::Snapshot *keys = nullptr,
+               const SettingsTransfer::Picker::Snapshot *sets = nullptr) {
+        if (sets && !sets->matches()) return false;
         if (keys && !keys->matches()) return false;
         if (searches && !searches->matches()) return false;
         if (bookmarks && !bookmarks->file.matches(bookmarks->file.base)) return false;

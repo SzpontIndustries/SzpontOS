@@ -65,6 +65,7 @@
 
 namespace Keys = SzpontDesktop::Shortcuts;
 namespace Bindings = SettingsTransfer::Bindings;
+namespace Sets = SettingsTransfer::Picker;
 namespace Trial = SettingsMimeTrial;
 
 using namespace SzpontUI;
@@ -5709,8 +5710,8 @@ private:
                               EditorTransfer::Section *editor = nullptr, Places::Section *bookmarks = nullptr,
                               RuleSection *rules = nullptr, Clips::Section *snippets = nullptr,
                               Launcher::Section *queries = nullptr, Searches::Sections *catalogs = nullptr,
-                              Bindings::Section *keys = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys) : draft.decode(bytes))
+                              Bindings::Section *keys = nullptr, Sets::Section *sets = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -5849,7 +5850,8 @@ private:
         Launcher::Section queries;
         Searches::Sections catalogs;
         Bindings::Section keys;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys))
+        Sets::Section sets;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys, &sets))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -5864,7 +5866,7 @@ private:
             source.choose_destination(source.embedded->bytes.front());
             check.look.wallpaper = "/-";
         }
-        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1] || keys) {
+        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1] || keys || sets) {
             // Keep only the portable fields for repeated comparisons. Optional
             // sections have their own immutable snapshots and file.base still
             // guards the complete original backup through Apply.
@@ -5960,6 +5962,7 @@ private:
         portable_ = true;
         cancel_import_->set_enabled(true);
         preset_file_ = std::move(file);
+        reset_sets(std::move(sets));
         if (active_tab_ != presets_tab_ || browse_index_ >= 0) select_tab(presets_tab_);
         else preview_preset();
         set_status(tr("Review the backup below. No changes staged."));
@@ -6010,6 +6013,10 @@ private:
                 validation_error = decode_preset(bytes, check, true);
                 if (validation_error) return BackupState::Invalid;
                 if (!target) return journal.finish();
+                if (!point && export_sets_->is_checked() && !set_export_.matches()) {
+                    validation_error = Sets::changed;
+                    return BackupState::Failed;
+                }
                 return journal.begin(target->path, bytes, target->version.value_or(file_version_t{}), target->parent,
                                      point ? &point->point : nullptr);
             };
@@ -6138,12 +6145,18 @@ private:
                 validation_error = "Cannot read shortcuts. Retry or exclude them from export.";
                 return BackupState::Failed;
             }
+            Sets::Section sets;
+            if (export_sets_->is_checked() && !SettingsBackup::Journal::capture_sets(set_export_, set_marks_, sets)) {
+                validation_error = set_marks_.empty() ? "Select document sets first." : Sets::changed;
+                return BackupState::Failed;
+            }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys);
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets);
             std::string().swap(image);
             auto result = publish(bytes);
             if (result == BackupState::Complete || journal.version.filesystem) {
                 reset_file_export(false);
+                reset_set_export(false);
                 catalogs_[Searches::Terminal].include->set_checked(false, false);
             }
             if (queries.catalog && (result == BackupState::Complete || journal.version.filesystem)) reset_query_export(false);
@@ -6624,6 +6637,7 @@ private:
         portable_ = false;
         clear_import_review();
         backup_keys_.reset();
+        reset_sets({});
         reset_key_preview();
         backup_catalogs_ = {};
         for (auto app : Searches::apps) read_catalog(app);
@@ -6931,6 +6945,144 @@ private:
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
     }
 
+    Sets::Snapshot set_export_;
+    std::set<std::string> set_marks_;
+    Sets::Section backup_sets_;
+    std::optional<Sets::Plan> set_plan_;
+    std::shared_ptr<Switch> export_sets_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Switch> restore_sets_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<ListBox> export_set_list_{std::make_shared<ListBox>()}, import_sets_{std::make_shared<ListBox>()};
+    std::shared_ptr<ListBox> set_docs_{std::make_shared<ListBox>()};
+    std::shared_ptr<TextBox> set_from_{std::make_shared<TextBox>()}, set_to_{std::make_shared<TextBox>()};
+    std::shared_ptr<TextBox> set_name_{std::make_shared<TextBox>()};
+
+    void show_set_export(int index) {
+        std::vector<ListEntry> rows;
+        for (const auto &[name, docs] : set_export_.profile.sets)
+            rows.push_back({tr(set_marks_.count(name) ? "Included" : "Excluded") + " · " + name, std::to_string(docs.size()), {}});
+        export_set_list_->set_entries(std::move(rows));
+        export_set_list_->set_selected(index, false);
+    }
+    void reset_set_export(bool enabled) {
+        set_export_ = {};
+        set_marks_.clear();
+        if (enabled && (!set_export_.capture() || set_export_.profile.sets.empty())) {
+            set_export_ = {};
+            enabled = false;
+            set_status(tr("No readable document sets."), true);
+        }
+        export_sets_->set_checked(enabled, false);
+        show_set_export(enabled ? 0 : -1);
+    }
+    void select_set(size_t i) {
+        std::vector<ListEntry> docs;
+        set_name_->clear();
+        if (set_plan_ && i < set_plan_->rows.size()) {
+            auto &row = set_plan_->rows[i];
+            set_name_->set_text(row.target);
+            const auto &originals = backup_sets_->sets.at(row.name);
+            for (size_t j = 0; j < row.docs.size(); ++j) {
+                auto &path = row.docs[j].path;
+                auto label = row.unavailable.count(path) ? tr("Unavailable") + " · " : "✓ ";
+                append_text(docs, label + (path == originals[j].path ? path : originals[j].path + " → " + path));
+            }
+            auto local = set_plan_->base.profile.sets.find(row.target);
+            if (local != set_plan_->base.profile.sets.end()) {
+                append_text(docs, tr("Same name") + " · " + row.target);
+                for (auto &doc : local->second) append_text(docs, "− " + doc.path);
+            }
+        }
+        if (set_plan_ && set_plan_->full) {
+            for (auto &[name, files] : set_plan_->base.profile.sets)
+                if (!backup_sets_->sets.count(name)) append_text(docs, tr("Delete") + " · " + name);
+        }
+        set_docs_->set_entries(std::move(docs));
+    }
+    void show_sets(int index = 0) {
+        std::vector<ListEntry> rows;
+        if (set_plan_) for (const auto &row : set_plan_->rows) {
+            bool same = set_plan_->base.profile.sets.count(row.target);
+            auto action = !row.include && !set_plan_->full ? "Excluded" : same ? "Replace" : "Included";
+            rows.push_back({tr(action) + " · " + row.name + (row.target == row.name ? "" : " → " + row.target),
+                (same ? tr("Same name") + " · " : "") + std::to_string(row.docs.size()) + " · " + tr("Unavailable") +
+                ": " + std::to_string(row.unavailable.size()), {}});
+        }
+        if (rows.empty()) rows.push_back({tr(!backup_sets_ ? "No document sets in backup." : set_plan_ ?
+            "Empty document catalog" : "Check folders and refresh the preview."), {}, {}});
+        import_sets_->set_entries(std::move(rows));
+        import_sets_->set_selected(index, false);
+        select_set(index);
+        restore_sets_->set_enabled(set_plan_ && history_local_.has_value());
+        restore_sets_->set_checked(set_plan_ && set_plan_->full, false);
+    }
+    void refresh_sets(bool full = false) {
+        set_plan_.reset();
+        if (backup_sets_ && preset_file_.matches(preset_file_.base) &&
+            set_plan_.emplace().preview(*backup_sets_, set_from_->text(), set_to_->text())) {
+            set_plan_->full = full && history_local_.has_value();
+        } else set_plan_.reset();
+        show_sets();
+    }
+    void reset_sets(Sets::Section data) {
+        backup_sets_ = std::move(data);
+        set_from_->clear();
+        set_to_->clear();
+        refresh_sets();
+    }
+    void choose_set(bool include, bool replace) {
+        size_t i = import_sets_->selected();
+        if (!set_plan_ || set_plan_->full || i >= set_plan_->rows.size()) return;
+        auto &row = set_plan_->rows[i];
+        auto name = include ? set_name_->text() : row.name;
+        if (!Sets::Profile::valid_text(name, 64) || ProfileIO::trim(name) != name) return set_status(tr(Sets::invalid), true);
+        if (include && !replace && set_plan_->base.profile.sets.count(name))
+            return set_status(tr("Same name. Rename or choose Replace."), true);
+        for (const auto &other : set_plan_->rows)
+            if (include && &other != &row && other.include && other.target == name)
+                return set_status(tr("Choose a distinct name for each selected set."), true);
+        row.target = name;
+        row.include = include;
+        row.replace = replace;
+        show_sets(i);
+    }
+    void apply_sets(bool confirmed) {
+        if (saving_ || !backup_sets_ || !set_plan_) return set_status(tr("Check folders and refresh the preview."), true);
+        if (!preset_file_.matches(preset_file_.base)) return set_status(tr(backup_changed), true);
+        if (!set_plan_->current()) {
+            refresh_sets();
+            return set_status(tr(Sets::changed), true);
+        }
+        if (!confirmed) {
+            size_t count = 0, missing = 0;
+            for (auto &row : set_plan_->rows) if (row.include || set_plan_->full) {
+                ++count;
+                missing += row.unavailable.size();
+            }
+            if (!count && !set_plan_->full) return set_status(tr("Select document sets first."), true);
+            return mode_dialog_->present(tr("Apply document sets"), tr(set_plan_->full ? "Replace the entire document catalog?" :
+                "Save selected document sets?") + " " + std::to_string(count) + " · " + tr("Unavailable") + ": " +
+                std::to_string(missing), tr("Apply"), [this] { apply_sets(true); });
+        }
+        auto checkpoint = [&] {
+            SettingsPresets::Draft prior{saved_region_, displayed_app_, saved_terminal_}, checked;
+            SettingsHistory::Local local;
+            local.shell = prior.term.shell;
+            if (!SettingsTransfer::artwork(prior.look.wallpaper)) local.wallpaper = prior.look.wallpaper;
+            auto &base = set_plan_->base;
+            auto bytes = SettingsTransfer::encode(prior, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, base.profile);
+            SettingsHistory::Store history;
+            bool ready = !SettingsTransfer::decode(bytes, prior, checked) &&
+                history.stage(local, bytes, nullptr, nullptr, nullptr, nullptr, &base) && history.ready() &&
+                preset_file_.matches(preset_file_.base) && base.matches();
+            return history.finish(ready) && ready;
+        };
+        auto error = set_plan_->apply(preset_file_, checkpoint);
+        if (!error) reset_set_export(false);
+        refresh_history();
+        refresh_sets();
+        set_status(tr(error ? error : "Document sets saved."), !!error);
+    }
+
     void build_presets_tab() {
         presets_tab_ = int(pages_.size());
         auto page = std::make_shared<TabPage>("SessionPresets");
@@ -6970,6 +7122,19 @@ private:
         backup->add_row("Export SzpontView defaults", "Zoom and slideshow only; no image history", export_viewer_);
         backup->add_row("Export workspaces", "Names and startup workspace", export_workspaces_);
         backup->add_row("Export keyboard shortcuts", "Key combinations and desktop IDs only", export_keys_);
+        backup->add_row("Export document sets", "Selected names and paths are saved unencrypted.", export_sets_);
+        export_sets_->on_toggled.connect([this](bool enabled) { reset_set_export(enabled); });
+        backup->add_full_widget(export_set_list_, 132);
+        auto mark_set = button("Include / exclude set");
+        mark_set->on_click.connect([this] {
+            size_t i = export_set_list_->selected();
+            const auto &sets = set_export_.profile.sets;
+            if (i >= sets.size()) return;
+            auto &name = std::next(sets.begin(), i)->first;
+            if (!set_marks_.erase(name)) set_marks_.insert(name);
+            show_set_export(i);
+        });
+        backup->add_full_widget(mark_set, 38);
         backup->add_row("Export workspace rules", "Select individual rules on Desktop. No window geometry.", export_rules_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
@@ -7037,6 +7202,31 @@ private:
         refresh->on_click.connect([this] { refresh_backup(); set_status({}); });
         backup->add_full_widget(dir_actions({finish_backup_, discard_backup_, refresh}), 38);
         page->add_card(backup);
+        auto sets = std::make_shared<SectionCard>("FilePicker document sets", "Unavailable paths are kept for repair without approval. Apply sets separately.");
+        sets->add_row("Original folder", "Optional absolute prefix", set_from_);
+        sets->add_row("New folder", "Refresh after changing folders", set_to_);
+        for (auto box : {set_from_, set_to_}) box->on_text_changed.connect([this](const std::string &) {
+            set_plan_.reset();
+            show_sets();
+        });
+        auto rescan = button("Refresh");
+        rescan->on_click.connect([this] { refresh_sets(); });
+        sets->add_full_widget(rescan, 38);
+        sets->add_full_widget(import_sets_, 156);
+        import_sets_->on_selected.connect([this](int i) { select_set(i); });
+        sets->add_full_widget(set_docs_, 160);
+        sets->add_row("Destination name", "Rename to keep both sets", set_name_);
+        auto add_set = button("Include"), replace_set = button("Replace"), skip_set = button("Exclude");
+        add_set->on_click.connect([this] { choose_set(true, false); });
+        replace_set->on_click.connect([this] { choose_set(true, true); });
+        skip_set->on_click.connect([this] { choose_set(false, false); });
+        sets->add_full_widget(dir_actions({add_set, replace_set, skip_set}), 38);
+        sets->add_row("Restore entire catalog", "Local points only. Removes sets absent from the point.", restore_sets_);
+        restore_sets_->on_toggled.connect([this](bool enabled) { refresh_sets(enabled); });
+        auto apply_sets_button = button("Apply document sets");
+        apply_sets_button->on_click.connect([this] { apply_sets(false); });
+        sets->add_full_widget(apply_sets_button, 38);
+        page->add_card(sets);
         auto keys = std::make_shared<SectionCard>("Keyboard shortcuts", "Current → backup. Apply selected shortcuts separately through the desktop.");
         keys->add_full_widget(import_state_, 26);
         review_before_ = button("Review previous");
@@ -8788,12 +8978,18 @@ private:
                 keys = key_snapshot.profile;
                 history_versions[key_snapshot.path] = key_snapshot.version;
             }
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys);
+            Sets::Snapshot set_snapshot;
+            Sets::Section sets;
+            if (set_snapshot.capture() && set_snapshot.profile.version.filesystem) {
+                sets = set_snapshot.profile;
+                history_versions[set_snapshot.owner.path()] = set_snapshot.profile.version;
+            }
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets);
             std::string().swap(image);
             SettingsPresets::Draft checked;
             if (cancelled || SettingsTransfer::decode(data, prior, checked) ||
                 !history.stage(local, data, snapshot, places, draft.searches ? &draft.searches->base : nullptr,
-                               keys ? &key_snapshot : nullptr) ||
+                               keys ? &key_snapshot : nullptr, sets ? &set_snapshot : nullptr) ||
                 !stable_history()) return false;
             save_error_.clear();
             return true;

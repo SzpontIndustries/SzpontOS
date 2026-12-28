@@ -6,12 +6,12 @@ namespace SettingsHistory {
 // Only the selection and version cross the file picker. Re-read that exact
 // point on Save rather than keeping an image or private paths in UI state.
 struct Export {
-    enum Part { Associations, StartupApps, ShellId, ViewerDefaults, EditorDefaults, Desktops, Display, Folders, Background, Places, Rules, Searches, Scope, FileSearches, TermSearches, Shortcuts, Count };
+    enum Part { Associations, StartupApps, ShellId, ViewerDefaults, EditorDefaults, Desktops, Display, Folders, Background, Places, Rules, Searches, Scope, FileSearches, TermSearches, Shortcuts, Collections, Count };
     static constexpr const char *labels[] = {
         "Export document associations", "Export startup apps", "Export shell preference",
         "Export SzpontView defaults", "Export SzpontEdit defaults", "Export workspaces", "Export display mode", "Export user folders", "Wallpaper",
         "Export directory bookmarks", "Export workspace rules", "Desktop searches", "Default launcher scope",
-        "Szponter searches", "Szponterm searches", "Export keyboard shortcuts"
+        "Szponter searches", "Szponterm searches", "Export keyboard shortcuts", "Export document sets"
     };
     Entry point;
     std::array<bool, Count> available{}, selected{};
@@ -50,7 +50,8 @@ struct Export {
         Launcher::Section searches;
         AppSearch::Sections catalogs;
         Bindings::Section keys;
-        if (!unpack(file.data, payload, apps, &screen, &dirs, &image, &startup, nullptr, &viewer, &workspaces, &editor, &bookmarks, &rules, nullptr, &searches, &catalogs, &keys))
+        Picker::Section sets;
+        if (!unpack(file.data, payload, apps, &screen, &dirs, &image, &startup, nullptr, &viewer, &workspaces, &editor, &bookmarks, &rules, nullptr, &searches, &catalogs, &keys, &sets))
             return SettingsHistory::invalid;
         if (auto error = core.decode(payload)) return error;
         local_wallpaper = !local.wallpaper.empty();
@@ -60,10 +61,11 @@ struct Export {
             if (name.find('/') != name.npos) private_names = true;
         available = {!apps.empty(), !startup.empty(), !Shell::id(local.shell).empty(), bool(viewer), bool(editor),
                      workspaces && !private_names, bool(screen), bool(dirs), !image.empty() || artwork(core.look.wallpaper), bool(bookmarks), bool(rules),
-                     bool(searches.catalog), !searches.scope.empty(), bool(catalogs[AppSearch::Files]), bool(catalogs[AppSearch::Terminal]), bool(keys)};
+                     bool(searches.catalog), !searches.scope.empty(), bool(catalogs[AppSearch::Files]), bool(catalogs[AppSearch::Terminal]), bool(keys), sets && !sets->sets.empty()};
         if (!output) {
             selected = available;
             selected[Searches] = false; // Queries may contain private text.
+            selected[Collections] = false;
             selected[FileSearches] = selected[TermSearches] = false;
             missing_types.clear();
             for (const auto &type : Mime::Registry::document_types())
@@ -86,12 +88,13 @@ struct Export {
         if (!selected[TermSearches]) catalogs[AppSearch::Terminal].reset();
         if (!selected[Rules]) rules.reset();
         if (!selected[Shortcuts]) keys.reset();
+        if (!selected[Collections]) sets.reset();
         if (!selected[Background]) {
             core.look.wallpaper = "/-";
             image = {};
         }
         if (selected[ShellId]) core.term.shell = local.shell;
-        *output = SettingsTransfer::encode(core, apps, screen, dirs, image, startup, selected[ShellId], viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys);
+        *output = SettingsTransfer::encode(core, apps, screen, dirs, image, startup, selected[ShellId], viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets);
         return output->empty() ? SettingsHistory::invalid : nullptr;
     }
 };
