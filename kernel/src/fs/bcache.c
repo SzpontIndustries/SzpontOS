@@ -1,5 +1,4 @@
 #include <fs/bcache.h>
-#include <mm/heap.h>
 #include <kernel/string.h>
 #include <kernel/kprint.h>
 #include <kernel/spinlock.h>
@@ -7,6 +6,17 @@
 #define BCACHE_ENTRIES 512
 #define BCACHE_HASH_BUCKETS 256
 #define BCACHE_HASH_MASK (BCACHE_HASH_BUCKETS - 1)
+#define BCACHE_BATCH_BYTES (32 * 1024)
+#define BCACHE_BATCH_BLOCKS 64
+
+/* Bounded even under concurrent fsync. Fall back to direct single-block I/O
+ * rather than waiting for scratch space while holding cache entries. */
+struct write_scratch {
+    _Alignas(64) uint8_t data[BCACHE_BATCH_BYTES];
+    bool busy;
+};
+static struct write_scratch g_scratch[2];
+static uint64_t g_flush_id;
 
 static buffer_t g_bcache_pool[BCACHE_ENTRIES];
 static buffer_t *g_bcache_hash[BCACHE_HASH_BUCKETS];
@@ -120,6 +130,22 @@ static void release_locked(buffer_t *buf) {
     wait_queue_wake_all(&g_pool_available);
 }
 
+static buffer_t *lookup_locked(block_device_t *dev, uint32_t block_no, size_t block_size) {
+    uint32_t h = bcache_calc_hash(dev, block_no);
+    for (buffer_t *buf = g_bcache_hash[h]; buf; buf = buf->hash_next) {
+        if (buf->dev == dev && buf->block_no == block_no && buf->block_size == block_size)
+            return buf;
+    }
+    return NULL;
+}
+
+static void reserve_locked(buffer_t *buf) {
+    /* A later owner may change the data or reuse the slot. An older barrier
+     * must never clear its dirty bit, even if the key is still identical. */
+    buf->pending_flush = 0;
+    buf->busy = true;
+}
+
 buffer_t *bread(block_device_t *dev, uint32_t block_no, size_t block_size) {
     if (!dev || !dev->sector_size || !block_size || block_size > BCACHE_MAX_BLOCK_SIZE ||
         block_size % dev->sector_size)
@@ -131,20 +157,16 @@ retry:
     spinlock_acquire(&g_bcache_lock);
 
     /* 1. Fast O(1) hash table lookup */
-    uint32_t h = bcache_calc_hash(dev, block_no);
-    buffer_t *buf = g_bcache_hash[h];
-    while (buf) {
-        if (buf->dev == dev && buf->block_no == block_no && buf->block_size == block_size) {
-            if (buf->busy) {
-                wait_for_buffer(&buf->available);
-                goto retry;
-            }
-            buf->busy = true;
-            lru_touch(buf);
-            spinlock_release(&g_bcache_lock);
-            return buf;
+    buffer_t *buf = lookup_locked(dev, block_no, block_size);
+    if (buf) {
+        if (buf->busy) {
+            wait_for_buffer(&buf->available);
+            goto retry;
         }
-        buf = buf->hash_next;
+        reserve_locked(buf);
+        lru_touch(buf);
+        spinlock_release(&g_bcache_lock);
+        return buf;
     }
 
     /* Prefer the oldest clean slot, retaining the oldest eligible dirty fallback. */
@@ -172,7 +194,7 @@ retry:
         return NULL;
     }
 
-    victim->busy = true;
+    reserve_locked(victim);
     if (victim->dirty) {
         spinlock_release(&g_bcache_lock);
         if (bwrite(victim)) {
@@ -229,36 +251,122 @@ void brelse(buffer_t *buf) {
     release_locked(buf);
 }
 
+static bool flush_candidate(buffer_t *buf, const uint64_t *attempted) {
+    if (!buf || buf->busy || !buf->valid || !buf->dirty) return false;
+    size_t slot = buf - g_bcache_pool;
+    return !(attempted[slot / 64] & (1ULL << (slot % 64)));
+}
+
+/* The pool and LRU are not ordered by sector. Walk both directions from
+ * the seed using the exact view and geometry; never wait on a neighbour. */
+static size_t collect_locked(buffer_t *seed, buffer_t **batch, size_t limit, uint64_t *attempted) {
+    block_device_t *dev = seed->dev;
+    size_t size = seed->block_size;
+    uint32_t first = seed->block_no;
+    while (first && seed->block_no - first + 1 < limit &&
+           flush_candidate(lookup_locked(dev, first - 1, size), attempted))
+        --first;
+
+    size_t n = 0;
+    buffer_t *buf = first == seed->block_no ? seed : lookup_locked(dev, first, size);
+    for (;;) {
+        size_t slot = buf - g_bcache_pool;
+        attempted[slot / 64] |= 1ULL << (slot % 64);
+        reserve_locked(buf);
+        batch[n++] = buf;
+        if (n == limit || buf->block_no == UINT32_MAX) break;
+        buf = lookup_locked(dev, buf->block_no + 1, size);
+        if (!flush_candidate(buf, attempted)) break;
+    }
+    return n;
+}
+
+static int flush_barrier(block_device_t *disk, uint64_t id) {
+    int rc = block_flush(disk);
+    if (rc) klog_error("bcache: device flush failed for %s (%d)", disk->name, rc);
+    spinlock_acquire(&g_bcache_lock);
+    for (size_t i = 0; i < BCACHE_ENTRIES; ++i) {
+        buffer_t *buf = &g_bcache_pool[i];
+        if (buf->pending_flush != id) continue;
+        if (buf->dev != disk && buf->dev->parent != disk) continue;
+        buf->pending_flush = 0;
+        if (!rc) buf->dirty = false;
+    }
+    spinlock_release(&g_bcache_lock);
+    return rc > 0 ? -5 : rc;
+}
+
 int bflush(block_device_t *dev) {
     int status = 0;
+    uint64_t attempted[(BCACHE_ENTRIES + 63) / 64] = {0};
+    buffer_t *batch[BCACHE_BATCH_BLOCKS];
+    spinlock_acquire(&g_bcache_lock);
+    uint64_t id = ++g_flush_id;
+    if (!id) id = ++g_flush_id;
+    spinlock_release(&g_bcache_lock);
     for (size_t i = 0; i < BCACHE_ENTRIES; i++) {
+        if (attempted[i / 64] & (1ULL << (i % 64))) continue;
         buffer_t *buf = &g_bcache_pool[i];
         spinlock_acquire(&g_bcache_lock);
         while (buf->busy && (!dev || buf->dev == dev)) {
             wait_for_buffer(&buf->available);
             spinlock_acquire(&g_bcache_lock);
         }
-        bool write = !buf->busy && buf->valid && buf->dirty && (!dev || buf->dev == dev);
-        if (write) buf->busy = true;
-        spinlock_release(&g_bcache_lock);
-        if (!write) continue;
-        int rc = bwrite(buf);
-        if (rc) {
-            klog_error("bcache: writeback failed for %s block %u (%d)",
-                       buf->dev ? buf->dev->name : "?", buf->block_no, rc);
-            if (!status) status = rc;
+        if ((dev && buf->dev != dev) || !flush_candidate(buf, attempted)) {
+            spinlock_release(&g_bcache_lock);
+            continue;
         }
-        brelse(buf);
+        block_device_t *view = buf->dev;
+        size_t size = buf->block_size;
+        uint32_t sectors = size / view->sector_size;
+        size_t limit = MIN(BCACHE_BATCH_BLOCKS, BCACHE_BATCH_BYTES / size);
+        limit = MIN(limit, view->max_sectors / sectors);
+        struct write_scratch *scratch = NULL;
+        if (limit > 1) {
+            for (size_t j = 0; j < sizeof(g_scratch) / sizeof(g_scratch[0]); ++j) {
+                if (!g_scratch[j].busy) {
+                    scratch = &g_scratch[j];
+                    break;
+                }
+            }
+        }
+        size_t n = collect_locked(buf, batch, scratch ? limit : 1, attempted);
+        if (n > 1) scratch->busy = true;
+        spinlock_release(&g_bcache_lock);
+
+        const void *data = batch[0]->data;
+        if (n > 1) {
+            for (size_t j = 0; j < n; ++j)
+                memcpy(scratch->data + j * size, batch[j]->data, size);
+            data = scratch->data;
+        }
+        uint64_t lba = (uint64_t)batch[0]->block_no * sectors;
+        int rc = block_writeback(view, lba, n * sectors, data);
+        if (rc) {
+            klog_error("bcache: writeback failed for %s at block %u (%d)", view->name, batch[0]->block_no, rc);
+            if (!status) status = rc > 0 ? -5 : rc;
+        }
+        /* No prefix is known durable on error. Keep the entire run dirty
+         * and do not retry individual members later in this same pass. */
+        spinlock_acquire(&g_bcache_lock);
+        if (n > 1) scratch->busy = false;
+        for (size_t j = 0; j < n; ++j) {
+            if (!rc) batch[j]->pending_flush = id;
+            batch[j]->busy = false;
+        }
+        spinlock_release(&g_bcache_lock);
+        for (size_t j = 0; j < n; ++j) wait_queue_wake_all(&batch[j]->available);
+        wait_queue_wake_all(&g_pool_available);
+    }
+    if (dev) {
+        int rc = flush_barrier(dev, id);
+        return status ? status : rc;
     }
     for (size_t i = 0; i < block_device_get_count(); i++) {
         block_device_t *disk = block_device_get_by_index(i);
-        /* Flush each physical disk once for sync, or the requested view for fsync. */
-        if (dev ? disk != dev : disk->parent != NULL) continue;
-        int rc = block_flush(disk);
-        if (rc) {
-            klog_error("bcache: device flush failed for %s (%d)", disk->name, rc);
-            if (!status) status = rc;
-        }
+        if (disk->parent) continue;
+        int rc = flush_barrier(disk, id);
+        if (!status) status = rc;
     }
     return status;
 }
