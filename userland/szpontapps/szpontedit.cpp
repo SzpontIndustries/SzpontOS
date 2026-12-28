@@ -1171,8 +1171,11 @@ class BatchReview final : public Widget {
                 picker = std::make_shared<FilePicker>(choice == Choice::Copy ? "Choose a new copy name" : "Name document",
                                                       true, "", window);
                 picker->set_save_requirements({e.output_bytes});
-                picker->on_save().connect([this, i, choice](const FilePicker::SaveTarget &target) {
+                picker->on_save().connect([this, i, choice, expected = std::weak_ptr(plan), revision = e.record.revision,
+                                           base = std::weak_ptr(e.base)](const FilePicker::SaveTarget &target) {
+                    if (!plan || expected.lock() != plan || busy || !live || rescuing || size_t(i) >= plan->entries.size()) return;
                     auto &entry = plan->entries[i];
+                    if (!entry.base || entry.base != base.lock() || entry.record.revision != revision || !entry.draft) return;
                     entry.selection = target;
                     entry.choice = choice;
                     entry.problem = target.version ? "Choose a new, unused filename." : "Recheck new destination";
@@ -1396,6 +1399,7 @@ public:
         bool dirty, kept;
         Action action{Skip};
         std::optional<FilePicker::SaveTarget> target{};
+        std::optional<uint64_t> approved_bytes{};
         bool matches(const Row &other) const {
             return owner == other.owner && generation == other.generation && revision == other.revision &&
                    watch == other.watch && base == other.base && disk == other.disk && dirty == other.dirty;
@@ -1422,9 +1426,10 @@ public:
     void pick_copy(size_t i, size_t bytes) {
         picker = std::make_shared<FilePicker>("Save independent copy under a new name", true, "", window());
         picker->set_save_requirements({bytes});
-        picker->on_save().connect([this, i, expected = rows[i]](const FilePicker::SaveTarget &target) {
+        picker->on_save().connect([this, i, bytes, expected = rows[i]](const FilePicker::SaveTarget &target) {
             if (i >= rows.size() || !rows[i].matches(expected)) return;
             rows[i].target = target;
+            rows[i].approved_bytes = bytes;
             rows[i].action = Copy;
             refresh();
         });
@@ -2597,6 +2602,10 @@ private:
             return status("Read-only preview. Select text to copy or export.");
         }
         history_.observe(buffer_);
+        if (picker_revision_) {
+            picker_revision_->store(true);
+            picker_revision_.reset();
+        }
         ++revision_;
         if (paused_save_) clear_space();
         tabs_.invalidate_source(id_);
@@ -2789,6 +2798,12 @@ private:
             job->entry.column = text_->column();
         }
         return job;
+    }
+
+    void guard_picker_save(FileJob &job, std::optional<uint64_t> bytes) {
+        if (!picker_revision_) picker_revision_ = std::make_shared<std::atomic_bool>(false);
+        job.obsolete = picker_revision_;
+        job.approved_bytes = bytes;
     }
 
     bool current(const FileJob &job) const {
@@ -2998,7 +3013,23 @@ private:
                 mark_.reset();
                 status("Range exported — " + job->selection->path + " · Ctrl+O to open");
             }
-            else status(job->error.empty() ? "Export not confirmed. Check the destination." : job->error, true);
+            else {
+                status(job->error.empty() ? "Export not confirmed. Check the destination." : job->error, true);
+                if ((job->result == StoreResult::Rejected || job->result == StoreResult::NotPublished ||
+                     job->result == StoreResult::Conflict) && job->range->state != RangeExport::Cancelled &&
+                    current(*job) && window_.editor == this && !closing_ && !modal() && pending.action == Transition::Idle) {
+                    auto retry = std::make_shared<RangeExport>();
+                    retry->first = job->range->first;
+                    retry->end = job->range->end;
+                    retry->utf8 = job->range->utf8;
+                    dialog_->present(polish() ? "Nie zapisano zakresu" : "Range not exported", job->error,
+                        polish() ? "Wybierz inny cel" : "Choose another file",
+                        [this, retry, generation = generation_, revision = revision_]() {
+                            if (generation == generation_ && revision == revision_ && window_.editor == this)
+                                choose_file(PickerMode::Copy, Transition::Idle, retry);
+                        });
+                }
+            }
             if (job->result == StoreResult::Saved && pending.action != Transition::Idle) perform(pending.action);
             break;
         }
@@ -3156,7 +3187,9 @@ private:
                 review_->patch_status((polish() ? "Wyeksportowano łatę. Dokument nadal niezapisany: " :
                     "Patch exported. Document still unsaved: ") + display_path(job->selection->path));
             } else if (job->op == Operation::ExportPatch) {
-                review_->back_patch();
+                // Keep the verified bytes and hunk selection for another destination.
+                if (!current(*job) || job->result == StoreResult::InspectPending || job->result == StoreResult::SyncPending)
+                    review_->back_patch();
                 review_->patch_status(job->error.empty() ? "Export not confirmed. Check the destination." : job->error);
             } else if (!job->error.empty()) review_->patch_status(job->error);
             else if (!current(*job) || !review_->reload->is_enabled()) review_->patch_status("Review expired. Compare again (F7).");
@@ -4042,6 +4075,7 @@ private:
                 if (!preview || preview->patch_bytes != bytes || !current(*preview) || saving_ || closing_ ||
                     !review_->reload->is_enabled()) return review_->patch_status("Review expired. Compare again (F7).");
                 auto job = request(Operation::ExportPatch);
+                guard_picker_save(*job, bytes->size());
                 job->selection = target;
                 job->inspection = preview->inspection;
                 job->patch_bytes = bytes;
@@ -4391,7 +4425,7 @@ private:
             });
         } else {
             if (bytes) picker_->set_save_requirements({bytes});
-            picker_->on_save().connect([this, mode, after, copy, range, prepared, base = std::weak_ptr(document_),
+            picker_->on_save().connect([this, mode, after, copy, range, prepared, bytes, base = std::weak_ptr(document_),
                                         revision = revision_, generation = generation_, serial = space_serial_](const FilePicker::SaveTarget &selected) {
                 if (revision != revision_ || generation != generation_ || base.lock() != document_ || saving_ || closing_ || window_.editor != this)
                     return status("Document changed. Choose the file again.", true);
@@ -4406,8 +4440,8 @@ private:
                     if (space_after_.action == Transition::Batch && !document_->unresolved && !document_->sync_pending &&
                         !paused_save_->copy_intent && paused_save_->issue.phase != SavePhase::Batch &&
                         paused_save_->issue.phase != SavePhase::Recovery)
-                        return save_to(selected.path, Transition::Batch, true, &selected, false, &paused_save_->paused_submission());
-                    return save_to(selected.path, Transition::Idle, true, &selected, false, &paused_save_->paused_submission());
+                        return save_to(selected.path, Transition::Batch, true, &selected, false, &paused_save_->paused_submission(), {}, bytes);
+                    return save_to(selected.path, Transition::Idle, true, &selected, false, &paused_save_->paused_submission(), {}, bytes);
                 }
                 if (mode == PickerMode::Move) {
                     if (selected.version || selected.path == document_->path)
@@ -4420,10 +4454,11 @@ private:
                 }
                 if (document_->preview) {
                     if (!range || saving_) return;
-                    auto start = [this, range, selected, generation, revision, base]() {
+                    auto start = [this, range, selected, generation, revision, base, bytes]() {
                         if (generation != generation_ || revision != revision_ || base.lock() != document_ || saving_ || closing_) return;
                         range->scanned = range->bytes = 0;
                         auto job = request(Operation::Export);
+                        job->approved_bytes = bytes;
                         job->selection = selected;
                         job->range = exporting_ = range;
                         saving_ = true;
@@ -4455,9 +4490,9 @@ private:
                     auto *tab = window_.editor;
                     if (!tab || tab == this) return;
                     tab->text_->restore_view(view);
-                    return tab->save_to(selected.path, after, false, &selected);
+                    return tab->save_to(selected.path, after, false, &selected, false, nullptr, {}, bytes);
                 }
-                save_to(selected.path, after, copy, &selected, false, prepared ? &document_->unresolved->submitted : nullptr);
+                save_to(selected.path, after, copy, &selected, false, prepared ? &document_->unresolved->submitted : nullptr, {}, bytes);
             });
         }
         picker_->show();
@@ -4688,11 +4723,14 @@ private:
 
     void save_to(const std::string &destination, Transition after, bool copy = false,
                  const FilePicker::SaveTarget *selection = nullptr, bool automatic = false, const Buffer *submission = nullptr,
-                 std::optional<Inspection> external = {}) {
+                 std::optional<Inspection> external = {}, std::optional<uint64_t> bytes = {}) {
         ++generation_;
         auto job = request(Operation::Save);
         job->copy = copy;
-        if (selection) job->selection = *selection;
+        if (selection) {
+            job->selection = *selection;
+            guard_picker_save(*job, bytes);
+        }
         const bool alternate = after == Transition::Batch && copy && selection && space_after_.action == Transition::Batch;
         if (alternate) job->batch_index = paused_save_->batch_index;
         if (after == Transition::Batch && !(alternate ? tabs_.resume_space(*job) : tabs_.bind_save(*job)))
@@ -5191,6 +5229,7 @@ private:
     std::shared_ptr<const ConflictReview> conflict_;
     bool keep_review_{};
     unsigned long generation_{0}, revision_{0}, closing_revision_{0};
+    std::shared_ptr<std::atomic_bool> picker_revision_;
     std::unique_ptr<FileJob> pending_close_;
     std::unique_ptr<FileJob> deferred_;
     // Hold queued session prompts until the recovered tab's review is ready.
@@ -5303,7 +5342,7 @@ void EditorTabs::finish_disk(bool apply) {
             if (!row.target || row.target->version || std::any_of(tabs_.begin(), tabs_.end(), [&](const auto &other) {
                     return other->document_->path == row.target->path;
                 })) tab->status("Choose a new copy name outside the open documents.", true);
-            else tab->save_to(row.target->path, Editor::Transition::Idle, true, &*row.target, false, nullptr, row.disk);
+            else tab->save_to(row.target->path, Editor::Transition::Idle, true, &*row.target, false, nullptr, row.disk, row.approved_bytes);
             continue;
         }
         ++tab->generation_;
@@ -7759,6 +7798,10 @@ void EditorTabs::save_result(const FileJob &job) {
     // Dispatch only after Editor::saved has installed the new baseline or
     // displayed the failure. SyncPending still needs an explicit retry.
     if (job.result != StoreResult::Saved) {
+        // A failed picker token must not trap Resume in a conflict loop.
+        // Keep it for ENOSPC retries, which revalidate the original snapshot.
+        if (plan_ && job.selection && job.result == StoreResult::Conflict && !job.issue.recoverable())
+            plan_->entries.at(item.index).selection.reset();
         batch_ = Batch::Attention;
         return;
     }
@@ -7928,7 +7971,8 @@ void EditorTabs::advance_saves() {
             batch_ = Batch::Running;
             if (plan_ && plan_->entries[item.index].selection) {
                 const auto &selection = *plan_->entries[item.index].selection;
-                tab.save_to(selection.path, Editor::Transition::Batch, item.copy, &selection);
+                tab.save_to(selection.path, Editor::Transition::Batch, item.copy, &selection, false, nullptr, {},
+                            plan_->entries[item.index].output_bytes);
             } else if (item.copy) tab.choose_file(Editor::PickerMode::Copy, Editor::Transition::Batch);
             else if (plan_ && plan_->entries[item.index].choice == SaveBatch::Choice::Recreate && !tab.document_->unresolved)
                 tab.save_to(plan_->entries[item.index].path, Editor::Transition::Batch, false, nullptr, false, nullptr,

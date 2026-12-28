@@ -506,6 +506,21 @@ std::string profile_error(const char *name, RecoveryState state, int cause) {
     return message;
 }
 
+// Recheck the pinned volume after the picker/confirmation round trip. The
+// sibling becomes the output; neither charge it twice nor reclaim the original.
+// Unknown counters leave the decision to create/write/fsync.
+static int staging_error(const Directory &dir, uint64_t bytes) {
+    if (access(dir.path.c_str(), W_OK | X_OK)) return errno;
+    struct statfs fs{};
+    if (fstatfs(dir.fd, &fs)) return 0;
+    if (fs.f_flags & ST_RDONLY) return EROFS;
+    if (fs.f_files && !fs.f_ffree) return ENOSPC;
+    const auto unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
+    if (unit && fs.f_blocks && fs.f_bavail <= fs.f_blocks &&
+        (!fs.f_bavail || bytes / unit + (bytes % unit != 0) > fs.f_bavail)) return ENOSPC;
+    return 0;
+}
+
 StoreResult prepare_file(const Directory &dir, const Destination &target, const std::string &contents,
                        const Buffer &buffer, Publication &attempt, std::string &error, SaveIssue *issue = nullptr) {
     auto failure = [&](int code, const char *what) {
@@ -515,6 +530,10 @@ StoreResult prepare_file(const Directory &dir, const Destination &target, const 
     const auto &path = target.path;
     const auto &expected = target.expected;
     const bool exists = target.state == FileResult::Ok;
+    if (int code = staging_error(dir, contents.size())) {
+        failure(code, "Cannot stage file");
+        return StoreResult::Rejected;
+    }
     std::string temporary;
     int fd = dir.temporary(temporary, ".szpontedit-");
     if (fd < 0) {
@@ -1037,6 +1056,12 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
     return true;
 }
 
+std::optional<uint64_t> Buffer::serialized_size(std::string &error, bool *unsupported, bool continuation) const {
+    std::string bytes;
+    if (!serialize(bytes, error, unsupported, continuation)) return std::nullopt;
+    return bytes.size();
+}
+
 static const char *ending_name(char tag) {
     return tag == Buffer::lf ? "LF" : tag == Buffer::cr ? "CR" : "CRLF";
 }
@@ -1065,8 +1090,9 @@ bool Document::dirty(const Buffer &buffer) const {
 // The durable snapshot contains both the submitted revision and the live
 // editor buffer. A retry never serializes newer edits as the old submission.
 static StoreResult finish_publication(Document &doc, const Directory &dir, std::shared_ptr<Publication> attempt,
-                                      const Buffer &live, RecoveryStore &store, std::string &error, SaveIssue &issue,
+                                      const Buffer &live, RecoveryStore &store, std::string &error, FileJob &job,
                                       bool sync_only = false) {
+    auto &issue = job.issue;
     doc.unresolved = attempt;
     issue.needed = 0;
     issue.phase = SavePhase::Publish;
@@ -1106,6 +1132,24 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
             if (!checkpoint()) return StoreResult::InspectPending;
         }
         if (reconcile(dir, *attempt, error) != StoreResult::NotPublished) return StoreResult::InspectPending;
+        if (job.superseded()) {
+            // Retire the durable intent before removing its sibling. A queued
+            // checkpoint can then record the newer edit without reviving it.
+            doc.unresolved.reset();
+            if (!store.publish(doc, live, error)) {
+                doc.unresolved = attempt;
+                return StoreResult::InspectPending;
+            }
+            dir.publish(attempt->temporary, nullptr, attempt->staged);
+            error = "Document changed during save. Choose the destination again.";
+            return StoreResult::Conflict;
+        }
+        if (access(dir.path.c_str(), W_OK | X_OK) ||
+            (target.state == FileResult::Ok && access(target.path.c_str(), W_OK))) {
+            issue.cause = errno;
+            report_save_error(issue.cause, "Publication denied", error);
+            return StoreResult::InspectPending;
+        }
         bool renamed = dir.publish(attempt->temporary, target.path.c_str(), attempt->staged,
                                    target.state == FileResult::Ok ? &target.version : nullptr, nullptr, nullptr, &store,
                                    nullptr, attempt->guarded_parent ? &*attempt->guarded_parent : nullptr);
@@ -1178,7 +1222,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         }
         const bool barrier_only = job.batch && unresolved->recreates() &&
             job.batch->entries.at(job.batch_index).choice != SaveBatch::Choice::Recreate;
-        return finish_publication(*this, dir, std::make_shared<Publication>(*unresolved), buffer, store, error, issue,
+        return finish_publication(*this, dir, std::make_shared<Publication>(*unresolved), buffer, store, error, job,
                                   sync_only_retry || publication_barrier || barrier_only);
     }
     std::string text;
@@ -1186,6 +1230,10 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     if (!buffer.serialize(text, error, &unsupported))
         return unsupported ? StoreResult::Unrepresentable : StoreResult::Rejected;
     issue.needed = text.size();
+    if (job.superseded() || (job.approved_bytes && *job.approved_bytes != text.size())) {
+        error = "Document changed. Choose the destination again.";
+        return StoreResult::Conflict;
+    }
     if (target.state == FileResult::Unavailable && target.read_error) {
         issue.cause = target.read_error;
         if (issue.protected_destination()) {
@@ -1232,6 +1280,11 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     auto attempt = std::make_shared<Publication>();
     auto result = prepare_file(dir, target, text, buffer, *attempt, error, &issue);
     if (result != StoreResult::NotPublished) return result;
+    if (job.superseded()) {
+        dir.publish(attempt->temporary, nullptr, attempt->staged);
+        error = "Document changed during save. Choose the destination again.";
+        return StoreResult::Conflict;
+    }
     if (split_link || recreate) attempt->guarded_parent = parent_info.identity;
     if ((rescue || recreate) && job.batch && !job.batch->stage_creation(job, *attempt, error)) {
         issue.account(SavePhase::Batch, errno, job.batch->pending.bytes.size());
@@ -1241,6 +1294,11 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     if (rescue) {
         // Emergency export remains possible even when HOME is full/read-only.
         // It can only create a new name and never consumes the pending save.
+        if (job.superseded() || (job.selection && job.selection->conflict())) {
+            dir.publish(attempt->temporary, nullptr, attempt->staged);
+            error = "Document or destination changed. Choose another name.";
+            return StoreResult::Conflict;
+        }
         job.copy_intent = attempt;
         issue.phase = SavePhase::Publish;
         issue.needed = 0;
@@ -1258,7 +1316,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         return synced;
     }
     if (target.path == path) attempt->previous = baseline.encoding;
-    return finish_publication(*this, dir, std::move(attempt), buffer, store, error, issue);
+    return finish_publication(*this, dir, std::move(attempt), buffer, store, error, job);
 }
 
 namespace {
@@ -4534,6 +4592,14 @@ StoreResult export_range(FileJob &job) {
         error = stale_preview;
         return StoreResult::Conflict;
     }
+    if (!job.approved_bytes) {
+        error = "Measure the range again before exporting.";
+        return StoreResult::Rejected;
+    }
+    if (int code = staging_error(dir, *job.approved_bytes)) {
+        report_save_error(code, "Cannot stage export", error);
+        return StoreResult::Rejected;
+    }
     std::string temporary;
     int fd = dir.temporary(temporary, ".szpontedit-");
     if (fd < 0) {
@@ -4567,7 +4633,7 @@ StoreResult export_range(FileJob &job) {
             return false;
         }
         if (!stream_range(reader, range, fd, RangePass::Verify, verified, error)) return false;
-        if (written != verified) { error = "Export size mismatch."; return false; }
+        if (written != verified || written != *job.approved_bytes) { error = "Export size mismatch."; return false; }
         return true;
     };
     bool ok = prepare();
@@ -4601,7 +4667,7 @@ StoreResult publish_export(FileJob &job, ExportProgress &progress, const Directo
     };
     file_version_t now{};
     auto running = ExportProgress::Running;
-    if (!progress.state.compare_exchange_strong(running, ExportProgress::Publishing)) {
+    if (job.superseded() || !progress.state.compare_exchange_strong(running, ExportProgress::Publishing)) {
         error = "Export cancelled.";
         return discard();
     }
@@ -5306,8 +5372,8 @@ void preview_patch(FileJob &job) {
 StoreResult export_patch(FileJob &job) {
     const auto &doc = *job.base;
     const auto &picked = *job.selection;
-    auto current = [&]() { return doc.inspect() == job.inspection; };
-    if (!job.patch_bytes || picked.path == doc.path || !current() ||
+    auto current = [&]() { return doc.inspect() == job.inspection && !job.superseded(); };
+    if (!job.patch_bytes || job.approved_bytes != job.patch_bytes->size() || picked.path == doc.path || !current() ||
         (same_generation(doc.parent, picked.parent) &&
          picked.path.substr(picked.path.rfind('/') + 1) == doc.path.substr(doc.path.rfind('/') + 1)) ||
         (picked.version && (same_generation(*picked.version, doc.version) ||
@@ -5701,15 +5767,14 @@ static bool rescue_size(SaveBatch::Entry &e, Recovery &pin) {
     e.copy_problem.clear();
     e.output_bytes.reset();
     if (e.image.empty() && e.draft && !e.base) e.image = BatchJournal::freeze(e.draft->document, e.draft->buffer);
-    std::string bytes;
     if (!BatchJournal::thaw(e, pin) || fingerprint(pin.buffer.text) != e.record.text ||
         unsigned(pin.buffer.encoding) != e.record.encoding || unsigned(pin.buffer.preferred) != e.record.ending ||
-        fingerprint(pin.buffer.metadata()) != e.record.metadata || !pin.buffer.serialize(bytes, e.copy_problem)) {
+        fingerprint(pin.buffer.metadata()) != e.record.metadata) {
         if (e.copy_problem.empty()) e.copy_problem = "Pinned revision unavailable";
         return false;
     }
-    e.output_bytes = bytes.size();
-    return true;
+    e.output_bytes = pin.buffer.serialized_size(e.copy_problem);
+    return e.output_bytes.has_value();
 }
 
 // Before navigation the destination strings are unknown. Once a folder is
@@ -6514,6 +6579,11 @@ static bool resume_save(FileJob &job) {
         if (sync_only && state != StoreResult::SyncPending) return false;
         if (job.rescue) {
             issue = {0, SavePhase::Publish, dir.path, dir.id, 0, PublicationState::Prepared};
+            if (state == StoreResult::NotPublished && (job.superseded() || access(dir.path.c_str(), W_OK | X_OK))) {
+                if (!job.superseded()) issue.cause = errno;
+                job.error = "Document or write access changed. Review the copy destination.";
+                return false;
+            }
             if (state == StoreResult::NotPublished && !dir.publish(intent->temporary, job.path.c_str(), intent->staged)) {
                 issue.cause = errno;
                 job.result = StoreResult::Rejected;
@@ -6553,6 +6623,11 @@ static bool resume_save(FileJob &job) {
 }
 
 void FileJob::run() {
+    if (superseded()) {
+        result = StoreResult::Conflict;
+        error = "Document changed. Choose the destination again.";
+        return;
+    }
     if (op == Operation::Save && resuming && !resume_save(*this)) return;
     if (external && !(base->inspect() == *external)) {
         if (op == Operation::Save) result = StoreResult::Conflict;
@@ -6593,9 +6668,8 @@ void FileJob::run() {
         }
         if (const auto &attempt = base->unresolved)
             different_prepared = attempt->submitted.text != buffer.text || attempt->submitted.metadata() != buffer.metadata();
-        std::string bytes;
         bool unsupported;
-        if (buffer.serialize(bytes, error, &unsupported)) output_bytes = bytes.size();
+        if (auto size = buffer.serialized_size(error, &unsupported)) output_bytes = *size;
         else if (unsupported) result = StoreResult::Unrepresentable;
         break;
     }

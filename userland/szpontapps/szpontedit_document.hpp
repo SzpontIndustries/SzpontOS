@@ -120,6 +120,8 @@ struct Buffer {
     bool valid_edit(std::string &error) const;
     bool serialize(std::string &bytes, std::string &error, bool *unrepresentable = nullptr,
                    bool continuation = false) const;
+    std::optional<uint64_t> serialized_size(std::string &error, bool *unrepresentable = nullptr,
+                                            bool continuation = false) const;
     std::string format() const;
     std::string metadata() const;
     void restore_metadata(std::string_view data);
@@ -549,6 +551,10 @@ struct FileJob {
     std::shared_ptr<std::atomic_bool> cancelled;
     std::shared_ptr<RangeExport> range;
     size_t output_bytes{}, workspace_bytes{};
+    // Picker approval belongs to one revision, including a zero-byte document.
+    std::optional<uint64_t> approved_bytes;
+    std::shared_ptr<std::atomic_bool> obsolete;
+    bool superseded() const { return obsolete && obsolete->load(); }
     bool different_prepared{};
     MoveRequest move;
     std::unique_ptr<CollectionExport> collection;
