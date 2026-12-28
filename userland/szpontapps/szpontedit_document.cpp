@@ -4721,6 +4721,23 @@ bool UnifiedPatch::apply(FileJob &job, bool preview) const {
     return true;
 }
 
+size_t SaveBatch::recovery_cost(const Document &doc, const Buffer &buffer) {
+    size_t total = 0;
+    for (size_t part : {buffer.text.size(), buffer.endings.size(), doc.saved.size(), doc.baseline.text.size()}) {
+        if (part > size_t(-1) - total) return size_t(-1);
+        total += part;
+    }
+    return total;
+}
+
+std::string SaveBatch::Results::summary() const {
+    auto text = std::to_string(saved) + (saved == 1 ? " revision saved" : " revisions saved");
+    if (copies) text += ", " + std::to_string(copies) + (copies == 1 ? " separate copy" : " separate copies");
+    if (resolved) text += ", " + std::to_string(resolved) + " resolved";
+    if (skipped) text += ", " + std::to_string(skipped) + " skipped";
+    return text;
+}
+
 SaveBatch::~SaveBatch() {
     if (lock >= 0) close(lock);
 }
@@ -5186,7 +5203,7 @@ void SaveBatch::rescue(FileJob &job) {
 }
 
 void SaveBatch::inspect() {
-    size_t remaining = budget;
+    Allowance allowance;
     for (auto &e : entries) {
         auto &r = e.record;
         e.state = r.saved ? State::Saved : r.skipped ? State::Skipped : State::Unavailable;
@@ -5199,6 +5216,8 @@ void SaveBatch::inspect() {
             if (!BatchJournal::thaw(e, *pin) || r.text != fingerprint(pin->buffer.text) ||
                 r.metadata != fingerprint(pin->buffer.metadata()) || !r.copy ||
                 folder(e.destination) != rescue_folder || confirm_copy(e, pin->buffer, error)) continue;
+            e.cost = recovery_cost(pin->document, pin->buffer);
+            if (!allowance.take(e.cost)) continue;
             pin->detach();
             e.draft = std::move(pin);
             e.store = std::make_shared<RecoveryStore>();
@@ -5294,10 +5313,9 @@ void SaveBatch::inspect() {
             }
         }
         if (r.saved) continue; // A newer draft belongs to ordinary recovery.
-        size_t cost = buffer.text.size() + buffer.endings.size() + doc.saved.size() + doc.baseline.text.size();
+        e.cost = recovery_cost(doc, buffer);
         // The single in-flight intent is additional to the accepted tab budget.
-        if (cost > remaining) continue;
-        remaining -= cost;
+        if (!allowance.take(e.cost)) continue;
         const bool unchanged = e.path.empty() ? doc.path.empty() && draft->detached_path.empty() :
             readable && doc.path == e.path && r.target.compare(disk) == DiskChange::Unchanged &&
             doc.saved == disk.saved && !draft->disk;
@@ -5364,7 +5382,19 @@ bool SaveBatch::bind_revision(FileJob &job) {
         r.text == fingerprint(job.buffer.text) && r.metadata == fingerprint(job.buffer.metadata()) &&
         entry.path == doc.path && same_version(r.target.version, doc.version) &&
         (entry.destination.empty() ? entry.path : entry.destination) == job.path) return true;
+    // A merge on Resume can grow the accepted image. Keep the previous
+    // journal recoverable if the new revision no longer fits alongside it.
+    const size_t cost = recovery_cost(doc, job.buffer);
+    Allowance allowance;
+    for (const auto &other : entries) {
+        if (other.record.saved || other.record.skipped) continue;
+        if (!allowance.take(&other == &entry ? cost : other.cost)) {
+            job.error = "Revision exceeds batch recovery space. Skip and save separately.";
+            return false;
+        }
+    }
     if (!job.store->checkpoint(doc, job.buffer, job.error)) return false;
+    entry.cost = cost;
     const auto name = job.store->session_name();
     if (name.size() != sizeof(r.session)) return recovery_error(job.error, "batch session", EINVAL);
     std::memcpy(r.session, name.data(), sizeof(r.session));

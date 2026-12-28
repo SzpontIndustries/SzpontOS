@@ -9,6 +9,24 @@ namespace SzpontEdit {
 struct SaveBatch {
     static constexpr size_t budget = 32 * 1024 * 1024;
     static constexpr size_t manifest_limit = budget + session_limit * 10240;
+    static size_t recovery_cost(const Document &doc, const Buffer &buffer);
+    struct Allowance {
+        size_t remaining{budget}, count{};
+        bool take(size_t cost) {
+            if (cost > remaining || count >= session_limit) return false;
+            remaining -= cost;
+            ++count;
+            return true;
+        }
+    };
+    struct Results {
+        size_t saved{}, copies{}, skipped{}, resolved{};
+        void published(bool copy) {
+            if (copy) ++copies;
+            else ++saved;
+        }
+        std::string summary() const;
+    };
     enum class State { Pending, Saved, Changed, Unavailable, Skipped };
     enum class Choice { Skip, Resume, Copy, Review, Keep };
     struct Record {
@@ -19,6 +37,7 @@ struct SaveBatch {
     };
     struct Entry {
         Record record{};
+        size_t cost{}; // In memory only; recomputed on recovery.
         std::string path;
         // The two rolling recovery slots can both advance while another
         // tab is being saved. Keep the accepted revision independently.
