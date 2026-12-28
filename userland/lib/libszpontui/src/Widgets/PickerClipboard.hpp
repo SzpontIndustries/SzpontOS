@@ -4,7 +4,7 @@ struct PickerClipboard : Widget {
     Window_X11 owner{};
     std::vector<CollectedDocument> documents;
     std::string message;
-    bool multiple{};
+    bool multiple{}, dropped{};
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<Button> cancel{std::make_shared<Button>(picker_text("Cancel"))};
     std::shared_ptr<Button> use{std::make_shared<Button>(picker_text("Open"))};
@@ -47,7 +47,8 @@ struct PickerClipboard : Widget {
         const auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
         Rect line{ui_px(12), ui_px(8), width() - ui_px(24), ui_px(30)};
-        p.draw_text(line, multiple ? picker_text("Clipboard documents") : picker_text("Choose one document"), theme.title_font(), theme.text_primary());
+        auto title = dropped ? picker_text("Review") : multiple ? picker_text("Clipboard documents") : picker_text("Choose one document");
+        p.draw_text(line, title, theme.title_font(), theme.text_primary());
         line.y += line.height;
         p.draw_text(line, message, theme.caption_font(), theme.text_secondary());
     }

@@ -158,6 +158,7 @@ protected:
 private:
     template<class Control> struct NavigationInput;
     struct Content;
+    bool drop_files(const std::vector<std::string> &paths);
     std::shared_ptr<Content> content_;
 };
 
