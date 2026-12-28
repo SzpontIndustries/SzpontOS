@@ -242,6 +242,7 @@ static std::string probe_document(const std::string &path, bool text_name, int &
     if (jpeg_header(buf, n, size)) return "image/jpeg";
     if (bmp_header(buf, n, size)) return "image/bmp";
     std::string_view sample(reinterpret_cast<const char *>(buf), n);
+    if (CalcWork::has_header(sample)) return XdgRegistry::calc_work_mime;
     if (sample.substr(0, XdgRegistry::settings_header.size()) == XdgRegistry::settings_header)
         return XdgRegistry::settings_mime;
     if (sample.substr(0, 4) == "\177ELF" || (sample.substr(0, 2) == "MZ" && n >= 64 && buf[2] < 32)) return {};
@@ -442,7 +443,8 @@ std::string_view XdgRegistry::document_parent(std::string_view mime) {
 
 const std::vector<std::string> &XdgRegistry::document_types() {
     static const auto types = [] {
-        std::vector<std::string> result{"text/plain", "image/png", "image/jpeg", "image/bmp", "inode/directory", settings_mime};
+        std::vector<std::string> result{"text/plain", "image/png", "image/jpeg", "image/bmp", "inode/directory",
+                                        settings_mime, calc_work_mime};
         const auto &db = mime_db();
         std::set<std::string> seen(result.begin(), result.end());
         for (const auto &format : text_formats) {
@@ -485,11 +487,12 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     if (ext == ".desktop") return {};
     const auto &db = mime_db();
     auto named = db.match(name.substr(name.rfind('/') + 1));
-    if (named == calc_mime || named == "application/x-desktop" || named == "application/x-executable" ||
+    if (named == calc_mime || named == calc_work_mime || named == "application/x-desktop" || named == "application/x-executable" ||
         named == "application/x-sharedlib" || named.compare(0, 6, "inode/") == 0) named.clear();
     if (named.empty()) named = db.canonical(named_text_type(name, ext));
     if (probe_path.empty()) {
         if (ext == ".szsettings") return settings_mime;
+        if (ext == ".szwork") return calc_work_mime;
         if (ext == ".png") return "image/png";
         if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
         if (ext == ".bmp") return "image/bmp";
@@ -499,7 +502,7 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     bool text = family.back() == "text/plain";
     auto detected = probe_document(probe_path, text, error);
     if (detected.empty() || detected == "inode/directory" || detected == settings_mime || detected == calc_mime ||
-        detected == "image/png" || detected == "image/jpeg" || detected == "image/bmp") return detected;
+        detected == calc_work_mime || detected == "image/png" || detected == "image/jpeg" || detected == "image/bmp") return detected;
     if (detected == "application/octet-stream" || detected == "text/plain") {
         if (named.empty() || named == "image/png" || named == "image/jpeg" || named == "image/bmp" ||
             named == "image/gif" || named == "image/webp" || named == "application/pdf" ||
@@ -2343,7 +2346,7 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
     if (positions) {
         args = {"/usr/bin/szpontedit", "--positions0-from=-"};
     } else if (approved) {
-        // %f consumes exactly one worksheet. Never attach a collection to
+        // %f consumes one worksheet or working copy. Never attach a collection to
         // an argv that expanded only its first path.
         if (receiver == XdgApp::Receiver::Calculator &&
             (approved->size() != 1 || args.size() != 2 || args.back() != approved->front().path)) {

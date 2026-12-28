@@ -15,6 +15,19 @@ namespace SzpontUI { struct X11Startup; }
 
 namespace SzpontDesktop {
 
+// SZWORK01 embeds an SZCALC06 snapshot with a little-endian flags word.
+// Only identify the envelope here; Calc validates the payload and checksum.
+namespace CalcWork {
+inline constexpr std::string_view magic = "SZWORK01";
+inline constexpr std::string_view snapshot = "SZCALC06";
+inline bool has_header(std::string_view bytes) {
+    constexpr auto flags = magic.size() + snapshot.size();
+    return bytes.size() >= flags + 8 && bytes.substr(0, magic.size()) == magic &&
+           bytes.substr(magic.size(), snapshot.size()) == snapshot &&
+           bytes.substr(flags + 1, 7).find_first_not_of('\0') == bytes.npos;
+}
+} // namespace CalcWork
+
 // Shared by the bounded MIME probe and the full editor decoder. A sample
 // may include lookahead bytes; never start another scalar in the lookahead.
 namespace Utf16 {
@@ -183,6 +196,7 @@ public:
     static constexpr const char *settings_mime = "application/x-szpont-settings";
     static constexpr std::string_view settings_header = "SzpontSettings/1\n";
     static constexpr const char *calc_mime = "application/x-szpontcalc";
+    static constexpr const char *calc_work_mime = "application/x-szpontcalc-work";
     static constexpr std::string_view calc_header = "SzpontCalc 1";
     static const std::vector<std::string> &document_types();
     static std::string_view document_parent(std::string_view mime);

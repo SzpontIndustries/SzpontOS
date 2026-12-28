@@ -765,10 +765,10 @@ private:
         refresh_history();
     }
 
-    Action open_conflict(std::string path) {
-        return [this, path = std::move(path)] {
+    Action open_conflict(std::string path, bool work_only = false) {
+        return [this, path = std::move(path), work_only] {
             dialog_->present("Worksheet or folder changed", "Inspect the current file before opening it?\n" + path,
-                             "Inspect", [this, path] { open_sheet({path, {}, std::nullopt}, true); });
+                             "Inspect", [this, path, work_only] { open_sheet({path, {}, std::nullopt}, true, {}, work_only); });
         };
     }
 
@@ -824,16 +824,22 @@ private:
                     double value;
                     return Expression(text).evaluate(value);
                 })) return [this] { report("Invalid, incomplete or unsupported working copy."); };
-                return [this, generation, target, next = std::move(next), plan = std::move(plan)]() mutable {
+                return [this, generation, target, inspect, next = std::move(next), plan = std::move(plan)]() mutable {
                     if (generation != generation_) return report("Local edits kept. Open again.");
-                    install_work(std::move(next), target, std::move(plan));
+                    if (!inspect) return install_work(std::move(next), target, std::move(plan));
+                    auto message = "Import this version as an untitled worksheet?\n" + target.path;
+                    dialog_->present("Current working copy", message, "Import",
+                        [this, generation, target, next = std::move(next), plan = std::move(plan)]() mutable {
+                            if (generation != generation_) return report("Local edits kept. Open again.");
+                            install_work(std::move(next), target, std::move(plan));
+                        });
                 };
             }
             next.target = std::move(target);
             if (error.empty()) error = bytes.size() > CalcDocument::max_bytes ? "Worksheet exceeds size limit." : next.parse(bytes, line);
             Action conflict;
             if (next.target.version && !CalcDocument::current(next.target))
-                conflict = open_conflict(next.target.path);
+                conflict = open_conflict(next.target.path, work_only);
             return [this, generation, error, line, inspect, conflict, from, next = std::move(next)]() mutable {
                 if (generation != generation_) return report("Local edits kept. Open again.");
                 if (conflict) return conflict();

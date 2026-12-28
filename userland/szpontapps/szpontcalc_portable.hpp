@@ -4,12 +4,13 @@
 #pragma once
 
 #include "szpontcalc_recovery.hpp"
+#include "XdgApp.hpp"
 
 namespace CalcDocument::Portable {
 
 // Version 1 wraps a canonical SZCALC06 snapshot (x86-64 little endian).
 // The outer checksum covers input, rows and merge data as well as history.
-constexpr std::string_view magic = "SZWORK01";
+using SzpontDesktop::CalcWork::magic;
 constexpr size_t limit = magic.size() + max_snapshot_bytes + sizeof(size_t);
 
 inline void detach(Snapshot &copy) {
@@ -34,8 +35,7 @@ inline std::string encode(Snapshot copy) {
 
 template<class ValidateRow, class ValidateExpression>
 bool decode(const std::string &bytes, Snapshot &out, Merge &plan, ValidateRow valid, ValidateExpression expression) {
-    if (bytes.size() > limit || bytes.size() < magic.size() + 8 + sizeof(size_t) ||
-        bytes.compare(0, magic.size(), magic) || bytes.compare(magic.size(), 8, "SZCALC06")) return false;
+    if (bytes.size() > limit || !SzpontDesktop::CalcWork::has_header(bytes)) return false;
     auto end = bytes.size() - sizeof(size_t);
     size_t checksum;
     std::memcpy(&checksum, bytes.data() + end, sizeof(checksum));
