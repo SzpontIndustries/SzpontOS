@@ -142,7 +142,7 @@ private:
 };
 
 struct Worksheet : CalcDocument::Snapshot {
-    static std::string preview_file(CalcDocument::TextTransfer &data) {
+    static std::string preview_file(CalcDocument::TextTransfer &data, bool *native = nullptr) {
         return CalcDocument::preview_text(data, [](const auto &text, auto &result) -> Msg::Message {
             Expression parser(text);
             double value;
@@ -154,7 +154,7 @@ struct Worksheet : CalcDocument::Snapshot {
             double value;
             if (!decimal(text.c_str(), end, value) || *end) return {};
             return format_result(value);
-        });
+        }, native);
     }
 
     static bool valid_result(const CalcDocument::Record &row) {
@@ -373,7 +373,7 @@ class ReviewList final : public RowList {
 public:
     std::optional<CalcDocument::TextTransfer> transfer;
     std::vector<size_t> export_marks;
-    bool clipboard{};
+    bool clipboard{}, launched_import{};
     bool importing() const { return clipboard || transfer->source.version.has_value(); }
     bool exporting_rows() const { return transfer && !transfer->rows.empty() && !importing(); }
 private:
@@ -564,9 +564,13 @@ public:
             return true;
         });
         Application::instance()->watch_fd(io_.fd(), [this] { io_.dispatch(); });
-        if (!target.path.empty()) open_sheet(std::move(target));
+        if (CalcDocument::exchange_document(target.path)) {
+            review_->launched_import = true;
+            choose_encoding(std::move(target));
+            preview_encoding();
+        } else if (!target.path.empty()) open_sheet(std::move(target));
         refresh_title();
-        startup_drafts_ = busy();
+        startup_drafts_ = busy() || review_->is_visible();
         if (!startup_drafts_) drafts(true);
         auto monitor = Application::instance()->set_interval(200, [this] {
             if (!busy() && !review_->is_visible()) check_handoffs();
@@ -872,6 +876,11 @@ private:
     }
 
     void refresh_title() {
+        if (review_->launched_import) {
+            const auto &path = review_->transfer->source.path;
+            window()->set_title(std::string(Msg::import_label()) + " · " + path.substr(path.rfind('/') + 1) + Msg::calculator_detail());
+            return;
+        }
         auto &target = sheet_.target;
         auto name = target.path.empty() ? Msg::untitled() : target.path.substr(target.path.rfind('/') + 1);
         if (sheet_.conflict == CalcDocument::BindingConflict::Missing) name += Msg::missing();
@@ -1105,6 +1114,10 @@ private:
         review_->transfer.reset();
         review_->export_marks.clear();
         review_->clipboard = false;
+        if (review_->launched_import) {
+            review_->launched_import = false;
+            refresh_title();
+        }
         batch_.reset();
         locating_ = false;
         comparing_ = false;
@@ -2076,11 +2089,12 @@ private:
         const auto &data = *review_->transfer;
         if (review_->exporting_rows()) heading_ += std::string(data.csv ? " · " : " · TXT/TSV: ") + data.format_name();
         if (data.csv) heading_ += " · " + data.csv->description();
+        if (data.tsv_point) heading_ += tsv_description(data.tsv_point);
         if (data.invalid) heading_ += " · " + Msg::invalid(data.invalid);
         if (data.mismatches) heading_ += " · " + std::to_string(data.mismatches) + Msg::recalculated_count();
         heading_ += Msg::ctrl_a_all_valid();
         actions_[0]->set_enabled(count != 0);
-        actions_[1]->set_enabled(count != 0);
+        actions_[1]->set_enabled(review_->launched_import || count != 0);
         if (review_->exporting_rows()) tools_[6]->set_enabled(count != 0 && !working_);
         update();
     }
@@ -2098,13 +2112,23 @@ private:
         show_review(review_->transfer->entries(), {}, importing ? Msg::append() : csv ? "CSV…" : Msg::export_txt_prompt(),
                     importing ? Msg::replace_prompt() : csv ? "TXT/TSV" : Msg::export_tsv_prompt(),
                     importing || csv ? Msg::clear_selection() : "CSV…", relabel);
-        if (!importing && !relabel) {
+        if (review_->launched_import) {
+            actions_[0]->set_text(Msg::import_new());
+            actions_[1]->set_text(Msg::cancel());
+            if (!relabel) {
+                std::vector<size_t> valid;
+                const auto &rows = review_->transfer->rows;
+                for (size_t i = 0; i < rows.size(); ++i)
+                    if (!rows[i].result.empty()) valid.push_back(i);
+                review_->restore_marks(valid);
+            }
+        } else if (!importing && !relabel) {
             if (!review_->export_marks.empty()) {
                 review_->set_selected(static_cast<int>(review_->export_marks.front()));
                 review_->restore_marks(review_->export_marks);
             } else review_->set_selected(-1);
         }
-        actions_[3]->set_text(review_->clipboard ? Msg::cancel() : csv ? "Format…" : Msg::encoding_prompt());
+        actions_[3]->set_text(review_->clipboard ? Msg::cancel() : csv || review_->transfer->tsv_point ? "Format…" : Msg::encoding_prompt());
         transfer_heading();
     }
 
@@ -2361,6 +2385,10 @@ private:
     static constexpr Format export_formats_[]{{Encoding::Utf8, false}, {Encoding::Utf8, true},
         {Encoding::Utf16LE, true}, {Encoding::Utf16BE, true}, {Encoding::Windows1250, false}, {Encoding::Iso88592, false}};
 
+    static std::string tsv_description(char point) {
+        return std::string(CalcDocument::polish() ? " · TSV · liczby: 1" : " · TSV · numbers: 1") + point + "25";
+    }
+
     void csv_options() {
         heading_ = review_->transfer->csv->description() +
             (CalcDocument::polish() ? " · wyrażenie / wynik · wybierz kodowanie" : " · expression / result · choose encoding");
@@ -2370,12 +2398,14 @@ private:
     }
 
     void choose_encoding(CalcDocument::Target source = {}, Encoding previous = Encoding::Auto, bool bom = false,
-                         std::optional<CalcDocument::CsvFormat> csv = {}) {
+                         std::optional<CalcDocument::CsvFormat> csv = {}, char tsv_point = 0) {
         if (review_->exporting_rows()) remember_export_marks();
         auto &data = review_->transfer.emplace();
         data.source = std::move(source);
         data.csv = csv;
         if (!data.csv && CalcDocument::import_suffix(data.source.path, ".csv")) data.csv.emplace();
+        if (review_->launched_import && !data.csv)
+            data.tsv_point = tsv_point ? tsv_point : CalcDocument::polish_numbers() ? ',' : '.';
         review_->set_multiple(false);
         encoding_view(false, previous, bom);
     }
@@ -2402,6 +2432,12 @@ private:
         actions_[1]->set_enabled(movable);
         actions_[2]->set_enabled(false);
         if (review_->transfer->csv) csv_options();
+        if (auto point = review_->transfer->tsv_point) {
+            heading_ += tsv_description(point);
+            actions_[2]->set_text(Msg::decimal_mark());
+            actions_[2]->set_enabled(true);
+        }
+        if (review_->launched_import) actions_[3]->set_text(Msg::cancel());
     }
 
     void import_text() {
@@ -2425,6 +2461,7 @@ private:
         CalcDocument::TextTransfer data;
         data.source = review_->transfer->source;
         data.csv = review_->transfer->csv;
+        data.tsv_point = review_->transfer->tsv_point;
         const auto &formats = review_->importing() ? import_formats_ : export_formats_;
         if (static_cast<size_t>(index) >= std::size(formats)) return;
         data.encoding = formats[index].encoding;
@@ -2432,11 +2469,40 @@ private:
         if (!review_->importing()) {
             return show_export(std::move(data));
         }
-        command([this, data = std::move(data)](CalcDocument::Draft &) mutable -> Action {
-            auto error = Worksheet::preview_file(data);
+        command([this, data = std::move(data), launched = review_->launched_import](CalcDocument::Draft &) mutable -> Action {
+            auto requested = data.encoding;
+            if (launched && !current_exchange(data.source)) return [this, requested] { changed_import(requested); };
+            bool native = false;
+            auto error = Worksheet::preview_file(data, launched ? &native : nullptr);
+            if (launched && !current_exchange(data.source)) return [this, requested] { changed_import(requested); };
+            if (native) return [this, source = data.source] {
+                end_review();
+                open_sheet(source);
+            };
             if (!error.empty()) return [this, error] { dialog_->present(Msg::cannot_preview(), error, "OK", {}); };
             return [this, data = std::move(data)]() mutable { show_transfer(std::move(data)); };
         }, true);
+    }
+
+    static bool current_exchange(const CalcDocument::Target &file) {
+        return CalcDocument::local_import_path(file.path) && CalcDocument::check_picked_target(file).empty() &&
+               CalcDocument::observe(file.path).matches(file);
+    }
+
+    void changed_import(Encoding encoding) {
+        const auto &data = *review_->transfer;
+        dialog_->present(Msg::cannot_preview(), std::string(Msg::changed_import()) + "\n" + data.source.path,
+            Msg::reload(), [this, path = data.source.path, encoding, csv = data.csv, point = data.tsv_point] {
+                command([this, path, encoding, csv, point](CalcDocument::Draft &) -> Action {
+                    CalcDocument::Target source{path, {}, {}};
+                    auto error = CalcDocument::SheetImport::pin(source);
+                    if (!error.empty()) return [this, error] { dialog_->present(Msg::cannot_preview(), error, "OK", {}); };
+                    return [this, source, encoding, csv, point] {
+                        choose_encoding(source, encoding, false, csv, point);
+                        preview_encoding();
+                    };
+                }, true);
+            });
     }
 
     void apply_import(std::vector<CalcDocument::Record> rows, bool replace) {
@@ -2450,17 +2516,21 @@ private:
             if (sheet_.target.version) sources.push_back(sheet_.target);
         }
         else if (!review_->clipboard) sources.push_back(review_->transfer->source);
-        command([this, batch = batch_, sources = std::move(sources), next = sheet_, rows = std::move(rows), replace, restoring]
+        bool launched = review_->launched_import;
+        command([this, batch = batch_, sources = std::move(sources), next = launched ? Worksheet{} : sheet_,
+                 rows = std::move(rows), replace, restoring, launched]
                 (CalcDocument::Draft &draft) mutable -> Action {
             size_t count = next.records.size();
             size_t last = rows.empty() ? 0 : (replace ? 0 : count) + rows.size() - 1;
             if (!next.history.replace(next, replace ? 0 : count, replace ? count : 0, std::move(rows), next.selection, last))
                 return [this] { dialog_->present(Msg::worksheet_limit(), Msg::select_fewer_calculations(), "OK", {}); };
             next.input = next.records.empty() ? "" : next.records.back().result;
-            auto status = batch && !batch->current_inputs() ? CalcDocument::BindingResult::Stale :
-                          CalcDocument::commit_import(draft, next, sources);
+            bool stale = (batch && !batch->current_inputs()) || (launched && !current_exchange(sources.front()));
+            auto status = stale ? CalcDocument::BindingResult::Stale : CalcDocument::commit_import(draft, next, sources);
             return [this, status, restoring, next = std::move(next)]() mutable {
                 using CalcDocument::BindingResult;
+                if (review_->launched_import && status == BindingResult::Stale)
+                    return changed_import(review_->transfer->encoding);
                 if (restoring && status == BindingResult::Stale) {
                     end_review();
                     return compare();
@@ -2960,12 +3030,14 @@ private:
         if (invalid) message += (CalcDocument::polish() ? "Pominąć niereprezentowalne wiersze: " :
                                 "Skip unrepresentable rows: ") + std::to_string(invalid) + "?\n";
         if (replace) message += Msg::replace_all_worksheet_rows_with() + std::to_string(rows.size()) + Msg::selected_calculations();
-        dialog_->present("CSV", message, replace ? Msg::replace() : Msg::append(),
+        dialog_->present(review_->launched_import && !review_->transfer->csv ? "TSV" : "CSV", message,
+            review_->launched_import ? Msg::import_new() : replace ? Msg::replace() : Msg::append(),
             [this, rows = std::move(rows), replace]() mutable { apply_import(std::move(rows), replace); });
     }
 
     void transfer_action(int index) {
         if (review_->transfer->rows.empty()) return preview_encoding();
+        if (review_->launched_import && index == 1) return end_review();
         const auto &data = *review_->transfer;
         if (!review_->importing()) {
             if (!data.csv && index == 2) return choose_encoding({}, data.encoding, data.utf8_bom, CalcDocument::CsvFormat{});
@@ -2986,7 +3058,7 @@ private:
         for (int i : review_->selected_indices()) rows.push_back(review_->transfer->rows[i]);
         if (rows.empty()) return;
         if (!review_->importing()) return export_selection(std::move(rows), index == 1);
-        if (data.csv) {
+        if (data.csv || review_->launched_import) {
             size_t changes = std::count_if(rows.begin(), rows.end(), [](const auto &row) { return row.corrected_line != 0; });
             return confirm_csv(std::move(rows), index == 1, changes, data.invalid);
         }
@@ -2999,6 +3071,12 @@ private:
 
     void review_action(int index) {
         if (busy()) return;
+        if (index == 2 && review_->transfer && review_->transfer->rows.empty() && review_->transfer->tsv_point) {
+            auto &point = review_->transfer->tsv_point;
+            point = point == ',' ? '.' : ',';
+            encoding_view(true);
+            return update();
+        }
         if (index == 2 && review_->transfer && review_->transfer->rows.empty() && review_->transfer->csv) {
             review_->transfer->csv->cycle();
             return csv_options();
@@ -3011,7 +3089,7 @@ private:
             }
             if (review_->transfer && !review_->clipboard && !review_->transfer->rows.empty()) {
                 const auto &data = *review_->transfer;
-                return choose_encoding(data.source, data.encoding, data.utf8_bom, data.csv);
+                return choose_encoding(data.source, data.encoding, data.utf8_bom, data.csv, data.tsv_point);
             }
             return end_review();
         }
@@ -3452,6 +3530,16 @@ int main(int argc, char **argv) {
         target = {std::move(file.path), file.parent, file.version};
     } else if (argc == 2) {
         target.path = argv[1];
+        if (CalcDocument::exchange_document(target.path)) {
+            char parent[PATH_MAX];
+            if (!realpath(CalcDocument::folder(target.path).c_str(), parent)) { perror(argv[1]); return 1; }
+            target.path = std::string(parent) + (strcmp(parent, "/") ? "/" : "") +
+                          target.path.substr(target.path.rfind('/') + 1);
+            if (auto error = CalcDocument::SheetImport::pin(target); !error.empty()) {
+                fprintf(stderr, "%s: %s\n", argv[1], error.c_str());
+                return 1;
+            }
+        }
     }
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;

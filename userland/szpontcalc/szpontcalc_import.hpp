@@ -10,6 +10,10 @@
 
 namespace CalcDocument {
 
+inline bool exchange_document(const std::string &path) {
+    return import_suffix(path, ".csv") || import_suffix(path, ".tsv");
+}
+
 struct RowErrors {
     size_t count{};
     std::string first;
@@ -257,14 +261,13 @@ struct SheetImport {
         if (st.st_size < 0 || static_cast<size_t>(st.st_size) > remaining)
             return Msg::source_files_exceed_4_mib();
         source.input_bytes = st.st_size;
-        bool text = import_suffix(file.path, ".txt") || import_suffix(file.path, ".tsv") || import_suffix(file.path, ".csv");
+        bool text = import_suffix(file.path, ".txt") || exchange_document(file.path);
         // A native header takes precedence over a Save As extension.
         std::string bytes, error;
         if (!text || source.input_bytes <= max_bytes) {
             error = read_sheet(file, bytes);
             if (!error.empty()) { source.errors = {1, error}; return {}; }
-            size_t start = bytes.compare(0, 3, "\xef\xbb\xbf") == 0 ? 3 : 0;
-            if (!bytes.compare(start, bytes.find_first_of("\r\n", start) - start, header)) text = false;
+            if (native_header(bytes)) text = false;
         }
         if (text) {
             source.encoding = TextEncoding::Auto;

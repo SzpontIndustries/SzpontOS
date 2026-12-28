@@ -4,6 +4,7 @@
 #pragma once
 
 #include "szpontcalc_recovery.hpp"
+#include "szpontcalc_portable.hpp"
 #include "szpontcalc_csv.hpp"
 #include "LegacyText.hpp"
 #include "XdgApp.hpp"
@@ -16,6 +17,7 @@ struct TextTransfer {
     TextEncoding encoding{TextEncoding::Auto};
     bool utf8_bom{};
     std::optional<CsvFormat> csv;
+    char tsv_point{}; // zero keeps automatic decimal recognition
     size_t invalid{}, mismatches{};
     std::vector<Record> rows; // empty result denotes an unselectable diagnostic
     struct Note { size_t line; Msg::Message error; std::string saved; bool pasted; };
@@ -244,12 +246,22 @@ std::string preview_csv(TextTransfer &transfer, std::string_view bytes, Calculat
     return {};
 }
 
+inline bool native_header(const std::string &bytes) {
+    size_t start = bytes.compare(0, 3, "\xef\xbb\xbf") == 0 ? 3 : 0;
+    return !bytes.compare(start, bytes.find_first_of("\r\n", start) - start, header);
+}
+
 // Quoted TSV expressions may contain tabs and doubled quotes in comments.
 template<class Calculate, class Number>
-std::string preview_text(TextTransfer &transfer, Calculate calculate, Number number) {
+std::string preview_text(TextTransfer &transfer, Calculate calculate, Number number, bool *native = nullptr) {
     std::string bytes;
-    auto error = read_sheet(transfer.source, bytes, max_transfer_bytes);
+    auto error = read_sheet(transfer.source, bytes, native ? Portable::limit : max_transfer_bytes);
     if (!error.empty()) return error;
+    if (native && (native_header(bytes) || !bytes.compare(0, Portable::magic.size(), Portable::magic))) {
+        *native = true;
+        return {};
+    }
+    if (bytes.size() > max_transfer_bytes) return Msg::worksheet_exceeds_size_limit();
     transfer.utf8_bom = !bytes.compare(0, 3, "\xef\xbb\xbf");
     error = decode_transfer(bytes, transfer.encoding);
     if (!error.empty()) return error;
@@ -293,7 +305,12 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
             if (tsv && saved.size() >= 2 && saved.front() == '"' && saved.back() == '"')
                 saved = saved.substr(1, saved.size() - 2);
         }
-        if (!canonicalize(expression) || !canonicalize(saved)) {
+        if (tsv && transfer.tsv_point) {
+            if (!canonicalize_field(expression, transfer.tsv_point) || !canonicalize_field(saved, transfer.tsv_point)) {
+                transfer.add(line, {std::move(text), {}}, Msg::check_decimal);
+                continue;
+            }
+        } else if (!canonicalize(expression) || !canonicalize(saved)) {
             transfer.add(line, {std::move(text), {}}, Msg::expected_digits_after_decimal_separator);
             continue;
         }
