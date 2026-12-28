@@ -1,3 +1,38 @@
+// Select whole unpublished steps and only their necessary merge ancestors.
+// The same projection is checked when decoding the journal: a continuation
+// cannot introduce a new source, a previous publication or a skipped name.
+bool project_remaining(const TransferPlan &origin, TransferPlan &tail, bool verify) {
+    const auto &tree = origin.tree;
+    std::vector<bool> keep(tree.size()), ancestor(tree.size());
+    for (const auto &s : origin.steps) {
+        if (s.folder.filesystem) ancestor[s.index] = true;
+        else if (!s.done && !s.skipped) {
+            if (!s.published_name.empty() || s.sync_failed || !s.backup.empty()) return false;
+            std::fill(keep.begin() + s.index, keep.begin() + s.end, true);
+        }
+    }
+    for (size_t i = tree.size(); i-- > 1;) if (keep[i]) keep[tree[i].parent] = true;
+    std::vector<size_t> indices(tree.size());
+    size_t n = 0;
+    for (size_t i = 0; i < tree.size(); ++i) {
+        if (!keep[i]) continue;
+        indices[i] = n;
+        const auto &e = tree[i];
+        if (verify) {
+            if (n >= tail.tree.size() || tail.tree[n].suffix != e.suffix ||
+                !same(tail.tree[n].source, e.source) || tail.tree[n].parent != indices[e.parent]) return false;
+        } else {
+            auto &out = tail.tree.emplace_back(e);
+            out.parent = indices[e.parent];
+            out.first = out.staged_owner = n;
+            out.staged = {};
+            out.merged_suffix.clear();
+        }
+        tail.tree[n++].shared_parent = ancestor[i];
+    }
+    return n > 1 && n == tail.tree.size();
+}
+
 // The snapshot is preorder. Project it twice, keeping a directory in both
 // projections only when it has descendants on both sides of the selection.
 Result select_branches(Progress &p, Request &request, TransferPlan &plan, Result &report) {

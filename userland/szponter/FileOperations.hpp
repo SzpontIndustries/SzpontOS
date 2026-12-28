@@ -162,6 +162,7 @@ struct PendingTransfer {
     Source source; // Version observed at review, never inferred from a name on retry.
     std::string target, issue;
     bool selected{}, changed{}, redirectable{};
+    bool split_merge{};
     std::shared_ptr<TransferPlan> replacement{};
     std::vector<Source> changed_leaves{};
 };
@@ -298,6 +299,7 @@ struct Request {
     std::vector<std::shared_ptr<TransferPlan>> resume{};
     std::vector<std::string> protected_sources{};
     bool can_redirect{}, redirected{};
+    bool preserve_conflicts{};
     HistoryEntry history_entry{};
     std::vector<PropertyEntry> properties{};
     mode_t permission_mask{}, permission_values{};

@@ -6118,7 +6118,7 @@ void SzponterWindow::redirect_transfer() {
         bool any = false;
         for (const auto &row : request.pending_transfers) {
             if (!row.selected) continue;
-            if (!row.redirectable) return reject("Deselect staged or partially published items first.");
+            if (!row.redirectable) return reject("Deselect items bound to their destination first.");
             any = true;
         }
         if (!any) return reject("Select pending documents first.");
@@ -6629,7 +6629,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         if (transfer) lines.push_back(std::string(result.error == ENOSPC ? "Free space, then retry " : "Retry ") +
             std::to_string(retry.resume.size()) + " unfinished item(s) only: " + retry.destination);
         if (transfer && retry.can_redirect) lines.push_back("Or enter another destination folder below. Conflicts will be checked again.");
-        else if (transfer) lines.push_back("Resume this partial merge in the original folder to preserve branch decisions.");
+        else if (transfer) lines.push_back("Open Undo history to review publication and recovery options.");
         if (result.published && result.sync_failed)
             lines.push_back("Published, but durability could not be confirmed. Check the destination before retrying.");
         if (result.source_retained && result.transfers.empty()) lines.push_back("Source retained.");
@@ -6712,13 +6712,16 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     if (!report_->pending.pending_transfers.empty()) {
         auto &job = report_->pending;
         report_->recheck = false;
+        bool split = false;
         std::vector<std::string> choices{"Double-click or press Enter to toggle. Recheck after fixing permissions."};
         for (const auto &row : job.pending_transfers) {
             choices.push_back(std::string(row.selected ? "[x] " : "[ ] ") + FileOperations::encode_path(row.source.path) +
                 " → " + FileOperations::encode_path(row.target) + (row.issue.empty() ? "" : " · " + row.issue) +
-                (row.redirectable ? "" : " · original folder only"));
+                (row.split_merge ? " · redirect pending branches" : row.redirectable ? "" : " · current folder only"));
+            split |= row.split_merge;
             job.can_redirect |= row.redirectable;
         }
+        if (split) choices.push_back("Select one merge and enter a folder to review missing branches. Verified temporary data will be restaged.");
         report_->lines.insert(report_->lines.begin(), choices.begin(), choices.end());
         report_->retry->set_text("Resume selected");
         report_->recalculate->set_text("Recheck");
@@ -6726,7 +6729,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         report_->recalculate->set_visible(true);
         report_->undo_confirmed->set_visible(result.ok && result.recovery.count);
         report_->folder->set_visible(job.can_redirect);
-        report_->redirect->set_text("Resume here");
+        report_->redirect->set_text(split ? "Review destination" : "Resume here");
         report_->redirect->set_visible(job.can_redirect);
     }
     if (report_->reviewing) {

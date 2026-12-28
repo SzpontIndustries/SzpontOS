@@ -631,6 +631,7 @@ Result check_removal(Progress &progress, const Tree &tree, size_t index, const s
 }
 
 Result removal_checkpoint(TransferLog &, size_t remaining);
+Result check_split_parents(const TransferLog &);
 Result sync_folder(const std::string &, const file_version_t &);
 void advance_copies(TransferLog &, const Entry &, file_version_t);
 using VersionKey = std::tuple<unsigned long, unsigned long, unsigned long, unsigned long>;
@@ -676,6 +677,7 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
                 if (!directory) epoch = szpont_tree_epoch();
                 Source current;
                 if (published_parent) removed = pin_parent(published, current, *published_parent);
+                if (removed.ok && progress.log) removed = check_split_parents(*progress.log);
                 if (removed.ok && directory) removed = pin_parent(root, current, *directory);
                 // Fence both complete snapshots against the very first unlink.
                 if (removed.ok) removed = i + 1 == tree.size() ? validate(progress, tree, published, true) :
@@ -906,10 +908,11 @@ struct TransferPlan {
     std::vector<Step> steps;
     Tree later; // Moved into the second journal item at admission.
     bool subset{}, continuation{};
+    bool split_origin{}, split_tail{};
     Source source_parent{}, destination_parent{};
     int deferred{}; // Explicitly excluded from this admission, still pending in the journal.
     bool local_merge(bool moving) const {
-        return moving && !subset && !steps.empty() && steps.front().folder.filesystem &&
+        return moving && !subset && !split_tail && !steps.empty() && steps.front().folder.filesystem &&
                tree.front().source.filesystem == destination_parent.version.filesystem;
     }
     bool has_publications() const {
@@ -943,6 +946,7 @@ struct TransferLog {
     unsigned long boot_cookie{};
     Operation operation{};
     bool batch{}, project{};
+    size_t split{}; // One-based origin index; the continuation is always last.
     std::vector<Item> items;
     Item *current{};
     TransferPlan::Step *step{};
@@ -1558,7 +1562,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             // A stop requested during the failed commit could not close the gate.
             if (progress.stop) { r = cancelled(); break; }
             if (collision) {
-                if (step && progress.log->current->plan->tree[step->index].shared_parent) {
+                if (step && progress.log->current->plan->subset && progress.log->current->plan->tree[step->index].shared_parent) {
                     r = fail(EAGAIN, "shared destination appeared");
                     break;
                 }
@@ -2898,6 +2902,7 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
                     conflict.existing = {{destination, version}, static_cast<unsigned long>(existing.st_size), existing.st_mtime};
                     conflict.changed = changed;
                     conflict.folders = folders;
+                    conflict.keep_only = !folders && request.preserve_conflicts;
                     conflict.reversible_move = merge && request.operation == Operation::Move &&
                         source.version.filesystem == request.directory.filesystem;
                 }
@@ -2934,6 +2939,7 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
                 return ok();
             }
             if (choice == Decision::Replace) {
+                if (request.preserve_conflicts) return fail(EEXIST, "Keep both to preserve undo");
                 accepted = conflict.existing.file.version;
                 if (accepted.filesystem && accepted.filesystem != request.directory.filesystem)
                     return fail(EXDEV, "replacement across mount point");
@@ -3442,7 +3448,7 @@ Result run_transfer_item(Progress &p, const Request &request, const Source &sour
                     r = check(step.backup, step.replace);
                     if (!r.ok) return r;
                 } else if (step.replace.filesystem || step.review_target) {
-                    if (entry.shared_parent) return fail(EAGAIN, "shared destination changed");
+                    if (plan->subset && entry.shared_parent) return fail(EAGAIN, "shared destination changed");
                     r = step.review_target ? fail(EAGAIN, "destination changed") : check(dst, step.replace);
                     if (!r.ok && r.error == EAGAIN) {
                         r = resolve_target(p, request, {source.path + entry.suffix, entry.source}, dst,
@@ -3593,7 +3599,7 @@ Result transfer_item(Progress &p, const Request &request, TransferOutcome &item,
     if (p.log) {
         auto &items = p.log->items;
         auto it = std::find_if(items.begin(), items.end(), [&](auto &i) {
-            return i.source.path == item.source.path &&
+            return !i.plan->split_origin && i.source.path == item.source.path &&
                    ((!i.plan->subset && !i.plan->continuation) || (plan ? i.plan == plan : !i.plan->continuation));
         });
         if (it == items.end()) return fail(EINVAL, "missing transfer intent");

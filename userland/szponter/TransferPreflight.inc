@@ -1,5 +1,3 @@
-#include "TransferBranches.inc"
-
 Result writable_folder(const std::string &path) {
     struct statvfs fs{};
     if (!statvfs(path.c_str(), &fs) && (fs.f_flag & ST_RDONLY)) return fail(EROFS, "read-only volume");
