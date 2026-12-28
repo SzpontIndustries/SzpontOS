@@ -1116,7 +1116,7 @@ class BatchReview final : public Widget {
     using State = SaveBatch::State;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<Button> toggle{std::make_shared<Button>("Resume / review")};
-    std::shared_ptr<Button> recreate{std::make_shared<Button>("Recreate")};
+    std::shared_ptr<Button> guarded{std::make_shared<Button>("Recreate")};
     std::shared_ptr<Button> copy{std::make_shared<Button>("Save as copy…")};
     std::shared_ptr<Button> skip{std::make_shared<Button>("Skip")};
     std::shared_ptr<Button> folder{std::make_shared<Button>("Rescue to folder…")};
@@ -1145,11 +1145,12 @@ class BatchReview final : public Widget {
         update();
     }
 
-    void update_recreate() {
+    void update_guarded() {
         if (!plan || busy) return;
         const auto i = size_t(selected());
-        recreate->set_enabled(i < plan->entries.size() && plan->entries[i].can_recreate &&
-                              plan->entries[i].draft && (!live || plan->entries[i].base));
+        const auto *e = i < plan->entries.size() ? &plan->entries[i] : nullptr;
+        guarded->set_text(e && e->can_split ? "Split this name" : "Recreate");
+        guarded->set_enabled(e && (e->can_recreate || e->can_split) && e->draft && (!live || e->base));
     }
 
     void choose(Choice choice) {
@@ -1169,6 +1170,7 @@ class BatchReview final : public Widget {
         auto &e = plan->entries[i];
         if (!e.draft || picking()) return;
         if (choice == Choice::Recreate && !e.can_recreate) return;
+        if (choice == Choice::Split && !e.can_split) return;
         if (live) {
             if (!e.base || e.choice == Choice::Keep || e.choice == Choice::Review) return;
             if (choice == Choice::Copy || (choice == Choice::Resume && e.base->path.empty() && !e.base->unresolved)) {
@@ -1193,7 +1195,7 @@ class BatchReview final : public Widget {
             }
             e.choice = choice;
             e.selection.reset();
-            e.problem = choice == Choice::Skip || choice == Choice::Recreate ? "" : "Recheck original";
+            e.problem = choice == Choice::Resume ? "Recheck original" : "";
             return refresh();
         }
         if (choice == Choice::Resume && e.state != State::Pending) choice = Choice::Review;
@@ -1248,8 +1250,11 @@ public:
         add_child(list);
         add_child(folder);
         add_child(browse);
-        add_child(recreate);
-        recreate->on_click.connect([this]() { choose(Choice::Recreate); });
+        add_child(guarded);
+        guarded->on_click.connect([this]() {
+            if (picking() || !plan || size_t(selected()) >= plan->entries.size()) return;
+            choose(plan->entries[selected()].can_split ? Choice::Split : Choice::Recreate);
+        });
         browse->on_click.connect([this]() {
             if (picking() || !plan || size_t(selected()) >= plan->entries.size()) return;
             if (plan->rescue_only && plan->issue.volume.filesystem) {
@@ -1263,7 +1268,7 @@ public:
         });
         add_child(name);
         folder->on_click.connect([this]() { pick_folder(); });
-        list->on_selected.connect([this](int) { load_name(); update_recreate(); });
+        list->on_selected.connect([this](int) { load_name(); update_guarded(); });
         name->on_text_changed.connect([this](const std::string &text) {
             if (editing) return;
             if (auto *e = current()) {
@@ -1292,7 +1297,7 @@ public:
         apply->set_visible(!only || (live && plan->issue.exhausted() && !plan->portable));
         folder->set_visible(!rescuing);
         browse->set_visible(!rescuing);
-        recreate->set_visible(!rescuing && !only);
+        guarded->set_visible(!rescuing && !only);
         name->set_visible(rescuing);
         skip->set_visible(!rescuing && !only);
         compare->set_visible(!rescuing && !only);
@@ -1329,16 +1334,21 @@ public:
                 if (e.selection) name += " → " + display_path(e.selection->path);
                 std::string status = e.choice == Choice::Skip ? "Skip (keep draft)" : !e.problem.empty() ? e.problem :
                                      e.choice == Choice::Recreate ? "Recreate only if still missing" :
+                                     e.choice == Choice::Split ? "Split this name · other names keep disk contents" :
                                      e.choice == Choice::Copy ? "Ready to copy" : "Ready to save";
+                if (e.record.target.links > 1) status = std::to_string(e.record.target.links) + " hard links · " + status;
                 rows.push_back({status, name, ":file"});
                 continue;
             }
-            std::string title = e.state == State::Saved ? (e.recreation ? "Recreated" : "Saved") :
+            std::string title = e.state == State::Saved ? (e.splitting ? "Split saved" : e.recreation ? "Recreated" : "Saved") :
+                e.can_split ? "Linked file" :
                 e.can_recreate ? "Deleted · confirm Recreate" : e.state == State::Pending ? "Pending" :
                 e.state == State::Changed ? "Changed" : e.state == State::Skipped ? "Skipped" : "Unavailable";
             if (e.draft) title += e.choice == Choice::Resume ? " → Resume" : e.choice == Choice::Copy ? " → Save copy" :
                 e.choice == Choice::Recreate ? " → Recreate" :
+                e.choice == Choice::Split ? " → Split this name only" :
                 e.choice == Choice::Review ? " → Open for review" : e.choice == Choice::Keep ? " → Keep in tab" : " → Decide later";
+            if (e.record.target.links > 1) title = std::to_string(e.record.target.links) + " hard links · " + title;
             title += " · r" + std::to_string(e.record.revision) + " · " + encoding_name(Encoding(e.record.encoding));
             title += e.record.ending == Buffer::crlf ? " · CRLF" : e.record.ending == Buffer::cr ? " · CR" : " · LF";
             std::string label = e.path.empty() ? "Untitled" : display_path(e.path);
@@ -1351,7 +1361,7 @@ public:
             auto first = std::find_if(plan->entries.begin(), plan->entries.end(), [](auto &e) { return !e.problem.empty(); });
             list->set_selected(first - plan->entries.begin());
         } else list->restore_selection(i < 0 || size_t(i) >= plan->entries.size() ? 0 : i);
-        update_recreate();
+        update_guarded();
         list->set_focus();
         load_name();
         arrange(bounds());
@@ -1365,8 +1375,8 @@ public:
         int top = rescuing ? 3 * row : row;
         list->set_bounds({gap, top, width() - 2 * gap, std::max(1, y - top - gap)});
         browse->set_bounds({gap, y, w, row});
-        folder->set_bounds({2 * gap + w, y, recreate->is_visible() ? w : width() - 3 * gap - w, row});
-        recreate->set_bounds({3 * gap + 2 * w, y, w, row});
+        folder->set_bounds({2 * gap + w, y, guarded->is_visible() ? w : width() - 3 * gap - w, row});
+        guarded->set_bounds({3 * gap + 2 * w, y, w, row});
         name->set_bounds({gap, y, width() - 2 * gap, row});
         y += gap + row;
         int x = gap;
@@ -7783,13 +7793,24 @@ bool EditorTabs::resume_space(FileJob &job) {
 bool EditorTabs::bind_save(FileJob &job) {
     if (batch_ != Batch::Running) return false;
     auto &item = saves_.front();
-    if (item.request || item.owner != job.owner || item.revision != job.revision || item.base.lock() != job.base)
+    auto *tab = source(item.owner);
+    if (!tab || item.request || item.owner != job.owner || item.revision != job.revision || item.base.lock() != job.base)
         return false;
     // Save As advances the generation twice (picker, then submission).
     // Replacement confirmation resubmits this same generation and target.
     item.request = job.generation;
     job.batch = plan_;
     job.batch_index = item.index;
+    if (plan_ && !job.copy && !job.resuming && !job.target) {
+        const auto &entry = plan_->entries.at(item.index);
+        if (entry.choice == SaveBatch::Choice::Split) {
+            tab->guard_picker_save(job, entry.output_bytes);
+            if (!job.base->unresolved) {
+                job.split_link = true;
+                job.reviewed = std::make_unique<Document>(*job.base);
+            }
+        }
+    }
     return true;
 }
 
@@ -7813,6 +7834,13 @@ void EditorTabs::save_result(const FileJob &job) {
     // Dispatch only after Editor::saved has installed the new baseline or
     // displayed the failure. SyncPending still needs an explicit retry.
     if (job.result != StoreResult::Saved) {
+        if (plan_ && job.result == StoreResult::Conflict) {
+            auto &entry = plan_->entries.at(item.index);
+            if (entry.choice == SaveBatch::Choice::Split) {
+                entry.choice = SaveBatch::Choice::Resume;
+                entry.can_split = false;
+            }
+        }
         // A failed picker token must not trap Resume in a conflict loop.
         // Keep it for ENOSPC retries, which revalidate the original snapshot.
         if (plan_ && job.selection && job.result == StoreResult::Conflict && !job.issue.recoverable())

@@ -13,8 +13,8 @@ namespace SzpontEdit::BatchJournal {
 struct Extension {
     size_t image{}, destination{};
     file_version_t parent{}, staged{};
-    // Existing BAT2 manifests used only bit zero.
-    static constexpr unsigned long uncertain = 1, recreate = 2;
+    // Optional intents keep the original BAT2 layout and Record::target snapshot.
+    static constexpr unsigned long uncertain = 1, recreate = 2, split = 4;
     unsigned long flags{};
 };
 

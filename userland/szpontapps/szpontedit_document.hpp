@@ -213,6 +213,7 @@ struct Document {
 
     bool dirty(const Buffer &buffer) const;
     bool can_autosave() const;
+    bool can_split(const Destination &disk) const;
     bool can_recreate(const Inspection &disk) const {
         return disk.change == DiskChange::Deleted && !path.empty() && !preview && !unresolved && !sync_pending;
     }

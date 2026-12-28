@@ -28,7 +28,7 @@ struct SaveBatch {
         std::string summary() const;
     };
     enum class State { Pending, Saved, Changed, Unavailable, Skipped };
-    enum class Choice { Skip, Resume, Recreate, Copy, Review, Keep };
+    enum class Choice { Skip, Resume, Recreate, Split, Copy, Review, Keep };
     struct Record {
         SessionBase target{};
         unsigned long inode{}, revision{}, text{}, metadata{}, encoding{}, ending{}, length{};
@@ -47,6 +47,7 @@ struct SaveBatch {
         bool uncertain{}, fork_draft{};
         bool recreation{}; // Journal intent, never permission to resume.
         bool can_recreate{};
+        bool splitting{}, can_split{}; // Only Choice::Split authorizes publication in this run.
         // Picker tokens are valid only for this run. Recovery must ask again.
         std::optional<SzpontUI::FilePicker::SaveTarget> selection;
         std::string problem;
