@@ -24,8 +24,11 @@ constexpr const char *usage =
     "       xdg-mime reset MIME...         (remove local overrides)\n"
     "       xdg-mime history [ID] [MIME... | --files0-from=FILE]\n"
     "       xdg-mime undo [--dry-run] [ID] [MIME... | --files0-from=FILE]\n"
+    "       xdg-mime redo [--dry-run] [UNDO_ID] [MIME... | --files0-from=FILE]\n"
     "History shows up to 128 operations, newest first. ID may also be --id=NUMBER.\n"
-    "Without ID, undo selects the latest outstanding operation or the latest\n"
+    "Redo accepts undo-id from history or the original operation ID. New edits\n"
+    "discard redo only for edited types. Without ID, undo and redo select the\n"
+    "latest outstanding operation in that direction or the latest\n"
     "change per requested type. Conflicts and unavailable apps are skipped.\n"
     "       xdg-mime audit [MIME... | --files0-from=FILE]\n"
     "       xdg-mime repair [--dry-run] (--inherit | --replace APPLICATION.desktop)\n"
@@ -258,8 +261,11 @@ int record_changes(const char *action, const XdgRegistry::Choices &choices,
     return MimeHistory::publish(tool, action, choices, versions, check, audit);
 }
 
-int review_history(bool undo, int count, char **args) {
+enum class HistoryMode { List, Undo, Redo };
+
+int review_history(HistoryMode mode, int count, char **args) {
     using Journal = MimeUndoJournal;
+    const bool undo = mode == HistoryMode::Undo, redo = mode == HistoryMode::Redo;
     bool preview = false;
     unsigned long id = 0;
     std::string file;
@@ -267,7 +273,7 @@ int review_history(bool undo, int count, char **args) {
     auto invalid = [] { fputs(usage, stderr); return Usage; };
     for (int i = 0; i < count; ++i) {
         std::string arg = args[i];
-        if (undo && !preview && arg == "--dry-run") preview = true;
+        if ((undo || redo) && !preview && arg == "--dry-run") preview = true;
         else if (filter.empty() && file.empty() && !arg.compare(0, files_prefix.size(), files_prefix)) {
             file = arg.substr(files_prefix.size());
             if (file.empty()) return invalid();
@@ -305,6 +311,19 @@ int review_history(bool undo, int count, char **args) {
     auto &versions = review.versions;
     XdgRegistry::Choices changes;
     const auto &latest = review.latest;
+    MimeHistory::DesktopGuard desktops;
+    std::map<std::string, unsigned long> heads;
+    unsigned long newest = 0;
+    if (redo) {
+        // Undo order, not original edit order, determines the next batch.
+        for (const auto &op : journal.operations) {
+            for (const auto &[mime, row] : op.rows) {
+                if (!row.undo_id) continue;
+                heads[mime] = std::max(heads[mime], row.undo_id);
+                newest = std::max(newest, row.undo_id);
+            }
+        }
+    }
     bool found = false, conflict = false, unavailable = false;
     for (auto it = journal.operations.rbegin(); it != journal.operations.rend(); ++it) {
         auto &op = *it;
@@ -312,15 +331,70 @@ int review_history(bool undo, int count, char **args) {
         if (selected) found = true;
         bool picked = false;
         for (auto &[mime, row] : op.rows) {
+            if (!selected && !(redo && row.undo_id == id)) continue;
+            found = true;
             if (!filter.empty() && !filter.count(mime)) continue;
-            if (!selected) continue;
+            // An original edit may include types that were never undone.
+            if (redo && id && filter.empty() && row.state == Journal::Active) continue;
+            if (redo && !id && (!row.undo_id || row.undo_id != (filter.empty() ? newest : heads.at(mime)))) continue;
             if (undo && !id && (row.state == Journal::Undone || latest.at(mime) != op.id)) continue;
             picked = true;
             report += "id=" + std::to_string(op.id) + " " + op.action + " " + mime + ": ";
             if (!file.empty()) report += "documents=" + std::to_string(filter.at(mime)) + " ";
             auto before = row.malformed ? "[multiple or malformed] " + quoted_id(row.before) : display(row.before);
             report += before + " -> " + display(row.after);
-            if (row.state == Journal::Undone) { report += " (undone)\n"; continue; }
+            if (row.undo_id) report += " undo-id=" + std::to_string(row.undo_id);
+            if (redo) {
+                if (!row.undo_id || row.undo_id != heads.at(mime) ||
+                    (latest.count(mime) && latest.at(mime) > op.id)) {
+                    report += row.undo_id ? " conflict: newer undo or edit must be resolved first\n" :
+                                            " conflict: no pending redo for this change\n";
+                    conflict = true;
+                    continue;
+                }
+                int error = 0;
+                auto &version = versions[mime];
+                auto current = XdgRegistry::read_only_default(mime, version, error);
+                if (error) return registry_error(tool, mime, error);
+                if (!base.valid()) base = version;
+                if (!version.require_profile(base)) return registry_error(tool, mime, EAGAIN);
+                std::string stored;
+                if (!local_choice(version, stored) || stored != row.before) {
+                    report += " conflict: current=" + current_choice(version) + "\n";
+                    conflict = true;
+                    continue;
+                }
+                if (!current.id.empty()) {
+                    if (int status = desktops.remember(current.desktop_file)) return status;
+                }
+                if (!row.after.empty()) {
+                    XdgRegistry::Version checked;
+                    auto apps = XdgRegistry::scan_applications(mime, checked, error);
+                    if (error || !checked.require_profile(base) || !checked.same_association(version))
+                        return registry_error(tool, mime, error ? error : EAGAIN);
+                    auto app = std::find_if(apps.begin(), apps.end(), [&](const auto &a) { return a.id == row.after; });
+                    if (app == apps.end()) {
+                        report += " conflict: target handler unavailable; reinstall and retry\n";
+                        conflict = true;
+                        continue;
+                    }
+                    unsigned long hash{};
+                    if (int status = desktops.remember(app->desktop_file, &hash)) return status;
+                    if (row.desktop_hash && row.desktop_hash != hash) {
+                        report += " conflict: target .desktop file changed since undo\n";
+                        conflict = true;
+                        continue;
+                    }
+                }
+                changes.emplace(mime, row.after);
+                row.state = Journal::Reapplying;
+                report += std::string(preview ? " would-reapply=" : " reapplied=") + display(row.after) + "\n";
+                continue;
+            }
+            if (row.state == Journal::Undone) {
+                report += row.undo_id ? " (undone)\n" : " (undone; redo unavailable)\n";
+                continue;
+            }
             if (row.state == Journal::Uncertain) {
                 report += " (uncertain publication; skipped)\n";
                 conflict = undo;
@@ -350,8 +424,19 @@ int review_history(bool undo, int count, char **args) {
                 unavailable = true;
                 continue;
             }
+            XdgRegistry::Version checked;
+            int error = 0;
+            auto apps = XdgRegistry::scan_applications(mime, checked, error);
+            if (error || !checked.require_profile(base) || !checked.same_association(versions.at(mime)))
+                return registry_error(tool, mime, error ? error : EAGAIN);
+            for (const auto &app : apps) {
+                if (app.id != row.after && app.id != row.before) continue;
+                if (int status = desktops.remember(app.desktop_file, app.id == row.after ? &row.desktop_hash : nullptr))
+                    return status;
+            }
             changes.emplace(mime, row.before);
             row.state = Journal::Removing;
+            if (!preview) report += " undo-id=" + std::to_string(journal.next_id());
             report += std::string(preview ? " would-restore=" : " restored=") + before + "\n";
         }
         if (undo && !id && filter.empty() && picked) break;
@@ -360,9 +445,19 @@ int review_history(bool undo, int count, char **args) {
         fprintf(stderr, "xdg-mime: unknown operation %lu\n", id);
         return Usage;
     }
-    if (collection.recheck()) return Conflict;
+    auto validate = [&] { return collection.recheck() ? Conflict : desktops.check(); };
+    if (int status = validate()) return status;
+    if (preview) {
+        for (const auto &[mime, value] : changes) {
+            XdgRegistry::Version current;
+            int error = 0;
+            XdgRegistry::read_only_default(mime, current, error);
+            if (error || !current.require_profile(base) || !current.same_association(versions.at(mime)))
+                return registry_error(tool, mime, error ? error : EAGAIN);
+        }
+    }
     if (!preview && !changes.empty()) {
-        if (int status = journal.publish(changes, versions, [&] { return collection.recheck() ? Conflict : 0; })) return status;
+        if (int status = journal.publish(changes, versions, validate)) return status;
     }
     if (int status = output(report.empty() ? "No matching changes.\n" : report)) return status;
     return conflict ? Conflict : unavailable ? AssociationError : 0;
@@ -640,25 +735,9 @@ int review_choices(XdgRegistry::Choices &choices, const Proposals &plan, const s
 enum class Transfer { Export, Import, Repair };
 
 // Handler snapshots in Version compare desktop paths, not edits in place.
-struct RepairGuard {
+struct RepairGuard : MimeHistory::DesktopGuard {
     Types types;
     XdgRegistry::Audit issues;
-    std::map<std::string, file_version_t> entries;
-
-    static int entry_version(const std::string &path, file_version_t &version) {
-        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
-        if (fd < 0) return errno;
-        int error = fversion(fd, &version) ? errno : 0;
-        if (close(fd) && !error) error = errno;
-        return error;
-    }
-
-    int remember(const std::string &path) {
-        auto [it, inserted] = entries.try_emplace(path);
-        if (!inserted) return 0;
-        int error = entry_version(path, it->second);
-        return error ? registry_error(tool, path, error) : 0;
-    }
 
     int check() const {
         XdgRegistry::Audit current;
@@ -667,12 +746,7 @@ struct RepairGuard {
         if (!std::equal(issues.begin(), issues.end(), current.begin(), current.end(), [](const auto &a, const auto &b) {
                 return a.mime == b.mime && a.issue == b.issue && a.stored == b.stored && a.effective == b.effective;
             })) return registry_error(tool, "repair diagnosis", EAGAIN);
-        for (const auto &[path, expected] : entries) {
-            file_version_t version{};
-            if (entry_version(path, version) || memcmp(&version, &expected, sizeof(version)))
-                return registry_error(tool, path, EAGAIN);
-        }
-        return 0;
+        return DesktopGuard::check();
     }
 };
 
@@ -847,8 +921,9 @@ int main(int argc, char **argv) {
     }
     if (argc >= 2 && !strcmp(argv[1], "export")) return transfer(Transfer::Export, argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "import")) return transfer(Transfer::Import, argc - 2, argv + 2);
-    if (argc >= 2 && !strcmp(argv[1], "history")) return review_history(false, argc - 2, argv + 2);
-    if (argc >= 2 && !strcmp(argv[1], "undo")) return review_history(true, argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "history")) return review_history(HistoryMode::List, argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "undo")) return review_history(HistoryMode::Undo, argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "redo")) return review_history(HistoryMode::Redo, argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "audit")) return inspect(false, argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "repair")) {
         for (int i = 2; i < argc; ++i) {

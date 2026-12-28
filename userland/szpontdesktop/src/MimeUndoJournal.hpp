@@ -16,11 +16,14 @@ namespace SzpontDesktop {
 // be the same application. Never turn an unrepresentable list into inheritance.
 class MimeUndoJournal {
 public:
-    enum State : unsigned long { Active, Undone, Adding, Removing, Uncertain };
+    enum State : unsigned long { Active, Undone, Adding, Removing, Uncertain, Reapplying };
     struct Row {
         std::string before, after;
         bool malformed{};
         State state{Adding};
+        // 'after' is the verified local value immediately before undo, never
+        // the effective handler. Zero means no live redo branch for this row.
+        unsigned long undo_id{}, desktop_hash{};
     };
     struct Operation {
         unsigned long id;
@@ -61,7 +64,7 @@ private:
     // Fixed LP64 words and length-prefixed strings: desktop IDs can contain
     // spaces, quotes and '='. Verify the whole envelope before using any row.
     std::string encode() const {
-        std::string data = "SZPMIME1";
+        std::string data = "SZPMIME2";
         auto put = [&](unsigned long n) { data.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         auto text = [&](const std::string &s) { put(s.size()); data += s; };
         text(name);
@@ -72,6 +75,7 @@ private:
             put(op.id); text(op.action); put(op.rows.size());
             for (const auto &[mime, row] : op.rows) {
                 text(mime); text(row.before); text(row.after); put(row.malformed); put(row.state);
+                put(row.undo_id); put(row.desktop_hash);
             }
         }
         put(AssociationJournal::checksum(data));
@@ -79,7 +83,8 @@ private:
     }
 
     bool decode(std::string_view bytes) {
-        if (bytes.size() < 16 || bytes.substr(0, 8) != "SZPMIME1") return false;
+        bool legacy = bytes.substr(0, 8) == "SZPMIME1";
+        if (bytes.size() < 16 || (!legacy && bytes.substr(0, 8) != "SZPMIME2")) return false;
         unsigned long sum;
         memcpy(&sum, bytes.data() + bytes.size() - 8, 8);
         bytes.remove_suffix(8);
@@ -116,12 +121,17 @@ private:
             while (rows--) {
                 auto mime = text(), before = text(), after = text();
                 auto malformed = get(), state = get();
-                if (!valid || malformed > 1 || state > Uncertain ||
+                auto undo = legacy ? 0UL : get(), hash = legacy ? 0UL : get();
+                if (!valid || malformed > 1 || state > (legacy ? Uncertain : Reapplying) ||
+                    (undo && (undo <= op.id || undo > sequence || malformed ||
+                              (state != Undone && state != Removing && state != Reapplying))) ||
+                    (!undo && (hash || state == Reapplying || (!legacy && state == Removing))) ||
+                    (hash && after.empty()) ||
                     std::find(types.begin(), types.end(), mime) == types.end() ||
                     (!malformed && (before == after || (!before.empty() && !XdgRegistry::valid_id(before)))) ||
                     (!after.empty() && !XdgRegistry::valid_id(after)) ||
-                    !op.rows.emplace(mime, Row{before, after, bool(malformed), State(state)}).second) return false;
-                pending |= state == Adding || state == Removing;
+                    !op.rows.emplace(mime, Row{before, after, bool(malformed), State(state), undo, hash}).second) return false;
+                pending |= state == Adding || state == Removing || state == Reapplying;
             }
             operations.push_back(std::move(op));
         }
@@ -133,12 +143,22 @@ private:
     void settle(Outcome result) {
         if (result == Outcome::Aborted && operations.back().rows.begin()->second.state == Adding)
             operations.pop_back();
+        // A new edit forks history unless known to have aborted. Replaying an
+        // older edit must leave the next step on that MIME's redo stack intact.
+        if (result != Outcome::Aborted && operations.back().rows.begin()->second.state == Adding) {
+            const auto &edited = operations.back().rows;
+            for (auto &op : operations)
+                for (auto &[mime, row] : op.rows)
+                    if (row.state == Undone && edited.count(mime)) row.undo_id = row.desktop_hash = 0;
+        }
         for (auto &op : operations) {
             for (auto &[mime, row] : op.rows) {
-                if (row.state != Adding && row.state != Removing) continue;
+                if (row.state != Adding && row.state != Removing && row.state != Reapplying) continue;
                 if (result == Outcome::Unknown) row.state = Uncertain;
-                else if (row.state == Removing && result == Outcome::Published) row.state = Undone;
+                else if ((row.state == Removing && result == Outcome::Published) ||
+                         (row.state == Reapplying && result == Outcome::Aborted)) row.state = Undone;
                 else row.state = Active;
+                if (row.state != Undone) row.undo_id = row.desktop_hash = 0;
             }
         }
         if (operations.size() > depth) operations.erase(operations.begin());
@@ -174,7 +194,7 @@ private:
             if (same(current, original)) settle(Outcome::Aborted);
             else if (same(current, staged)) settle(Outcome::Published);
             else {
-                fprintf(stderr, "%s: interrupted update; profile changed, uncertain rows cannot be undone\n", tool);
+                fprintf(stderr, "%s: interrupted update; profile changed, uncertain rows cannot be undone or redone\n", tool);
                 settle(Outcome::Unknown);
             }
         }
@@ -240,6 +260,8 @@ public:
         return operations.back();
     }
 
+    unsigned long next_id() const { return sequence + 1; }
+
     // Called under the registry directory lock. An enclosing Settings
     // transaction can defer settlement until its own commit or rollback.
     int prepare(const std::string &target, const file_version_t &token) {
@@ -258,6 +280,32 @@ public:
     XdgRegistry::Result update(const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions,
                                int &journal_error, const std::function<int()> &check = {}) {
         journal_error = 0;
+        // Share one undo ID across the batch, including Settings callers.
+        // transact checks these same snapshots under the publication lock.
+        unsigned long undo = 0;
+        for (auto &op : operations) {
+            for (auto &[mime, row] : op.rows) {
+                if (row.state != Removing) continue;
+                std::string stored;
+                auto version = versions.find(mime);
+                if (!next_id() && !undo) {
+                    XdgRegistry::Result result;
+                    result.error = journal_error = EOVERFLOW;
+                    return result;
+                }
+                if (version == versions.end() || !version->second.stored_default(stored) ||
+                    stored != (row.after.empty() ? "" : row.after + ".desktop") || row.malformed ||
+                    !choices.count(mime) || choices.at(mime) != row.before) {
+                    XdgRegistry::Result result;
+                    result.status = XdgRegistry::UpdateStatus::Conflict;
+                    result.error = journal_error = EAGAIN;
+                    result.mime = mime;
+                    return result;
+                }
+                if (!undo) undo = ++sequence;
+                row.undo_id = undo;
+            }
+        }
         bool prepared = false;
         auto stage = [&](const std::string &target, const file_version_t &token) -> int {
             if (check && check()) return EAGAIN;
