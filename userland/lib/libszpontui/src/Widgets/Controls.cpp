@@ -972,6 +972,7 @@ struct CollectionIssue {
 
 #include "PickerCollections.hpp"
 #include "PickerClipboard.hpp"
+#include "PickerClipboardExport.hpp"
 #include "PickerDraftRecovery.hpp"
 #include "PickerCollectionExport.hpp"
 #include "PickerCollectionMerge.hpp"
@@ -1193,6 +1194,7 @@ struct PickerIO {
         std::optional<PickerSnapshot::Row> expected, restore;
         std::vector<CollectedDocument> documents;
         std::optional<X11Backend::SelectionData> clipboard;
+        std::optional<PickerClipboardExport> clipboard_export;
         std::vector<std::string> dropped;
         DropMode drop_mode{DropMode::Open};
         bool pasted_open{};
@@ -2431,9 +2433,13 @@ struct PickerIO {
             if (job.filter && (!job.filter_from || i >= *job.filter_from) &&
                 !job.filter->matches_extension(picker_key(doc.path.substr(doc.path.rfind('/') + 1))))
                 job.issues[i].reason = picker_text("Outside file type filter");
-            else if (int error = read_document(doc.path, current))
+            else if (int error = read_document(doc.path, current)) {
+                // Only per-document failures may be explicitly skipped.
+                if (job.clipboard_export && error != ENOENT && error != ENOTDIR && error != EAGAIN &&
+                    error != EACCES && error != EPERM && error != EINVAL && error != ELOOP && error != ENAMETOOLONG)
+                    return error;
                 job.issues[i].reason = document_error(error);
-            else if (!doc.approved.same_parent(current))
+            } else if (!doc.approved.same_parent(current))
                 job.issues[i] = {picker_text("Folder replaced"), current};
             else if (!(doc.approved.file == current.file))
                 job.issues[i] = {picker_text("File replaced"), current};
@@ -2632,7 +2638,10 @@ struct PickerIO {
             if (int error = verify_collection(job)) return error;
             return current() ? 0 : EAGAIN;
         }
-        if (job.action == Action::VerifyCollection) return verify_collection(job);
+        if (job.action == Action::VerifyCollection) {
+            if (int error = verify_collection(job)) return error;
+            return job.clipboard_export ? job.clipboard_export->prepare(job.documents, job.issues) : 0;
+        }
         if (job.action == Action::SortSearch) {
             job.sort_results();
             return 0;
@@ -2893,6 +2902,8 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<FileList> files{std::make_shared<FileList>()};
     std::shared_ptr<Button> paste{std::make_shared<Button>(picker_text("Paste files"))};
     std::shared_ptr<PickerClipboard> clipboard{std::make_shared<PickerClipboard>()};
+    std::shared_ptr<Button> copy_list{std::make_shared<Button>(picker_polish() ? "Kopiuj listę…" : "Copy list…")};
+    std::shared_ptr<Button> copy_marked{std::make_shared<Button>(picker_polish() ? "Kopiuj zaznaczone…" : "Copy selected…")};
     std::shared_ptr<Button> back{std::make_shared<Button>(picker_text("Back"))};
     std::shared_ptr<Button> forward{std::make_shared<Button>(picker_text("Forward"))};
     std::shared_ptr<Button> home{std::make_shared<Button>(picker_text("Home"))};
@@ -3378,12 +3389,14 @@ struct FilePicker::Content : Widget {
             draft_review->list->set_focus();
         });
         collected->set_visible(false);
+        copy_list->on_click.connect([this] { begin_copy(false); });
+        copy_marked->on_click.connect([this] { begin_copy(true); });
         add_child(set_list);
         add_child(set_name);
         set_name->set_placeholder(picker_text("New set name"));
         set_name->set_visible(false);
         set_list->set_visible(false);
-        for (const auto &button : {reload_sets, organize_sets, load_set, append_set, save_set, update_set, delete_set, export_set, export_list, import_list}) {
+        for (const auto &button : {reload_sets, organize_sets, load_set, append_set, save_set, update_set, delete_set, export_set, export_list, import_list, copy_list, copy_marked}) {
             add_child(button);
             button->set_visible(false);
         }
@@ -3641,7 +3654,10 @@ struct FilePicker::Content : Widget {
         rename_review->on_dismissed.connect([this] { files->set_focus(); });
         add_child(clipboard);
         clipboard->cancel->on_click.connect([this] { dismiss_paste(); });
-        clipboard->use->on_click.connect([this] { use_paste(); });
+        clipboard->use->on_click.connect([this] {
+            if (clipboard->copying) check_copy(true);
+            else use_paste();
+        });
         clipboard->list->on_activated.connect([this](int) {
             if (!clipboard->multiple) use_paste();
         });
@@ -4394,7 +4410,7 @@ struct FilePicker::Content : Widget {
         preview_toggle->set_visible(!visible);
         set_list->set_visible(visible);
         set_name->set_visible(visible);
-        for (const auto &button : {reload_sets, organize_sets, load_set, append_set, save_set, update_set, delete_set, export_set, export_list, import_list})
+        for (const auto &button : {reload_sets, organize_sets, load_set, append_set, save_set, update_set, delete_set, export_set, export_list, import_list, copy_list, copy_marked})
             button->set_visible(visible);
         if (visible && !relocation && (!sets_loaded || (!collected->is_visible() && restored_name.empty())))
             edit_sets(CollectionEdit::Read);
@@ -4441,6 +4457,8 @@ struct FilePicker::Content : Widget {
         import_list->set_enabled(ready);
         export_list->set_text(pending_export ? picker_text("Recover export…") : picker_text("Export list…"));
         export_list->set_enabled(io && idle && !sets_busy && (pending_export || !collection.empty()));
+        copy_list->set_enabled(io && idle && !sets_busy && !collection.empty());
+        copy_marked->set_enabled(copy_list->is_enabled() && !collected->selected_indices().empty());
         delete_set->set_enabled(named);
         update_set->set_enabled(named && !collection.empty() && can_update(set_list->item_at(set_list->selected()).title));
         save_set->set_enabled(writable);
@@ -4478,6 +4496,7 @@ struct FilePicker::Content : Widget {
             entries.push_back({std::to_string(entries.size() + 1) + ". " + PickerCollectionExport::display(name.substr(name.rfind('/') + 1)),
                                PickerCollectionExport::display(detail), ":file"});
         }
+        collected->set_multiple(!relocation);
         collected->set_entries(std::move(entries), true);
         collected->set_selected(index);
         save_draft();
@@ -4498,11 +4517,71 @@ struct FilePicker::Content : Widget {
         return false;
     }
 
+    void begin_copy(bool marked) {
+        if (!io || closing->phase != Phase::Browsing || !collected->is_visible() || clipboard->is_visible() ||
+            sets_busy || relocation || filter_pending || (busy && active != Action::Refresh)) return;
+        auto &panel = *clipboard;
+        panel.documents.clear();
+        for (size_t i = 0; i < collection.size(); ++i)
+            if (!marked || collected->selected_indices().count(i)) panel.documents.push_back(collection[i].document);
+        if (panel.documents.empty()) return;
+        panel.copying = panel.multiple = true;
+        panel.set_visible(true);
+        picker.set_focus_scope(&panel);
+        if (busy || searching) dirty = true;
+        searching = false;
+        check_copy(false);
+    }
+
+    void check_copy(bool publish) {
+        auto &panel = *clipboard;
+        if (!io || !panel.copying || panel.documents.empty() || (publish && busy)) return;
+        auto job = std::make_unique<PickerIO::Job>();
+        job->action = active = Action::VerifyCollection;
+        job->review_only = true;
+        job->clipboard_export.emplace().publish = publish;
+        job->documents.swap(panel.documents);
+        busy = true;
+        panel.display(picker_polish() ? "Sprawdzanie plików i katalogów…" : "Checking files and folders…");
+        panel.cancel->set_focus();
+        io->request(std::move(job));
+    }
+
+    void receive_copy(PickerIO::Job &job) {
+        busy = false;
+        auto &panel = *clipboard;
+        if (!panel.copying || !panel.is_visible()) return;
+        if (job.error || !job.clipboard_export->formats.empty()) {
+            if (!job.error && job.clipboard_export->copy()) {
+                dismiss_paste();
+                status = (picker_polish() ? "Skopiowano do schowka: " : "Copied to clipboard: ") +
+                         std::to_string(job.documents.size());
+                update();
+            } else {
+                panel.display(job.error == E2BIG ? picker_text("Selection exceeds the ") + std::to_string(collection_limit) +
+                    picker_text("-document limit.") : job.error ? picker_error(job.error) :
+                    (picker_polish() ? "Nie udało się skopiować plików." : "Could not copy files."));
+            }
+            return;
+        }
+        std::vector<ListEntry> skipped;
+        for (size_t i = 0; i < job.documents.size(); ++i) {
+            auto &doc = job.documents[i];
+            if (auto reason = job.issues[i].reason)
+                skipped.push_back({reason, PickerCollectionExport::display(doc.path), ":file"});
+            else panel.documents.push_back(std::move(doc));
+        }
+        auto message = std::to_string(panel.documents.size()) + picker_text(" documents") + " · " +
+                       std::to_string(skipped.size()) + picker_text(" unavailable");
+        panel.display(std::move(message), std::move(skipped));
+    }
+
     void dismiss_paste() {
         if (!clipboard->is_visible()) return;
         clipboard->set_visible(false);
         if (!clipboard->dropped) X11Backend::instance().cancel_pastes(clipboard.get());
-        if (busy && (active == Action::Paste || active == Action::Open)) invalidate_request();
+        if (busy && (clipboard->copying || active == Action::Paste || active == Action::Open)) invalidate_request();
+        clipboard->copying = false;
         clipboard->owner = 0;
         clipboard->dropped = false;
         clipboard->documents.clear();
@@ -6202,6 +6281,11 @@ struct FilePicker::Content : Widget {
             io->retire(std::move(job));
             return;
         }
+        if (job->clipboard_export) {
+            receive_copy(*job);
+            io->retire(std::move(job));
+            return;
+        }
         if (job->action == Action::InspectDestination) return receive_destination(*job);
         if (job->action == Action::Paste && !job->error && job->rescan && clipboard->is_visible()) {
             // A dropped folder (or an existing Save target's parent) was
@@ -6671,8 +6755,12 @@ struct FilePicker::Content : Widget {
                     right -= ui_px(6);
                 }
                 set_name->set_bounds({gap, controls_y, right - gap, row});
-                reload_sets->set_bounds({gap, height() - row - gap, ui_px(152), row});
-                organize_sets->set_bounds({gap * 2 + ui_px(152), height() - row - gap, ui_px(152), row});
+                int bottom_width = (width() - 2 * button - 7 * gap) / 4;
+                int bottom_x = gap;
+                for (const auto &control : {reload_sets, organize_sets, copy_list, copy_marked}) {
+                    control->set_bounds({bottom_x, height() - row - gap, bottom_width, row});
+                    bottom_x += bottom_width + gap;
+                }
                 int export_width = ui_px(140);
                 export_set->set_bounds({gap + width() / 3 - export_width, top - ui_px(27), export_width, ui_px(26)});
                 export_list->set_bounds({width() - gap - export_width, top - ui_px(27), export_width, ui_px(26)});
@@ -6986,6 +7074,12 @@ void FilePicker::on_key_down(KeyEvent &event) {
     }
     if (content_->clipboard->is_visible()) {
         if (event.keysym() == XK_Escape) content_->dismiss_paste();
+        event.accept();
+        return;
+    }
+    if (event.modifiers().ctrl && !event.modifiers().alt && (event.keysym() == XK_c || event.keysym() == XK_C) &&
+        content_->collected->is_focused()) {
+        content_->begin_copy(!event.modifiers().shift);
         event.accept();
         return;
     }
