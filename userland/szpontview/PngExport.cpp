@@ -61,8 +61,13 @@ struct Writer {
     size_t limit{};
     off_t length{};
     uLong checksum{};
+    bool counting{};
 
     int append(const unsigned char *bytes, size_t count) {
+        if (counting) {
+            length += count;
+            return cancelled ? ECANCELED : 0;
+        }
         if (buffer) {
             if (cancelled.load()) return ECANCELED;
             if (count > limit - buffer->size()) return EFBIG;
@@ -382,6 +387,16 @@ int PngProof::copy(int input, int output, const std::atomic<bool> &cancelled, fi
     if (fversion(output, &staged) || fsync(output)) return errno;
     if (record_checksum) checksum = crc;
     return verify(output, cancelled);
+}
+
+// Use the actual encoder, including chunk overhead, only for tight volumes.
+int measure_png(uint64_t &bytes, const ImagePixels &image, Orientation transform, PngRegion region,
+                const std::atomic<bool> &cancelled, const PngComparison *layout, const ImagePixels *reference) {
+    Writer writer{-1, cancelled};
+    writer.counting = true;
+    if (int error = write_png(writer, image, transform, region, layout, reference)) return error;
+    bytes = writer.length;
+    return 0;
 }
 
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,

@@ -139,6 +139,8 @@ struct PngProof {
 };
 
 // Returns zero or an errno value. The caller owns the private staging fd.
+int measure_png(uint64_t &bytes, const ImagePixels &image, Orientation transform, PngRegion region,
+                const std::atomic<bool> &cancelled, const PngComparison *layout, const ImagePixels *reference);
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
                file_version_t &staged, PngProof *proof = nullptr,
                const PngComparison *layout = nullptr, const ImagePixels *reference = nullptr);

@@ -605,6 +605,7 @@ private:
                         std::function<void()> proceed, std::shared_ptr<Transfer> transfer,
                         std::optional<PngComparison> layout);
     void export_failed(Export &job, const std::string &reason);
+    void review_export_space(const std::shared_ptr<Export> &job);
     void resolve_sync(std::function<void()> proceed);
     void retry_sync(std::function<void()> proceed);
     bool needs_resolution() const { return unsaved_ || pending_sync_; }

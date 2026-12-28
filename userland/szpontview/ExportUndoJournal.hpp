@@ -56,7 +56,7 @@ struct ExportUndoJournal {
     int prepare_named(const std::string &name, int input, file_version_t expected, const std::atomic<bool> &cancelled) {
         using namespace SzpontUI;
         SingleExportJournal::Profile data(name);
-        if (data.open_locked(true) != ProfileRead::Loaded) return errno == ENOSPC ? ENOSPC : EACCES;
+        if (data.open_locked(true) != ProfileRead::Loaded) return SingleExportJournal::storage_error(errno, EACCES);
         if (data.snapshot([](int, const std::string &) { return true; }) != ProfileRead::Missing) return EEXIST;
         int error = 0;
         std::string message;
@@ -74,12 +74,12 @@ struct ExportUndoJournal {
             }
             file_version_t now{};
             if (fversion(input, &now) || !same(now, expected)) { error = EAGAIN; return false; }
-            if (fflush(out) || ferror(out)) { error = errno ? errno : EIO; return false; }
-            return true;
+            error = SingleExportJournal::flush(out);
+            return !error;
         }, {}, message, [&](int fd, const std::string &) {
             return !fversion(fd, &payload) && verified(fd, cancelled);
         });
-        if (result != ProfileSave::Saved) return error ? error : errno == ENOSPC ? ENOSPC : EIO;
+        if (result != ProfileSave::Saved) return error ? error : SingleExportJournal::storage_error(errno, EIO);
         file_version_t named{};
         if (szpont_lversion((ProfileIO::profile_directory() + "/" + name + ".conf").c_str(), &named) ||
             !same(named, payload)) return EAGAIN;

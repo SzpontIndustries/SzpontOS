@@ -16,6 +16,16 @@ struct SingleExportJournal {
     unsigned slot{slots};
     file_version_t version{};
 
+    static int storage_error(int cause, int fallback) {
+        auto type = BatchExportJournal::classify(cause);
+        return type == BatchExportJournal::Failure::Quota || type == BatchExportJournal::Failure::Space ? cause : fallback;
+    }
+    static int flush(FILE *out) {
+        // Capture the cause before ProfileFile cleans up its private stage.
+        if (fflush(out) || ferror(out) || fsync(fileno(out))) return errno ? errno : EIO;
+        return 0;
+    }
+
     // Single sheets and paginated batches use identical source pins and
     // stage names. Only one journal owns a given rename intent.
     static bool sheet_input(BatchExportJournal::Codec &io, std::string &path,
@@ -62,21 +72,20 @@ struct SingleExportJournal {
         for (unsigned i = first; i < first + first_sheet; ++i) {
             if (present(i)) continue;
             lock = std::make_unique<Profile>(name(i));
-            if (lock->open_locked(true) != ProfileRead::Loaded) return errno == ENOSPC ? ENOSPC : EACCES;
+            if (lock->open_locked(true) != ProfileRead::Loaded) return storage_error(errno, EACCES);
             if (lock->snapshot([](int, const std::string &) { return true; }) != ProfileRead::Missing) continue;
             slot = i;
             std::string error;
             int cause = 0;
             auto result = lock->publish([&](FILE *out) {
-                if (fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size() && !fflush(out) && !ferror(out)) return true;
-                cause = errno;
-                return false;
+                cause = fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size() ? flush(out) : errno ? errno : EIO;
+                return !cause;
             }, {}, error, [&](int fd, const std::string &) {
                 std::string check;
                 return read_record(fd, version, check) && check == bytes;
             });
             unchanged = result == ProfileSave::Failed;
-            return result == ProfileSave::Saved ? 0 : cause ? cause : errno == ENOSPC ? ENOSPC : EIO;
+            return result == ProfileSave::Saved ? 0 : cause ? cause : storage_error(errno, EIO);
         }
         return ENOSPC;
     }
