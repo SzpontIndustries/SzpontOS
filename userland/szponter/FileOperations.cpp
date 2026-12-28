@@ -380,16 +380,73 @@ size_t sparse_unit(const struct statfs &fs) {
         ? fs.f_bsize : 0;
 }
 
+// Cache the boundary across buffers. Range probes change the descriptor's
+// position, so all payload and EOF reads use explicit logical offsets.
+struct FileRange {
+    size_t end{};
+    bool hole{};
+
+    Result locate(int fd, size_t pos, size_t size) {
+        if (pos < end) return ok();
+        auto data = retry([&] { return lseek(fd, pos, SEEK_DATA); });
+        if (data < 0 && errno == ENXIO) {
+            hole = true;
+            end = size;
+            return ok();
+        }
+        hole = data >= 0 && size_t(data) > pos;
+        auto next = data;
+        if (data >= 0 && size_t(data) == pos)
+            next = retry([&] { return lseek(fd, pos, SEEK_HOLE); });
+        if (next < 0) {
+            int error = errno;
+            if (error != EINVAL && error != ENOTSUP && error != ENOSYS && error != ESPIPE)
+                return fail(error, tr("locate file data", "wyszukiwanie danych pliku"));
+            end = size; // Unsupported: scan the remaining bytes as dense data.
+        } else {
+            end = size_t(next);
+            if (end <= pos || end > size || (hole && end == size))
+                return fail(EAGAIN, tr("file layout changed", "zmieniony układ pliku"));
+        }
+        return ok();
+    }
+};
+
 // Both the space probe and staging consume aligned runs, even on short reads.
 // A zero block size selects an ordinary sequential copy.
 template<class Consume>
 Result scan_runs(Progress &p, int fd, size_t size, const size_t &block, Consume consume) {
     char buffer[32768];
+    FileRange range;
     for (size_t pos = 0; pos < size;) {
+        if (p.cancelled()) return cancelled();
+        auto located = range.locate(fd, pos, size);
+        if (!located.ok) return located;
+        // Source and destination block sizes can differ. Skip only complete
+        // destination blocks; assemble mixed boundary blocks in the buffer.
+        if (block && range.hole) {
+            size_t end = range.end == size ? size : range.end - range.end % block;
+            if (end > pos) {
+                auto r = consume(pos, nullptr, end - pos);
+                if (!r.ok) return r;
+                pos = end;
+                continue;
+            }
+        }
         size_t count = std::min(size - pos, sizeof(buffer));
+        if (block && range.end - pos < count)
+            count = std::min(count, ((range.end - pos + block - 1) / block) * block);
         for (size_t used = 0; used < count;) {
             if (p.cancelled()) return cancelled();
-            auto n = retry([&] { return read(fd, buffer + used, count - used); });
+            auto r = range.locate(fd, pos + used, size);
+            if (!r.ok) return r;
+            size_t chunk = std::min(count - used, range.end - pos - used);
+            if (range.hole) {
+                memset(buffer + used, 0, chunk);
+                used += chunk;
+                continue;
+            }
+            auto n = retry([&] { return pread(fd, buffer + used, chunk, pos + used); });
             if (n < 0) return fail(errno, tr("read file", "odczyt pliku"));
             if (!n) return fail(EAGAIN, tr("source size changed", "rozmiar źródła zmieniony"));
             used += n;
@@ -408,7 +465,7 @@ Result scan_runs(Progress &p, int fd, size_t size, const size_t &block, Consume 
         pos += count;
     }
     if (p.cancelled()) return cancelled();
-    auto extra = retry([&] { return read(fd, buffer, 1); });
+    auto extra = retry([&] { return pread(fd, buffer, 1, size); });
     if (extra < 0) return fail(errno, tr("read file", "odczyt pliku"));
     return extra ? fail(EAGAIN, tr("source size changed", "rozmiar źródła zmieniony")) : ok();
 }
@@ -512,14 +569,19 @@ Result validate(Progress &progress, const Tree &tree, const std::string &root, b
 }
 
 // A short read on one volume need not coincide with a short read on the other.
-Result read_block(Progress &p, int fd, char *buffer, size_t size) {
+Result read_block(Progress &p, int fd, char *buffer, size_t size, size_t pos, bool hole) {
+    if (hole) {
+        memset(buffer, 0, size);
+        return ok();
+    }
     while (size) {
         if (p.cancelled()) return cancelled();
-        auto n = read(fd, buffer, size);
+        auto n = pread(fd, buffer, size, pos);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return fail(errno, tr("verification read", "odczyt kontrolny"));
         if (!n) return fail(EIO, tr("unexpected EOF during verification", "nieoczekiwany koniec pliku podczas kontroli"));
         buffer += n;
+        pos += n;
         size -= n;
     }
     return ok();
@@ -541,23 +603,32 @@ Result compare_file(Progress &p, const Entry &e, const std::string &src, const s
     auto r = open_checked(left_parent, src, e.source, input);
     if (r.ok) r = open_checked(right_parent, copy, e.staged, output);
     char a[16384], b[16384];
-    for (size_t left = payload(e); r.ok && left;) {
-        size_t n = std::min(left, sizeof(a));
-        r = read_block(p, input, a, n);
-        if (r.ok) r = read_block(p, output, b, n);
+    FileRange left, right;
+    for (size_t pos = 0; r.ok && pos < payload(e);) {
+        if (p.cancelled()) { r = cancelled(); break; }
+        r = left.locate(input, pos, payload(e));
+        if (r.ok) r = right.locate(output, pos, payload(e));
+        if (!r.ok) break;
+        size_t n = std::min(left.end, right.end) - pos;
+        bool shared_gap = left.hole && right.hole;
+        if (!shared_gap) {
+            n = std::min(n, sizeof(a));
+            r = read_block(p, input, a, n, pos, left.hole);
+            if (r.ok) r = read_block(p, output, b, n, pos, right.hole);
+        }
         if (r.ok && different) p.total_bytes += n;
-        if (r.ok && memcmp(a, b, n)) {
+        if (r.ok && !shared_gap && memcmp(a, b, n)) {
             if (different) { *different = true; break; }
             r = fail(EIO, tr("file contents differ", "różna zawartość plików"));
         }
         if (r.ok && !different) p.verified_bytes += n;
-        left -= n;
+        pos += n;
     }
     for (int fd : {input, output}) {
         if (different && *different) break;
         while (r.ok) {
             if (p.cancelled()) { r = cancelled(); break; }
-            auto n = read(fd, a, 1);
+            auto n = pread(fd, a, 1, payload(e));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) r = fail(errno, tr("verify EOF", "kontrola końca pliku"));
             else if (n) r = fail(EIO, tr("data beyond expected EOF", "dane poza spodziewanym końcem pliku"));

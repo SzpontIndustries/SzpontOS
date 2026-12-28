@@ -256,6 +256,36 @@ static ssize_t block_user_io(file_descriptor_t *file, uintptr_t user, size_t cou
     return result;
 }
 
+static wait_queue_t position_waiters;
+
+static bool seekable(const vfs_node_t *node) {
+    return node->flags == VFS_TYPE_FILE || node->flags == VFS_TYPE_DIRECTORY ||
+           node->flags == VFS_TYPE_BLOCKDEVICE;
+}
+
+/* Serialize the offset snapshot, sleeping I/O and commit as one operation.
+ * Never serialize the two ends of a stream or hold a spinlock over I/O. */
+static void position_enter(file_descriptor_t *file) {
+    if (!seekable(file->node)) return;
+    uint8_t free = 0;
+    if (__atomic_compare_exchange_n(&file->position_lock, &free, 1, false,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    for (;;) {
+        wait_node_t waiter;
+        wait_queue_prepare(&position_waiters, &waiter, NULL);
+        if (!__atomic_exchange_n(&file->position_lock, 2, __ATOMIC_ACQUIRE)) {
+            wait_queue_cancel(&position_waiters, &waiter);
+            return;
+        }
+        wait_queue_commit_uninterruptible(&position_waiters, &waiter);
+    }
+}
+
+static void position_leave(file_descriptor_t *file) {
+    if (seekable(file->node) && __atomic_exchange_n(&file->position_lock, 0, __ATOMIC_RELEASE) == 2)
+        wait_queue_wake_all(&position_waiters);
+}
+
 static int64_t sys_read(int fd, void *buf, size_t count) {
     if (count == 0)
         return 0;
@@ -283,12 +313,14 @@ static int64_t sys_read(int fd, void *buf, size_t count) {
         return -1;
     }
 
+    position_enter(f);
     ssize_t bytes = (f->node->flags == VFS_TYPE_BLOCKDEVICE || vfs_managed_node(f->node))
         ? block_user_io(f, (uintptr_t)buf, count, f->offset, false, false)
         : f->node->ops->read(f->node, f->offset, count, buf);
     if (bytes > 0) {
         f->offset += bytes;
     }
+    position_leave(f);
     fd_release(f);
     return bytes;
 }
@@ -326,12 +358,14 @@ static int64_t sys_write(int fd, const void *buf, size_t count) {
     }
 
     bool append = (f->flags & O_APPEND) && f->node->ops->append;
+    position_enter(f);
     ssize_t bytes = (f->node->flags == VFS_TYPE_BLOCKDEVICE || vfs_managed_node(f->node))
         ? block_user_io(f, (uintptr_t)buf, count, f->offset, true, append)
         : f->node->ops->write(f->node, f->offset, count, buf);
     if (bytes > 0 && !append) {
         f->offset += bytes;
     }
+    position_leave(f);
     if (bytes > 0 && f->node->flags == VFS_TYPE_FILE) inotify_file_event(f, IN_MODIFY);
     fd_release(f);
     return bytes;
@@ -710,15 +744,7 @@ static inline uint32_t vfs_type_to_dt(uint32_t vfs_type) {
     }
 }
 
-static int64_t sys_getdents(int fd, void *dirp, size_t count) {
-    process_t *proc = sched_get_current_process();
-    if (!proc || fd < 0 || fd >= MAX_FD || !proc->fds[fd] || !dirp)
-        return -1;
-
-    file_descriptor_t *f = proc->fds[fd];
-    if (!f->node || !f->node->ops || !f->node->ops->readdir)
-        return -1;
-
+static int64_t getdents_locked(file_descriptor_t *f, void *dirp, size_t count) {
     vfs_dirent_t *dent = NULL;
     if (f->node->ops->readdir_checked) {
         int rc = f->node->ops->readdir_checked(f->node, (uint32_t)f->offset, &dent);
@@ -741,6 +767,19 @@ static int64_t sys_getdents(int fd, void *dirp, size_t count) {
         return -14; /* -EFAULT */
     f->offset++;
     return copy_size;
+}
+
+static int64_t sys_getdents(int fd, void *dirp, size_t count) {
+    file_descriptor_t *f = fd_get(sched_get_current_process(), fd);
+    if (!f) return -9;
+    int64_t rc = -20;
+    if (f->node && f->node->ops && f->node->ops->readdir) {
+        position_enter(f);
+        rc = getdents_locked(f, dirp, count);
+        position_leave(f);
+    }
+    fd_release(f);
+    return rc;
 }
 
 static int64_t stat_node(vfs_node_t *node, struct stat *buf) {
@@ -2470,7 +2509,9 @@ static int64_t sys_writev(int fd, const struct iovec_k *iov, int iovcnt) {
         return -14; /* -EFAULT */
     file_descriptor_t *file = fd_get(sched_get_current_process(), fd);
     if (file && file->node && file->node->flags == VFS_TYPE_BLOCKDEVICE) {
+        position_enter(file);
         ssize_t result = block_writev(file, kiov, iovcnt);
+        position_leave(file);
         fd_release(file);
         return result;
     }
@@ -2771,34 +2812,45 @@ static int64_t sys_fchownat(int dirfd, const char *pathname, uid_t uid, gid_t gi
     return rc;
 }
 
-static int64_t sys_lseek(int fd, off_t offset, int whence) {
-    process_t *proc = sched_get_current_process();
-    if (!proc || fd < 0 || fd >= MAX_FD)
-        return -1;
-    if (!proc->fds[fd] || !proc->fds[fd]->node)
-        return -1;
-
-    vfs_node_t *node = proc->fds[fd]->node;
-    off_t new_offset = 0;
-
+static off_t seek_locked(file_descriptor_t *file, off_t offset, int whence) {
+    vfs_node_t *node = file->node;
+    off_t base = 0, result;
     switch (whence) {
     case 0: /* SEEK_SET */
-        new_offset = offset;
         break;
     case 1: /* SEEK_CUR */
-        new_offset = (off_t)proc->fds[fd]->offset + offset;
+        base = file->offset;
         break;
-    case 2: /* SEEK_END */
-        new_offset = (off_t)node->length + offset;
+    case 2: { /* SEEK_END */
+        vfs_metadata_t meta;
+        vfs_get_metadata(node, &meta);
+        if (meta.size > INT64_MAX) return -75;
+        base = (off_t)meta.size;
         break;
-    default:
-        return -1;
     }
+    case 3: /* SEEK_DATA */
+    case 4: /* SEEK_HOLE */
+        if (offset < 0 || !node->ops || !node->ops->seek_range) return -22;
+        return node->ops->seek_range(node, offset, whence == 3);
+    default:
+        return -22;
+    }
+    if (__builtin_add_overflow(base, offset, &result)) return -75; /* EOVERFLOW */
+    return result < 0 ? -22 : result;
+}
 
-    if (new_offset < 0)
-        return -1;
-    proc->fds[fd]->offset = (size_t)new_offset;
-    return new_offset;
+static int64_t sys_lseek(int fd, off_t offset, int whence) {
+    file_descriptor_t *file = fd_get(sched_get_current_process(), fd);
+    if (!file) return -9;
+    off_t result = file->node ? -29 : -9; /* ESPIPE / EBADF */
+    if (file->node && seekable(file->node)) {
+        position_enter(file);
+        result = seek_locked(file, offset, whence);
+        if (result >= 0) file->offset = result;
+        position_leave(file);
+    }
+    fd_release(file);
+    return result;
 }
 
 static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
@@ -3987,6 +4039,7 @@ uint64_t syscall_dispatcher(uint64_t sys_no, uint64_t a1, uint64_t a2, uint64_t 
 }
 
 void syscall_init(void) {
+    wait_queue_init(&position_waiters);
     syscall_arch_init();
     klog_info("POSIX Syscall Dispatcher registered");
 }

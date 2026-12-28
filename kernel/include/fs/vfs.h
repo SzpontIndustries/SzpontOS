@@ -150,6 +150,8 @@ typedef struct vfs_ops {
     int (*set_times)(struct vfs_node *, const struct timespec_kernel *, const struct timespec_kernel *);
     /* Called after removing an fd, while its description is still pinned. */
     void (*file_detach)(struct file_descriptor *);
+    /* First matching byte at or after offset, or negative errno. */
+    off_t (*seek_range)(struct vfs_node *, off_t offset, bool data);
 } vfs_ops_t;
 
 typedef struct vfs_node {
@@ -177,6 +179,7 @@ typedef struct file_descriptor {
     uint32_t refcount;
     char *open_path;
     int flock_mode;
+    uint8_t position_lock; /* Shared by dup/fork: free, held, contended. */
     union {
         void *private_data;              /* Device-specific client state. */
         struct inotify_binding *notify;  /* Named regular files and directories. */

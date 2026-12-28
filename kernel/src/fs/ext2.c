@@ -777,6 +777,58 @@ static uint64_t ext2_max_size(const ext2_fs_t *fs) {
     return MIN((12 + ppb + ppb * ppb) * fs->block_size, (uint64_t)UINT32_MAX);
 }
 
+/* Scan block pointers only. A missing root covers its entire subtree.
+ * Release the parent before descending so a walk pins at most one buffer. */
+static int ext2_find_range(ext2_fs_t *fs, uint32_t root, uint64_t span,
+                           uint64_t base, uint64_t limit, uint64_t *index, bool data) {
+    if (!root || span == 1) {
+        if (!!root == data) return 1;
+        *index = base + span;
+        return 0;
+    }
+    uint64_t step = span / ext2_ptrs(fs);
+    uint64_t end = MIN(base + span, limit);
+    while (*index < end) {
+        buffer_t *buf = bread(fs->dev, root, fs->block_size);
+        if (!buf) return EIO_ERR;
+        const uint32_t *entries = (const uint32_t *)buf->data;
+        uint64_t slot = (*index - base) / step;
+        uint32_t child = 0;
+        for (; *index < end; ++slot) {
+            child = entries[slot];
+            if (step > 1 && child) break;
+            if (!!child == data) { brelse(buf); return 1; }
+            *index = base + (slot + 1) * step;
+        }
+        brelse(buf);
+        if (*index >= end) break;
+        int rc = ext2_find_range(fs, child, step, base + slot * step, end, index, data);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+static off_t ext2_seek_range(vfs_node_t *node, off_t offset, bool data) {
+    ext2_node_info_t *info = node->device_data;
+    ext2_fs_t *fs = info->fs;
+    EXT2_GUARD(fs);
+    uint64_t size = info->inode.i_size;
+    if (offset < 0) return EINVAL_ERR;
+    if ((uint64_t)offset >= size) return -6; /* ENXIO */
+    uint64_t index = offset / fs->block_size, limit = DIV_ROUND_UP(size, fs->block_size);
+    uint64_t base = 0, span = 1;
+    for (unsigned i = 0; i < 15 && index < limit; ++i) {
+        if (i >= 12) span *= ext2_ptrs(fs);
+        if (index < base + span) {
+            int rc = ext2_find_range(fs, info->inode.i_block[i], span, base, limit, &index, data);
+            if (rc < 0) return rc;
+            if (rc) return MAX(offset, (off_t)(index * fs->block_size));
+        }
+        base += span;
+    }
+    return data ? -6 : (off_t)size; /* EOF is an implicit hole. */
+}
+
 /* Data writes and block reclamation cannot be rolled back by inode undo.
  * Reserve the revision before dirtying data, then publish the final layout
  * without incrementing again. Never certify a partially committed layout. */
@@ -1857,6 +1909,7 @@ static int ext2_remount_readonly(vfs_node_t *root) {
 }
 
 static vfs_ops_t g_ext2_file_ops = {
+    .seek_range = ext2_seek_range,
     .get_metadata = ext2_get_metadata, .set_times = ext2_set_times,
     .version = ext2_version,
     .read = ext2_read, .write = ext2_write, .append = ext2_append, .truncate = ext2_truncate,
