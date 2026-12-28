@@ -161,9 +161,11 @@ private:
         // Original positions of rows left for a later recovery, including duplicates.
         std::shared_ptr<const std::map<size_t, Entry>> deferred;
     } draft_;
+    struct ProfileVersion;
     struct Session {
         // Historical opens are detached. Only an explicit restore carries a destination.
         std::optional<NamedList> restore_target;
+        std::shared_ptr<const ProfileVersion> resume_target;
         bool historical{};
         Draft draft;
         NamedList named;

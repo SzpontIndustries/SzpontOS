@@ -7,12 +7,25 @@ struct ImageViewerWindow::Versions : Window {
         std::vector<NamedList> rows;
         std::vector<ListEntry> entries;
         std::shared_ptr<Session> saved;
+        std::shared_ptr<const ProfileVersion> resume_base;
         unsigned unreadable{};
         std::string summary;
 
         // Match occurrences, not just distinct paths. Repeated images may
         // have different positions, edit histories and active markers.
         void compare(const Session &live) {
+            auto describe = [](const Session &session) {
+                const auto &view = session.view;
+                char text[128];
+                snprintf(text, sizeof text, "Start #%zu · %s · Zoom %.3g · Pan %.4g, %.4g",
+                         session.active + 1, view.fit ? "Fit" : "Manual", double(view.zoom), view.pan_x, view.pan_y);
+                return std::string(text);
+            };
+            entries.push_back({"Version", describe(*saved), {}});
+            entries.push_back({"Current", describe(live), {}});
+            if (saved->damaged_edits || live.damaged_edits)
+                entries.push_back({"Damaged edits ignored", saved->damaged_edits ?
+                    "Only intact version edits can be recovered." : "Current collection contains damaged edits.", {}});
             std::map<std::string, std::vector<size_t>> positions;
             for (size_t i = live.files.size(); i; --i) positions[live.files[i - 1].path].push_back(i - 1);
             std::vector<bool> matched(live.files.size());
@@ -30,6 +43,11 @@ struct ImageViewerWindow::Versions : Window {
                     moved += j != i;
                     title += " · Current #" + std::to_string(j + 1) + (live.active == j ? " (start)" : "");
                     const auto &other = live.files[j];
+                    if (entry.edit && !other.edit) title += " · Edits only in version";
+                    else if (!entry.edit && other.edit) title += " · Edits only in current";
+                    else if (entry.edit && (entry.edit->cursor != other.edit->cursor ||
+                             !(entry.edit->reference == other.edit->reference) || entry.edit->frames != other.edit->frames))
+                        title += " · Edits changed";
                     if (!exact(entry.version, other.version) ||
                         (!entry.version.filesystem && !entry.pinned.matches(other.pinned)))
                         title += " · Different revision";
@@ -56,7 +74,7 @@ struct ImageViewerWindow::Versions : Window {
             CollectionJournal journal;
             if (int error = journal.recover(true)) return error;
             file_version_t token{};
-            auto path = journal.root + "/" + slot_name(current.slot) + ".conf";
+            auto path = journal.root + "/" + (current.slot < 0 ? profile_name() : slot_name(current.slot)) + ".conf";
             if (szpont_lversion(path.c_str(), &token) || !exact(current.version, token)) return EEXIST;
             journal.history = true;
             for (int i = 0; i < history_slots; ++i) {
@@ -70,13 +88,16 @@ struct ImageViewerWindow::Versions : Window {
                 if (state != ProfileRead::Loaded) { ++unreadable; continue; }
                 // A crash before intent publication can leave a synced copy
                 // of the still-current revision. It is not a previous version.
-                if (item.source != current.slot || exact(item.version, current.version)) continue;
+                // Restoring from Trash can move a collection to another slot.
+                // Follow the identity, but never cross the Resume boundary.
+                if ((item.source < 0) != (current.slot < 0) || exact(item.version, current.version) ||
+                    (item.lineage && item.lineage != live.lease)) continue;
                 auto &row = item.row;
                 std::string payload;
                 auto snapshot = std::make_shared<Session>();
                 if (!unwrap(item.bytes, row.name, payload) || row.name.empty() || !snapshot->decode(payload) ||
-                    snapshot->files.empty() || snapshot->damaged_edits) { ++unreadable; continue; }
-                if (!live.lease || snapshot->lease != live.lease) continue;
+                    snapshot->files.empty()) { ++unreadable; continue; }
+                if (!live.lease || (snapshot->lease ? snapshot->lease : item.lineage) != live.lease) continue;
                 if (selected.deletion) {
                     if (!exact(selected.version, row.version) || selected.deletion != row.deletion) return EEXIST;
                     saved = std::move(snapshot);
@@ -104,9 +125,19 @@ struct ImageViewerWindow::Versions : Window {
 
         int load() {
             ProfileTask task;
-            task.operation = Library::Open;
+            task.operation = current.slot < 0 ? Library::Legacy : Library::Open;
+            task.resume = true;
             task.session->named = current;
             if (int error = task.run()) return error;
+            if (current.slot < 0) {
+                if (current.version.filesystem && !exact(current.version, task.candidate->token)) return EEXIST;
+                if (task.session->files.empty()) {
+                    summary = "No saved Resume list.";
+                    return 0;
+                }
+                current.version = task.candidate->token;
+                resume_base = task.candidate;
+            }
             if (int error = read(*task.session)) return error;
             // Probe source files only after releasing the catalog lock.
             if (saved) compare(*task.session);
@@ -173,9 +204,9 @@ struct ImageViewerWindow::Versions : Window {
             place(std::make_shared<Label>("#" + std::to_string(data->selected.deletion) + " · New name"), 12, 356, 180);
             name->set_text(data->current.name + " copy");
             place(name, 196, 356, 432);
-            button("Open", 12, 90, [this] { apply(Library::Open); });
-            button("Restore as…", 110, 148, [this] { apply(Library::Create); });
-            button("Update…", 266, 122, [this] { apply(Library::Update); });
+            button("Open copy", 12, 116, [this] { apply(Library::Open); });
+            button("Restore as…", 136, 130, [this] { apply(Library::Create); });
+            button("Restore…", 274, 114, [this] { apply(Library::Update); });
             button("Back", 396, 100, [this] { close(); show_for(viewer, data->current); });
         }
         set_focused_widget(list.get());
@@ -197,7 +228,10 @@ struct ImageViewerWindow::Versions : Window {
             if (!valid_name(target) || target == data->current.name)
                 return hint->set_text("Enter a different name of 1–80 bytes.");
             session->restore_target = NamedList{-1, target};
-        } else if (operation == Library::Update) session->restore_target = data->current;
+        } else if (operation == Library::Update) {
+            session->restore_target = data->current;
+            session->resume_target = data->resume_base;
+        }
         close();
         session->ticket = viewer.worker_ticket();
         session->profile_generation = viewer.profile_generation_;
