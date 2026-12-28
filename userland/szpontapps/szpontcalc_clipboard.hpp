@@ -28,13 +28,15 @@ inline std::string clipboard_sheets(const SzpontUI::X11Backend::SelectionData &d
         char resolved[PATH_MAX];
         if (path.size() >= sizeof(resolved) || !realpath(path.c_str(), resolved) || path != resolved)
             return Msg::choose_an_accessible_local_file() + path;
-        auto disk = observe(path);
-        if (disk.error) return Msg::cannot_read_worksheet() + path;
-        if ((source.version.filesystem && (!same(source.version, disk.file) ||
-                                           source.version.changes != disk.file.changes)) ||
-            (!selection.parents.empty() && !same(selection.parents[i], disk.parent)))
+        // The shared importer handles both regular files and directory scans.
+        // Preserve the clipboard's identity checks before handing it either.
+        file_version_t parent{}, file{};
+        if (szpont_lversion(folder(path).c_str(), &parent) || szpont_lversion(path.c_str(), &file))
+            return Msg::cannot_read_worksheet() + path;
+        if ((source.version.filesystem && (!same(source.version, file) || source.version.changes != file.changes)) ||
+            (!selection.parents.empty() && !same(selection.parents[i], parent)))
             return Msg::file_or_folder_changed_copy() + path;
-        checked.push_back({std::move(path), disk.file, disk.parent});
+        checked.push_back({std::move(path), file, parent});
     }
     files = std::move(checked);
     return {};

@@ -521,7 +521,12 @@ public:
                 report(sheet_.edited ? Msg::finish_or_cancel_the_current() : Msg::drop_at_most_256_files());
                 return false;
             }
-            load_sheets({}, {}, paths);
+            // Local directory URIs may keep a trailing slash. Preserve drop
+            // order and occurrences, including a folder alongside its files.
+            auto inputs = paths;
+            for (auto &path : inputs)
+                while (path.size() > 1 && path.back() == '/') path.pop_back();
+            load_sheets({}, {}, std::move(inputs));
             return true;
         });
         Application::instance()->watch_fd(io_.fd(), [this] { io_.dispatch(); });
@@ -2041,11 +2046,36 @@ private:
             std::vector<CalcDocument::Target> inputs;
             for (auto &path : paths) inputs.push_back({std::move(path), {}, std::nullopt});
             for (auto &file : files) inputs.push_back({std::move(file.path), file.parent, file.version});
-            if (error.empty()) error = batch->load<Worksheet>(inputs);
+            if (error.empty()) error = batch->prepare(inputs);
             if (!error.empty()) return [this, error] {
                 dialog_->present(Msg::import_cancelled(), error, "OK", {});
             };
             return [this, batch, owner] {
+                if (owner && !X11Backend::instance().selection_current(owner))
+                    return report(Msg::clipboard_changed_paste_again());
+                if (batch->suggested_base.empty()) return read_sources(batch, owner);
+                bool pl = CalcDocument::polish();
+                dialog_->present("files0", pl ? "Ścieżki względne: użyć folderu każdego manifestu czy wybrać wspólną bazę?" :
+                    "Relative paths: use each manifest's folder or choose a shared base?",
+                    pl ? "Folder manifestu" : "Manifest folder", [this, batch, owner] { read_sources(batch, owner); },
+                    pl ? "Wybierz bazę…" : "Choose base…", [this, batch, owner] {
+                        picker_ = std::make_shared<FilePicker>(CalcDocument::polish() ? "Folder bazowy files0" : "files0 base folder",
+                                                               false, batch->suggested_base, window());
+                        picker_->choose_directory().connect([this, batch, owner](const std::string &path, file_version_t approved) {
+                            read_sources(batch, owner, CalcDocument::SheetImport::Directory{path, approved});
+                        });
+                        picker_->show();
+                    });
+            };
+        }, true);
+    }
+
+    void read_sources(std::shared_ptr<CalcDocument::SheetImport> batch, Window_X11 owner,
+                      std::optional<CalcDocument::SheetImport::Directory> base = {}) {
+        command([this, batch, owner, base](CalcDocument::Draft &) {
+            auto error = batch->load<Worksheet>(base);
+            return [this, batch, owner, error] {
+                if (!error.empty()) return dialog_->present(Msg::import_cancelled(), error, "OK", {});
                 if (owner && !X11Backend::instance().selection_current(owner))
                     return report(Msg::clipboard_changed_paste_again());
                 batch_ = batch;
@@ -2059,7 +2089,7 @@ private:
         const auto &source = batch_->sources[row];
         bool single = batch_->sources.size() == 1;
         actions_[2]->set_text(source.csv ? "CSV…" : source.encoding ? Msg::encoding_prompt() : single ? Msg::open_prompt() : Msg::move_up());
-        actions_[2]->set_enabled(source.encoding || (single ? source.included && !source.errors.count : row > 0));
+        actions_[2]->set_enabled(source.encoding || (single ? source.included && !source.errors.count && batch_->directories.empty() : row > 0));
     }
 
     void show_sources(int selected) {
@@ -2068,8 +2098,15 @@ private:
         batch_->preview.reset();
         std::vector<ListEntry> entries;
         size_t included = 0;
+        std::vector<file_version_t> seen;
         for (const auto &source : batch_->sources) {
             auto label = source.included ? std::to_string(++included) : Msg::excluded();
+            if (source.target.version) {
+                auto version = *source.target.version;
+                if (std::any_of(seen.begin(), seen.end(), [&](const auto &other) { return CalcDocument::same(version, other); }))
+                    label += CalcDocument::polish() ? " · duplikat" : " · duplicate";
+                seen.push_back(version);
+            }
             if (source.encoding) {
                 if (source.csv) label += " · " + source.csv->description() + " · ";
                 else label += CalcDocument::import_suffix(source.target.path, ".tsv") ? " · TSV · " : " · TXT · ";
@@ -2088,11 +2125,18 @@ private:
     }
 
     void preview_sheets() {
-        command([this, batch = batch_, local = sheet_](CalcDocument::Draft &) {
+        command([this, batch = batch_, local = sheet_](CalcDocument::Draft &) -> Action {
+            if (!batch->current_inputs()) return [this] {
+                end_review();
+                dialog_->present(Msg::import_cancelled(), Msg::source_or_worksheet_changed_check(), "OK", {});
+            };
             auto preview = batch->render(local);
             return [this, preview = std::move(preview)]() mutable {
-                auto title = std::to_string(preview.rows.size()) + Msg::accepted() +
-                             std::to_string(preview.skipped + preview.invalid) + Msg::rejected();
+                auto title = Msg::row_count(preview.result_rows) + " · " + std::to_string(preview.result_bytes) + " B · +" +
+                             std::to_string(preview.rows.size());
+                if (preview.skipped) title += (CalcDocument::polish() ? " · pominięte duplikaty: " : " · duplicates skipped: ") +
+                                              std::to_string(preview.skipped);
+                if (preview.invalid) title += " · " + Msg::invalid(preview.invalid);
                 if (preview.invalid) title += Msg::exclude_invalid_sheets();
                 if (preview.overflow) title = Msg::worksheet_limit_exceeded_detail() + title;
                 auto entries = std::move(preview.entries);
@@ -2155,7 +2199,7 @@ private:
             }
             return;
         } else if (sources.size() == 1) {
-            if (!sources.front().included || sources.front().errors.count) return;
+            if (!sources.front().included || sources.front().errors.count || !batch_->directories.empty()) return;
             auto target = sources.front().target;
             auto manifest = batch_->manifests.empty() ? CalcDocument::Target{} : batch_->manifests.front();
             end_review();
@@ -2257,20 +2301,22 @@ private:
             if (sheet_.target.version) sources.push_back(sheet_.target);
         }
         else if (!review_->clipboard) sources.push_back(review_->transfer->source);
-        command([this, sources = std::move(sources), next = sheet_, rows = std::move(rows), replace, restoring]
+        command([this, batch = batch_, sources = std::move(sources), next = sheet_, rows = std::move(rows), replace, restoring]
                 (CalcDocument::Draft &draft) mutable -> Action {
             size_t count = next.records.size();
             size_t last = rows.empty() ? 0 : (replace ? 0 : count) + rows.size() - 1;
             if (!next.history.replace(next, replace ? 0 : count, replace ? count : 0, std::move(rows), next.selection, last))
                 return [this] { dialog_->present(Msg::worksheet_limit(), Msg::select_fewer_calculations(), "OK", {}); };
             next.input = next.records.empty() ? "" : next.records.back().result;
-            auto status = CalcDocument::commit_import(draft, next, sources);
+            auto status = batch && !batch->current_inputs() ? CalcDocument::BindingResult::Stale :
+                          CalcDocument::commit_import(draft, next, sources);
             return [this, status, restoring, next = std::move(next)]() mutable {
                 using CalcDocument::BindingResult;
                 if (restoring && status == BindingResult::Stale) {
                     end_review();
                     return compare();
                 }
+                if (batch_ && status == BindingResult::Stale) end_review();
                 if (status == BindingResult::Stale || status == BindingResult::Failed)
                     return dialog_->present(restoring ? Msg::restore_cancelled() : Msg::import_cancelled(), status == BindingResult::Stale ?
                         Msg::source_or_worksheet_changed_check() : Msg::cannot_store_the_recovery_draft(), "OK", {});
