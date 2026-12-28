@@ -18,6 +18,9 @@ all: $(BINARIES)
 # Standalone builds must refresh the SDK just like the top-level build.
 # Depfiles track which exported headers actually require recompilation.
 include $(ROOT_DIR)/userland/lib/frameworks.mk
+# Settings embeds PickerCollections.hpp inside its own namespace. Load the
+# picker's message catalog at file scope, as in the native dialog.
+$(OBJECT_DIR)/szpontsettings.o: private CXXFLAGS_APPS += -include $(ROOT_DIR)/userland/lib/libszpontui/src/Widgets/FilePickerLocale.hpp
 $(OBJECT_DIR)/szpontsettings.o: | $(SESSION_HEADERS) $(TERMINAL_HEADERS)
 
 vpath SearchCriteria.cpp $(ROOT_DIR)/userland/szpontdesktop/src
