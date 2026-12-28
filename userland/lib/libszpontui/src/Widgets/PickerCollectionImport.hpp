@@ -1,6 +1,6 @@
 #pragma once
 
-// A files0 list supplies names only. Approvals always come from this account's
+// Lists supply paths and optional coordinates. Approvals come from this account's
 // filesystem, and the worker reads the same list again under the catalogue lock.
 struct PickerCollectionImport {
     std::string source, base, from, to;
@@ -11,9 +11,30 @@ struct PickerCollectionImport {
                PickerJournal::matches(source, version);
     }
 
-    struct Record { std::string original, resolved; };
+    // Match grep --positions0, independently of the document set limit.
+    static constexpr size_t max_report_bytes = 512 * 1024, max_hits = 4096;
 
-    bool load(std::vector<Record> &paths, std::string &error) {
+    static bool positions(const std::string &file) {
+        return file.size() >= 11 && !file.compare(file.size() - 11, 11, ".positions0");
+    }
+
+    struct Record {
+        std::string original, resolved;
+        size_t hits{};
+        std::string first{};
+    };
+    struct Hit { size_t document; std::string line, column; };
+
+    static bool coordinate(const std::string &field) {
+        uint64_t value = 0;
+        for (unsigned char c : field) {
+            if (c < '0' || c > '9' || value > (uint64_t(INT64_MAX) - (c - '0')) / 10) return false;
+            value = value * 10 + (c - '0');
+        }
+        return value != 0;
+    }
+
+    bool load(std::vector<Record> &paths, std::string &error, std::vector<Hit> &hits) {
         using Move = CollectionRelocation;
         error = picker_text("Enter an absolute list filename and valid absolute folders.");
         if (!Move::safe(source) || source == "/" || (!base.empty() && !Move::safe(base)) ||
@@ -31,10 +52,14 @@ struct PickerCollectionImport {
         if (!picker_revision(named.object, held) || (version.filesystem && !picker_revision(version, held))) return false;
         version = held;
 
-        constexpr size_t limit = FilePicker::collection_limit * 256;
+        const bool report = positions(source);
+        const size_t limit = report ? max_report_bytes : FilePicker::collection_limit * 256;
         error = picker_text("Empty or oversized list. Limit: ") + std::to_string(FilePicker::collection_limit) + picker_text(" paths.");
+        if (report) error = picker_text("Empty or oversized positions0 report (512 KiB maximum).");
         if (st.st_size <= 0 || uint64_t(st.st_size) > limit) return false;
-        std::string record;
+        std::string record, line;
+        std::map<std::string, size_t> groups;
+        size_t field = 0, document = 0;
         size_t total = 0;
         char buffer[4096];
         for (;;) {
@@ -46,18 +71,38 @@ struct PickerCollectionImport {
             total += n;
             for (ssize_t i = 0; i < n; ++i) {
                 if (buffer[i]) {
-                    if (record.size() == 255) {
+                    if (!field && record.size() == 255) {
                         error = picker_text("List record exceeds 255 bytes.");
                         return false;
                     }
                     record += buffer[i];
                     continue;
                 }
-                if (paths.size() == FilePicker::collection_limit) {
+                if (field) {
+                    if (!coordinate(record)) {
+                        error = picker_text("Invalid or overflowing line or column at hit ") + std::to_string(hits.size() + 1);
+                        return false;
+                    }
+                    if (field == 1) {
+                        line.swap(record);
+                        field = 2;
+                    } else {
+                        auto &group = paths[document];
+                        if (++group.hits <= 3) {
+                            if (!group.first.empty()) group.first += ", ";
+                            group.first += line.substr(line.find_first_not_of('0')) + ":" + record.substr(record.find_first_not_of('0'));
+                        }
+                        hits.push_back({document, std::move(line), std::move(record)});
+                        field = 0;
+                    }
+                    record.clear();
+                    continue;
+                }
+                if (hits.size() == max_hits || (!report && paths.size() == FilePicker::collection_limit)) {
                     error = picker_text("Too many records in the list.");
                     return false;
                 }
-                error = picker_text("Invalid or oversized path at record ") + std::to_string(paths.size() + 1);
+                error = picker_text("Invalid or oversized path at record ") + std::to_string((report ? hits.size() : paths.size()) + 1);
                 if (record.empty()) return false;
                 auto path = record.front() == '/' ? record : join_path(base.empty() ? parent_dir(source) : base, record);
                 record.clear();
@@ -67,8 +112,18 @@ struct PickerCollectionImport {
                     path = join_path(to, path.substr(from.size() + (from != "/")));
                     if (!Move::safe(path)) return false;
                 }
+                if (report) {
+                    auto [it, fresh] = groups.emplace(path, paths.size());
+                    document = it->second;
+                    field = 1;
+                    if (!fresh) continue;
+                }
                 paths.push_back({std::move(original), std::move(path)});
             }
+        }
+        if (report && (field || !record.empty())) {
+            error = picker_text("Incomplete positions0 record: expected path, line and column ending in NUL.");
+            return false;
         }
         if (total != size_t(st.st_size) || !record.empty() || paths.empty()) return false;
         error = picker_text("List changed. Preview again.");

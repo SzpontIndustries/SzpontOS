@@ -118,6 +118,9 @@ struct PickerCollections {
 struct CollectionEdit {
     enum Operation { Read, Create, Update, Delete, Merge, Move, Import } operation{Read};
     PickerCollectionImport import;
+    std::string output;
+    bool working() const { return operation == Import && name.empty(); }
+    bool exporting() const { return !output.empty(); }
     std::string name;
     using Documents = PickerCollections::Documents;
     // Empty is unambiguous: the codec forbids empty named sets.
@@ -146,7 +149,9 @@ struct CollectionEdit {
         bool included{};
         size_t position{};
         bool duplicate{}, conflict{};
-        std::string original{}; // Before any files0 folder remapping.
+        std::string original{}; // Before any folder remapping.
+
+        std::string locations{};
 
         int check(Reader read_version) const {
             DocumentVersion now;
@@ -180,7 +185,7 @@ struct CollectionEdit {
                 }
                 continue;
             }
-            selected += row.set != name;
+            selected += working() || row.set != name;
             auto [it, added] = positions.emplace(row.doc.path, documents.size());
             row.position = it->second + 1;
             if (added) documents.push_back(row.doc);
@@ -197,17 +202,34 @@ struct CollectionEdit {
         else if (operation == Import && selected == duplicates) error = picker_text("No new readable documents selected. Go back to repair paths.");
         else if (!selected) error = picker_text("Select documents to transfer.");
         else if (documents.size() > FilePicker::collection_limit) error = picker_text("Too many documents. Exclude some entries.");
-        else if (result.sets.size() >= PickerCollections::max_sets && !result.sets.count(name) &&
+        else if (!working() && result.sets.size() >= PickerCollections::max_sets && !result.sets.count(name) &&
                  !(operation == Move && base.empty())) error = picker_text("Limit: 16 document sets.");
     }
 
-    bool prepare_transfer(Reader read_version) {
+    bool current_import(Reader read_version) {
+        for (const auto &row : inputs) {
+            if (!row.set.empty() || !row.included) continue;
+            DocumentVersion now;
+            if (import.inspect(row.doc.path, now, read_version) || !row.doc.approved.same_parent(now) ||
+                !row.doc.approved.file.same_revision(now.file)) {
+                error = picker_text("Imported document changed. Go back and preview again.");
+                return false;
+            }
+        }
+        if (import.current()) return true;
+        error = picker_text("List changed. Go back and preview again.");
+        return false;
+    }
+
+    void save_positions(const PickerViewProfile &, Reader, const std::vector<PickerCollectionImport::Hit> &, size_t);
+
+    bool prepare_transfer(const PickerViewProfile &profile, Reader read_version) {
         auto &sets = result.sets;
         if (expected_revision != result.revision || !picker_revision(expected_version, result.version)) {
             state = ProfileSave::Conflict;
             return false;
         }
-        if (!PickerCollections::valid_text(name, 64) || ProfileIO::trim(name) != name ||
+        if ((!working() && !PickerCollections::valid_text(name, 64)) || ProfileIO::trim(name) != name ||
             (operation != Import && sources.empty()) || (operation == Move && sources.size() != 1)) return false;
         std::set<std::string> seen{name};
         size_t index = 0;
@@ -229,17 +251,24 @@ struct CollectionEdit {
         if (sets.count(name) && !append(name)) return false;
         if (operation == Import) {
             std::vector<PickerCollectionImport::Record> paths;
-            if (!import.load(paths, error)) return false;
-            for (auto &[original, path] : paths) {
+            std::vector<PickerCollectionImport::Hit> hits;
+            if (!import.load(paths, error, hits)) return false;
+            const size_t prefix = index;
+            for (auto &[original, path, count, first] : paths) {
                 if (preview) {
                     inputs.push_back({{}, {path, {}}});
                     auto &row = inputs.back();
+                    if (count) row.locations = picker_text("Hits: ") + std::to_string(count) + " · " + first;
                     row.original = std::move(original);
                     row.issue = import.inspect(path, row.doc.approved, read_version);
                     row.included = !row.issue;
                 } else if (index >= inputs.size() || !inputs[index].set.empty() ||
                            inputs[index].doc.path != path || (inputs[index].included && inputs[index].issue)) return false;
                 ++index;
+            }
+            if (exporting()) {
+                if (index == inputs.size() && !hits.empty()) save_positions(profile, read_version, hits, prefix);
+                return false;
             }
         } else {
             for (const auto &from : sources)
@@ -249,6 +278,10 @@ struct CollectionEdit {
         plan();
         if (preview) {
             state = ProfileSave::Saved;
+            return false;
+        }
+        if (working()) {
+            if (error.empty() && current_import(read_version)) state = ProfileSave::Saved;
             return false;
         }
         if (!error.empty() || result.revision == UINT64_MAX) return false;
@@ -308,7 +341,7 @@ struct CollectionEdit {
                    doc.approved.file.same_revision(now.file);
         };
         bool importing_new = operation == Import && !sets.count(name);
-        if (!(transfer() ? prepare_transfer(read_version) : prepare_single(current))) return;
+        if (!(transfer() ? prepare_transfer(profile, read_version) : prepare_single(current))) return;
         ++result.revision; // Keep the revision even after deleting the last set.
         PickerCollections::Codec codec;
         if (!codec.process(result)) {
@@ -323,25 +356,13 @@ struct CollectionEdit {
         state = journal.save(kind, result, codec.bytes, [&] {
             if (transfer()) {
                 for (const auto &row : inputs) {
-                    if (operation == Import && row.set.empty() && row.included) {
-                        DocumentVersion now;
-                        if (import.inspect(row.doc.path, now, read_version) || !row.doc.approved.same_parent(now) ||
-                            !row.doc.approved.file.same_revision(now.file)) {
-                            error = picker_text("Imported document changed. Go back and preview again.");
-                            return false;
-                        }
-                        continue;
-                    }
+                    if (operation == Import && row.set.empty()) continue;
                     if (row.included && row.check(read_version) != row.issue) {
                         error = picker_text("Document status changed. Preview again: ") + row.doc.path;
                         return false;
                     }
                 }
-                if (operation == Import && !import.current()) {
-                    error = picker_text("List changed. Go back and preview again.");
-                    return false;
-                }
-                return true;
+                return operation != Import || current_import(read_version);
             }
             if (operation == Delete) return true;
             const auto &next = sets.at(name);

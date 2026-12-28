@@ -975,6 +975,7 @@ struct CollectionIssue {
 #include "PickerClipboardExport.hpp"
 #include "PickerDraftRecovery.hpp"
 #include "PickerCollectionExport.hpp"
+#include "PickerPositions.hpp"
 #include "PickerCollectionMerge.hpp"
 #include "PickerSetAppend.hpp"
 #include "RecentRelocation.hpp"
@@ -3599,7 +3600,8 @@ struct FilePicker::Content : Widget {
             if (!io || !sets_loaded || sets_busy || relocation || checking_collection()) return;
             reset_confirmation();
             auto source = path->text();
-            if (source.size() < 8 || source.front() != '/' || source.compare(source.size() - 7, 7, ".files0"))
+            if (source.size() < 8 || source.front() != '/' ||
+                (!PickerCollectionImport::positions(source) && source.compare(source.size() - 7, 7, ".files0")))
                 source = join_path(directory, "documents.files0");
             set_review->organize(saved_sets, {}, source);
         });
@@ -3639,6 +3641,7 @@ struct FilePicker::Content : Widget {
         });
         set_review->copy->on_click.connect([this] {
             if (!set_review->organizing) return resolve_set(CollectionEdit::Create);
+            if (set_review->previewed && set_review->importing()) return resolve_set(CollectionEdit::Import);
             int i = set_review->list->selected();
             if (i >= 0 && !set_review->previewed) set_review->name->set_text(set_review->names[i]);
         });
@@ -4176,7 +4179,8 @@ struct FilePicker::Content : Widget {
     void submit_set(std::unique_ptr<CollectionEdit> edit) {
         reset_confirmation();
         sets_busy = true;
-        status = edit->preview ? picker_text("Checking documents…") : edit->operation == CollectionEdit::Read || edit->accept_disk ?
+        status = edit->exporting() ? picker_text("Exporting positions…") :
+                 edit->preview || edit->working() ? picker_text("Checking documents…") : edit->operation == CollectionEdit::Read || edit->accept_disk ?
                  picker_text("Reading document sets…") : picker_text("Saving document sets…");
         if (set_review->is_visible()) {
             set_review->set_waiting(true);
@@ -4338,6 +4342,40 @@ struct FilePicker::Content : Widget {
             return;
         }
         bool installed = edit.state == ProfileSave::Saved || edit.state == ProfileSave::PublishedUnsynced;
+        if (installed && edit.exporting()) {
+            set_review->message = edit.state == ProfileSave::Saved ? picker_text("Positions exported. Selection kept.") :
+                picker_text("Published, but directory sync or verification failed. Check the destination.");
+            set_review->update();
+            update_collection_buttons();
+            return;
+        }
+        if (installed && edit.working()) {
+            auto &added = edit.documents;
+            for (const auto &entry : collection) {
+                auto it = std::find_if(added.begin(), added.end(), [&](const auto &doc) {
+                    return doc.path == entry.document.path;
+                });
+                if (it == added.end()) continue;
+                if (!CollectionEdit::same(*it, entry.document)) {
+                    set_review->message = picker_text("Revision conflict: exclude conflicting entries or repair the sets first.");
+                    set_review->update();
+                    update_collection_buttons();
+                    return;
+                }
+                added.erase(it);
+            }
+            if (added.empty() || collection.size() + added.size() > collection_limit) {
+                set_review->message = added.empty() ? picker_text("No new readable documents selected. Go back to repair paths.") :
+                    picker_text("Too many documents. Exclude some entries.");
+                set_review->update();
+                update_collection_buttons();
+                return;
+            }
+            dismiss_set_review();
+            append_documents(added);
+            collected->set_focus();
+            return;
+        }
         if (installed) {
             dismiss_set_review();
             std::string focus = edit.name;

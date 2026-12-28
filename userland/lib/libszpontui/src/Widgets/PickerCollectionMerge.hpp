@@ -16,6 +16,7 @@ struct PickerCollectionMerge : Widget {
     std::string summary, message;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> name{std::make_shared<TextBox>()};
+    std::shared_ptr<TextBox> output{std::make_shared<TextBox>()};
     std::shared_ptr<TextBox> source_file{std::make_shared<TextBox>()}, relative_to{std::make_shared<TextBox>()},
                              old_folder{std::make_shared<TextBox>()}, new_folder{std::make_shared<TextBox>()};
     std::shared_ptr<Button> toggle{std::make_shared<Button>(picker_text("Include / exclude"))};
@@ -30,11 +31,14 @@ struct PickerCollectionMerge : Widget {
     PickerCollectionMerge() : Widget("PickerCollectionMerge") {
         add_child(list);
         add_child(name);
+        add_child(output);
+        output->set_visible(false);
+        output->set_placeholder(picker_text("New absolute .positions0 filename"));
         for (auto &field : {source_file, relative_to, old_folder, new_folder}) {
             add_child(field);
             field->set_visible(false);
         }
-        source_file->set_placeholder(picker_text("Absolute path to a files0 list"));
+        source_file->set_placeholder(picker_text("Absolute path to .files0 or .positions0"));
         relative_to->set_placeholder(picker_text("Relative paths: default to the list's folder"));
         old_folder->set_placeholder(picker_text("Old folder (optional)"));
         new_folder->set_placeholder(picker_text("New folder (optional)"));
@@ -55,6 +59,8 @@ struct PickerCollectionMerge : Widget {
 
     bool importing() const { return organizing && edit.operation == CollectionEdit::Import; }
 
+    bool positions() const { return importing() && PickerCollectionImport::positions(edit.import.source); }
+
     void organize(const PickerCollections &sets, const std::string &source, const std::string &file = {}) {
         organizing = true;
         list->set_enabled(true);
@@ -65,6 +71,7 @@ struct PickerCollectionMerge : Widget {
         else {
             edit.operation = CollectionEdit::Import;
             source_file->set_text(file);
+            output->set_text(join_path(parent_dir(file), "selected.positions0"));
             for (auto &field : {relative_to, old_folder, new_folder}) field->set_text({});
         }
         names.clear();
@@ -117,7 +124,7 @@ struct PickerCollectionMerge : Widget {
         name->set_enabled(true);
         if (importing()) {
             summary = picker_text("Relative paths use the base folder. Remap an old folder to a new one below.");
-            message = picker_text("Type a new set name or select an existing target to preview a merge.");
+            message = picker_text("Leave the name blank to add to the working list, or choose a new or existing set.");
             toggle->set_visible(false);
             accept->set_visible(false);
             merge->set_text(picker_text("Preview import"));
@@ -139,7 +146,15 @@ struct PickerCollectionMerge : Widget {
                                                                           old_folder->text(), new_folder->text()};
         }
         if (previewed) {
-            if (!edit.error.empty()) return {};
+            if (op == CollectionEdit::Import && positions()) {
+                job->output = output->text();
+                if (job->output.empty()) {
+                    message = picker_text("Choose a new absolute .positions0 filename.");
+                    output->set_focus();
+                    update();
+                    return {};
+                }
+            } else if (!edit.error.empty()) return {};
             job->operation = edit.operation;
             job->inputs = edit.inputs;
             job->name = edit.name;
@@ -148,7 +163,7 @@ struct PickerCollectionMerge : Widget {
         if (!importing()) job->operation = op;
         auto &sources = job->sources;
         sources.erase(std::remove(sources.begin(), sources.end(), job->name), sources.end());
-        if (!PickerCollections::valid_text(job->name, 64)) message = picker_text("Enter a destination (1–64 UTF-8 bytes).");
+        if (!job->working() && !PickerCollections::valid_text(job->name, 64)) message = picker_text("Enter a destination (1–64 UTF-8 bytes).");
         else if (!importing() && (sources.empty() || (op == CollectionEdit::Move && sources.size() != 1)))
             message = picker_text("Choose a different destination and mark one source for a move.");
         else return job;
@@ -162,16 +177,17 @@ struct PickerCollectionMerge : Widget {
         bool moving = edit.operation == CollectionEdit::Move;
         std::vector<ListEntry> entries;
         for (const auto &r : edit.inputs) {
-            std::string label = r.included ? (r.set == edit.name ? picker_text("Target") : moving ? picker_text("Move") : picker_text("Copy")) :
+            std::string label = r.included ? (!edit.working() && r.set == edit.name ? picker_text("Target") : moving ? picker_text("Move") : picker_text("Copy")) :
                                 moving ? picker_text("Keep") : picker_text("Skip");
             if (r.position) label += " #" + std::to_string(r.position);
             std::string detail;
             if (r.conflict) detail = picker_text("Revision conflict · ");
             if (r.duplicate) detail = picker_text("Duplicate · ");
             if (r.issue) detail += r.issue == EAGAIN ? picker_text("Changed · ") : picker_text("Missing or unreadable · ");
+            if (!r.locations.empty()) detail += r.locations + " · ";
             if (!r.original.empty() && r.original != r.doc.path)
                 detail += picker_text("From ") + PickerCollectionExport::display(r.original);
-            else detail += r.set.empty() ? "files0" : r.set;
+            else detail += r.set.empty() ? (positions() ? "positions0" : "files0") : r.set;
             entries.push_back({"[" + label + "] " + PickerCollectionExport::display(r.doc.path), detail, ":file"});
         }
         list->set_entries(std::move(entries), true);
@@ -196,7 +212,14 @@ struct PickerCollectionMerge : Widget {
             accept->set_enabled(true);
             accept->set_text(picker_text("Repair folder…"));
             merge->set_text(edit.result.sets.count(edit.name) ? picker_text("Apply merge") : picker_text("Create set"));
+            if (edit.working()) merge->set_text(picker_text("Add to list"));
             if (edit.error.empty()) message = picker_text("Unavailable imports are skipped. Select a file to remap its folder.");
+            if (positions()) {
+                copy->set_visible(true);
+                copy->set_enabled(edit.selected != 0);
+                copy->set_text(picker_text("Export positions"));
+                if (edit.error.empty()) message = picker_text("Sets store documents only. Export positions uses the original hits for included files, in order.");
+            }
         }
         merge->set_enabled(edit.error.empty());
         arrange(bounds());
@@ -278,7 +301,7 @@ struct PickerCollectionMerge : Widget {
         if (organizing && i >= 0) {
             if (previewed) {
                 auto &row = edit.inputs[i];
-                if (row.set == edit.name || (importing() && row.issue)) return;
+                if ((!edit.working() && row.set == edit.name) || (importing() && row.issue)) return;
                 row.included = !row.included;
                 show_plan(i);
             } else {
@@ -298,6 +321,7 @@ struct PickerCollectionMerge : Widget {
 
     void set_waiting(bool waiting) {
         for (auto &button : {toggle, up, down, cancel, accept}) button->set_enabled(!waiting);
+        output->set_enabled(!waiting);
         name->set_enabled(!waiting);
         for (auto &field : {source_file, relative_to, old_folder, new_folder}) field->set_enabled(!waiting);
         list->set_enabled(!waiting);
@@ -327,6 +351,9 @@ struct PickerCollectionMerge : Widget {
         y -= gap + h;
         copy->set_bounds({x - gap - w, y, w, h});
         name->set_bounds({gap, y, 3 * w + 2 * gap, h});
+        output->set_bounds(name->bounds());
+        output->set_visible(previewed && positions());
+        name->set_visible(!output->is_visible());
         y -= gap + h;
         toggle->set_bounds({gap, y, 2 * w + gap, h});
         up->set_bounds({3 * gap + 2 * w, y, w, h});
@@ -350,8 +377,8 @@ struct PickerCollectionMerge : Widget {
     void on_paint(Painter &p) override {
         const auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
-        auto title = !organizing ? picker_text("Set conflict: ") + edit.name : !previewed ? (importing() ? picker_text("Import files0 list") : picker_text("Merge or move saved documents")) :
-            (edit.result.sets.count(edit.name) ? picker_text("Append to: ") : picker_text("New set: ")) + edit.name;
+        auto title = !organizing ? picker_text("Set conflict: ") + edit.name : !previewed ? (importing() ? picker_text("Import .files0 or .positions0") : picker_text("Merge or move saved documents")) :
+            edit.working() ? picker_text("Add to list") : (edit.result.sets.count(edit.name) ? picker_text("Append to: ") : picker_text("New set: ")) + edit.name;
         p.draw_text({ui_px(12), ui_px(6), width() - ui_px(24), ui_px(36)}, title,
                     theme.title_font(), theme.text_primary());
         p.draw_text({ui_px(12), ui_px(42), width() - ui_px(24), ui_px(26)}, summary,
