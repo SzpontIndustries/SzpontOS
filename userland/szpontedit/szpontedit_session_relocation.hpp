@@ -1,5 +1,7 @@
 #pragma once
 
+#include "szpontedit_controls.hpp"
+
 #include "szpontedit_document.hpp"
 #include "szpontedit_file_list.hpp"
 
@@ -65,12 +67,12 @@ public:
             if (item.selected) ++count;
             auto label = item.preview ? (item.selected ? "[x] " : "[ ] ") : "— ";
             auto name = display_path(item.original.path);
-            rows.push_back({label + item.status + "  " + name,
+            rows.push_back({label + message_part(item.status) + "  " + name,
                             item.path.empty() ? "" : "→ " + display_path(item.path), ":file"});
         }
         list->set_entries(std::move(rows), true);
         toggle->set_enabled(std::any_of(items.begin(), items.end(), [](const auto &v) { return bool(v.preview); }));
-        apply->set_text((closed ? "Fix + open (" : live ? "Update tabs (" : "Open selected (") + std::to_string(count) + ")");
+        apply->set_text(msg_id(closed ? "Fix + open (" : live ? "Update tabs (" : "Open selected (") + std::to_string(count) + ")");
         apply->set_enabled(count != 0);
         update();
     }
@@ -100,13 +102,13 @@ public:
     file_version_t picked{};
     std::shared_ptr<SzpontUI::FilePicker> picker;
     std::vector<Relocation> items;
-    std::shared_ptr<SzpontUI::TextBox> from{std::make_shared<SzpontUI::TextBox>()}, to{std::make_shared<SzpontUI::TextBox>()};
-    std::shared_ptr<SzpontUI::ListBox> list{std::make_shared<SzpontUI::ListBox>()};
-    std::shared_ptr<SzpontUI::Button> check{std::make_shared<SzpontUI::Button>("Preview")},
-        use_folder{std::make_shared<SzpontUI::Button>("Use row folder")},
-        browse{std::make_shared<SzpontUI::Button>("Browse…")},
-        toggle{std::make_shared<SzpontUI::Button>("Toggle approval")},
-        apply{std::make_shared<SzpontUI::Button>("Open selected")}, back{std::make_shared<SzpontUI::Button>("Later (Esc)")};
+    std::shared_ptr<EditorField> from{std::make_shared<EditorField>()}, to{std::make_shared<EditorField>()};
+    std::shared_ptr<EditorList> list{std::make_shared<EditorList>()};
+    std::shared_ptr<EditorButton> check{std::make_shared<EditorButton>("Preview")},
+        use_folder{std::make_shared<EditorButton>("Use row folder")},
+        browse{std::make_shared<EditorButton>("Browse…")},
+        toggle{std::make_shared<EditorButton>("Toggle approval")},
+        apply{std::make_shared<EditorButton>("Open selected")}, back{std::make_shared<EditorButton>("Later (Esc)")};
 
 private:
     void mark(int i) {
@@ -120,11 +122,11 @@ private:
         using namespace SzpontUI;
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
-        auto label = [&](int y, const char *text) {
-            painter.draw_text({ui_px(8), y, width() - ui_px(16), from->height()}, text,
+        auto label = [&](int y, const std::string &text) {
+            painter.draw_text({ui_px(8), y, width() - ui_px(16), from->height()}, render(text),
                               theme.default_font(), theme.text_primary());
         };
-        label(0, !message.empty() ? message.c_str() : closed ? "Closed tabs — pick one file or preview folders. Toggle to approve changes or replacements." :
+        label(0, !message.empty() ? message : closed ? "Closed tabs — pick one file or preview folders. Toggle to approve changes or replacements." :
               live ? "Locate moved folder — only verified originals can update open tabs. Edits are kept." :
               "Repair session — only verified moves are preselected. Toggle to approve a replacement.");
         label(from->bounds().y, "Old folder");

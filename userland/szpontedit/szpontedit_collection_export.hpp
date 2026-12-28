@@ -1,5 +1,7 @@
 #pragma once
 
+#include "szpontedit_controls.hpp"
+
 #include "szpontedit_file_list.hpp"
 #include <SzpontUI/SzpontUI.hpp>
 #include <algorithm>
@@ -9,7 +11,7 @@
 namespace SzpontEdit {
 
 class CollectionPanel final : public SzpontUI::Widget {
-    using Button = SzpontUI::Button;
+    using Button = EditorButton;
     std::shared_ptr<Button> toggle{std::make_shared<Button>("Add / remove")};
     std::shared_ptr<Button> all{std::make_shared<Button>("Select all")};
     std::string message;
@@ -28,7 +30,7 @@ class CollectionPanel final : public SzpontUI::Widget {
         for (const auto &folder : preview.folders) {
             bool selected = expanded.count(folder.path);
             if (marks.empty()) complete &= selected;
-            rows.push_back({std::string(selected ? "[x] " : "[ ] ") + std::string(tr("Folder")) + " · " +
+            rows.push_back({std::string(selected ? "[x] " : "[ ] ") + msg_id("Folder") + " · " +
                 display_path(folder.path.substr(folder.path.rfind('/') + 1)), display_path(folder.path), ":folder"});
         }
         for (size_t i = 0; i < marks.size(); ++i) {
@@ -55,22 +57,22 @@ class CollectionPanel final : public SzpontUI::Widget {
         all->set_enabled(!busy && (!marks.empty() || !preview.folders.empty()));
         all->set_text(complete ? "Clear all" : "Select all");
         write->set_enabled(!busy && count != 0 && !needs_scan());
-        write->set_text("Open (" + std::to_string(count) + ")");
+        write->set_text(msg_id("Open (") + std::to_string(count) + ")");
         scan->set_visible(!preview.folders.empty());
         scan->set_enabled(!busy && (!expanded.empty() || needs_scan()));
-        scan->set_text(std::string(tr("Scan folders")) + " (" + std::to_string(expanded.size()) + ")");
+        scan->set_text(msg_id("Scan folders") + " (" + std::to_string(expanded.size()) + ")");
         recurse->set_visible(!preview.folders.empty());
         recurse->set_enabled(!busy);
-        recurse->set_text(std::string(tr(depth == 1 ? "Top level" : "Recursive · 8")));
-        if (note.empty() && needs_scan()) note = tr("Scan selected folders to update the document list.");
+        recurse->set_text(msg_id(depth == 1 ? "Top level" : "Recursive · 8"));
+        if (note.empty() && needs_scan()) note = msg_id("Scan selected folders to update the document list.");
         if (note.empty() && !preview.manifest.empty()) {
-            note = std::string(tr("Available")) + ": " + std::to_string(marks.size()) + " · " +
-                std::string(tr("Skipped")) + ": " + std::to_string(preview.skipped) + " · " +
-                std::string(tr("Changed")) + ": " + std::to_string(preview.changed) + " · " +
-                std::string(tr("Unavailable")) + ": " + std::to_string(preview.unavailable);
+            note = msg_id("Available") + ": " + std::to_string(marks.size()) + " · " +
+                msg_id("Skipped") + ": " + std::to_string(preview.skipped) + " · " +
+                msg_id("Changed") + ": " + std::to_string(preview.changed) + " · " +
+                msg_id("Unavailable") + ": " + std::to_string(preview.unavailable);
         }
-        message = note.empty() ? "Skipped: " + std::to_string(preview.problems.size()) +
-            " · Enter toggles document or position · F4 / Shift+F4 navigates" : std::move(note);
+        message = note.empty() ? msg_id("Skipped: ") + std::to_string(preview.problems.size()) +
+            msg_id(" · Enter toggles document or position · F4 / Shift+F4 navigates") : std::move(note);
         update();
     }
 
@@ -107,7 +109,7 @@ public:
     unsigned depth{1};
     std::shared_ptr<Button> scan{std::make_shared<Button>()};
     std::shared_ptr<Button> recurse{std::make_shared<Button>()};
-    std::shared_ptr<Button> retry{std::make_shared<Button>(std::string(tr("Retry import")))};
+    std::shared_ptr<Button> retry{std::make_shared<Button>(msg_id("Retry import"))};
     bool can_retry{};
     bool needs_scan() const {
         return expanded != reviewed || (!expanded.empty() && reviewed_depth != depth);
@@ -125,7 +127,7 @@ public:
     bool revealing{};
     std::string reveal_message;
     std::map<unsigned long, const char *> reveal_problems;
-    std::shared_ptr<SzpontUI::ListBox> list{std::make_shared<SzpontUI::ListBox>()};
+    std::shared_ptr<EditorList> list{std::make_shared<EditorList>()};
     std::shared_ptr<SzpontUI::DialogPanel> confirm{std::make_shared<SzpontUI::DialogPanel>()};
     std::shared_ptr<SzpontUI::FilePicker> picker;
     std::shared_ptr<Button> base{std::make_shared<Button>("Relative to…")};
@@ -218,9 +220,9 @@ public:
         save->set_text(positions ? "Save & recalculate" : "Save selected");
         load->set_enabled(!busy);
         save->set_visible(!source);
-        base->set_text(source ? std::string(tr("Project folder…")) : "Relative to…");
-        absolute->set_text(source ? std::string(tr("Use working folder")) : "Absolute");
-        check->set_text(std::string(tr("Refresh")));
+        base->set_text(source ? msg_id("Project folder…") : "Relative to…");
+        absolute->set_text(source ? msg_id("Use working folder") : "Absolute");
+        check->set_text(msg_id("Refresh"));
         reveal->set_visible(!source);
         reveal->set_enabled(!busy && !revealing && !plan.order.empty());
         if (source) {
@@ -241,15 +243,15 @@ public:
             std::string title = selected ? "#" + std::to_string(it - plan.order.begin() + 1) + "  " : "—  ";
             if (positions) {
                 auto n = plan.positions.at(entry.owner).offsets.size();
-                title += std::to_string(n) + " positions · ";
+                title += std::to_string(n) + msg_id(" positions · ");
                 if (selected) count += n;
             }
-            if (entry.unsaved) title += "Unsaved · ";
+            if (entry.unsaved) title += msg_id("Unsaved · ");
             auto failure = reveal_problems.find(entry.owner);
-            if (failure != reveal_problems.end()) title += std::string(failure->second) + " · ";
-            else if (!entry.problem.empty()) title += entry.problem + " · ";
+            if (failure != reveal_problems.end()) title += msg_id(failure->second) + " · ";
+            else if (!entry.problem.empty()) title += message_part(entry.problem) + " · ";
             const auto &path = entry.document->path;
-            title += path.empty() ? "Untitled " + std::to_string(entry.owner) : display_path(path.substr(path.rfind('/') + 1));
+            title += path.empty() ? msg_id("Untitled ") + std::to_string(entry.owner) : display_path(path.substr(path.rfind('/') + 1));
             rows.push_back({title, display_path(entry.record.empty() ? path : entry.record), ":file"});
             unsaved |= selected && entry.unsaved;
             invalid |= selected && (!entry.problem.empty() || entry.record.empty());
@@ -261,7 +263,7 @@ public:
         all->set_text(plan.order.size() == indices.size() ? "Clear all" : "Select all");
         save->set_enabled(!busy && unsaved);
         write->set_enabled(!busy && !invalid && !unsaved);
-        write->set_text("Export (" + std::to_string(positions ? count : plan.order.size()) + ")…");
+        write->set_text(msg_id("Export (") + std::to_string(positions ? count : plan.order.size()) + ")…");
         message = !note.empty() ? std::move(note) : positions ? "Positions0 · Enter skips or includes a document · Save to recalculate positions" :
             "Files0 collection · Enter adds in order or removes · Only saved, current files can be exported";
         update();
@@ -292,14 +294,14 @@ public:
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         int row = ThemeManager::instance().control_height(), gap = ui_px(6);
-        painter.draw_text({gap, 0, width() - 3 * gap - load->width(), row}, message, theme.default_font(), theme.text_primary());
-        painter.draw_text({gap, row, width() - 3 * gap - load->width(), row}, source ? display_path(source->path) : plan.folder.empty() ? "Absolute paths" :
-            "Relative paths · Open the list from: " + display_path(plan.folder), theme.default_font(), theme.text_primary());
+        painter.draw_text({gap, 0, width() - 3 * gap - load->width(), row}, render(message), theme.default_font(), theme.text_primary());
+        painter.draw_text({gap, row, width() - 3 * gap - load->width(), row}, source ? display_path(source->path) : plan.folder.empty() ? ui_text("Absolute paths") :
+            ui_text("Relative paths · Open the list from: ") + display_path(plan.folder), theme.default_font(), theme.text_primary());
         if (!source) painter.draw_text({gap, 2 * row, width() - 3 * gap - reveal->width(), row},
-            reveal_message, theme.default_font(), theme.text_primary());
+            render(reveal_message), theme.default_font(), theme.text_primary());
         else painter.draw_text({gap, 2 * row, width() - 2 * gap, row},
-            plan.folder.empty() ? std::string(tr("Relative paths use the working folder")) :
-                std::string(tr("Project folder: ")) + display_path(plan.folder), theme.default_font(), theme.text_primary());
+            plan.folder.empty() ? ui_text("Relative paths use the working folder") :
+                ui_text("Project folder: ") + display_path(plan.folder), theme.default_font(), theme.text_primary());
     }
 };
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "szpontedit_controls.hpp"
+
 #include "szpontedit_document.hpp"
 #include "szpontedit_locale.hpp"
 #include "szpontedit_file_list.hpp"
@@ -9,17 +11,17 @@ namespace SzpontEdit {
 class WorkspacePanel final : public SzpontUI::Widget {
 public:
     using Action = WorkspaceTask::Action;
-    using Button = SzpontUI::Button;
+    using Button = EditorButton;
     using Control = std::shared_ptr<Button>;
-    static Control button(const char *label) { return std::make_shared<Button>(std::string(tr(label))); }
+    static Control button(const char *label) { return std::make_shared<Button>(label); }
 
     Control create = button("Save new"), rename = button("Rename"), refresh = button("Refresh"),
             overwrite = button("Update"), erase = button("Delete"), preview = button("Review…"),
             toggle = button("Toggle"), copy = button("Draft / disk"), locate = button("Locate…"),
             append = button("Append"), replace = button("Replace session"), back = button("Back (Esc)"),
             confirm = button("Confirm"), cancel = button("Cancel");
-    std::shared_ptr<SzpontUI::TextBox> name{std::make_shared<SzpontUI::TextBox>()};
-    std::shared_ptr<SzpontUI::ListBox> list{std::make_shared<SzpontUI::ListBox>()};
+    std::shared_ptr<EditorField> name{std::make_shared<EditorField>()};
+    std::shared_ptr<EditorList> list{std::make_shared<EditorList>()};
     std::shared_ptr<SzpontUI::FilePicker> picker;
     WorkspaceTask model;
     std::optional<Action> pending;
@@ -30,7 +32,7 @@ public:
         add_child(name);
         add_child(list);
         for (auto &b : controls()) add_child(b);
-        name->set_placeholder(std::string(tr("Name for save or rename")));
+        name->set_placeholder("Name for save or rename");
         list->on_activated.connect([this](int i) {
             if (busy || pending) return;
             if (reviewing) mark(i, false);
@@ -63,13 +65,13 @@ public:
                 std::string label = row.selected ? "[x] " : "[ ] ";
                 if (row.view.active) label += "★ ";
                 if (row.conflict) label += "! ";
-                label += tr(row.status);
+                label += msg_id(row.status);
                 if (row.draft) {
                     label += " · ";
-                    label += tr(row.copy ? "Detached draft" : row.disk_only ? "Disk only" : "Draft");
+                    label += msg_id(row.copy ? "Detached draft" : row.disk_only ? "Disk only" : "Draft");
                     if (!row.disk_only) label += " · " + row.draft->format();
                 }
-                if (row.live && !row.copy) label += tr(" · Append keeps open tab");
+                if (row.live && !row.copy) label += msg_id(" · Append keeps open tab");
                 auto path = display_path(row.view.path);
                 if (row.location) path = display_path(row.location->original.path) + " → " + path;
                 entries.push_back({label, path + "  " + std::to_string(row.view.line + 1) + ":" +
@@ -129,10 +131,10 @@ private:
         using namespace SzpontUI;
         auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
-        auto label = reviewing ? model.name + " · " + std::string(tr("Enter: toggle · ! conflict · ★ active")) :
-                                 std::string(tr("Account workspaces"));
+        auto label = reviewing ? model.name + " · " + msg_id("Enter: toggle · ! conflict · ★ active") :
+                                 msg_id("Account workspaces");
         p.draw_text({ui_px(8), 0, width() - ui_px(16), ThemeManager::instance().control_height()},
-                    message.empty() ? label : message, theme.default_font(), theme.text_primary());
+                    SzpontEdit::render(message.empty() ? label : message), theme.default_font(), theme.text_primary());
     }
 };
 

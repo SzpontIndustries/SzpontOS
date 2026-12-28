@@ -1,5 +1,7 @@
 #pragma once
 
+#include "szpontedit_controls.hpp"
+
 #include "szpontedit_file_list.hpp"
 #include <SzpontUI/SzpontUI.hpp>
 #include <algorithm>
@@ -95,7 +97,7 @@ struct ClipboardScan final : SearchTask {
 };
 
 class ClipboardPanel final : public SzpontUI::Widget {
-    using Button = SzpontUI::Button;
+    using Button = EditorButton;
     std::shared_ptr<Button> toggle{std::make_shared<Button>("Add / remove")};
     std::shared_ptr<Button> all{std::make_shared<Button>("Select all")};
     std::string message;
@@ -108,7 +110,7 @@ class ClipboardPanel final : public SzpontUI::Widget {
         refresh();
     }
 public:
-    std::shared_ptr<SzpontUI::ListBox> list{std::make_shared<SzpontUI::ListBox>()};
+    std::shared_ptr<EditorList> list{std::make_shared<EditorList>()};
     std::shared_ptr<Button> open{std::make_shared<Button>("Open")};
     std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
     std::vector<ClipboardScan::Entry> entries;
@@ -148,15 +150,15 @@ public:
             const auto &entry = entries[i];
             const auto &path = entry.file.path;
             std::string title = rank[i] ? "#" + std::to_string(rank[i]) + "  " : "—  ";
-            if (!entry.problem.empty()) title += entry.problem + " · ";
-            else if (!entry.note.empty()) title += entry.note + " · ";
+            if (!entry.problem.empty()) title += message_part(entry.problem) + " · ";
+            else if (!entry.note.empty()) title += message_part(entry.note) + " · ";
             rows.push_back({title + display_path(path.substr(path.rfind('/') + 1)), display_path(path), ":file"});
         }
         int index = list->selected();
         list->set_entries(std::move(rows), true);
         if (!entries.empty()) list->restore_selection(index >= 0 && size_t(index) < entries.size() ? index : 0);
         all->set_text(order.empty() ? "Select all" : "Clear all");
-        open->set_text("Open (" + std::to_string(order.size()) + ")");
+        open->set_text(msg_id("Open (") + std::to_string(order.size()) + ")");
         open->set_enabled(!order.empty() && order.size() <= session_limit);
         update();
     }
@@ -179,10 +181,10 @@ public:
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         int row = ThemeManager::instance().control_height(), gap = ui_px(6);
-        painter.draw_text({gap, 0, width() - 2 * gap, row}, message, theme.default_font(), theme.text_primary());
+        painter.draw_text({gap, 0, width() - 2 * gap, row}, render(message), theme.default_font(), theme.text_primary());
         painter.draw_text({gap, row, width() - 2 * gap, row}, order.size() > session_limit ?
-            "Select at most " + std::to_string(session_limit) + " documents" :
-            "Enter removes or adds at the end · Esc cancels · Ctrl+Alt+O opens clipboard files",
+            ui_text("Select at most ") + std::to_string(session_limit) + ui_text(" documents") :
+            ui_text("Enter removes or adds at the end · Esc cancels · Ctrl+Alt+O opens clipboard files"),
             theme.default_font(), theme.text_primary());
     }
 };

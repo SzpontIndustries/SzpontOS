@@ -57,8 +57,8 @@ struct FileList {
         bool stale = code == EAGAIN;
         bool skip = code == ELOOP || code == EINVAL || code == E2BIG;
         ++(stale ? changed : skip ? skipped : unavailable);
-        problems.push_back({std::string(tr(stale ? "Changed" : skip ? "Skipped" : "Unavailable")) +
-            " · " + std::string(tr(reason)), display_path(path), ":file"});
+        problems.push_back({msg_id(stale ? "Changed" : skip ? "Skipped" : "Unavailable") +
+            " · " + msg_id(reason), display_path(path), ":file"});
     }
 
     static bool current(const Project &root, const SzpontUI::FilePicker::OpenFile &file) {
@@ -143,7 +143,7 @@ struct FileList {
             if (auto reason = location.encoding && !interpretations.at(key(expected)) ?
                     "Conflicting encodings. Select one interpretation." : verify(name, prefix, location, expected)) {
                 if (!positioned) issue(reason, project && project->valid_record(name) ? project->join(name) : name, errno);
-                else problems.push_back({"#" + std::to_string(i + 1) + " — " + std::string(tr(reason)),
+                else problems.push_back({"#" + std::to_string(i + 1) + " — " + msg_id(reason),
                     display_path(project && project->valid_record(name) ? project->join(name) : name), ":file"});
             }
             if (files.size() > session_limit) return "File list exceeds the tab limit";
