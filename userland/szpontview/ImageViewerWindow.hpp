@@ -99,6 +99,8 @@ private:
     void choose_list_mode(const std::string &initial, std::function<void(Base)> proceed);
     void choose_list_import();
     size_t collect_originals(Files &files);
+    struct FileCopy;
+    bool publish_file_copy(const FileCopy &copy, const std::string &message);
     void choose_file_copy();
     void choose_list_export(Base base);
     void write_list(const std::shared_ptr<ListExport> &job);

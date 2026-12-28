@@ -1791,6 +1791,51 @@ std::string ImageViewerWindow::Preset::description() const {
 
 // The batch owns a separate decoder generation and publication lock. The main
 // window can navigate or edit without changing the frozen selection or pixels.
+// Allocate the transaction on the UI thread. Workers build all three targets
+// before the final version audit; only the viewer owns the X11 selection.
+struct ImageViewerWindow::FileCopy {
+    X11Backend::FileOffer offer;
+    X11Backend::FileFormats formats;
+    std::set<std::tuple<unsigned long, unsigned long, unsigned long>> objects;
+    std::string problem;
+
+    FileCopy() {
+        static unsigned long sequence{};
+        offer.transaction = (static_cast<unsigned long>(getpid()) << 32) | ++sequence;
+        offer.cut = false;
+    }
+
+    int add(const Entry &entry) {
+        const auto &v = entry.version;
+        if (!v.filesystem) return EAGAIN;
+        if (!objects.emplace(v.filesystem, v.inode, v.generation).second) {
+            problem = "Duplicate file — select only one: " + entry.path;
+            return EEXIST;
+        }
+        offer.files.push_back({entry.path, v});
+        return 0;
+    }
+
+    int encode() {
+        formats = X11Backend::encode_files(offer);
+        if (!formats.empty()) return 0;
+        problem = "Unsupported path or clipboard limit exceeded. Select fewer files.";
+        return E2BIG;
+    }
+};
+
+bool ImageViewerWindow::publish_file_copy(const FileCopy &copy, const std::string &message) {
+    if (closing_ || !X11Backend::instance().copy_data(backend_handle(), copy.formats, [this, message] {
+            if (notice_ != message || closing_) return;
+            notice_ = "Clipboard changed · files no longer offered";
+            update();
+        })) return false;
+    status_.clear();
+    notice_ = message;
+    update();
+    return true;
+}
+
 struct ImageViewerWindow::BatchWindow final : Window {
     using Failure = BatchExportJournal::Failure;
     struct PagePlan : SheetPages {
@@ -1885,6 +1930,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         // Exact cursor frame on the EXIF-normalized source, never a relative preset.
         std::optional<Frame> edit;
         bool ready{}, conflict{}, skipped{}, source_changed{};
+        bool confirmed() const { return state == Saved && !undo && !skipped && !conflict; }
     };
     bool individual{};
     Frame output_frame(const Row &row, PngSize image) const {
@@ -1915,7 +1961,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     file_version_t picked_version{};
     std::shared_ptr<Button> browse = std::make_shared<Button>("Browse…");
     std::shared_ptr<CheckBox> replace_files = std::make_shared<CheckBox>("Replace existing files (ask first)");
-    enum class Operation { Load, Forget, Plan, Begin, ExportRow, Open, Reveal, List, QueueUndo, UndoRow } operation = Operation::Load;
+    enum class Operation { Load, Forget, Plan, Begin, ExportRow, Open, Reveal, List, Copy, QueueUndo, UndoRow } operation = Operation::Load;
     std::set<int> undo_selection;
     std::shared_ptr<Button> history = std::make_shared<Button>("Next group");
     std::shared_ptr<Button> fresh = std::make_shared<Button>("New group");
@@ -1925,6 +1971,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     ImageViewerWindow &owner;
     std::shared_ptr<FilePicker> picker;
     std::shared_ptr<ListExport> results;
+    std::unique_ptr<FileCopy> clipboard;
     std::set<int> selected_rows;
     bool recorded{}, blocked{}, confirm_forget{};
     int journal_error{};
@@ -1965,6 +2012,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::shared_ptr<Button> forget = std::make_shared<Button>("Forget record");
     std::shared_ptr<Button> replace = std::make_shared<Button>("Use current source / new copy");
     std::shared_ptr<Button> open_results = std::make_shared<Button>("Open PNGs");
+    std::shared_ptr<Button> copy_results = std::make_shared<Button>("Copy files");
     std::shared_ptr<Button> compare = std::make_shared<Button>("Compare");
     std::shared_ptr<Button> reveal = std::make_shared<Button>("Show in folder");
     std::shared_ptr<Button> save_paths = std::make_shared<Button>("Export NUL…");
@@ -2068,7 +2116,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
         place(action, 360, 472, 198);
         place(cancel, 570, 472, 120);
         place(forget, 14, 516, 190);
-        place(replace, 316, 516, 374);
+        place(copy_results, 210, 516, 132);
+        copy_results->on_click.connect([this] { select_results(Operation::Copy); });
+        place(replace, 348, 516, 342);
         if (!pages) {
             place(history, 14, 558, 126);
             place(fresh, 146, 558, 122);
@@ -2227,6 +2277,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         forget->set_enabled(!active && recorded && !blocked && prior_rows.empty());
         replace->set_enabled(!active && started && !blocked && prior_rows.empty());
         for (auto button : {open_results, reveal, save_paths}) button->set_enabled(!active && started && !blocked);
+        copy_results->set_enabled(idle && started && !blocked && std::any_of(rows.begin(), rows.end(),
+            [](const Row &row) { return row.confirmed(); }));
         compare->set_enabled(idle && started && !blocked && std::any_of(rows.begin(), rows.end(), [](const Row &row) {
             return row.state == Row::Saved && !row.undo;
         }));
@@ -2424,11 +2476,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
     void select_results(Operation op) try {
         if (active || !started || blocked || (picker && picker->is_visible())) return;
         selected_rows.clear();
-        for (int i : list->selected_indices())
-            if (!rows[i].undo && rows[i].state == Row::Saved && !rows[i].conflict) selected_rows.insert(i);
+        for (int i : list->selected_indices()) {
+            if (size_t(i) < rows.size() && rows[i].confirmed()) selected_rows.insert(i);
+            else if (op == Operation::Copy) return message->set_text("Select only confirmed outputs. Clipboard unchanged.");
+        }
         if (selected_rows.empty()) return message->set_text("Ctrl/Shift to select confirmed files. Verify batch to refresh.");
         operation = op;
         results = std::make_shared<ListExport>();
+        if (op == Operation::Copy) clipboard = std::make_unique<FileCopy>();
         if (op != Operation::List) return run_results();
         picker = std::make_shared<FilePicker>("Export confirmed image paths", true, "exports.files0", this,
                                                std::vector<FilePicker::Filter>{{"NUL paths", {".files0"}}});
@@ -2439,7 +2494,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             run_results();
         });
         picker->on_close.connect([this] { controls(); });
-        for (auto button : {open_results, reveal, save_paths, retry, action, back, replace, forget,
+        for (auto button : {open_results, copy_results, reveal, save_paths, retry, action, back, replace, forget,
                             history, fresh, undo_marked, undo_all, resume_undo}) button->set_enabled(false);
         list->set_enabled(false);
         picker->show();
@@ -2453,8 +2508,13 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 auto &row = rows[index];
                 Snapshot pin;
                 if (task.cancelled) return ECANCELED;
-                if (row.state != Row::Saved || !verify(row, task, &pin)) return task.cancelled ? ECANCELED : EAGAIN;
+                if (!row.confirmed() || !verify(row, task, &pin)) return task.cancelled ? ECANCELED : EAGAIN;
                 results->files.push_back({{row.path, row.staged, binding(row)}, pin});
+                if (operation == Operation::Copy) {
+                    auto &output = results->files.back();
+                    if (!absolute(output.path)) return EINVAL;
+                    if (int error = clipboard->add(output)) return error;
+                }
             }
             if (operation == Operation::List) {
                 results->include.assign(results->files.size(), true);
@@ -2470,6 +2530,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
             Handoff::Input input;
             if (operation == Operation::Reveal) {
                 if (int error = input.prepare(results->files, cancelled)) return error;
+            } else if (operation == Operation::Copy) {
+                if (int error = clipboard->encode()) return error;
+                if (!journal.current()) return EAGAIN;
             }
             size_t position = 0;
             for (int index : selected_rows) {
@@ -2491,13 +2554,20 @@ struct ImageViewerWindow::BatchWindow final : Window {
 
     void finish_results(int error) try {
         auto verified = std::move(results);
+        auto copy = std::move(clipboard);
         controls();
         if (error) {
             report(false);
+            if (copy && !copy->problem.empty()) return message->set_text(copy->problem);
             if (verified->phase == ListExport::Published) return message->set_text("List published; directory sync failed");
             if (operation == Operation::Reveal && error != EAGAIN) return message->set_text(Handoff::diagnosis(error));
             return message->set_text(error == EAGAIN ? "File or destination changed. Verify batch and select again." :
                 error == E2BIG ? "Selection too large; select fewer files." : strerror(error));
+        }
+        if (operation == Operation::Copy) {
+            auto text = "Copied output files: " + std::to_string(selected_rows.size()) + " · Paste in Szponter";
+            if (!owner.publish_file_copy(*copy, text)) return message->set_text("Cannot take ownership of the X11 clipboard.");
+            return message->set_text(text);
         }
         if (operation == Operation::Open) {
             auto &windows = owner.result_windows_;
@@ -3381,6 +3451,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (!job) return;
         active.reset();
         resolve = -1;
+        if (operation == Operation::Copy) return finish_results(job->cancelled ? ECANCELED : job->error);
         if (operation == Operation::Open || operation == Operation::Reveal || operation == Operation::List)
             return finish_results(job->error);
         if (journal_error || ((operation == Operation::Load || operation == Operation::Forget || operation == Operation::Begin) && job->error)) {
@@ -3511,7 +3582,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 items.push_back({label + "   " + row.path, (*sources)[i].path, {}});
                 continue;
             }
-            if (row.state == Row::Saved && !row.conflict) ++saved;
+            if (row.confirmed()) ++saved;
             else if (row.state == Row::Sync && !row.conflict) ++sync;
             else if (!row.ready) ++unfinished;
             if (row.ready) ++pending;
@@ -3565,7 +3636,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (!preview) progress->set_value(float(saved) / rows.size());
         message->set_text(!started ? "Review output names before exporting." : preview ?
             "Ctrl/Shift: select confirmed files or retry ready rows." :
-            std::string(stopped ? "Stopped · " : "") + "Ctrl/Shift: select files. Verify batch to retry.");
+            std::string(stopped ? "Stopped · " : "") + "Ctrl/Shift: select confirmed outputs, then Copy files to paste in Szponter.");
         action->set_enabled(!blocked && (!preview || pending != 0));
         retry->set_enabled(!blocked && started && preview && pending != 0);
         if (preview && tight) message->set_text("Space may be insufficient. Retry fewer rows or choose another folder.");
@@ -3924,34 +3995,14 @@ void ImageViewerWindow::choose_file_copy() try {
             if (size_t(i) >= job->files.size() || job->states[i] != Entry::Valid || !job->files[i].version.filesystem)
                 return ui->hint->set_text("Deselect missing, changed or unversioned files first.");
         }
-        struct Result {
-            X11Backend::FileFormats formats;
-            std::string problem;
-        };
-        auto result = std::make_shared<Result>();
-        static unsigned long sequence{};
-        const auto transaction = (static_cast<unsigned long>(getpid()) << 32) | ++sequence;
-        dispatch([job, selected, result, transaction, engine = worker_.get()] {
-            X11Backend::FileOffer offer;
-            offer.transaction = transaction;
-            offer.cut = false;
-            std::set<std::tuple<unsigned long, unsigned long, unsigned long>> objects;
+        auto result = std::make_shared<FileCopy>();
+        dispatch([job, selected, result, engine = worker_.get()] {
             // ListBox supplies sorted indices, independent of Ctrl-click order.
             for (auto i : selected) {
                 if (job->phase == ListExport::Cancelled || engine->generation != job->ticket) return ECANCELED;
-                const auto &entry = job->files[i];
-                const auto &v = entry.version;
-                if (!objects.emplace(v.filesystem, v.inode, v.generation).second) {
-                    result->problem = "Duplicate original — select only one: " + entry.path;
-                    return EEXIST;
-                }
-                offer.files.push_back({entry.path, v});
+                if (int error = result->add(job->files[i])) return error;
             }
-            result->formats = X11Backend::encode_files(offer);
-            if (result->formats.empty()) {
-                result->problem = "Unsupported path or clipboard limit exceeded. Select fewer files.";
-                return EINVAL;
-            }
+            if (int error = result->encode()) return error;
             // Recheck the pinned versions after encoding, just before publishing.
             for (auto i : selected) {
                 if (job->phase == ListExport::Cancelled || engine->generation != job->ticket) return ECANCELED;
@@ -3973,15 +4024,8 @@ void ImageViewerWindow::choose_file_copy() try {
             if (!ready()) return window->hint->set_text("Image changed or busy. Reopen Copy files.");
             if (error) return window->hint->set_text(result->problem.empty() ? strerror(error) : result->problem);
             auto message = "Copied originals: " + std::to_string(count) + " · Paste in Szponter";
-            if (!X11Backend::instance().copy_data(backend_handle(), result->formats, [this, message] {
-                    if (notice_ != message || closing_) return;
-                    notice_ = "Clipboard changed · originals no longer offered";
-                    update();
-                })) return window->hint->set_text("Cannot take ownership of the X11 clipboard.");
+            if (!publish_file_copy(*result, message)) return window->hint->set_text("Cannot take ownership of the X11 clipboard.");
             window->close();
-            status_.clear();
-            notice_ = std::move(message);
-            update();
         });
         ui->list->set_enabled(false);
         ui->action->set_enabled(false);
