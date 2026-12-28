@@ -178,6 +178,13 @@ public:
         return saved.capture() && saved.export_to(map, section);
     }
 
+    static bool capture_shortcuts(SettingsTransfer::Bindings::Section &section) {
+        SettingsTransfer::Bindings::Snapshot saved;
+        if (!saved.capture()) return false;
+        section = std::move(saved.profile);
+        return true;
+    }
+
     static bool capture_workspaces(SettingsTransfer::Workspaces::Section &section) {
         SettingsTransfer::Workspaces::Snapshot saved;
         if (!saved.capture()) return false;

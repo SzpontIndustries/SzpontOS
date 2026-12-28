@@ -12,6 +12,15 @@ struct Message {
 
 inline constexpr Message messages[] = {
     {"Keyboard shortcuts", "Skróty klawiszowe"},
+    {"Export keyboard shortcuts", "Eksportuj skróty klawiszowe"},
+    {"Key combinations and desktop IDs only", "Tylko kombinacje klawiszy i identyfikatory aplikacji"},
+    {"Cannot read shortcuts. Retry or exclude them from export.", "Nie można odczytać skrótów. Spróbuj ponownie lub pomiń je w eksporcie."},
+    {"No keyboard shortcuts in backup.", "Kopia nie zawiera skrótów klawiszowych."},
+    {"Current → backup. Apply selected shortcuts separately through the desktop.", "Obecne → kopia. Pulpit zastosuje wybrane skróty osobno."},
+    {"Include selected shortcut", "Uwzględnij wybrany skrót"},
+    {"Select both actions to swap their keys", "Aby zamienić skróty, zaznacz obie akcje"},
+    {"Apply selected shortcuts", "Zastosuj wybrane skróty"},
+    {"Application changed. Reopen the backup.", "Aplikacja uległa zmianie. Otwórz kopię ponownie."},
     {"Save one action now or restore all shortcuts for this account.", "Zapisz skrót jednej akcji lub przywróć wszystkie skróty tego konta."},
     {"Shortcut", "Skrót"},
     {"Save shortcut", "Zapisz skrót"},

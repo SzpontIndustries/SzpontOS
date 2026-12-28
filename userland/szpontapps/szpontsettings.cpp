@@ -64,6 +64,7 @@
 #undef Always
 
 namespace Keys = SzpontDesktop::Shortcuts;
+namespace Bindings = SettingsTransfer::Bindings;
 namespace Trial = SettingsMimeTrial;
 
 using namespace SzpontUI;
@@ -4681,6 +4682,105 @@ private:
     }
 
     Keys::Profile shortcuts_;
+    Bindings::Section backup_keys_;
+    Bindings::Snapshot key_base_;
+    SettingsPins::Guard key_apps_;
+    std::array<bool, std::size(Keys::definitions)> key_marks_{};
+    bool keys_readable_{};
+    std::shared_ptr<ListBox> key_compare_{std::make_shared<ListBox>()};
+    std::shared_ptr<Switch> export_keys_{std::make_shared<Switch>("", true)}, include_key_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Button> restore_keys_;
+    std::unique_ptr<SettingsHistory::Store> key_history_;
+    static constexpr auto keys_changed = "Shortcuts changed elsewhere. Review and retry.";
+
+    bool missing_key_app(size_t i) const {
+        auto &def = Keys::definitions[i];
+        return def.action == Keys::Action::Launch && !key_apps_.entries.count(backup_keys_->apps[def.index]);
+    }
+
+    bool changed_key(size_t i) const {
+        auto &def = Keys::definitions[i];
+        return !(Keys::parse(key_base_.profile.keys[i]) == Keys::parse(backup_keys_->keys[i])) ||
+            (def.action == Keys::Action::Launch && key_base_.profile.apps[def.index] != backup_keys_->apps[def.index]);
+    }
+
+    void select_key_import(int row) {
+        bool valid = keys_readable_ && row >= 0 && size_t(row) < key_marks_.size();
+        include_key_->set_enabled(valid && !shortcut_timer_ && changed_key(row) && !missing_key_app(row));
+        include_key_->set_checked(valid && key_marks_[row], false);
+    }
+
+    Keys::Profile merged_keys() const {
+        auto result = key_base_.profile;
+        for (size_t i = 0; i < key_marks_.size(); ++i) if (key_marks_[i]) {
+            result.keys[i] = backup_keys_->keys[i];
+            auto &def = Keys::definitions[i];
+            if (def.action == Keys::Action::Launch) result.apps[def.index] = backup_keys_->apps[def.index];
+        }
+        return result;
+    }
+
+    void show_key_preview() {
+        int row = key_compare_->selected();
+        std::vector<ListEntry> rows;
+        bool selected = false, blocked = false;
+        if (!keys_readable_) rows.push_back({tr(backup_keys_ ? "Shortcut profile unreadable. Restore defaults to repair it." :
+                                                "No keyboard shortcuts in backup."), {}, {}});
+        else {
+            auto merged = merged_keys();
+            for (size_t i = 0; i < key_marks_.size(); ++i) {
+                auto &def = Keys::definitions[i];
+                auto describe = [&](const Keys::Profile &profile) {
+                    auto label = profile.keys[i];
+                    if (def.action == Keys::Action::Launch) label += " · " + profile.apps[def.index];
+                    return label;
+                };
+                auto label = tr(def.label);
+                if (key_marks_[i]) { selected = true; label = "✓ " + label; }
+                int other = merged.conflict(i, Keys::parse(backup_keys_->keys[i]));
+                if (missing_key_app(i)) label += " — " + tr("Unavailable");
+                else if (other >= 0) label += " — " + tr("Shortcut already used by") + ": " + tr(Keys::definitions[other].label);
+                if (key_marks_[i] && (other >= 0 || missing_key_app(i))) blocked = true;
+                auto detail = describe(key_base_.profile);
+                if (changed_key(i)) detail += " → " + describe(*backup_keys_);
+                rows.push_back({label, detail, {}});
+            }
+        }
+        key_compare_->set_entries(std::move(rows), true);
+        key_compare_->set_selected(row, false);
+        select_key_import(row);
+        restore_keys_->set_enabled(selected && !blocked && !shortcut_timer_);
+    }
+
+    void reset_key_preview() {
+        key_marks_.fill(false);
+        keys_readable_ = backup_keys_ && key_base_.capture();
+        key_compare_->set_selected(keys_readable_ ? 0 : -1, false);
+        show_key_preview();
+    }
+
+    void import_keys() {
+        if (saving_ || recovering() || shortcut_timer_ || !portable_ || !keys_readable_) return;
+        if (!preset_file_.matches(preset_file_.base)) return set_status(tr(backup_changed), true);
+        auto next = merged_keys();
+        SettingsPins::Guard apps;
+        bool selected = false;
+        for (size_t i = 0; i < key_marks_.size(); ++i) if (key_marks_[i]) {
+            selected = true;
+            int other = next.conflict(i, Keys::parse(next.keys[i]));
+            if (other >= 0) return set_status(tr("Shortcut already used by") + ": " + tr(Keys::definitions[other].label), true);
+            auto &def = Keys::definitions[i];
+            if (def.action == Keys::Action::Launch) {
+                if (missing_key_app(i)) return set_status(tr("Unavailable"), true);
+                auto &id = next.apps[def.index];
+                apps.entries.emplace(id, key_apps_.entries.at(id));
+            }
+        }
+        if (!selected) return;
+        if (!key_base_.matches()) return set_status(tr(keys_changed), true);
+        if (auto id = apps.changed(); !id.empty()) return set_status(tr("Application changed. Reopen the backup.") + " " + id, true);
+        submit_keys(std::move(next), key_base_);
+    }
     std::shared_ptr<ListBox> shortcut_list_{std::make_shared<ListBox>()}, shortcut_apps_{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> shortcut_text_{std::make_shared<TextBox>()};
     uint64_t shortcut_token_{};
@@ -4729,7 +4829,17 @@ private:
     void shortcut_reply(Keys::Reply reply) {
         if (shortcut_timer_) Application::instance()->cancel_timer(shortcut_timer_);
         shortcut_timer_ = 0;
+        bool accepted = reply == Keys::Reply::Saved || reply == Keys::Reply::Unsynced;
+        bool published = (accepted || reply == Keys::Reply::Waiting) && shortcut_token_ &&
+                         Keys::load().revision == std::to_string(shortcut_token_);
         shortcut_token_ = 0;
+        bool ok = !key_history_ || key_history_->finish(published);
+        key_history_.reset();
+        if (published || reply == Keys::Reply::Changed || reply == Keys::Reply::Waiting || accepted) reset_key_preview();
+        else show_key_preview();
+        if (active_tab_ == presets_tab_) refresh_history();
+        if (!ok) return set_status(tr(SettingsHistory::unavailable), true);
+        if (accepted && !published) return set_status(tr(keys_changed), true);
         if (reply == Keys::Reply::Busy) return set_status(tr("X11 shortcut unavailable. Previous bindings kept."), true);
         if (reply == Keys::Reply::Failed) return set_status(tr("Could not save shortcuts."), true);
         read_shortcuts();
@@ -4757,13 +4867,40 @@ private:
             if (def.action == Keys::Action::Launch && app >= 0 && size_t(app) < catalog_.size())
                 next.apps[def.index] = catalog_[app].id;
         }
+        Bindings::Snapshot base;
+        if (!base.capture()) {
+            if (!reset) return set_status(tr(keys_changed), true);
+            base.profile = shortcuts_;
+            return submit_keys(std::move(next), base, true);
+        }
+        if (base.profile.revision != shortcuts_.revision) return set_status(tr(keys_changed), true);
+        submit_keys(std::move(next), base);
+    }
+
+    void submit_keys(Keys::Profile next, const Bindings::Snapshot &base, bool repair = false) {
         uint64_t token{};
         auto *owner = static_cast<X11WindowData *>(window_.backend_handle());
         if (!owner || getentropy(&token, sizeof(token)) || !token) return set_status(tr("Could not save shortcuts."), true);
-        next.base = shortcuts_.revision;
+        next.base = base.profile.revision;
         next.revision = std::to_string(token);
+        if (!repair) {
+            // The desktop owns publication. Keep the old bindings private until
+            // the matching X11 reply and account revision confirm the change.
+            SettingsPresets::Draft prior{saved_region_, displayed_app_, saved_terminal_}, checked;
+            SettingsHistory::Local local;
+            local.shell = prior.term.shell;
+            if (!SettingsTransfer::artwork(prior.look.wallpaper)) local.wallpaper = prior.look.wallpaper;
+            auto bytes = SettingsTransfer::encode(prior, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, base.profile);
+            auto history = std::make_unique<SettingsHistory::Store>();
+            if (SettingsTransfer::decode(bytes, prior, checked) || !history->stage(local, bytes, nullptr, nullptr, nullptr, &base) ||
+                !history->ready() || !base.matches()) {
+                history->finish(false);
+                return set_status(tr("Cannot create a verified restore point. Settings not saved."), true);
+            }
+            key_history_ = std::move(history);
+        }
         // The WM reads the account-owned proposal, never settings supplied by X clients.
-        if (Keys::save(next, true) != Keys::Reply::Saved) return set_status(tr("Could not save shortcuts."), true);
+        if (Keys::save(next, true) != Keys::Reply::Saved) return shortcut_reply(Keys::Reply::Failed);
         auto &backend = X11Backend::instance();
         XEvent request{};
         auto &msg = request.xclient;
@@ -4788,6 +4925,7 @@ private:
         XFlush(backend.display());
         shortcut_token_ = token;
         shortcut_timer_ = Application::instance()->set_timeout(5000, [this] { shortcut_reply(Keys::Reply::Waiting); });
+        show_key_preview();
     }
 
     std::shared_ptr<SectionCard> shortcut_card() {
@@ -5489,8 +5627,9 @@ private:
                               ViewerTransfer::Section *viewer = nullptr, Desks::Section *workspaces = nullptr,
                               EditorTransfer::Section *editor = nullptr, Places::Section *bookmarks = nullptr,
                               RuleSection *rules = nullptr, Clips::Section *snippets = nullptr,
-                              Launcher::Section *queries = nullptr, Searches::Sections *catalogs = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs) : draft.decode(bytes))
+                              Launcher::Section *queries = nullptr, Searches::Sections *catalogs = nullptr,
+                              Bindings::Section *keys = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -5616,7 +5755,8 @@ private:
         Clips::Section snippets;
         Launcher::Section queries;
         Searches::Sections catalogs;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs))
+        Bindings::Section keys;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -5631,7 +5771,7 @@ private:
             source.choose_destination(source.embedded->bytes.front());
             check.look.wallpaper = "/-";
         }
-        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1]) {
+        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1] || keys) {
             // Keep only the portable fields for repeated comparisons. Optional
             // sections have their own immutable snapshots and file.base still
             // guards the complete original backup through Apply.
@@ -5646,6 +5786,13 @@ private:
         history_desktop_ = std::move(desktop);
         history_emulator_ = std::move(emulator);
         history_local_ = std::move(local);
+        backup_keys_ = std::move(keys);
+        key_apps_.entries.clear();
+        if (backup_keys_) for (auto &id : backup_keys_->apps) {
+            auto app = pins.available.find(id);
+            if (app != pins.available.end()) key_apps_.entries.insert(*app);
+        }
+        reset_key_preview();
         backup_catalogs_ = std::move(catalogs);
         for (auto app : Searches::apps) read_catalog(app);
         read_queries(std::move(queries));
@@ -5892,8 +6039,13 @@ private:
                                    "Searches changed or unreadable. Toggle export off and on.";
                 return BackupState::Failed;
             }
+            Bindings::Section keys;
+            if (export_keys_->is_checked() && !SettingsBackup::Journal::capture_shortcuts(keys)) {
+                validation_error = "Cannot read shortcuts. Retry or exclude them from export.";
+                return BackupState::Failed;
+            }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs);
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys);
             std::string().swap(image);
             auto result = publish(bytes);
             if (result == BackupState::Complete || journal.version.filesystem) {
@@ -6376,6 +6528,8 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        backup_keys_.reset();
+        reset_key_preview();
         backup_catalogs_ = {};
         for (auto app : Searches::apps) read_catalog(app);
         read_queries({});
@@ -6720,6 +6874,7 @@ private:
         backup->add_row("Export SzpontEdit defaults", "Preferences only; no documents, history or drafts", export_editor_);
         backup->add_row("Export SzpontView defaults", "Zoom and slideshow only; no image history", export_viewer_);
         backup->add_row("Export workspaces", "Names and startup workspace", export_workspaces_);
+        backup->add_row("Export keyboard shortcuts", "Key combinations and desktop IDs only", export_keys_);
         backup->add_row("Export workspace rules", "Select individual rules on Desktop. No window geometry.", export_rules_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
@@ -6787,6 +6942,20 @@ private:
         refresh->on_click.connect([this] { refresh_backup(); set_status({}); });
         backup->add_full_widget(dir_actions({finish_backup_, discard_backup_, refresh}), 38);
         page->add_card(backup);
+        auto keys = std::make_shared<SectionCard>("Keyboard shortcuts", "Current → backup. Apply selected shortcuts separately through the desktop.");
+        keys->add_full_widget(key_compare_, 210);
+        keys->add_row("Include selected shortcut", "Select both actions to swap their keys", include_key_);
+        key_compare_->on_selected.connect([this](int row) { select_key_import(row); });
+        include_key_->on_toggled.connect([this](bool enabled) {
+            int row = key_compare_->selected();
+            if (!keys_readable_ || row < 0 || size_t(row) >= key_marks_.size()) return;
+            key_marks_[row] = enabled;
+            show_key_preview();
+        });
+        restore_keys_ = button("Apply selected shortcuts");
+        restore_keys_->on_click.connect([this] { import_keys(); });
+        keys->add_full_widget(restore_keys_, 38);
+        page->add_card(keys);
         auto queries = std::make_shared<SectionCard>("Desktop searches", "Choose searches and folders. Restart the desktop after applying.");
         queries->add_full_widget(queries_list_, 166);
         queries_list_->on_selected.connect([this](int i) { select_query(i); });
@@ -8507,11 +8676,18 @@ private:
             if (draft.searches && !draft.searches->base.export_to(searches)) return false;
             Searches::Sections catalogs;
             for (auto app : Searches::apps) if (draft.catalogs[app] && !draft.catalogs[app]->base.export_to(app, catalogs)) return false;
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs);
+            Bindings::Snapshot key_snapshot;
+            Bindings::Section keys;
+            if (key_snapshot.capture()) {
+                keys = key_snapshot.profile;
+                history_versions[key_snapshot.path] = key_snapshot.version;
+            }
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys);
             std::string().swap(image);
             SettingsPresets::Draft checked;
             if (cancelled || SettingsTransfer::decode(data, prior, checked) ||
-                !history.stage(local, data, snapshot, places, draft.searches ? &draft.searches->base : nullptr) ||
+                !history.stage(local, data, snapshot, places, draft.searches ? &draft.searches->base : nullptr,
+                               keys ? &key_snapshot : nullptr) ||
                 !stable_history()) return false;
             save_error_.clear();
             return true;
@@ -10108,6 +10284,7 @@ private:
     }
 
     void apply_sections(unsigned mask, bool close_after) {
+        if (shortcut_timer_) return;
         if (saving_ || trial_launching_ || recovering() || pending_mode_ || mode_dialog_->is_visible()) return;
         applying_ = mask;
         if (!applying_) return set_status(tr("Select a changed section."), true);
