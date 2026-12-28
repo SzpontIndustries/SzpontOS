@@ -260,6 +260,13 @@ private:
     std::vector<FolderSource> folder_sources_;
     bool exporting_folders_{};
     std::shared_ptr<SzpontUI::FilePicker> project_picker_;
+    struct ProjectImport;
+    uint64_t project_request_{};
+    std::shared_ptr<ProjectImport> project_review_, project_launch_, project_retry_;
+    void choose_project(bool clipboard);
+    void review_project(std::shared_ptr<ProjectImport> project, int index = 0);
+    void select_project(int index);
+    void next_project_folder();
     void export_folders(std::vector<FolderSource> sources);
     bool current_folder(const FolderSource &source) const;
     void browse_folders(FolderScope scope, Tab origin = {});
