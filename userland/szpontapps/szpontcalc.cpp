@@ -7,6 +7,7 @@
 #include <X11/keysym.h>
 #include "szpontcalc_io.hpp"
 #include "szpontcalc_portable.hpp"
+#include "szpontcalc_draft_archive.hpp"
 #include "szpontcalc_relocation_journal.hpp"
 #include "szpontcalc_import.hpp"
 #include "szpontcalc_clipboard.hpp"
@@ -358,6 +359,8 @@ class Calculator final : public Widget {
     std::vector<std::string> project_roots_;
     std::optional<CalcDocument::ProjectPlan> project_;
     std::vector<std::string> draft_paths_;
+    using DraftOp = CalcDocument::DraftArchive::Operation;
+    std::optional<CalcDocument::Target> deleted_preview_;
     // A comparison alone does not accept the disk version at a new path.
     CalcDocument::Target pending_move_{};
     bool recent_failed_{};
@@ -430,6 +433,7 @@ public:
         tools_[8]->on_click.connect([this] { recent(); });
         tools_[9]->on_click.connect([this] { versions(); });
         review_->on_selected.connect([this](int row) {
+            if (!candidates_.empty() && project_roots_.empty() && !deleted_preview_) draft_buttons(row);
             if (restore_ && !restore_->result) restore_heading();
             if (review_->transfer && !review_->transfer->rows.empty()) transfer_heading();
             if (recent_ && !recent_source_ && project_roots_.empty()) recent_buttons(row);
@@ -947,6 +951,7 @@ private:
         project_roots_.clear();
         project_.reset();
         draft_paths_.clear();
+        deleted_preview_.reset();
         review_->set_multiple(false);
         review_->transfer.reset();
         review_->clipboard = false;
@@ -1285,6 +1290,13 @@ private:
         });
     }
 
+    void draft_buttons(int row) {
+        bool deleted = row >= 0 && static_cast<size_t>(row) >= draft_paths_.size();
+        actions_[0]->set_text(deleted ? "Preview" : "Restore");
+        actions_[1]->set_text(deleted ? "Restore" : "Save copy…");
+        actions_[2]->set_text(deleted ? "New draft" : "Manage…");
+    }
+
     void drafts(bool startup) {
         command([this, startup](CalcDocument::Draft &) { return scan_drafts(startup); });
     }
@@ -1299,10 +1311,13 @@ private:
         std::vector<CalcDocument::Target> candidates;
         std::vector<std::string> paths;
         std::vector<ListEntry> entries;
-        for (auto &file : files) {
+        std::vector<CalcDocument::DraftArchive::Entry> deleted;
+        auto error = startup ? std::string{} : CalcDocument::DraftArchive{}.list(deleted);
+        if (!error.empty()) deleted.clear();
+        auto append = [&](CalcDocument::Target file, std::string prefix) {
             CalcDocument::Draft probe;
             Worksheet snapshot;
-            if (!probe.acquire(file, snapshot)) continue;
+            if (!probe.acquire(file, snapshot)) return;
             auto label = snapshot.target.path.empty() ? "Untitled" : snapshot.target.path;
             auto detail = std::to_string(snapshot.records.size()) + " rows";
             if (snapshot.history_lost) detail += " · damaged history";
@@ -1316,19 +1331,60 @@ private:
             if (!snapshot.input.empty()) detail += " · " + (snapshot.edited ? snapshot.input : display(snapshot.input));
             else if (!snapshot.records.empty()) detail += " · " + display(snapshot.records.back().expression);
             if (detail.size() > 128) detail.resize(Utf8::previous(detail, 128));
-            entries.push_back({label, detail, {}});
+            entries.push_back({prefix + label, detail, {}});
             candidates.push_back(std::move(file));
-            paths.push_back(snapshot.target.path);
+            if (prefix.empty()) paths.push_back(snapshot.target.path);
+        };
+        for (auto &file : files) append(std::move(file), {});
+        for (auto &item : deleted) {
+            struct tm local{};
+            char date[32]{};
+            if (localtime_r(&item.removed, &local)) std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local);
+            append(std::move(item.file), "Deleted " + std::string(date) + " · ");
         }
-        return [this, startup, paths = std::move(paths), candidates = std::move(candidates), entries = std::move(entries)]() mutable {
+        return [this, startup, error, paths = std::move(paths), candidates = std::move(candidates), entries = std::move(entries)]() mutable {
+            if (!error.empty()) dialog_->present("Deleted drafts unavailable", error, "OK", {});
             if (entries.empty()) {
-                if (!startup) report("No available drafts.");
+                if (!startup && error.empty()) report("No available drafts.");
                 return;
             }
             candidates_ = std::move(candidates);
             draft_paths_ = std::move(paths);
-            show_review(std::move(entries), "Recover worksheets", "Restore", "Save copy…", "Manage…");
+            show_review(std::move(entries), startup ? "Recover worksheets" : "Drafts and deleted worksheets",
+                        "Restore", "Save copy…", "Manage…");
+            draft_buttons(0);
         };
+    }
+
+    void preview_deleted(CalcDocument::Target file) {
+        command([this, file](CalcDocument::Draft &) -> Action {
+            CalcDocument::Draft lease;
+            Worksheet snapshot;
+            if (!lease.acquire(file, snapshot)) return [this] {
+                dialog_->present("Draft unavailable", "Draft changed or in use. Refresh Drafts.", "OK", {});
+            };
+            std::vector<ListEntry> rows;
+            rows.push_back({snapshot.target.path.empty() ? "Untitled" : snapshot.target.path,
+                            "Restore to Drafts or create an independent untitled draft.", {}});
+            rows.push_back({snapshot.edited ? "Unfinished expression" : "Display", snapshot.input, {}});
+            for (auto it = snapshot.records.rbegin(); it != snapshot.records.rend(); ++it)
+                rows.push_back({display(it->result), display(it->expression), {}});
+            return [this, file, rows = std::move(rows)]() mutable {
+                deleted_preview_ = file;
+                show_review(std::move(rows), "Deleted draft · calculation history", "Restore", "New draft", "Delete…");
+            };
+        }, true);
+    }
+
+    void change_draft(CalcDocument::Target file, DraftOp op) {
+        end_review();
+        command([this, file, op, active = sheet_.target](CalcDocument::Draft &) -> Action {
+            auto error = CalcDocument::DraftArchive{}.change(file, op, active);
+            if (!error.empty()) return [this, error] {
+                dialog_->present("Draft recovery", error, "Refresh", [this] { drafts(false); });
+            };
+            return [this] { drafts(false); };
+        }, true);
     }
 
     void recover(CalcDocument::Target file, bool copy) {
@@ -2254,6 +2310,10 @@ private:
     void review_action(int index) {
         if (busy()) return;
         if (index == 3) {
+            if (deleted_preview_) {
+                end_review();
+                return drafts(false);
+            }
             if (review_->transfer && !review_->clipboard && !review_->transfer->rows.empty()) {
                 const auto &data = *review_->transfer;
                 return choose_encoding(data.source, data.encoding, data.utf8_bom);
@@ -2296,22 +2356,24 @@ private:
             return next_conflict();
         }
         if (!candidates_.empty()) {
+            if (deleted_preview_) {
+                auto file = *deleted_preview_;
+                if (index == 2) return dialog_->present("Permanently delete this draft?",
+                    "Its unfinished expression and calculation history cannot be recovered.", "Cancel", {},
+                    "Delete forever", [this, file] { change_draft(file, DraftOp::Erase); });
+                return change_draft(file, index ? DraftOp::Independent : DraftOp::Restore);
+            }
             auto selected = review_->selected();
             if (selected < 0 || static_cast<size_t>(selected) >= candidates_.size()) return;
             auto file = candidates_[selected];
+            if (static_cast<size_t>(selected) >= draft_paths_.size()) {
+                if (!index) return preview_deleted(file);
+                return change_draft(file, index == 1 ? DraftOp::Restore : DraftOp::Independent);
+            }
             if (index == 2) {
-                dialog_->present("Manage draft", "Repair project bindings or permanently discard this snapshot?",
+                dialog_->present("Manage draft", "Repair project bindings or move this snapshot to Deleted drafts?",
                                  "Project…", [this, selected] { project_roots(draft_paths_[selected]); },
-                                 "Discard", [this, file] {
-                    end_review();
-                    command([this, file](CalcDocument::Draft &) -> Action {
-                        CalcDocument::Draft lease;
-                        Worksheet snapshot;
-                        if (!lease.acquire(file, snapshot) || !lease.discard())
-                            return [this] { report("Could not discard draft."); };
-                        return [this] { drafts(true); };
-                    });
-                });
+                                 "Archive", [this, file] { change_draft(file, DraftOp::Archive); });
                 return;
             }
             end_review();

@@ -253,6 +253,7 @@ inline bool same_binding(const Target &a, const Target &b) {
 }
 
 class Draft {
+    friend class DraftArchive;
     Target file_{};
     Descriptor lease_{-1};
     Descriptor pending_removal_{-1};
@@ -283,7 +284,10 @@ public:
         if (!directory(path, parent)) return false;
         auto dir = opendir(path.c_str());
         if (!dir) return false;
-        while (auto entry = readdir(dir)) {
+        for (;;) {
+            errno = 0;
+            auto entry = readdir(dir);
+            if (!entry) break;
             std::string name = entry->d_name;
             if (name.compare(0, 6, "draft-") || name.size() <= 6 ||
                 name.find_first_not_of("0123456789", 6) != std::string::npos) continue;
@@ -293,8 +297,8 @@ public:
             file.version = v;
             files.push_back(std::move(file));
         }
-        closedir(dir);
-        return true;
+        bool complete = !errno;
+        return !closedir(dir) && complete;
     }
 
     bool acquire(const Target &file, Snapshot &snapshot, std::string *raw = nullptr) {
@@ -372,6 +376,8 @@ public:
         return ok;
     }
 
+    // Automatic cleanup of a live checkpoint. Manual removal goes through
+    // DraftArchive so it can be undone without reopening the worksheet.
     bool discard() {
         if (!file_.version) return finish_removal();
         Descriptor dir(open(folder(file_.path).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
