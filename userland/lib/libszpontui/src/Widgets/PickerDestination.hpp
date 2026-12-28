@@ -4,8 +4,17 @@ struct PickerDestination {
     std::string folder, ancestor;
     PickerIdentity identity, ancestor_identity;
     std::optional<uint64_t> available;
-    bool existing{}, directory_name{};
+    FilePicker::SaveRequirements requirements;
+    bool existing{}, directory_name{}, cannot_replace{};
     int error{};
+
+    bool overflow() const {
+        return requirements.minimum_bytes.value_or(0) > UINT64_MAX - requirements.workspace_bytes;
+    }
+
+    uint64_t required() const {
+        return requirements.minimum_bytes.value_or(0) + requirements.workspace_bytes;
+    }
 
     static bool needs_suffix(const std::string &path, const std::string &suffix) {
         return !suffix.empty() && (path.size() < suffix.size() ||
@@ -20,7 +29,7 @@ struct PickerDestination {
         struct statvfs fs{};
         if (!statvfs(folder.c_str(), &fs)) {
             uint64_t unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
-            if (unit && fs.f_blocks && fs.f_bavail <= UINT64_MAX / unit)
+            if (unit && fs.f_blocks && fs.f_bavail <= fs.f_blocks && fs.f_bavail <= UINT64_MAX / unit)
                 available = fs.f_bavail * unit;
             if (fs.f_flag & ST_RDONLY) return EROFS;
         }
@@ -33,12 +42,20 @@ struct PickerDestination {
             if (!lstat(target.c_str(), &st)) {
                 if (!S_ISREG(st.st_mode)) return EISDIR;
                 existing = true;
+                // A sibling copy remains possible even if Replace is denied.
+                if (access(target.c_str(), W_OK)) {
+                    if (errno != EACCES && errno != EPERM) return errno;
+                    cannot_replace = true;
+                }
             } else if (errno != ENOENT) return errno;
         }
         PickerIdentity after;
         if (int rc = after.read(folder, -1, false)) return rc;
         if (!after.same_revision(identity)) return EAGAIN;
-        return available == 0 ? ENOSPC : 0;
+        // Never credit the old file's blocks: the temporary sibling must fit
+        // before rename. Unknown output size still permits a workspace bound.
+        if (overflow()) return EOVERFLOW;
+        return available && (!*available || *available < required()) ? ENOSPC : 0;
     }
 
     void find_ancestor() {
@@ -55,33 +72,43 @@ struct PickerDestination {
         }
     }
 
+    static std::string size_label(uint64_t bytes) {
+        // Keep exact totals for close comparisons instead of rounding a
+        // shortfall down to two identical numbers.
+        const char *units[] = {" B", " KiB", " MiB", " GiB", " TiB", " PiB", " EiB"};
+        unsigned unit = 0;
+        while (bytes && bytes % 1024 == 0) { bytes /= 1024; ++unit; }
+        return std::to_string(bytes) + units[unit];
+    }
+
     std::string message() const {
         std::string text;
         switch (error) {
             case 0:
-                if (existing) text = picker_text("File exists. Review before replacing.");
+                if (cannot_replace) text = picker_text("Cannot replace. Save a copy.");
+                else text = picker_text(existing ? "File exists. Review before replacing." : "Folder writable");
                 break;
             case EACCES: case EPERM:
-                text = picker_polish() ? "Brak uprawnień do tworzenia plików." : "No permission to create files.";
+                text = picker_text("No permission to create files.");
                 break;
             case EROFS: text = picker_text("Read-only file system."); break;
-            case ENOSPC: text = picker_text("No space left on device."); break;
+            case ENOSPC: text = picker_text(available.value_or(0) ? "Insufficient space." : "No space left on device."); break;
+            case EOVERFLOW: text = picker_text("Space requirement too large."); break;
             case EISDIR:
-                text = picker_polish() ? "Nazwa zajęta przez obiekt inny niż zwykły plik." : "Name occupied by a non-regular file.";
+                text = picker_text("Name occupied by a non-regular file.");
                 break;
             case EAGAIN: text = picker_text("Folder changed. Reopen it."); break;
             case ENOENT: case ENOTDIR: case ELOOP:
                 text = picker_text("Destination folder changed or unavailable."); break;
             default: text = picker_error(error); break;
         }
-        if (available) {
-            if (!text.empty()) text += " · ";
-            auto bytes = *available;
-            const char *units[] = {" B", " KiB", " MiB", " GiB", " TiB", " PiB", " EiB"};
-            unsigned unit = 0;
-            while (bytes >= 1024) { bytes /= 1024; ++unit; }
-            text += (picker_polish() ? "Wolne: " : "Available: ") + std::to_string(bytes) + units[unit];
-        } else if (!error) text += picker_polish() ? " Wolne miejsce nieznane." : " Available space unknown.";
+        text += '\n';
+        if (available) text += picker_text("Available: ") + size_label(*available);
+        else text += picker_text("Available space unknown.");
+        if (!overflow() && (requirements.minimum_bytes || requirements.workspace_bytes)) {
+            text += " · ";
+            text += picker_text("Required: ") + size_label(required());
+        }
         return text;
     }
 };

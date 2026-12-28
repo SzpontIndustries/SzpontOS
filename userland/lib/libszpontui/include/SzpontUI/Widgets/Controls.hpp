@@ -137,6 +137,14 @@ public:
         const char *conflict() const;
     };
     void set_save_extension(std::string extension);
+    // Atomic publication keeps the original allocated until the new file is
+    // complete. Supply the full new size (nullopt if unknown) and any extra
+    // simultaneous scratch space on the destination filesystem.
+    struct SaveRequirements {
+        std::optional<uint64_t> minimum_bytes;
+        uint64_t workspace_bytes{};
+    };
+    void set_save_requirements(SaveRequirements requirements);
     Signal<const SaveTarget &> &on_save();
     Signal<const std::string &> on_path;
 

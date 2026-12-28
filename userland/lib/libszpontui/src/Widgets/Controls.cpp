@@ -2713,8 +2713,8 @@ struct PickerIO {
             if (int rc = job.destination.inspect(target, {}, job.parent)) return rc;
         }
         // A read-only original can still be saved under a new sibling name.
-        if (job.checked && (!save || job.save_choice != SaveChoice::Inspect) &&
-            access(target.c_str(), save ? W_OK : R_OK)) return errno;
+        if (save && job.save_choice != SaveChoice::Inspect && job.destination.cannot_replace) return EACCES;
+        if (job.checked && !save && access(target.c_str(), R_OK)) return errno;
         if (int error = validate(job)) return error;
         job.accepted = true;
         return 0;
@@ -2813,6 +2813,8 @@ struct FilePicker::Content : Widget {
     Signal<const std::string &, file_version_t> on_directory;
     std::string save_extension;
     std::shared_ptr<Button> inspect_again, accessible_parent;
+    SaveRequirements save_requirements;
+    std::optional<uint64_t> final_available;
     std::optional<PickerDestination> inspected;
     std::string inspected_path, inspected_suffix;
     uint64_t inspection_generation{};
@@ -3105,8 +3107,8 @@ struct FilePicker::Content : Widget {
         });
         add_child(path);
         if (save) {
-            inspect_again = std::make_shared<Button>(picker_polish() ? "Odśwież (F5)" : "Refresh (F5)");
-            accessible_parent = std::make_shared<Button>(picker_polish() ? "Dostępny nadrzędny" : "Accessible parent");
+            inspect_again = std::make_shared<Button>(picker_text("Refresh (F5)"));
+            accessible_parent = std::make_shared<Button>(picker_text("Accessible parent"));
             add_child(inspect_again);
             add_child(accessible_parent);
             accessible_parent->set_visible(false);
@@ -3490,6 +3492,7 @@ struct FilePicker::Content : Widget {
             // A selected document is identity-bound, never a typed Save name.
             path->set_text(selection->location ? selection->location->path :
                            join_path(directory, save && row.icon == ":folder" ? draft : row.title));
+            if (save) reset_destination();
             sync_preview();
         });
         files->on_activated.connect([this](int index) {
@@ -4363,7 +4366,7 @@ struct FilePicker::Content : Widget {
         use_current->set_text(relocation ? (toggle && relocation->rows[index].selected ? picker_text("Exclude") : picker_text("Include")) :
                               issue && !collection[index].issue.observed ? picker_text("Choose again") : picker_text("Use current version"));
         recheck->set_enabled(io && idle && !collection.empty());
-        apply->set_enabled(!(save && (location_changed || blocked_destination())) && (repair_source ? !replacement : !files->multiple_ ||
+        apply->set_enabled(!(save && (location_changed || blocked_destination() || blocked_replace())) && (repair_source ? !replacement : !files->multiple_ ||
                            (io && idle && !unresolved() && (!collected->is_visible() || !collection.empty()))));
     }
 
@@ -4981,7 +4984,7 @@ struct FilePicker::Content : Widget {
     }
 
     void update_buttons() {
-        keep_both->set_enabled(!busy || active == Action::Refresh);
+        keep_both->set_enabled((!busy || active == Action::Refresh) && (!save || (!location_changed && !blocked_destination())));
         back->set_enabled(position() > 0);
         forward->set_enabled(position() + 1 < static_cast<int>(history.size()));
         auto mark = std::find(bookmarks.begin(), bookmarks.end(), directory);
@@ -5256,6 +5259,10 @@ struct FilePicker::Content : Widget {
                !(selection && S_ISDIR(selection->identity.type));
     }
 
+    bool blocked_replace() const {
+        return replacement && current_destination() && inspected->cannot_replace;
+    }
+
     void reset_destination() {
         if (io && inspection_generation && io->generation == inspection_generation) ++io->generation;
         inspection_generation = 0;
@@ -5288,6 +5295,7 @@ struct FilePicker::Content : Widget {
         job->revision = location_visit;
         job->target = target;
         job->save_extension = save_extension;
+        job->destination.requirements = save_requirements;
         auto folder = parent_dir(target);
         if (folder == directory) job->parent = files->snapshot.folder;
         else if (inspected && inspected->folder == folder) job->parent = inspected->identity;
@@ -5590,6 +5598,7 @@ struct FilePicker::Content : Widget {
             else job->tree = *folder_plan;
         }
         if (action == Action::Save) {
+            job->destination.requirements = save_requirements;
             if (!job->parent.type && current_destination() && inspected->folder == parent_dir(job->target))
                 job->parent = inspected->identity;
             if (choice != SaveChoice::Inspect) {
@@ -5705,7 +5714,8 @@ struct FilePicker::Content : Widget {
 
     void confirm_save(SaveChoice choice) {
         if (!save || !replacement || conflict || (busy && active != Action::Refresh)) return;
-        if (choice == SaveChoice::Replace && preview_toggle->is_checked() && preview.format.empty()) return;
+        if (blocked_destination()) return;
+        if (choice == SaveChoice::Replace && (blocked_replace() || (preview_toggle->is_checked() && preview.format.empty()))) return;
         request(Action::Save, replacement->path, -1, false, false, {}, Tree::Operation::Review, choice);
     }
 
@@ -5779,20 +5789,23 @@ struct FilePicker::Content : Widget {
             SaveTarget target{job.target, job.parent.object, std::nullopt};
             if (job.checked) target.version = job.checked->object;
             if (job.action == Action::Save) {
-                target.available_bytes = job.destination.available;
                 save_check = std::make_unique<PickerIO::Job>();
+                save_check->destination.requirements = job.destination.requirements;
                 save_check->action = Action::Save;
                 save_check->save_choice = SaveChoice::Recheck;
                 save_check->target = job.target;
                 save_check->parent = job.parent;
                 save_check->checked = job.checked;
             }
-            deliver = [this, target = std::move(target), saving = job.action == Action::Save, pasted = job.pasted_open] {
+            deliver = [this, target = std::move(target), saving = job.action == Action::Save, pasted = job.pasted_open]() mutable {
                 if (pasted && !picker.on_paths.is_empty()) {
                     picker.on_paths({{target.path, *target.version, target.parent}});
                     return;
                 }
-                if (saving && !on_save.is_empty()) on_save(target);
+                if (saving && !on_save.is_empty()) {
+                    target.available_bytes = final_available;
+                    on_save(target);
+                }
                 picker.on_path(target.path);
             };
         }
@@ -6037,11 +6050,16 @@ struct FilePicker::Content : Widget {
                     cancel_replacement();
                     inspection_ticks = 8;
                     status = job->error == EEXIST ? picker_text("Name taken. Choose another name.") :
-                             job->error == ENOSPC ? picker_text("No space left on device.") :
+                             job->error == ENOSPC ? picker_text("Insufficient space.") :
+                             job->error == EROFS ? picker_text("Read-only file system.") :
+                             job->error == EOVERFLOW ? picker_text("Space requirement too large.") :
                              job->error == EACCES || job->error == EPERM ? picker_text("Permission denied.") :
                              picker_text("Destination changed. Check the name and folder.");
                     update();
-                } else finish_close();
+                } else {
+                    final_available = job->destination.available;
+                    finish_close();
+                }
                 return;
             }
             if (job) io->retire(std::move(job));
@@ -6276,7 +6294,8 @@ struct FilePicker::Content : Widget {
                 case EINVAL: status = job->action == Action::Create ? picker_text("Invalid relative folder path.") : picker_text("Choose a regular file."); break;
                 case EEXIST: status = picker_text("Name already in use."); break;
                 case ENAMETOOLONG: status = picker_text("Name or path too long."); break;
-                case ENOSPC: status = picker_text("No space left on device."); break;
+                case ENOSPC: status = picker_text(job->destination.available.value_or(0) ? "Insufficient space." : "No space left on device."); break;
+                case EOVERFLOW: status = job->action == Action::Save ? picker_text("Space requirement too large.") : picker_error(job->error); break;
                 case EACCES: case EPERM: status = picker_text("Permission denied."); break;
                 case ENOENT: status = picker_text("File or folder not found."); break;
                 case ENOTDIR: status = picker_text("Not a folder."); break;
@@ -6341,6 +6360,12 @@ struct FilePicker::Content : Widget {
                 keep_both->set_visible(true);
                 keep_both->set_focus();
                 status = picker_text("File exists.");
+                inspected_path = job->target;
+                inspected_suffix = save_extension;
+                inspected = std::move(job->destination);
+                inspection_ticks = 0;
+                accessible_parent->set_visible(false);
+                update_buttons();
                 sync_preview();
                 update();
                 return;
@@ -6619,7 +6644,7 @@ struct FilePicker::Content : Widget {
             line.x = ui_px(12);
             bool current = current_destination();
             draw_message(painter, line, current ? inspected->message() : picker_text("Checking path…"),
-                         theme.caption_font(), current && inspected->error ? theme.danger() : theme.text_secondary(), 2);
+                         theme.caption_font(), current && (inspected->error || inspected->cannot_replace) ? theme.danger() : theme.text_secondary(), 2);
         }
         Rect message{ui_px(12), cancel->bounds().y - ui_px(60), width() - ui_px(24), ui_px(54)};
         int rows = 3;
@@ -6691,6 +6716,15 @@ Signal<const std::string &, file_version_t> &FilePicker::choose_directory() {
     content_->apply->set_text(picker_text("Use folder"));
     content_->recent->set_enabled(false);
     return content_->on_directory;
+}
+
+void FilePicker::set_save_requirements(SaveRequirements requirements) {
+    if (!content_->save || content_->closing->phase != Content::Phase::Browsing) return;
+    auto &current = content_->save_requirements;
+    if (current.minimum_bytes == requirements.minimum_bytes && current.workspace_bytes == requirements.workspace_bytes) return;
+    if (content_->busy && content_->active == Content::Action::Save) content_->invalidate_request();
+    current = requirements;
+    content_->reset_destination();
 }
 
 void FilePicker::set_save_extension(std::string extension) {
