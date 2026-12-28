@@ -1175,7 +1175,42 @@ struct VolumeBudget {
     size_t minimum{}, estimated{}, live_nodes{}, live_bytes{}, reclaim{};
     std::map<std::pair<unsigned long, unsigned long>, size_t> replaced_links;
     std::set<VersionKey> files;
+    size_t manifest_dirs{};
+    Source tmpfs_parent{};
 };
+
+// Sample type and both quotas together on the directory we actually pinned.
+Result sample_volume(const Source &parent, struct statfs &stats, bool &known) {
+    int fd = retry([&] { return open(parent.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); });
+    if (fd < 0) return fail(errno, tr("open destination directory", "otwarcie katalogu docelowego"));
+    file_version_t version{};
+    auto r = ok();
+    if (retry([&] { return fversion(fd, &version); })) r = fail(errno, tr("identify destination", "identyfikacja celu"));
+    else if (!same_object(version, parent.version)) r = fail(EAGAIN, tr("destination replaced", "cel podmieniony"));
+    known = r.ok && !retry([&] { return fstatfs(fd, &stats); });
+    finish(fd, r);
+    return r;
+}
+
+size_t volume_bytes(size_t blocks, size_t unit) {
+    return unit && blocks > SIZE_MAX / unit ? SIZE_MAX : blocks * unit;
+}
+
+Result refresh_tmpfs(const Source &parent, Capacity &c) {
+    struct statfs stats{};
+    bool known = false;
+    auto r = sample_volume(parent, stats, known);
+    if (!r.ok) return r;
+    if (!known || stats.f_type != tmpfs_magic || stats.f_bsize != c.unit ||
+        stats.f_bavail > stats.f_blocks || stats.f_ffree > stats.f_files)
+        return fail(EAGAIN, tr("recheck destination capacity", "sprawdź ponownie pojemność celu"));
+    c.free_blocks = stats.f_bavail;
+    c.available = volume_bytes(c.free_blocks, c.unit);
+    c.free_nodes = stats.f_ffree;
+    c.node_shortage = c.nodes > c.free_nodes;
+    c.state = c.node_shortage || c.blocks > c.free_blocks ? SpaceState::Shortage : SpaceState::Estimate;
+    return ok();
+}
 
 bool rename_only(const TransferPlan &plan, bool moving) {
     return moving && !plan.subset && plan.tree.front().source.filesystem == plan.destination_parent.version.filesystem &&
@@ -1187,48 +1222,42 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     const auto &parent = plan.destination_parent;
     const bool rename = rename_only(plan, moving);
     if (rename && !group) return ok(); // Collections also display zero-cost volumes.
-    struct statvfs stats{};
-    // statvfs has no type field. Ext2 allocates a block for '.' and '..';
-    // memory-backed mounts instead report a shared pool of free pages.
-    struct statfs type{};
-    bool known = false, ext2 = false, tmpfs = false;
-    auto sample = [&](bool identify_type) {
-        int fd = retry([&] { return open(parent.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); });
-        if (fd < 0) return fail(errno, tr("open destination directory", "otwarcie katalogu docelowego"));
-        file_version_t version{};
-        auto r = ok();
-        if (retry([&] { return fversion(fd, &version); })) r = fail(errno, tr("identify destination", "identyfikacja celu"));
-        else if (!same_object(version, parent.version)) r = fail(EAGAIN, tr("destination replaced", "cel podmieniony"));
-        known = r.ok && !retry([&] { return fstatvfs(fd, &stats); });
-        if (identify_type && known && !retry([&] { return fstatfs(fd, &type); })) {
-            ext2 = type.f_type == 0xef53;
-            tmpfs = type.f_type == tmpfs_magic;
-        }
-        finish(fd, r);
-        return r;
-    };
-    auto r = sample(true);
+    struct statfs stats{};
+    bool known = false;
+    auto r = sample_volume(parent, stats, known);
     if (!r.ok) return r;
+    const bool ext2 = known && stats.f_type == 0xef53;
+    const bool tmpfs = known && stats.f_type == tmpfs_magic;
     size_t unit = stats.f_frsize ? stats.f_frsize : stats.f_bsize;
     VolumeBudget local;
-    auto &[c, peak_blocks, minimum, estimated, live_nodes, live_bytes, reclaim, replaced_links, files] = group ? *group : local;
+    auto &[c, peak_blocks, minimum, estimated, live_nodes, live_bytes, reclaim, replaced_links, files,
+           manifest_dirs, tmpfs_parent] = group ? *group : local;
     if (group && c.state == SpaceState::Unavailable) return ok();
+    if (tmpfs_parent.version.filesystem && (!tmpfs || unit != c.unit))
+        return fail(EAGAIN, tr("recheck destination capacity", "sprawdź ponownie pojemność celu"));
     if (c.unit && c.unit != unit) known = false;
     c.blocks_known = known && unit && stats.f_blocks && stats.f_bavail <= stats.f_blocks;
-    c.nodes_known = known && stats.f_files && stats.f_favail <= stats.f_files;
+    c.nodes_known = known && stats.f_files && stats.f_ffree <= stats.f_files;
     if (!c.blocks_known && !c.nodes_known) {
         c.state = SpaceState::Unavailable;
         show_capacity(p, c);
         return ok();
     }
     if (!unit) unit = 1; // Inode-only reports never display the byte estimate.
-    const bool sparse_accounting = ext2 && sparse_write_unit(type) == unit;
-    auto bytes = [unit](size_t blocks) { return blocks > SIZE_MAX / unit ? SIZE_MAX : blocks * unit; };
+    const bool sparse_accounting = ext2 && sparse_write_unit(stats) == unit;
     auto add = [](size_t &total, size_t n) { total += std::min(n, SIZE_MAX - total); };
     c.unit = unit;
     c.free_blocks = stats.f_bavail;
-    c.available = bytes(stats.f_bavail);
-    c.free_nodes = stats.f_favail;
+    c.available = volume_bytes(stats.f_bavail, unit);
+    c.free_nodes = stats.f_ffree;
+    if (tmpfs && !tmpfs_parent.version.filesystem) tmpfs_parent = parent;
+    if (manifest_dirs) {
+        add(live_nodes, manifest_dirs);
+        c.nodes = std::max(c.nodes, live_nodes);
+        if (!tmpfs) add(estimated, manifest_dirs);
+        peak_blocks = std::max(peak_blocks, estimated);
+        manifest_dirs = 0;
+    }
     bool shortage = false;
     for (const auto &step : plan.steps) {
         if (rename) break;
@@ -1266,11 +1295,15 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
                 (!files.insert(version_key(e.source)).second ||
                  (p.log && p.log->copies.count({parent.version.filesystem, version_key(e.source)})))) continue;
             if (staged) continue;
-            ++live_nodes;
+            add(live_nodes, 1);
             size_t n = payload(e);
-            // Tmpfs reserves whole logical pages per inode (including the
-            // symlink terminator), independent of source extents or st_blocks.
-            if (tmpfs && S_ISLNK(e.st.st_mode)) ++n;
+            if (tmpfs) {
+                // tmpfs_attach charges the link's NUL too. tmpfs_reserve
+                // charges every page through EOF, even for a hole-only file.
+                if (S_ISLNK(e.st.st_mode)) add(estimated, n / unit + 1);
+                else if (S_ISREG(e.st.st_mode)) add(estimated, n / unit + (n % unit != 0));
+                continue;
+            }
             size_t blocks = n / unit + (n % unit != 0);
             if (S_ISREG(e.st.st_mode)) {
                 add(live_bytes, n);
@@ -1294,18 +1327,25 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
             }
             if (ext2 && S_ISDIR(e.st.st_mode)) add(minimum, 1);
             if (ext2 && S_ISLNK(e.st.st_mode) && n < 60) blocks = 0;
-            add(estimated, S_ISDIR(e.st.st_mode) && !tmpfs ? 1 : blocks);
+            add(estimated, S_ISDIR(e.st.st_mode) ? 1 : blocks);
         }
         // Measure the peak *before* publication. A replacement can release
         // at most one inode. Credit allocated sectors only for earlier
         // replacements, never the current stage. An open descriptor can
         // delay reclamation, so actual writes must still handle ENOSPC.
+        c.nodes = std::max(c.nodes, live_nodes);
+        if (tmpfs) {
+            // st_blocks describes resident pages, not quota. An open handle
+            // can pin both quotas after unlink. Count releases only once
+            // they are visible in a fresh statfs sample.
+            peak_blocks = estimated;
+            shortage |= c.blocks_known && peak_blocks > c.free_blocks;
+            continue;
+        }
         size_t budget = c.available;
         add(budget, reclaim);
-        c.nodes = std::max(c.nodes, live_nodes);
         peak_blocks = std::max(peak_blocks, estimated - std::min(estimated, reclaim / unit));
-        if (tmpfs) shortage |= c.blocks_known && peak_blocks > c.free_blocks;
-        else shortage |= c.blocks_known && (ext2 ? minimum > budget / unit : live_bytes > budget);
+        shortage |= c.blocks_known && (ext2 ? minimum > budget / unit : live_bytes > budget);
         if (!step.review_target && step.replace.filesystem &&
             ++replaced_links[{step.replace.filesystem, step.replace.inode}] == step.target_links) {
             if (live_nodes) --live_nodes;
@@ -1315,19 +1355,19 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     // Tmpfs directory entries do not consume the file page quota.
     c.blocks = peak_blocks;
     if (c.nodes && !tmpfs) add(c.blocks, 1);
-    c.required = bytes(c.blocks);
-    if (synchronization || group) {
+    c.required = volume_bytes(c.blocks, unit);
+    if (synchronization || (group && !tmpfs)) {
         // Sparse scans can take a long time. Sample the pool again after the
         // last read, and include rounded allocations and the staging name.
-        r = sample(false);
+        r = sample_volume(parent, stats, known);
         if (!r.ok) return r;
         c.blocks_known &= known && unit == (stats.f_frsize ? stats.f_frsize : stats.f_bsize) &&
                           stats.f_blocks && stats.f_bavail <= stats.f_blocks;
-        c.nodes_known &= known && stats.f_files && stats.f_favail <= stats.f_files;
+        c.nodes_known &= known && stats.f_files && stats.f_ffree <= stats.f_files;
         if (!c.blocks_known && !c.nodes_known) c.state = SpaceState::Unavailable;
         c.free_blocks = stats.f_bavail;
-        c.available = bytes(c.free_blocks);
-        c.free_nodes = stats.f_favail;
+        c.available = volume_bytes(c.free_blocks, unit);
+        c.free_nodes = stats.f_ffree;
         shortage = c.blocks_known && c.blocks > c.free_blocks;
     }
     c.node_shortage = c.nodes_known && c.nodes > c.free_nodes;
@@ -6650,7 +6690,8 @@ Result transfer_access(Progress &p, const LogItem &item, bool moving) {
 
 // A preview owns no journal lock and performs no checkpoint, staging or
 // cleanup. Admission repeats the checks against the exact reviewed trees.
-Result plan_collection(Progress &p, Request &request, TransferLog &log, bool recovering) {
+Result plan_collection(Progress &p, Request &request, TransferLog &log, bool recovering,
+                       std::vector<std::pair<Source, Capacity>> *reservations = nullptr) {
     const bool approved = !request.planned.empty();
     const bool moving = request.operation == Operation::Move;
     if (!recovering && request.operation != Operation::Copy &&
@@ -6684,8 +6725,8 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
             if (!r.ok) return r;
             for (const auto &[path, v] : m.folders) if (!v.filesystem) {
                 auto &budget = volumes[manifest_parent(m, path).version.filesystem];
-                budget.peak.nodes = ++budget.live_nodes;
-                budget.peak_blocks = ++budget.estimated;
+                // The first root on this volume identifies its allocation policy.
+                ++budget.manifest_dirs;
             }
         }
     }
@@ -6898,11 +6939,17 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
         else result.report.push_back(line);
     }
     p.item = 0;
-    for (const auto &[fs, volume] : volumes) {
-        const auto &c = volume.peak;
+    for (auto &[fs, volume] : volumes) {
+        auto &c = volume.peak;
+        if (volume.tmpfs_parent.version.filesystem) {
+            auto sampled = refresh_tmpfs(volume.tmpfs_parent, c);
+            if (!sampled.ok) return sampled;
+            if (reservations) reservations->emplace_back(volume.tmpfs_parent, c);
+        }
         if (c.state == SpaceState::Shortage && result.ok) {
             result.ok = false;
             result.error = ENOSPC;
+            show_capacity(p, c);
         }
         if (result.capacity.state != SpaceState::Shortage) result.capacity = c;
         auto usage = [](bool known, size_t needed, size_t free) {
@@ -6970,8 +7017,9 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
     if (log.project && (log.operation != Operation::Copy || log.batch)) return fail(EINVAL, tr("invalid project transfer", "błędny transfer projektu"));
     if (!request.source_parents.empty() && ((!request.manifest && log.operation != Operation::Move) ||
         request.source_parents.size() != request.sources.size())) return fail(EINVAL, tr("invalid move selection", "błędny wybór do przeniesienia"));
+    std::vector<std::pair<Source, Capacity>> reservations;
     if (log.batch) {
-        auto r = plan_collection(p, request, log, false);
+        auto r = plan_collection(p, request, log, false, &reservations);
         if (!r.ok) return collection_review(request, log, std::move(r));
         if (r.deferred) {
             request.sources.clear();
@@ -7015,6 +7063,18 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
     auto boot = guard_boot(log, true);
     if (!boot.ok) return boot;
     auto saved = checkpoint(log);
+    // The journal itself may share the destination pool. Recheck the entire
+    // batch after the durable intent, before publishing even a manifest folder.
+    if (saved.ok) for (auto &[parent, c] : reservations) {
+        auto r = refresh_tmpfs(parent, c);
+        if (!r.ok) return r;
+        if (c.state == SpaceState::Shortage) {
+            show_capacity(p, c);
+            r = fail(ENOSPC, tr("before staging", "przed przygotowaniem kopii"));
+            r.capacity = c;
+            return r;
+        }
+    }
     if (!saved.ok || !log.manifest) return saved;
     saved = manifest_folders(p, log, true);
     if (saved.ok) saved = checkpoint(log);
@@ -8275,7 +8335,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
         }
     } else {
         r = begin_transfer(p, request, log);
-        if (!r.ok && log.manifest && log.revision && !log.error) return recovery_report(log, std::move(r));
+        if (!r.ok && log.revision && !log.error) return recovery_report(log, std::move(r));
         if (!r.ok) return r;
         p.log = &log;
         r = execute(p, request);
