@@ -42,7 +42,9 @@ constexpr const char *usage =
     "       xdg-open [--choose | --app ID] [--state=FILE | --report=FILE | --remaining0=FILE] --positions0-from=FILE\n"
     "       xdg-open [--review] [--print0 | --choose | --app ID] --match-report-from=FILE\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
-    "       xdg-open --show-in-folder --files0-from=FILE\n"
+    "       xdg-open --show-in-folder [--review [--state=FILE]] --files0-from=FILE [--base-directory=DIR]\n"
+    "                         Review folders as workspaces and files as selections in one window per folder.\n"
+    "                         On resume, --index selects the whole approved window group.\n"
     "       xdg-open --show-in-folder [--preview | [--review] [--state=FILE | --report=FILE]] (--positions0-from=FILE | --match-report-from=FILE)\n"
     "  --show-in-folder       Open each containing folder once; select matching documents in Szponter\n"
     "                         Validate every position; select each file once. Use --review to pick hits.\n"
@@ -113,7 +115,7 @@ constexpr const char *usage =
     "               use i for individual positions. Unselected records remain pending.\n"
     "  --review-state=FILE Show every journal record, saved text position and result\n"
     "    --relocate-base=DIR  Preview pending records beneath a new base (rooted journals only)\n"
-    "    --index=N --replace-with=PATH  Preview one literal replacement (any journal)\n"
+    "    --index=N --replace-with=PATH  Preview one literal replacement (except files0 window groups)\n"
     "    --apply              Save eligible corrections without launching; then use --resume\n"
     "                         Changed identities require --index=N --accept-changed. MIME and app must match.\n"
     "                         No symlinks. Unknown deliveries still require --retry-unknown on resume.\n"
@@ -163,6 +165,8 @@ struct Options {
     bool folder{};
     bool preview{};
     bool reveal_positions() const { return folder && positioned_list; }
+    bool folder_project{};
+    bool szponter_selection() const { return folder_project || reveal_positions(); }
     bool review{};
     const char *state{}, *resume{}, *review_state{}, *discard{};
     const char *replacement{};
@@ -377,8 +381,9 @@ struct Options {
         if (base_directory && (!files0_from || clipboard)) return false;
         if (mode == Mode::Print0 && !review) return false;
         if (remaining0 && mode != Mode::Open && mode != Mode::Choose && mode != Mode::App) return false;
+        folder_project = folder && review && files0_from && !clipboard && !positioned_list && !failures.name;
         if (review || filtering()) {
-            if ((folder && !reveal_positions()) || remember || position.line || position.column ||
+            if ((folder && !szponter_selection()) || remember || position.line || position.column ||
                 (review && (filtering() || mode == Mode::List || mode == Mode::Query || mode == Mode::Reset))) return false;
         }
         if (review || filtering() || remaining0 || state || failures.name) {
@@ -419,12 +424,12 @@ struct Options {
                   realpath(files0_from, resolved) && !szpont_lversion(resolved, &now);
         if (ok && DocumentLaunch::same_object(*manifest_version, now) && manifest_version->changes == now.changes)
             return true;
-        fputs("xdg-open: input manifest changed; no list published\n", stderr);
+        fputs("xdg-open: input manifest changed; repeat the review\n", stderr);
         return false;
     }
 
     bool read_paths(int fd) {
-        if (export_selected || expansion) {
+        if (export_selected || expansion || folder_project) {
             struct stat st{};
             if (fstat(fd, &st) || (S_ISREG(st.st_mode) && fversion(fd, &manifest_version.emplace()))) {
                 perror("xdg-open: cannot check input manifest");
@@ -580,6 +585,10 @@ struct OpenDocument : Document {
     Position position;
     size_t input_index{};
     bool selected{};
+    bool project_entry{};
+    bool workspace() const { return project_entry && source_mime == "inode/directory"; }
+    const file_version_t &target_version() const { return workspace() ? version : directory; }
+    const std::string &target_path() const { return workspace() ? path : parent; }
     explicit OpenDocument(Position location) : Document("xdg-open"), position(location) {}
 
     const std::string &output_record(const Options &options) const {
@@ -619,10 +628,23 @@ struct OpenDocument : Document {
     }
 
     bool current() const {
+        if (workspace()) {
+            // A new sibling (including --state) can change a directory's
+            // contents without replacing the workspace approved by the user.
+            char resolved[PATH_MAX];
+            struct stat st{};
+            file_version_t dir{}, outer{};
+            return base_current() && ((realpath(operand.c_str(), resolved) && path == resolved &&
+                !lstat(path.c_str(), &st) && S_ISDIR(st.st_mode) && !access(path.c_str(), R_OK | X_OK) &&
+                !szpont_lversion(parent.c_str(), &outer) && DocumentLaunch::same_object(directory, outer) &&
+                !szpont_lversion(path.c_str(), &dir) && DocumentLaunch::same_object(version, dir)) ||
+                fail("workspace changed or inaccessible"));
+        }
         if (expanded && !expanded->current(false)) return fail("expanded document changed");
         if (mapped_record && !root->matches(*mapped_record, path, directory, version))
             return fail("relocated document changed");
         return base_current() && Document::current() &&
+               (!project_entry || !access(parent.c_str(), R_OK | X_OK) || fail(strerror(errno))) &&
                (!check_access || !access(path.c_str(), R_OK) || fail(strerror(errno)));
     }
 
@@ -638,9 +660,10 @@ struct OpenDocument : Document {
     }
 
     bool recheck_type() const {
+        if (workspace()) return current();
         if (!match_current()) return fail("stale grep match");
         std::string type;
-        if (folder && position.line) {
+        if (folder && (position.line || project_entry)) {
             // Document::probe treats folder requests as directories. Probe
             // the guarded file itself, including any saved grep encoding.
             auto source = *this;
@@ -698,7 +721,7 @@ struct OpenDocument : Document {
             source_mime = mime;
             return true;
         }
-        check_access = options.failures.name;
+        check_access = options.failures.name || options.folder_project;
         if (mapped) {
             root = collection;
             mapped_record = &arg;
@@ -737,6 +760,12 @@ struct OpenDocument : Document {
             if (!current()) return false;
         }
         if (options.failures.name) source_mime = mime;
+        if (options.folder_project) {
+            project_entry = true;
+            source_mime = mime;
+            if (!workspace()) reveal();
+            return current();
+        }
         if (!options.folder || options.positioned_list) return true;
         if (mime == "inode/directory") return fail("--show-in-folder requires a regular document");
         folder = true;
@@ -872,7 +901,10 @@ struct Review {
             if (doc.position.line)
                 label = "#" + std::to_string(doc.input_index + 1) + " +" + std::to_string(doc.position.line) +
                         ":" + std::to_string(doc.position.column) + "  " + label;
-            else if (resuming && !doc.origin) label = "#" + std::to_string(doc.input_index + 1) + "  " + label;
+            else if (doc.project_entry) {
+                label = "#" + std::to_string(doc.input_index + 1) + (doc.workspace() ? "  workspace: " : "  select: ") + label;
+                if (!doc.workspace()) label += "  [" + printable(doc.source_mime) + "]";
+            } else if (resuming && !doc.origin) label = "#" + std::to_string(doc.input_index + 1) + "  " + label;
             if (resuming && !doc.grep && !doc.position.encoding.empty()) label += " [" + doc.position.encoding + "]";
             if (doc.grep ? !doc.grep->inspect(doc.grep_index, filter, label) : label.find(filter) == std::string::npos)
                 continue;
@@ -906,7 +938,7 @@ struct Review {
         // will later share the same multi-document Exec invocation.
         for (const auto &mime : types) {
             const auto &group = handlers.at(mime);
-            if (!documents.empty() && documents.front().origin) {
+            if (!documents.empty() && (documents.front().origin || documents.front().project_entry)) {
                 if (dprintf(tty, "%s -> %s\n", mime.c_str(), print0 ? "files0" :
                             group.count ? printable(group.app.id).c_str() : "no handler") < 0) return AssociationError;
                 bool matched = false;
@@ -962,6 +994,7 @@ struct Batch {
         std::set<std::string_view> names;
         for (size_t i = start; i < start + count; ++i) {
             const auto &doc = documents[i];
+            if (doc.workspace()) continue;
             auto leaf = std::string_view(doc.path).substr(doc.path.rfind('/') + 1);
             if (names.insert(leaf).second) files.push_back({doc.path, doc.version, doc.directory});
         }
@@ -971,11 +1004,21 @@ struct Batch {
     pid_t hand_off(size_t start, size_t count, const std::vector<DocumentLaunch::File> &files,
                    const std::string &terminal, int completion) const {
         const auto &app = handler->app;
-        if (!documents[start].folder || !Handler::reveals(app))
+        if ((!documents[start].folder && !documents[start].workspace()) || !Handler::reveals(app))
             return app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached, completion);
 
+        auto selected = selection(start, count);
         std::vector<std::string> args;
-        int fd = Szponter::RevealSelection::prepare(files.front(), selection(start, count), args);
+        if (selected.empty()) {
+            // DirectoryRequest only accepts '/' in selection mode. The root
+            // itself has no replaceable path components.
+            if (files.front().path == "/")
+                return app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached, completion);
+            args = {DocumentLaunch::file_manager, DocumentLaunch::directory, files.front().path};
+            if (!DocumentLaunch::attach(args, files)) return -1;
+            return XdgApp::launch_command(std::move(args), app.path, XdgApp::LaunchMode::Detached);
+        }
+        int fd = Szponter::RevealSelection::prepare(files.front(), selected, args);
         if (fd < 0) return -1;
         auto pid = XdgApp::launch_command(std::move(args), app.path, XdgApp::LaunchMode::Detached);
         int error = errno;
@@ -998,9 +1041,13 @@ struct Batch {
             const auto &doc = documents[i];
             if (!doc.recheck_type()) return invalid(i);
             types.insert(doc.mime);
-            if (files && doc.folder) {
+            if (files && (doc.folder || doc.workspace())) {
                 // A folder batch has one Exec operand but every document is a guard.
                 if (i != start) continue;
+                if (doc.workspace()) {
+                    files->push_back({doc.path, doc.version, doc.directory});
+                    continue;
+                }
                 auto grandparent = doc.parent.substr(0, doc.parent.rfind('/'));
                 file_version_t outer{};
                 if (szpont_lversion(grandparent.empty() ? "/" : grandparent.c_str(), &outer)) {
@@ -1018,7 +1065,7 @@ struct Batch {
             if (mode == Mode::Reset) break;
             std::vector<XdgApp> apps;
             XdgRegistry::Version version;
-            const bool reveal = documents[start].folder && documents[start].position.line;
+            const bool reveal = documents[start].project_entry || (documents[start].folder && documents[start].position.line);
             if (int error = resolve("xdg-open", mime, apps, mode == Mode::Open && !reveal, version)) return error;
             if (std::none_of(apps.begin(), apps.end(), [&](const auto &app) {
                 return Handler::key(app) == Handler::key(handler->app);
@@ -1041,7 +1088,7 @@ struct FolderGroups {
     std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> indices;
 
     void add(std::vector<Batch> &batches, const Handler *handler, OpenDocument &&doc) {
-        const auto &dir = doc.directory;
+        const auto &dir = doc.target_version();
         auto [entry, fresh] = indices.emplace(std::make_tuple(dir.filesystem, dir.inode, dir.generation), batches.size());
         if (fresh) batches.push_back({handler, {}});
         batches[entry->second].documents.push_back(std::move(doc));
@@ -1458,9 +1505,9 @@ int main(int argc, char **argv) {
             choices[mime] = {};
             continue;
         }
-        bool only_default = (mode == Mode::Open && !options.reveal_positions()) || mode == Mode::Query;
+        bool only_default = (mode == Mode::Open && !options.szponter_selection()) || mode == Mode::Query;
         int error = resolve("xdg-open", mime, apps, only_default, versions[mime]);
-        if (!error && options.reveal_positions()) {
+        if (!error && options.szponter_selection()) {
             auto receiver = std::find_if(apps.begin(), apps.end(), Handler::reveals);
             if (receiver == apps.end()) {
                 fputs("xdg-open: Szponter selection handler unavailable\n", stderr);
@@ -1544,7 +1591,7 @@ int main(int argc, char **argv) {
             if (!report.retry || !options.reveal_positions()) report.mark(doc.input_index, report.Skipped);
             continue;
         }
-        if (doc.folder) {
+        if (doc.folder || doc.workspace()) {
             folders.add(batches, &handler, std::move(doc));
             continue;
         }
@@ -1626,6 +1673,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
     const auto mode = options.mode;
     auto &report = options.failures;
     if (batches.empty()) return finish(options, batches, 0, review.failure);
+    if (options.folder_project && !options.manifest_current()) return finish(options, batches, 0, Conflict);
     if (!report.checkpoint(options.operands)) return DocumentError;
     // Check every selected nano operand before publishing any defaults or
     // starting the first group. Keep rejected groups pending for --remaining0.
@@ -1696,7 +1744,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
             // A replaced base invalidates the whole collection, not just one
             // review item. Check again after handler resolution and probing.
             if (!batch.documents[start].base_current()) error = DocumentError;
-            else if (!options.expansion && (options.review || report.name) && rejected < batch.documents.size()) {
+            else if (!options.expansion && !options.folder_project && (options.review || report.name) && rejected < batch.documents.size()) {
                 skip_invalid();
                 continue;
             }
@@ -1712,6 +1760,8 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                 fprintf(stderr, "xdg-open: application changed: %s\n", app.id.c_str());
                 error = Conflict;
             }
+            if (options.folder_project && !options.manifest_current())
+                return finish(options, batches, launched, launched ? PartialLaunch : Conflict);
             if (!error && !dispatch.record(batch, start, count, Dispatch::Unknown))
                 return launched ? PartialLaunch : DocumentError;
             if (!error && report.name) {
@@ -1723,7 +1773,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                 // intent, immediately before handing off the original envelope.
                 error = batch.validate(start, count, mode, nullptr, &rejected);
                 validation_issue = errno;
-                if ((report.name || options.grep || options.resume) && rejected < batch.documents.size() &&
+                if (!options.folder_project && (report.name || options.grep || options.resume) && rejected < batch.documents.size() &&
                     batch.documents[start].base_current()) {
                     if (!dispatch.record(batch, start, count, Dispatch::Failed, ECANCELED))
                         return launched ? PartialLaunch : DocumentError;
@@ -1740,6 +1790,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                     fputs("xdg-open: collection report changed; dispatch stopped\n", stderr);
                     return launched ? PartialLaunch : Conflict;
                 }
+                if (!error && options.folder_project && !options.manifest_current()) error = Conflict;
                 if (error && !dispatch.record(batch, start, count, Dispatch::Failed, ECANCELED))
                     return launched ? PartialLaunch : DocumentError;
             }
@@ -1792,7 +1843,9 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                     error = LaunchError;
                 }
             }
-            if (report.name) { review.failure = error; break; }
+            // Never shrink an approved window to the surviving files: a later
+            // retry of the stale subset would open the same directory twice.
+            if (report.name || options.folder_project) { review.failure = error; break; }
             if (options.remember) fputs("xdg-open: account defaults already saved\n", stderr);
             if (!launched) return finish(options, batches, launched, error);
             if (options.folder)

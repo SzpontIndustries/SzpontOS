@@ -72,6 +72,8 @@ public:
     // V2 keeps the literal decimal fields or the complete SZGREP1 snapshot
     // (including context). Delivery and correction frames still use hit indices.
     static constexpr unsigned long reveal_positions_v2 = 8, reveal_matches_v2 = 9;
+    // Literal files0 records, optional named manifest guard, atomic window receipts.
+    static constexpr unsigned long reveal_files = 10;
 
     // Outside the v1 delivery result range. One frame commits the entire edit.
     static constexpr unsigned long correction = 4, correction_version = 1;

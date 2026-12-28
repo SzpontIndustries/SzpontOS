@@ -17,21 +17,24 @@ struct Dispatch {
         Result result{Pending};
         int error{};
         bool unresolved{};
+        bool workspace{};
         std::string destination, record;
         file_version_t root{}, parent{}, file{};
     };
     struct Group {
         Handler handler;
         unsigned long fingerprint{};
+        size_t members{};
     };
     OpenDispatchJournal journal;
     std::map<std::string, OpenCollectionRoot> roots;
     std::vector<Group> groups;
     std::vector<Item> items;
-    std::string base, canonical;
+    std::string base, canonical, manifest;
     file_version_t identity{};
     size_t sequence{};
     bool directory_selection{};
+    bool atomic_windows{};
     bool awaiting_receipt{};
     std::vector<size_t> intent;
 
@@ -103,7 +106,19 @@ struct Dispatch {
     bool create(const Options &options, const std::vector<Batch> &batches, const std::string &terminal) {
         Writer plan;
         items.resize(options.operands.size());
-        if (options.expansion) {
+        if (options.folder_project) {
+            plan.word(OpenDispatchJournal::reveal_files);
+            // Streams have no stable name. Their literal records are already
+            // stored in the plan; never read a new stdin during resume.
+            const bool named = options.manifest_version && strcmp(options.files0_from, "-");
+            plan.word(named);
+            if (named) {
+                manifest = absolute(options.files0_from);
+                if (manifest.empty() || manifest.size() >= PATH_MAX) return false;
+                plan.text(manifest);
+                plan.version(*options.manifest_version);
+            }
+        } else if (options.expansion) {
             plan.word(project_plan);
         } else if (options.reveal_positions()) {
             // Unselected hits keep their original number but have no group,
@@ -129,11 +144,11 @@ struct Dispatch {
         plan.word(options.base_directory != nullptr);
         if (options.base_directory) {
             base = absolute(options.base_directory);
-            char resolved[PATH_MAX];
-            if (base.empty() || base.size() >= PATH_MAX || !realpath(base.c_str(), resolved) ||
-                szpont_lversion(resolved, &identity) || !options.root.current()) return false;
-            canonical = resolved;
-            if (options.root.join(".") != canonical + (canonical == "/" ? "." : "/.")) return false;
+            if (base.empty() || base.size() >= PATH_MAX || (!options.folder_project && !options.root.current())) return false;
+            // Save the approved object even if its name was replaced during
+            // the prompt. Launch and resume must check against this snapshot.
+            canonical = options.root.path();
+            identity = options.root.version();
             plan.text(base); plan.text(canonical); plan.version(identity);
         }
         const bool snapshot = options.reveal_positions() && options.grep;
@@ -170,7 +185,7 @@ struct Dispatch {
                 if (operand.empty() || operand.size() >= PATH_MAX) return false;
                 items[doc.input_index].group = groups.size();
                 plan.word(doc.input_index); plan.text(operand); plan.text(doc.path);
-                plan.text(options.reveal_positions() ? doc.source_mime : doc.mime);
+                plan.text(options.szponter_selection() ? doc.source_mime : doc.mime);
                 plan.version(doc.version); plan.version(doc.directory);
             }
         }
@@ -181,13 +196,23 @@ struct Dispatch {
         size_t defaults, folder = 0, rooted, count, total;
         auto &pos = options.position;
         if (!in.word(defaults)) return false;
+        atomic_windows = options.folder_project = defaults == OpenDispatchJournal::reveal_files;
+        if (atomic_windows) {
+            size_t named;
+            if (!in.word(named) || named > 1) return false;
+            if (named) {
+                if (!in.text(manifest) || manifest.front() != '/' || !in.version(options.manifest_version.emplace())) return false;
+                options.files0_from = manifest.c_str();
+            }
+            if (!in.word(defaults) || defaults != 1) return false;
+        }
         const bool project = defaults == project_plan;
         if (project && (!in.word(defaults) || defaults > 1)) return false;
         const bool snapshot = defaults == OpenDispatchJournal::reveal_matches_v2;
         const bool literal = defaults == OpenDispatchJournal::reveal_positions_v2;
         const bool reveal = literal || snapshot || defaults == OpenDispatchJournal::reveal_positions ||
                             defaults == OpenDispatchJournal::reveal_matches;
-        directory_selection = reveal;
+        directory_selection = reveal || atomic_windows;
         const bool encoded = defaults == OpenDispatchJournal::encoded_positions || defaults == OpenDispatchJournal::reveal_matches;
         const bool grouped = !reveal && (encoded || defaults == OpenDispatchJournal::grouped_positions);
         const bool positioned = reveal || grouped || defaults == OpenDispatchJournal::positioned_plan;
@@ -198,6 +223,7 @@ struct Dispatch {
         } else if (!in.word(folder) || folder > 1 || !in.word(pos.line) || !in.word(pos.column) ||
                    pos.line > LONG_MAX || pos.column > LONG_MAX || !!pos.line != !!pos.column) return false;
         if ((project && (folder || pos.line)) || defaults > 1 || !in.word(rooted) || rooted > 1) return false;
+        if (atomic_windows && !folder) return false;
         options.mode = defaults ? Mode::Open : Mode::App;
         options.folder = folder;
         options.positioned_list = positioned;
@@ -222,6 +248,7 @@ struct Dispatch {
             auto &record = options.operands.emplace_back();
             if (!in.text(record, Options::max_bytes) || record.size() >= available) return false;
             available -= record.size() + 1;
+            if (atomic_windows && record.size() >= PATH_MAX) return false;
             if (project) {
                 auto &item = items[i];
                 size_t length;
@@ -255,7 +282,8 @@ struct Dispatch {
             size_t n;
             if (!in.text(id) || !XdgRegistry::valid_id(id) || !in.word(group.fingerprint) ||
                 !in.word(n) || !n || n > count) return false;
-            if (reveal) {
+            group.members = n;
+            if (directory_selection) {
                 if (id != "szponter") return false;
             } else if (positioned && n > 1 && (!grouped || id != "szpontedit")) return false;
             Batch batch{&group.handler, {}};
@@ -263,7 +291,7 @@ struct Dispatch {
             for (size_t j = 0; j < n; ++j) {
                 size_t index;
                 if (!in.word(index) || index >= count || items[index].group) return false;
-                if (reveal) {
+                if (directory_selection) {
                     if (j && index <= batch.documents.back().input_index) return false;
                 } else if (positioned && index != next++) return false;
                 auto &doc = batch.documents.emplace_back(items[index].position);
@@ -279,7 +307,7 @@ struct Dispatch {
                 if (grouped && !budget.add(doc.path, doc.version, doc.position.line, doc.position.column,
                                            doc.position.encoding)) return false;
                 items[index].group = i + 1;
-                if (reveal) {
+                if (directory_selection) {
                     items[index].parent = doc.directory;
                     items[index].file = doc.version;
                     if (snapshot) {
@@ -287,15 +315,19 @@ struct Dispatch {
                         doc.grep = options.grep.get();
                         doc.grep_index = index;
                     }
-                    doc.reveal();
+                    doc.project_entry = atomic_windows;
+                    if (atomic_windows && doc.mime == "inode/directory") {
+                        items[index].workspace = true;
+                        doc.source_mime = doc.mime;
+                    } else doc.reveal();
                     doc.check_access = true;
                 } else doc.folder = folder;
                 auto slash = doc.path.rfind('/');
                 doc.parent = doc.path.substr(0, slash ? slash : 1);
                 if (folder && (doc.mime != "inode/directory" ||
-                    !DocumentLaunch::same_object(doc.directory, batch.documents.front().directory))) return false;
-                if (reveal && !j) {
-                    const auto &dir = doc.directory;
+                    !DocumentLaunch::same_object(doc.target_version(), batch.documents.front().target_version()))) return false;
+                if (directory_selection && !j) {
+                    const auto &dir = doc.target_version();
                     if (index < next || !parents.emplace(dir.filesystem, dir.inode, dir.generation).second) return false;
                     next = index + 1;
                 }
@@ -313,7 +345,7 @@ struct Dispatch {
     bool replay(Reader &in) {
         size_t result, error, count, group = 0;
         if (!in.word(result)) return false;
-        if (result == OpenDispatchJournal::correction) return replay_correction(in);
+        if (result == OpenDispatchJournal::correction) return !atomic_windows && replay_correction(in);
         if (result < Unknown || result > Failed || !in.word(error) || error > INT_MAX ||
             !in.word(count) || !count || count > items.size()) return false;
         if (result == Unknown) {
@@ -330,7 +362,9 @@ struct Dispatch {
             // Corrections can split a saved group or bring two groups into
             // one directory. Check the effective parent at this frame, not
             // the final mapping after replaying later edits.
-            if (group && directory_selection) {
+            if (atomic_windows) {
+                if ((group && group != item.group) || count != groups[item.group - 1].members) return false;
+            } else if (group && directory_selection) {
                 if (!DocumentLaunch::same_object(items[intent.front()].parent, item.parent) ||
                     groups[group - 1].fingerprint != groups[item.group - 1].fingerprint) return false;
             } else if (group && group != item.group) return false;
@@ -338,7 +372,7 @@ struct Dispatch {
             if (result == Unknown) {
                 // A retry may omit stale or delivered records, but must keep
                 // repeated positions in their original order within the tab.
-                if (item.attempt == sequence || (item.position.line && i && index <= intent.back())) return false;
+                if (item.attempt == sequence || ((atomic_windows || item.position.line) && i && index <= intent.back())) return false;
                 intent.push_back(index);
                 // Failure of an explicit retry says nothing about delivery of
                 // the original attempt. Never turn it into an automatic retry.
@@ -369,13 +403,13 @@ struct Dispatch {
         auto &apps = list->second;
         if (scan) {
             XdgRegistry::Version version;
-            if (resolve("xdg-open", mime, apps, options.mode == Mode::Open && !options.reveal_positions(), version)) apps.clear();
+            if (resolve("xdg-open", mime, apps, options.mode == Mode::Open && !options.szponter_selection(), version)) apps.clear();
         }
         auto &handler = group.handler;
         auto app = select_app("xdg-open", mime, apps, handler.app.id);
         unsigned long key;
         if (!app || !signature(*app, terminal, key) || key != group.fingerprint ||
-            (options.reveal_positions() && !Handler::reveals(*app)) ||
+            (options.szponter_selection() && !Handler::reveals(*app)) ||
             (!doc.folder && doc.position.line && (app->position_format() == XdgApp::PositionFormat::Unsupported ||
                                    (count > 1 && app->position_format() != XdgApp::PositionFormat::SzpontEdit))) ||
             (!doc.position.line && !options.folder && count > app->document_batch_size())) {
@@ -457,6 +491,10 @@ struct Dispatch {
             doc.check_access = true;
         }
         if (options.export_pending) return export_pending(options, saved, source);
+        if (atomic_windows && (options.replacement || options.failures.relocate)) {
+            fputs("xdg-open: review the files0 manifest again to change approved window groups\n", stderr);
+            return Usage;
+        }
         if (options.replacement || options.failures.relocate) return relocate(options, saved, terminal);
         const auto &indices = options.failures.indices;
         if (!indices.empty() && *indices.rbegin() > items.size()) {
@@ -464,6 +502,7 @@ struct Dispatch {
             return Usage;
         }
         auto requested = [&](size_t index) { return indices.empty() || indices.count(index + 1); };
+        const bool manifest_ok = options.manifest_current();
         file_version_t now{};
         bool base_ok = base.empty() || (options.root.prepare(base.c_str()) &&
             options.root.join(".") == canonical + (canonical == "/" ? "." : "/.") &&
@@ -476,6 +515,11 @@ struct Dispatch {
         Candidates candidates;
         for (size_t i = 0; i < saved.size(); ++i) {
             auto &batch = saved[i];
+            if (atomic_windows && std::none_of(batch.documents.begin(), batch.documents.end(),
+                    [&](const auto &doc) { return requested(doc.input_index); })) {
+                batch.documents.clear();
+                continue;
+            }
             // A multi-file Exec may span several associations. An obsolete
             // default for one type must not suppress other eligible types.
             std::map<std::string, bool> checked;
@@ -486,7 +530,7 @@ struct Dispatch {
             };
             std::vector<OpenDocument> ready;
             for (auto &doc : batch.documents) {
-                if (!requested(doc.input_index)) continue;
+                if (!atomic_windows && !requested(doc.input_index)) continue;
                 const auto &item = items[doc.input_index];
                 auto &label = status[doc.input_index];
                 if (item.result == Confirmed) { label = "confirmed"; continue; }
@@ -514,10 +558,9 @@ struct Dispatch {
                         warned_base = true;
                     }
                     const auto &record = options.operands[doc.input_index];
-                    located = base_ok && options.root.valid_record(record) && options.root.join(record) == doc.operand &&
-                              options.root.contains(doc.path);
+                    located = base_ok && options.root.owns_record(record, doc.operand, doc.path);
                 }
-                bool current = located && doc.current() && doc.recheck_type();
+                bool current = manifest_ok && located && doc.current() && doc.recheck_type();
                 label = unknown ? "unknown" : item.result == Failed ? "failed" : "unsent";
                 if (!current || !available(doc)) {
                     label += !current ? ":stale" : ":stale-application";
@@ -528,9 +571,13 @@ struct Dispatch {
                 }
                 if (options.resume) ready.push_back(std::move(doc));
             }
-            if (options.resume) batch.documents = std::move(ready);
+            if (options.resume) {
+                if (atomic_windows && ready.size() != batch.documents.size()) ready.clear();
+                batch.documents = std::move(ready);
+            }
         }
         if (options.review_state) {
+            if (!manifest.empty()) printf("manifest\t%s\t%s\n", printable(manifest).c_str(), manifest_ok ? "current" : "stale");
             if (!base.empty()) printf("base\t%s\t%s\n", printable(base).c_str(), base_ok ? "current" : "stale");
             for (size_t i = 0; i < items.size(); ++i) {
                 const auto &item = items[i];
@@ -540,8 +587,8 @@ struct Dispatch {
                 item.position.print_fields();
                 if (item.source_number) printf("\tfiles0=%zu\torigin=%s", item.source_number,
                                                OpenCollectionReport::escaped(item.origin).c_str());
-                if (options.reveal_positions()) {
-                    printf("\taction=show-in-folder");
+                if (options.reveal_positions() || (atomic_windows && item.group)) {
+                    printf("\taction=%s", item.workspace ? "workspace" : "show-in-folder");
                     OpenCollectionReport::show_version("document", item.file);
                     OpenCollectionReport::show_version("parent", item.parent);
                     if (options.grep) {
@@ -554,6 +601,31 @@ struct Dispatch {
                 putchar('\n');
             }
             return fflush(stdout) ? DocumentError : 0;
+        }
+        if (atomic_windows) {
+            for (auto &batch : saved) {
+                if (batch.documents.empty()) continue;
+                if (options.review) {
+                    if (review.tty < 0 && !review.connect()) return AssociationError;
+                    const auto &first = batch.documents.front();
+                    const auto &item = items[first.input_index];
+                    for (const auto &doc : batch.documents)
+                        if (dprintf(review.tty, "  #%zu  %s: %s\n", doc.input_index + 1,
+                                    doc.workspace() ? "workspace" : "select", printable(doc.path).c_str()) < 0)
+                            return AssociationError;
+                    char line[32];
+                    do {
+                        if (dprintf(review.tty, "%sRetry group %zu: %s (%zu records)? [y]es/[n]o/[q] cancel all: ",
+                                    item.result == Unknown ? "Unknown delivery; may duplicate. " : "", item.group,
+                                    printable(first.target_path()).c_str(), batch.documents.size()) < 0) return AssociationError;
+                        if (int error = answer(review.tty, line)) return error;
+                    } while (strcasecmp(line, "y") && strcasecmp(line, "n"));
+                    if (!strcasecmp(line, "n")) continue;
+                }
+                batches.push_back(std::move(batch));
+            }
+            options.review = true;
+            return 0;
         }
         if (options.review) {
             if (int error = review_pending(review, saved)) return error;

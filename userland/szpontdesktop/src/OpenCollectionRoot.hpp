@@ -87,6 +87,11 @@ public:
                (absolute == "/" || path[absolute.size()] == '/');
     }
 
+    // Bind saved literal records to the pinned base, not the resume process's cwd.
+    bool owns_record(const std::string &record, const std::string &operand, const std::string &path) const {
+        return fd >= 0 && valid_record(record) && join(record) == operand && contains(path);
+    }
+
     // A relocated record must name the object directly. Walk from the held
     // directory, never following even an intermediate link in the new tree.
     bool snapshot(const std::string &record, std::string &path, file_version_t &parent,
