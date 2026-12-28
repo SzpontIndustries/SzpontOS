@@ -40,9 +40,9 @@ struct LauncherPositionReview {
         if (!versioned) return true;
         auto metadata = field();
         auto colon = metadata.find(':');
-        if (!colon || colon == metadata.npos || metadata.size() != colon + 65) return false;
+        if (colon == metadata.npos || metadata.size() != colon + 65) return false;
         auto name = metadata.substr(0, colon);
-        if (DocumentLaunch::position_encoding(name)) return original.parse_metadata(metadata);
+        if (name.empty() || DocumentLaunch::position_encoding(name)) return original.parse_metadata(metadata);
         // Unknown encodings can be skipped independently, but malformed
         // version tokens still invalidate the stream. Never journal this row.
         unsupported = true;
@@ -51,20 +51,36 @@ struct LauncherPositionReview {
                token.find_first_not_of("0123456789abcdefABCDEF") == token.npos;
     }
 
-    void export_to(Report::Item &item) const {
+    bool automatic() const { return !original.metadata.empty() && original.encoding.empty(); }
+
+    const std::string &encoding() const { return automatic() ? result.detected : original.encoding; }
+
+    std::string label() const {
+        if (!automatic()) return original.encoding;
+        return result.detected.empty() ? "Auto" : "Auto → " + result.detected;
+    }
+
+    void pin_encoding(Collection::Position &pos) const {
+        if (!automatic()) return;
+        pos.encoding = encoding();
+        pos.metadata = pos.encoding + original.metadata;
+    }
+
+    void export_to(Report::Item &item, bool dispatch) const {
         auto &pos = item.position;
         pos = original;
-        if (approved && line) {
+        if (dispatch && approved && line) {
             pos.line_field = std::to_string(pos.line = line);
             pos.column_field = std::to_string(pos.column = column);
         }
         if (pos.metadata.empty()) return;
-        if (!approved) {
+        if (!dispatch || (!approved && !pos.matches(item.file))) {
             // A pending stale row must never store the new file as if it
             // matched the immutable metadata in a collection-report/5.
             if (!pos.matches(item.file)) item.file = pos.expected;
             return;
         }
+        pin_encoding(pos);
         if (pos.matches(item.file)) return;
         pos.expected = item.file;
         pos.metadata = pos.encoding + ':';
@@ -90,7 +106,7 @@ struct LauncherPositionReview {
 
     struct Result {
         Report::Reason reason{Report::Unsent};
-        std::string problem, context;
+        std::string problem, context, detected;
         bool out_of_range{};
     } result;
 
@@ -111,8 +127,6 @@ struct LauncherPositionReview {
             return true;
         };
         bool utf8_bom = bytes.compare(0, 3, "\xef\xbb\xbf") == 0;
-        if (encoding.empty()) encoding = !Utf16::has_bom(bytes) ? "UTF-8" :
-                                         bytes.front() == '\xff' ? "UTF-16LE" : "UTF-16BE";
         if (encoding == "UTF-8") {
             if (!SzpontUI::Utf8::valid(bytes)) return false;
             for (size_t i = utf8_bom ? 3 : 0; i < bytes.size();) {
@@ -229,6 +243,20 @@ struct LauncherPositionReview {
             std::map<std::string, std::vector<Request>> requests;
         };
         using Key = std::tuple<unsigned long, unsigned long, unsigned long, unsigned long>;
+        static Key revision(const file_version_t &v) { return {v.filesystem, v.inode, v.generation, v.changes}; }
+        struct Interpretation {
+            std::string encoding;
+            bool conflict{};
+        };
+        std::map<Key, Interpretation> interpretations;
+        void include(const file_version_t &v, const LauncherPositionReview &position) {
+            auto [it, fresh] = interpretations.try_emplace(revision(v), Interpretation{position.encoding()});
+            if (!fresh && it->second.encoding != position.encoding()) it->second.conflict = true;
+        }
+        bool conflicting(const file_version_t &v) const {
+            auto it = interpretations.find(revision(v));
+            return it != interpretations.end() && it->second.conflict;
+        }
         std::map<Key, Document> documents;
         std::map<std::pair<Key, std::string>, std::string> types;
 
@@ -247,7 +275,7 @@ struct LauncherPositionReview {
 
         void add(const XdgCli::Document &doc, LauncherPositionReview &position) {
             auto &v = doc.version;
-            auto &d = documents[{v.filesystem, v.inode, v.generation, v.changes}];
+            auto &d = documents[revision(v)];
             d.path = doc.path;
             d.version = v;
             d.requests[position.original.encoding].push_back({position.requested_line(), position.requested_column(), &position.result});
@@ -259,10 +287,20 @@ struct LauncherPositionReview {
                 std::string bytes;
                 bool too_large = false;
                 auto status = read_document(doc.path, doc.version, bytes, too_large);
+                // Resolve automatic requests once per snapshot, then share the
+                // decoder and coordinate walk with matching explicit hits.
+                if (auto automatic = doc.requests.extract(""); !automatic.empty()) {
+                    auto name = !Utf16::has_bom(bytes) ? "UTF-8" : bytes.front() == '\xff' ? "UTF-16LE" : "UTF-16BE";
+                    auto &group = doc.requests[name];
+                    group.insert(group.end(), automatic.mapped().begin(), automatic.mapped().end());
+                }
                 for (auto &[encoding, requests] : doc.requests) {
                     std::string text;
                     bool overflow = too_large;
-                    if (status == Report::Unsent && decode(bytes, encoding, text, overflow)) locate(text, requests);
+                    if (status == Report::Unsent && decode(bytes, encoding, text, overflow)) {
+                        for (auto &request : requests) request.out->detected = encoding;
+                        locate(text, requests);
+                    }
                     else for (auto &request : requests) {
                         auto &out = *request.out;
                         out.reason = overflow ? Report::Recognition : status == Report::Unsent ? Report::Encoding : status;

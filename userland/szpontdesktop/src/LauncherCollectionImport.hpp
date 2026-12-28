@@ -16,6 +16,7 @@ struct LauncherCollectionImport {
         LauncherPositionReview position;
         size_t choice{};
         bool selected{}, outside{};
+        bool dispatchable() const { return selected && item.reason == Report::Unsent; }
     };
     struct Handlers {
         Recovery::Apps apps;
@@ -170,17 +171,10 @@ struct LauncherCollectionImport {
         return Report::Unsent;
     }
 
-    void check_conflicts() {
-        std::map<std::tuple<unsigned long, unsigned long, unsigned long>, std::string> encodings;
+    void check_conflicts(LauncherPositionReview::Batch &decoded) {
+        for (const auto &row : rows) if (row.dispatchable()) decoded.include(row.item.file, row.position);
         for (auto &row : rows) {
-            if (!row.selected) continue;
-            auto &v = row.item.file;
-            auto [it, fresh] = encodings.try_emplace({v.filesystem, v.inode, v.generation}, row.position.original.encoding);
-            if (!fresh && it->second != row.position.original.encoding) it->second.clear();
-        }
-        for (auto &row : rows) {
-            auto &v = row.item.file;
-            if (row.selected && encodings.at({v.filesystem, v.inode, v.generation}).empty()) {
+            if (row.dispatchable() && decoded.conflicting(row.item.file)) {
                 row.selected = false;
                 row.item.reason = Report::EncodingConflict;
             }
@@ -193,12 +187,14 @@ struct LauncherCollectionImport {
             row.position.confirmable = false;
         } else if (row.item.reason != Report::EncodingConflict) return;
         for (auto &other : rows) {
-            if (!DocumentLaunch::same_object(other.item.file, row.item.file)) continue;
-            if (other.position.original.encoding != row.position.original.encoding && other.item.reason == Report::Unsent) {
+            using Batch = LauncherPositionReview::Batch;
+            if (Batch::revision(other.item.file) != Batch::revision(row.item.file)) continue;
+            if (other.position.encoding() != row.position.encoding() && other.item.reason == Report::Unsent) {
                 other.selected = false;
                 other.item.reason = Report::EncodingConflict;
-            } else if (other.position.original.encoding == row.position.original.encoding && other.item.reason == Report::EncodingConflict) {
+            } else if (other.position.encoding() == row.position.encoding() && other.item.reason == Report::EncodingConflict) {
                 other.item.reason = Report::Unsent;
+                other.selected = true;
             }
         }
         row.item.reason = Report::Unsent;
@@ -219,7 +215,8 @@ struct LauncherCollectionImport {
             const auto &p = row.position;
             size_t size = row.record.size() + 3;
             if (versioned) size += p.original.metadata.size() + 1;
-            if (p.approved && p.line) size += std::to_string(p.line).size() + std::to_string(p.column).size();
+            if (row.dispatchable() && p.automatic()) size += p.encoding().size();
+            if (row.dispatchable() && p.approved && p.line) size += std::to_string(p.line).size() + std::to_string(p.column).size();
             else size += p.original.line_field.size() + p.original.column_field.size();
             if (size > Recovery::max_bytes - header) { errno = EINVAL; return false; }
             if (size > Recovery::max_bytes - bytes) { errno = E2BIG; return false; }
@@ -237,7 +234,7 @@ struct LauncherCollectionImport {
         };
         for (auto i : indices) {
             auto &row = rows[i];
-            if (!row.selected || row.item.reason != Report::Unsent) {
+            if (!row.dispatchable()) {
                 if (!fits(row) && (errno != E2BIG || !flush() || !fits(row))) return false;
                 batch.push_back(i);
                 continue;
@@ -250,7 +247,8 @@ struct LauncherCollectionImport {
         auto add = [&](size_t i) {
             auto &row = rows[i];
             auto &pos = row.position;
-            return fits(row) && budget.add(row.item.path, row.item.file, pos.requested_line(), pos.requested_column(), pos.original.encoding);
+            return fits(row) && budget.add(row.item.path, row.item.file, pos.requested_line(), pos.requested_column(),
+                                           pos.encoding(), nullptr, versioned);
         };
         for (const auto &tab : hits) {
             if (!std::all_of(tab.begin(), tab.end(), add)) {
@@ -287,8 +285,8 @@ struct LauncherCollectionImport {
             auto &row = rows[index];
             operands.push_back(row.record);
             report.items.push_back(row.item);
-            row.position.export_to(report.items.back());
-            if (row.selected && row.item.reason == Report::Unsent)
+            row.position.export_to(report.items.back(), row.dispatchable());
+            if (row.dispatchable())
                 indices += (indices.empty() ? "" : ",") + std::to_string(operands.size());
         }
         if (stop || !current() || !report.checkpoint(operands)) return false;
@@ -359,7 +357,7 @@ struct LauncherCollectionImport {
         if (!root.current()) return Result::BaseChanged;
         if (edit) return Result::Ready;
         if (!applying) {
-            if (versioned) check_conflicts();
+            if (versioned) check_conflicts(decoded);
             handlers = std::move(cache);
         } else {
             if (!account.account(true)) return Result::ReportError;

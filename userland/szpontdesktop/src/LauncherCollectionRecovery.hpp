@@ -99,14 +99,56 @@ struct LauncherCollectionRecovery {
         return true;
     }
 
-    bool load(Report &report) {
+    // The retry reader compares literal encoding names. Pin reviewed automatic
+    // hits in a replacement plan and replay every verified journal frame, so
+    // a retry retains deliveries, uncertain intents and previous relocations.
+    struct Replacement {
+        Report staged;
+        std::string path;
+        ~Replacement() { if (staged.created) staged.journal.discard(); }
+
+        bool publish(Report &original, const std::string &directory) {
+            int fd = open(directory.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return false;
+            bool ok = original.attached() && staged.attached() &&
+                !szpont_publish_file(path.c_str(), original.name, 0, &staged.report_file, &original.report_file) && !fsync(fd);
+            return !close(fd) && ok;
+        }
+    };
+
+    bool load(Report &report, Replacement *replacement = nullptr) {
         struct stat st{};
         report.name = name.c_str();
         operands.clear();
         if (lstat(report.name, &st) || !S_ISREG(st.st_mode) || (st.st_mode & 0077) || st.st_uid != uid ||
             szpont_lversion(report.name, &report.report_file) ||
             !report.journal.load(report.name, action == Action::Apply || action == Action::Forget,
-                [&](Report::Reader &in, bool plan) { return report.decode(in, plan, *this); }) ||
+                [&](Report::Reader &in, bool plan) {
+                    auto frame = in.data;
+                    if (!report.decode(in, plan, *this)) return false;
+                    if (!replacement || !report.versioned) return true;
+                    auto &staged = replacement->staged;
+                    if (!plan) return !staged.created || staged.journal.append({std::string(frame)});
+                    if (rows.size() != report.items.size()) return false;
+                    for (size_t i = 0; i < rows.size(); ++i) {
+                        auto &row = rows[i];
+                        if (!row.selected || !row.position.automatic()) continue;
+                        auto &pos = report.items[i].position;
+                        if (pos.metadata != row.position.original.metadata || row.position.encoding().empty()) return false;
+                        row.position.pin_encoding(pos);
+                        staged.versioned = true;
+                    }
+                    if (!staged.versioned) return true;
+                    unsigned long nonce;
+                    if (getentropy(&nonce, sizeof(nonce))) return false;
+                    replacement->path = directory + "/.retry-";
+                    DocumentLaunch::append_word(replacement->path, nonce);
+                    staged.name = replacement->path.c_str();
+                    staged.rooted = staged.literal = staged.literal_positions = true;
+                    staged.base = report.base;
+                    staged.items = report.items;
+                    return staged.checkpoint(operands);
+                }) ||
             !report.attached() || (!report.rooted && report.matches.empty()) || report.folder || report.items.empty() ||
             (!revision.empty() && revision != report.revision())) return false;
         report.created = true;
@@ -253,10 +295,10 @@ struct LauncherCollectionRecovery {
                     row.problem = shell_text("Incompatible type", "Niezgodny typ");
                 if (!item.position.matches(doc.version))
                     row.problem = shell_text("Version changed · reopen the manifest", "Zmieniona wersja · otwórz manifest ponownie");
-                for (size_t n = 0; n < rows.size(); ++n) {
+                // Delivery is per hit, not per inode, for position reports.
+                if (!report.positioned) for (size_t n = 0; n < rows.size(); ++n) {
                     if ((rows[n].item.reason == Report::Delivered && DocumentLaunch::same_object(rows[n].item.file, doc.version)) ||
-                        (n < i && rows[n].selected && DocumentLaunch::same_object(rows[n].candidate.version, doc.version) &&
-                         (!report.positioned || rows[n].item.position.encoding != item.position.encoding)))
+                        (n < i && rows[n].selected && DocumentLaunch::same_object(rows[n].candidate.version, doc.version)))
                         row.problem = shell_text("Already opened or duplicate", "Już otwarto lub duplikat");
                 }
                 row.changed = Report::conflict(item, change == Change::Project ? root.version() : item.base,
@@ -300,12 +342,37 @@ struct LauncherCollectionRecovery {
         if (first || !report.attached()) return false;
         if (!apply) {
             decoded.check();
+            OpenPositionBatch budget;
+            size_t bytes = DocumentLaunch::position_header.size();
+            if (report.versioned) for (size_t i = 0; i < rows.size(); ++i) {
+                const auto &p = rows[i].position.original;
+                bytes += operands[i].size() + p.line_field.size() + p.column_field.size() + p.metadata.size() + 4;
+            }
             for (auto &row : rows) if (row.selected) {
                 auto &result = row.position.result;
                 if (result.reason != Report::Unsent) {
                     row.problem = result.problem;
                     preview = false;
+                } else if (report.positioned && row.problem.empty()) {
+                    const auto &pos = row.position;
+                    decoded.include(row.candidate.version, pos);
+                    if (pos.automatic()) bytes += pos.encoding().size();
+                    if (bytes > max_bytes || !budget.add(row.candidate.path, row.candidate.version, pos.requested_line(),
+                            pos.requested_column(), pos.encoding(), nullptr, report.versioned)) {
+                        row.problem = shell_text("Select fewer positions", "Zaznacz mniej pozycji");
+                        preview = false;
+                    }
                 }
+            }
+            for (auto &row : rows) if (row.selected && row.problem.empty() && decoded.conflicting(row.candidate.version)) {
+                row.problem = shell_text("Select one encoding", "Wybierz jedno kodowanie");
+                preview = false;
+            }
+            // The default MIME handler need not support a pinned position.
+            // Pass the reviewed editor explicitly, just as during import.
+            if (preview && report.versioned && !choices.empty()) {
+                auto editor = std::find_if(choices.begin(), choices.end(), [](const auto &a) { return a.first == "szpontedit"; });
+                app = editor == choices.end() ? choices.front().first : editor->first;
             }
             return report.attached();
         }
@@ -334,7 +401,19 @@ struct LauncherCollectionRecovery {
             name = names.front();
         }
         if (name.empty()) return action == Action::Load;
-        if (std::find(names.begin(), names.end(), name) == names.end() || !load(report)) return false;
+        Replacement replacement;
+        if (std::find(names.begin(), names.end(), name) == names.end() ||
+            !load(report, action == Action::Apply && preview ? &replacement : nullptr)) return false;
+        auto &staged = replacement.staged;
+        if (staged.created) {
+            staged.items = std::move(report.items);
+            if (szpont_lversion(staged.name, &staged.report_file) || !staged.journal.current() ||
+                !review(staged) || !replacement.publish(report, directory)) {
+                command.clear();
+                return false;
+            }
+            return true;
+        }
         if (action == Action::Forget) return report.journal.discard();
         return review(report);
     }

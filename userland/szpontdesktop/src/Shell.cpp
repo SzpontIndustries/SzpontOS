@@ -2994,7 +2994,7 @@ class LauncherWindow::ProjectPreview final : public SzpontUI::Window {
             if (pos.line) title += "+" + std::to_string(row.position.requested_line()) + ":" +
                                    std::to_string(row.position.requested_column()) + " · ";
             if (!row.position.result.context.empty()) detail += " · " + row.position.result.context;
-            if (!pos.encoding.empty()) title += pos.encoding + " · ";
+            if (auto label = row.position.label(); !label.empty()) title += label + " · ";
             title += Report::escaped(row.record.substr(row.record.rfind('/') + 1));
             entries.push_back({title, detail + " · " + Report::escaped(item.path.empty() ? row.record : item.path), ":file"});
         }
@@ -5208,6 +5208,7 @@ void CollectionWindow::toggle(int i) {
 
 void CollectionWindow::invalidate() {
     model_.preview = forgetting_ = false;
+    for (auto &row : model_.rows) row.position.result = {};
     model_.app.clear();
     model_.choices.clear();
     model_.action = Action::Load;
@@ -5287,7 +5288,7 @@ void CollectionWindow::render(bool preserve) {
         std::string title = !row.selectable() ? "" : row.selected ? "[✓] " : "[ ] ";
         title += clipboard_preview(path.substr(path.rfind('/') + 1)) + " · " + collection_reason(row.item);
         if (row.item.position.line) title += "  +" + std::to_string(row.item.position.line) + ":" +
-            std::to_string(row.item.position.column) + " " + row.item.position.encoding;
+            std::to_string(row.item.position.column) + " " + row.position.label();
         std::string detail = row.suggestion.empty() ? shell_text("No suggestion", "Brak propozycji") : row.suggestion;
         if (row.selected && model_.action == Action::Preview) {
             if (app != model_.choices.end()) detail = app->second;
