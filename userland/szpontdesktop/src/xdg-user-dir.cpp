@@ -16,24 +16,9 @@ extern "C" {
 #include <sys/statvfs.h>
 #include <sys/file.h>
 #include <unistd.h>
+#include "OpenCollectionRoot.hpp"
 
 namespace {
-int canonicalize(int argc, char **argv) {
-    bool options = true;
-    int status = 0;
-    for (int i = 1; i < argc; ++i) {
-        if (options && !strcmp(argv[i], "--")) { options = false; continue; }
-        if (options && !strcmp(argv[i], XDG_BACKEND_OPTION)) { puts("libc"); continue; }
-        if (options && argv[i][0] == '-') return XDG_SYNTAX;
-        char *path = realpath(argv[i], nullptr);
-        if (!path) { printf("xdg-realpath: %s: %s\n", argv[i], strerror(errno)); status = XDG_FILE_MISSING; continue; }
-        int result = puts(path);
-        free(path);
-        if (result < 0) return XDG_OPERATION_FAILED;
-    }
-    return status;
-}
-
 using Settings = std::map<std::string, std::string>;
 using std::string;
 constexpr size_t journalLimit = 16 * 1024 * 1024;
@@ -258,10 +243,9 @@ int sync_fd(int fd) {
     return 0;
 }
 
-bool stage(const string &config, const string &data, string &tmp, file_version_t &staged) {
-    tmp = config + "/.user-dirs.XXXXXX";
+int stage_image(const string &data, string &tmp, file_version_t &staged) {
     int fd = mkstemp(tmp.data());
-    if (fd < 0) return problem(tmp, errno);
+    if (fd < 0) return errno;
     int error = 0;
     for (size_t offset = 0; offset < data.size();) {
         ssize_t n = write(fd, data.data() + offset, data.size() - offset);
@@ -275,9 +259,14 @@ bool stage(const string &config, const string &data, string &tmp, file_version_t
     if (!error) error = sync_fd(fd);
     if (fversion(fd, &staged) && !error) error = errno;
     if (close(fd) && !error) error = errno;
-    if (!error) return true;
-    if (staged.filesystem) szpont_publish_file(tmp.c_str(), nullptr, 0, &staged, nullptr);
-    return problem(tmp, error);
+    if (error && staged.filesystem) szpont_publish_file(tmp.c_str(), nullptr, 0, &staged, nullptr);
+    return error;
+}
+
+bool stage(const string &config, const string &data, string &tmp, file_version_t &staged) {
+    tmp = config + "/.user-dirs.XXXXXX";
+    int error = stage_image(data, tmp, staged);
+    return !error || problem(tmp, error);
 }
 
 bool publish(const string &config, int dir, const Profile &profile) {
@@ -322,6 +311,7 @@ bool contains(const string &root, const string &path) {
     return root == "/" || root == path || !path.compare(0, root.size() + 1, root + '/');
 }
 
+#include "RealpathDocumentBatch.hpp"
 #include "UserDirectoryCopyJournal.hpp"
 
 // The tree's location and the version installed at user-dirs.dirs are the
@@ -698,7 +688,7 @@ int main(int argc, char **argv) {
     const char *tool = slash ? slash + 1 : argv[0];
     bool paths = !strcmp(tool, "xdg-realpath"), update = !strcmp(tool, "xdg-user-dirs-update");
     if (paths && argc == 2 && !strcmp(argv[1], "--manual"))
-        return puts(XDG_REALPATH_MANUAL) < 0 ? XDG_OPERATION_FAILED : 0;
+        return puts(XDG_REALPATH_MANUAL) < 0 || puts(realpath_usage) < 0 ? XDG_OPERATION_FAILED : 0;
     if (argc == 2 && !strcmp(argv[1], "--version")) {
         printf("%s (SzpontOS, xdg-utils %s)\n", tool, XDG_VERSION);
         return 0;
@@ -749,8 +739,12 @@ int main(int argc, char **argv) {
         if (request.tsv && !request.status && !request.preview) syntax = true;
     }
     if (help || syntax) {
+        if (paths) {
+            fprintf(help ? stdout : stderr, "%s\n", realpath_usage);
+            return help ? 0 : XDG_SYNTAX;
+        }
         fprintf(help ? stdout : stderr, "Usage: %s%s\n", tool,
-                paths ? " [--get-backend] [--] PATH..." : update ? " [--inspect | --force | --set NAME ABSOLUTE_PATH | [[--tsv] --dry-run] --move NAME ABSOLUTE_PATH | [[--tsv] --dry-run] --retarget [NAME] ABSOLUTE_PATH | [--tsv] --status | --resume | --rollback]" : " NAME");
+                update ? " [--inspect | --force | --set NAME ABSOLUTE_PATH | [[--tsv] --dry-run] --move NAME ABSOLUTE_PATH | [[--tsv] --dry-run] --retarget [NAME] ABSOLUTE_PATH | [--tsv] --status | --resume | --rollback]" : " NAME");
         if (help && update) puts("  --inspect, --list  Show locations and their state without writing\n"
                                  "  --force            Also recreate missing custom directories under HOME\n"
                                  "  --set NAME PATH    Set one location without moving files; HOME disables it\n"
