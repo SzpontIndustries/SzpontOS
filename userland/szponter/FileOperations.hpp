@@ -127,6 +127,7 @@ struct Document {
 };
 
 struct TransferPlan;
+struct ArchiveExtraction;
 struct DocumentTemplate {
     Source file;
     file_version_t directory{};
@@ -281,7 +282,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink, FindLinks, SplitLink, ClipboardDocument, PreviewProject, PreviewLinks, RepairLinks, PreparePurge, Purge, Usage, SaveTemplate };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink, FindLinks, SplitLink, ClipboardDocument, PreviewProject, PreviewLinks, RepairLinks, PreparePurge, Purge, Usage, SaveTemplate, PreviewArchive, ExtractArchive, RecoverArchive };
 
 std::string relative_link(const std::string &link, const std::string &target);
 std::string encode_path(const std::string &path);
@@ -375,6 +376,7 @@ struct Request {
     std::vector<PendingTransfer> pending_transfers{};
     RecoveryAction recovery_action{RecoveryAction::Resume};
     Source restore_base{};
+    std::shared_ptr<ArchiveExtraction> archive{};
     bool preview_restore{};
     std::shared_ptr<DiskUsage> usage{};
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||

@@ -346,6 +346,8 @@ private:
     size_t search_check_{};
     bool unavailable_{false}, dirty_{false};
     void open_item(const FileItem &item);
+    void pick_archive_folder(FileOperations::Request request);
+    void run_archive(FileOperations::Request request);
     struct ViewProject {
         std::string folder;
         file_version_t directory{}, manifest{};

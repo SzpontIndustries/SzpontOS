@@ -1,4 +1,5 @@
 #include "SzponterWindow.hpp"
+#include "ArchiveExtraction.hpp"
 #include "UserDirectories.hpp"
 #include "Toolbar.hpp"
 #include "FileProperties.hpp"
@@ -2368,6 +2369,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         report_->pending = {};
         if (!request.resume.empty()) return resume_transfer(std::move(request));
         report_->done->on_click();
+        if (request.archive) return run_archive(std::move(request));
         if (request.operation == Operation::SaveTemplate && request.template_plan) {
             return run_template_save(std::move(request));
         } else if (request.operation == Operation::PreviewProject) {
@@ -2386,6 +2388,12 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         } else if (!request.items.empty()) run_trash_action(std::move(request));
     });
     report_->discard->on_click.connect([this] {
+        if (report_->pending.archive) {
+            auto job = std::move(report_->pending);
+            report_->pending = {};
+            report_->done->on_click();
+            return pick_archive_folder(std::move(job));
+        }
         if (open_report_) return retry_open(true);
         if (review_) return confirm_manifest(true);
         if (report_->pending.usage) return usage_action(UsageAction::Trash);
@@ -6221,12 +6229,110 @@ void SzponterWindow::act_on_project(ProjectAction action) {
     update(status_);
 }
 
+void SzponterWindow::pick_archive_folder(FileOperations::Request job) {
+    if (closing_ || executor_.active() || waiting_) return;
+    manifest_picker_ = std::make_shared<LocalPicker>(tr("Extract USTAR into…", "Rozpakuj USTAR do…"), false,
+        job.destination.empty() ? current_path_ : job.destination, this);
+    manifest_picker_->choose_directory().connect([this, job](const std::string &path, file_version_t version) mutable {
+        if (protected_path(path) || !version.filesystem)
+            return paste_status(tr("Choose an available, unprotected folder.", "Wybierz dostępny, niechroniony katalog."));
+        job.destination = path;
+        job.directory = version;
+        job.operation = Operation::PreviewArchive;
+        job.archive = std::make_shared<FileOperations::ArchiveExtraction>();
+        run_archive(job);
+    });
+    manifest_picker_->show();
+}
+
+void SzponterWindow::run_archive(FileOperations::Request job) {
+    auto worker = job;
+    start_operation(std::move(worker), [this, job = std::move(job)](auto result, auto, bool) mutable {
+        auto &a = *job.archive;
+        if (result.recovery.id || result.comparison) return show_report(std::move(result));
+        if (result.published || !a.published.empty()) {
+            auto message = tr("Extracted: ", "Rozpakowano: ") + a.published;
+            if (result.ok) {
+                if (current_path_ == job.destination && same_object(directory_, job.directory))
+                    return refresh_operation(message, a.published.substr(a.published.rfind('/') + 1), result.created);
+                return paste_status(message);
+            }
+            result.report.push_back(message);
+            if (!result.sync_failed) return show_report(std::move(result));
+            if (result.created.filesystem) job.target_version = result.created;
+            job.operation = Operation::RecoverArchive;
+        } else if (a.stage) {
+            result.report.push_back(tr("Private stage: ", "Prywatny etap: ") + a.temporary);
+            job.operation = Operation::RecoverArchive;
+        } else if (job.operation == Operation::RecoverArchive) {
+            return paste_status(tr("Staging folder removed.", "Usunięto katalog tymczasowy."));
+        }
+        if (job.operation == Operation::RecoverArchive) {
+            show_report(std::move(result), job);
+            report_->retry->set_text(a.stage ? tr("Remove stage", "Usuń etap") : tr("Retry sync", "Ponów synchronizację"));
+            report_->retry->set_visible(true);
+        } else if (!a.reviewed) {
+            result.report.push_back(job.source);
+            show_report(std::move(result), job);
+            report_->retry->set_text(tr("Retry preview", "Ponów podgląd"));
+            report_->retry->set_visible(true);
+        } else {
+            job.operation = Operation::ExtractArchive;
+            if (!result.detail.empty()) result.report.push_back(result.detail);
+            result.report.push_back(tr("New project: ", "Nowy projekt: ") + (job.destination == "/" ? "" : job.destination) + "/" + job.name);
+            if (a.occupied) result.report.push_back(tr("Name in use: keep both or skip. No files will be replaced.",
+                "Nazwa zajęta: zachowaj oba lub pomiń. Pliki nie zostaną zastąpione."));
+            result.report.push_back(tr("Space or double-click: toggle item or subtree", "Spacja lub dwuklik: przełącz element lub poddrzewo"));
+            for (const auto &[key, m] : a.members) {
+                auto line = std::string("[ ] ") + std::string(2 * std::count(m.path.begin(), m.path.end(), '/'), ' ') + m.path;
+                if (m.directory()) line += '/';
+                else if (!m.link.empty()) line += (m.type == '1' ? " = " : " → ") + m.link;
+                else line += " · " + file_size(m.size);
+                result.report.push_back(std::move(line));
+            }
+            show_report(std::move(result), job);
+            const auto first = report_->lines.size() - a.members.size();
+            report_->retry->set_text(tr("Extract selected", "Rozpakuj wybrane"));
+            report_->discard->set_text(tr("Change folder…", "Zmień katalog…"));
+            report_->discard->set_visible(true);
+            report_->toggle_open = [this, first](size_t line) {
+                auto &a = *report_->pending.archive;
+                if (line >= first) a.toggle(line - first);
+                size_t count = 0, bytes = 0, i = first;
+                for (const auto &[key, m] : a.members) {
+                    report_->lines[i++].set_mark(m.selected);
+                    if (m.selected) { ++count; bytes += m.size; }
+                }
+                report_->summary = tr("Selected: ", "Wybrano: ") + std::to_string(count) + " / " + std::to_string(a.members.size()) + " · " + file_size(bytes);
+                if (a.known) report_->summary += tr(" · available: ", " · dostępne: ") + file_size(a.available);
+                report_->retry->set_visible(count != 0);
+                report_->arrange(report_->bounds());
+                report_->update();
+            };
+            report_->toggle_open(0);
+        }
+        report_->arrange(report_->bounds());
+        report_->rows->set_selected(0);
+        update();
+    });
+}
+
+static bool tar_project(const FileItem &item) {
+    return !item.is_symlink && S_ISREG(item.mode) && item.name.size() >= 4 && lower(item.name.substr(item.name.size() - 4)) == ".tar";
+}
+
 void SzponterWindow::open_item(const FileItem &item) {
     if (request_ || executor_.creating() || pending_created_.filesystem) return;
     if (in_trash()) return prompt_trash_action(false);
     if (!current_directory() || !still_present(item)) return paste_status(tr("The selected item was replaced.", "Wybrany element podmieniony."));
     error_.clear();
     if (item.broken_symlink) return repair_link(item);
+    if (tar_project(item)) {
+        FileOperations::Request job{Operation::PreviewArchive, item.full_path, {}, item.version};
+        job.name = item.name.substr(0, item.name.size() - 4);
+        if (job.name.empty() || job.name == "." || job.name == "..") job.name = "Project";
+        return pick_archive_folder(std::move(job));
+    }
     if (item.type == FileType::Directory) {
         if (collection_source_ && (!DocumentManifest::current(*collection_source_) ||
             !directory_matches(DocumentManifest::folder(item.full_path), item.parent)))
@@ -6300,7 +6406,7 @@ void SzponterWindow::open_selection(bool choose, bool compare) {
         std::all_of(items.begin(), items.end(), [](const auto &item) { return item.broken_symlink; }))
         return repair_links(true);
     if (items.empty()) return paste_status(tr("Select text documents or supported images.", "Wybierz teksty lub obsługiwane obrazy."));
-    if (!compare && items.size() == 1 && items.front().broken_symlink) return open_item(items.front());
+    if (!compare && items.size() == 1 && (items.front().broken_symlink || (!choose && tar_project(items.front())))) return open_item(items.front());
     begin_open(std::move(items), choose, compare);
 }
 
@@ -7391,6 +7497,9 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
     completion_ = std::move(completion);
     operation_label_ = operation == Operation::Copy ? tr("Copy", "Kopiuj") : operation == Operation::Move ? tr("Move", "Przenieś") :
                        operation == Operation::ClipboardDocument ? tr("Document from clipboard", "Dokument ze schowka") :
+                       operation == Operation::PreviewArchive ? tr("Verify USTAR", "Sprawdź USTAR") :
+                       operation == Operation::ExtractArchive ? tr("Extract USTAR", "Rozpakuj USTAR") :
+                       operation == Operation::RecoverArchive ? tr("Recover USTAR", "Odzyskiwanie USTAR") :
                        operation == Operation::Resume ? tr("Resume transfer", "Wznów transfer") : operation == Operation::Rollback ? tr("Undo transfer", "Cofnij transfer") :
                        operation == Operation::Discard ? tr("Discard recovery record", "Odrzuć zapis odzyskiwania") :
                        operation == Operation::History || operation == Operation::Forget ? tr("Undo history", "Historia cofania") :
@@ -7528,6 +7637,7 @@ void SzponterWindow::poll_operation() {
     // Batch reports belong to their snapshot, independent of the active view.
     // Suppress stale confirmations for single operations after navigation.
     if (!current && result.ok && result.report.empty() && !result.positions && !result.emptied.filesystem && !result.comparison &&
+        active_operation_ != Operation::PreviewArchive && active_operation_ != Operation::ExtractArchive && active_operation_ != Operation::RecoverArchive &&
         active_operation_ != Operation::SaveTemplate && active_operation_ != Operation::ScanTemplates &&
         active_operation_ != Operation::DiscardComparison && active_operation_ != Operation::SplitLink &&
         active_operation_ != Operation::Restore && active_operation_ != Operation::Trash && !result.usage &&
@@ -8733,6 +8843,10 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
             if (selected_item(entry)) {
                 if (entry.type == FileType::Directory)
                     open_action_.set_text(tr("Browse folder  Enter", "Przeglądaj katalog  Enter"));
+                else if (tar_project(entry)) {
+                    open_action_.set_text(tr("Extract USTAR…  Enter", "Rozpakuj USTAR…  Enter"));
+                    open_action_.set_enabled(!executor_.active() && !waiting_);
+                }
                 if (current_directory() && (menu_project_ = inspect_project(entry))) {
                     if (entry.type != FileType::Directory) add(&browse_project_);
                     add(&open_project_);

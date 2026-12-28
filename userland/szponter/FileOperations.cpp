@@ -1,5 +1,6 @@
 #include "Locale.hpp"
 #include "FileOperations.hpp"
+#include "ArchiveExtraction.hpp"
 #include "ConflictComparison.hpp"
 #include "DuplicateSearch.hpp"
 #include "ClipboardDocument.hpp"
@@ -764,7 +765,19 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
                 removed = check(retained + e.suffix, e.source);
                 if (!removed.ok) return removed;
             }
-            if (directory) {
+            if (directory && staged) {
+                // Recovery may run after navigation or a failed cleanup. Bind
+                // the whole ancestor chain to the conditional unlink, even
+                // when cancellation prevents a normal validate() pass.
+                epoch = szpont_tree_epoch();
+                if (!epoch) return fail(EAGAIN, root);
+                removed = check(parent_of(root), *directory);
+                for (size_t n = i; removed.ok && n;) {
+                    n = tree[n].parent;
+                    removed = check(root + tree[n].suffix, tree[n].staged);
+                }
+                if (!removed.ok) break;
+            } else if (directory) {
                 epoch = szpont_tree_epoch();
                 removed = check_removal(progress, tree, i, root, folder, *directory);
                 if (removed.ok && sidecar) removed = check(sidecar->path, sidecar->version);
@@ -803,9 +816,10 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
         if (!removed.ok) {
             if (!staged && !removed.published && i + 1 < tree.size()) removed.partial = true;
             if (result.ok) result = removed;
-            if (!staged) break;
+            if (!staged || remaining) break;
             continue;
         }
+        if (staged && remaining) *remaining = i;
         if (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1) {
             if (staged && progress.log) advance_copies(*progress.log, e, v);
             if (undo_links) {
@@ -901,6 +915,8 @@ Result stage_entry(Progress &p, Tree &tree, size_t i, const std::string &src,
 Result stage_file(Progress &progress, Tree &tree, size_t i, const std::string &src,
                   const std::string &tmp, const std::string &dst);
 
+Result finalize_directories(Progress &, Tree &, const std::string &, size_t);
+
 Result stage(Progress &progress, Tree &tree, const std::string &src, const std::string &tmp, size_t ready,
              size_t finalized = 0) {
     progress.phase = Phase::Copying;
@@ -935,6 +951,11 @@ Result stage(Progress &progress, Tree &tree, const std::string &src, const std::
             if (!r.ok) return r;
         }
     }
+    return finalize_directories(progress, tree, tmp, finalized);
+}
+
+Result finalize_directories(Progress &progress, Tree &tree, const std::string &tmp, size_t finalized) {
+    const bool journal_tree = progress.log && S_ISDIR(tree.front().st.st_mode);
     for (auto it = tree.rbegin() + finalized; it != tree.rend(); ++it) {
         if (progress.cancelled()) return cancelled();
         if (!S_ISDIR(it->st.st_mode)) continue;
@@ -1292,7 +1313,10 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
                 }
                 used += record;
             }
-            if (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1 &&
+            // Archive entries have no source inode. Their plan explicitly
+            // names the earlier payload owner of each hard link instead.
+            if (S_ISREG(e.st.st_mode) && !e.source.filesystem && e.first != i) continue;
+            if (S_ISREG(e.st.st_mode) && e.source.filesystem && e.st.st_nlink > 1 &&
                 (!files.insert(version_key(e.source)).second ||
                  (p.log && p.log->copies.count({parent.version.filesystem, version_key(e.source)})))) continue;
             if (staged) continue;
@@ -1322,7 +1346,8 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
                         left = pointers - 1;
                     }
                     const size_t sectors = unit / 512;
-                    blocks = std::min(blocks, e.st.st_blocks / sectors + (e.st.st_blocks % sectors != 0));
+                    if (e.source.filesystem)
+                        blocks = std::min(blocks, e.st.st_blocks / sectors + (e.st.st_blocks % sectors != 0));
                 }
                 add(minimum, blocks);
             }
@@ -4971,6 +4996,273 @@ Result clipboard_document(Progress &p, const Request &req) {
     return r;
 }
 
+Result read_archive(Progress &p, ArchiveExtraction &archive, int fd) {
+    char block[run_buffer_size];
+    size_t end_blocks = 0, headers = 0;
+    auto invalid = [] { return fail(EINVAL, tr("Invalid, truncated or unsafe USTAR archive", "Niepoprawne, ucięte lub niebezpieczne archiwum USTAR")); };
+    if (archive.length < 1024 || archive.length % 512) return invalid();
+    p.total_bytes = archive.length;
+    for (size_t offset = 0; offset < archive.length;) {
+        auto r = read_block(p, fd, block, 512, offset, false);
+        if (!r.ok) return r;
+        offset += 512;
+        if (!memcmp(block, zeros, 512)) { ++end_blocks; continue; }
+        size_t size;
+        if (end_blocks || ++headers > 16384 || !archive.header(block, offset, size)) return invalid();
+        // Consume the payload as well as the padding. A declared length is
+        // never used to allocate memory or seek past a short read.
+        while (size) {
+            auto bytes = std::min(size, sizeof(block));
+            auto padded = (bytes + 511) & ~size_t(511);
+            r = read_block(p, fd, block, padded, offset, false);
+            if (!r.ok) return r;
+            if (memcmp(block + bytes, zeros, padded - bytes)) return invalid();
+            offset += padded;
+            size -= bytes;
+            p.bytes = offset;
+        }
+        p.total_entries = archive.members.size();
+    }
+    if (end_blocks < 2 || archive.members.empty()) return invalid();
+    for (const auto &[key, m] : archive.members) {
+        if (p.cancelled()) return cancelled();
+        if (!archive.safe_link(m, false)) return fail(EINVAL, tr("Unsafe archive link: ", "Niebezpieczne dowiązanie: ") + m.path);
+    }
+    return ok();
+}
+
+Result archive_plan(Progress &p, const Request &req, Publication &target, TransferPlan &plan) {
+    auto &a = *req.archive;
+    auto &tree = plan.tree;
+    tree.emplace_back();
+    tree.front().st.st_mode = S_IFDIR | 0700;
+    tree.front().st.st_atime = tree.front().st.st_mtime = time(nullptr);
+    std::map<std::string, size_t> indices{{"", 0}};
+    // Create aliases last. No archive symlink can ever be a write ancestor.
+    for (bool links : {false, true}) for (const auto &[key, m] : a.members) {
+        if (p.cancelled()) return cancelled();
+        if (!m.selected || links != !m.link.empty()) continue;
+        auto parent = indices.find(m.path.substr(0, m.path.rfind('/') + 1));
+        if (parent == indices.end() || !a.safe_link(m, true))
+            return fail(EINVAL, tr("Select the parent and link target: ", "Zaznacz katalog nadrzędny i cel dowiązania: ") + m.path);
+        auto i = tree.size();
+        indices.emplace(key, i);
+        auto &e = tree.emplace_back();
+        e.suffix = '/' + m.path;
+        e.parent = parent->second;
+        e.first = e.staged_owner = i;
+        e.st.st_mode = m.directory() ? S_IFDIR | 0700 : m.type == '2' ? S_IFLNK | 0777 : S_IFREG | 0600 | (m.mode & 0100);
+        e.st.st_atime = e.st.st_mtime = m.offset ? m.modified : tree.front().st.st_mtime;
+        e.st.st_nlink = 1;
+        e.st.st_size = m.size;
+        if (m.type == '2') e.link = m.link;
+        if (m.type == '1') {
+            e.first = indices.at(m.link + '/');
+            auto &owner = tree[e.first];
+            ++owner.st.st_nlink;
+            e.st = owner.st;
+        }
+        p.total_bytes += m.size;
+    }
+    if (tree.size() == 1) return fail(EINVAL, tr("Empty selection", "Puste zaznaczenie"));
+    p.total_entries = tree.size();
+    auto r = target.prepare(p, tree);
+    if (!r.ok) return r;
+    struct stat st{};
+    if (!lstat(target.path.c_str(), &st)) {
+        r = target.next(p, req.source, {}, false);
+        if (!r.ok || r.skipped) return r;
+    } else if (errno != ENOENT) return fail(errno, target.path);
+    plan.steps.push_back({0, tree.size()});
+    VolumeBudget budget;
+    r = plan_capacity(p, plan, {}, false, false, false, &budget);
+    if (r.ok && p.capacity.state == SpaceState::Shortage) r = fail(ENOSPC, target.path);
+    return r;
+}
+
+Result archive_file(Progress &p, int input, int parent, Entry &e, size_t offset) {
+    auto name = e.suffix.substr(e.suffix.rfind('/') + 1);
+    int fd = retry([&] { return openat(parent, name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600); });
+    if (fd < 0) return fail(errno, e.suffix);
+    struct stat initial{};
+    auto r = ok();
+    if (retry([&] { return fversion(fd, &e.staged); }) || fstat(fd, &initial)) r = fail(errno, e.suffix);
+    else if (e.staged.changes || initial.st_size || initial.st_nlink != 1) {
+        e.staged = {};
+        r = fail(EAGAIN, e.suffix);
+    }
+    char data[run_buffer_size], actual[run_buffer_size];
+    for (size_t pos = 0; r.ok && pos < size_t(e.st.st_size);) {
+        size_t count = std::min(sizeof(data), size_t(e.st.st_size) - pos);
+        r = read_block(p, input, data, count, offset + pos, false);
+        for (size_t written = 0; r.ok && written < count;) {
+            if (p.cancelled()) { r = cancelled(); break; }
+            auto n = retry([&] { return write(fd, data + written, count - written); });
+            if (n <= 0) { r = fail(n ? errno : EIO, e.suffix); break; }
+            ++e.staged.changes;
+            written += n;
+            p.bytes += n;
+        }
+        if (r.ok) r = read_block(p, fd, actual, count, pos, false);
+        if (r.ok && memcmp(actual, data, count)) r = fail(EIO, e.suffix);
+        pos += count;
+    }
+    if (r.ok) r = finalize(e, e.suffix, fd, initial.st_mode);
+    finish(fd, r);
+    return r;
+}
+
+Result recover_archive(Progress &p, const Request &req) {
+    auto &a = *req.archive;
+    if (!a.published.empty()) {
+        p.phase = Phase::Syncing;
+        auto r = check(a.published, req.target_version);
+        if (r.ok) r = sync_folder(req.destination, req.directory);
+        r.published = true;
+        r.sync_failed = !r.ok;
+        return r;
+    }
+    if (!a.stage) return fail(EINVAL, req.destination);
+    Source parent;
+    auto r = pin_parent(a.temporary, parent, req.directory);
+    if (r.ok) {
+        auto &tree = a.stage->tree;
+        size_t remaining = tree.size();
+        r = erase(p, tree, a.temporary, true, {}, &parent.version, false, &remaining);
+        tree.resize(remaining);
+        if (r.ok) r = sync_folder(req.destination, req.directory);
+        if (r.ok) a.stage.reset();
+    }
+    r.cleanup_failed = !r.ok;
+    return r;
+}
+
+Result unpack_archive(Progress &p, Request &req, int input, Publication &target, Source parent) {
+    auto &a = *req.archive;
+    if (!a.reviewed || a.stage || !a.published.empty()) return fail(EINVAL, req.source);
+    auto plan = std::make_shared<TransferPlan>();
+    plan->destination_parent = parent;
+    auto r = archive_plan(p, req, target, *plan);
+    if (!r.ok || r.skipped) return r;
+    unsigned long nonce;
+    if (getentropy(&nonce, sizeof(nonce))) return fail(errno, req.destination);
+    auto &tmp = a.temporary;
+    tmp = target.prefix + ".szp-tar-" + std::to_string(nonce);
+    auto &tree = plan->tree;
+    if (tmp == target.path || !fits(tmp)) return fail(ENAMETOOLONG, tmp);
+    for (auto &e : tree) if (!fits(tmp + e.suffix)) return fail(ENAMETOOLONG, e.suffix);
+    p.phase = Phase::Copying;
+    size_t ready = 0;
+    for (size_t i = 0; r.ok && i < tree.size(); ++i) {
+        if (p.cancelled()) { r = cancelled(); break; }
+        auto &e = tree[i];
+        auto path = tmp + e.suffix;
+        auto &folder = i ? tree[e.parent].staged : parent.version;
+        auto base = parent_of(path);
+        int dir = retry([&] { return open(base.c_str(), tree_flags); });
+        if (dir < 0) { r = fail(errno, base); break; }
+        r = check(base, folder, dir);
+        if (r.ok && !S_ISREG(e.st.st_mode)) r = stage_entry(p, tree, i, {}, tmp, path);
+        else if (r.ok && e.first == i) r = archive_file(p, input, dir, e, a.members.at(e.suffix.substr(1) + '/').offset);
+        else if (r.ok) {
+            auto &owner = tree[e.first];
+            auto from = tmp + owner.suffix;
+            r = check(from, owner.staged);
+            if (r.ok && retry([&] { return link(from.c_str(), path.c_str()); })) r = fail(errno, path);
+            if (r.ok) { ++owner.staged.changes; e.staged_owner = e.first; }
+        }
+        if (tree[e.staged_owner].staged.filesystem) {
+            ++folder.changes;
+            ready = i + 1;
+            if (r.ok) r = check(path, tree[e.staged_owner].staged);
+        }
+        finish(dir, r);
+        p.entries = ready;
+    }
+    p.phase = Phase::Syncing;
+    if (r.ok) r = finalize_directories(p, tree, tmp, 0);
+    if (r.ok) r = sync_folder(req.destination, req.directory);
+    bool published = false;
+    for (int pass = 0; r.ok && pass < 8; ++pass) {
+        p.phase = Phase::Verifying;
+        auto epoch = szpont_tree_epoch();
+        Source current;
+        r = pin_parent(target.path, current, req.directory);
+        if (r.ok && (!epoch || !same(current.version, parent.version))) r = fail(EAGAIN, req.destination);
+        if (r.ok) r = check(req.source, req.version, input);
+        if (r.ok) r = check(req.source, req.version);
+        if (r.ok) r = validate(p, tree, tmp, true);
+        if (!r.ok) break;
+        if (!p.commit()) { r = cancelled(); break; }
+        p.phase = Phase::Publishing;
+        if (!szpont_publish_tree(tmp.c_str(), target.path.c_str(), &tree.front().staged, &parent.version, epoch)) {
+            published = true;
+            break;
+        }
+        int error = errno;
+        if (error == EAGAIN && pass < 7 && epoch != szpont_tree_epoch()) continue;
+        r = fail(error, target.path);
+        published = !r.conflict && check(target.path, tree.front().staged).ok &&
+                    szpont_lversion(tmp.c_str(), &current.version) && errno == ENOENT;
+    }
+    if (!published) {
+        if (ready) {
+            tree.resize(ready);
+            a.stage = plan;
+            auto cleanup = recover_archive(p, req);
+            if (!cleanup.ok) { r.cleanup_failed = true; r.report.push_back(cleanup.detail); }
+        }
+        return r;
+    }
+    a.published = target.path;
+    p.phase = Phase::Syncing;
+    auto synced = sync_folder(req.destination, req.directory);
+    if (r.ok) r = synced;
+    r.published = true;
+    r.sync_failed = !r.ok;
+    r.created = tree.front().staged;
+    for (auto &e : tree) e.source = tree[e.staged_owner].staged;
+    p.journal.push_back(std::make_shared<Receipt>(Receipt{target.path, {}, req.directory, {}, std::move(tree)}));
+    return r;
+}
+
+Result archive_operation(Progress &p, Request &req) {
+    if (!req.archive || !tree_component(req.name) || !req.directory.filesystem) return fail(EINVAL, req.name);
+    if (req.operation == Operation::RecoverArchive) return recover_archive(p, req);
+    Publication target((req.destination == "/" ? "" : req.destination) + '/' + req.name, Naming::Ask);
+    if (!fits(target.path) || reserved_trash_path(target.path)) return fail(EINVAL, target.path);
+    Source parent;
+    auto r = pin_parent(target.path, parent, req.directory);
+    if (!r.ok) return r;
+    int fd = retry([&] { return open(req.source.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); });
+    if (fd < 0) return fail(errno, req.source);
+    auto &a = *req.archive;
+    struct stat st{};
+    r = check(req.source, req.version, fd);
+    if (r.ok && fstat(fd, &st)) r = fail(errno, req.source);
+    if (r.ok && (!S_ISREG(st.st_mode) || st.st_size < 0)) r = fail(EINVAL, req.source);
+    if (r.ok && req.operation == Operation::PreviewArchive) {
+        a = {};
+        a.length = st.st_size;
+        r = read_archive(p, a, fd);
+        if (r.ok) r = check(req.source, req.version, fd);
+        if (r.ok) r = check(req.source, req.version);
+        if (r.ok) {
+            struct statfs stats{};
+            r = sample_volume(parent, stats, a.known);
+            a.available = volume_bytes(stats.f_bavail, stats.f_frsize ? stats.f_frsize : stats.f_bsize);
+            a.occupied = !lstat(target.path.c_str(), &st);
+            if (!a.occupied && errno != ENOENT) r = fail(errno, target.path);
+        }
+        a.reviewed = r.ok;
+    } else if (r.ok) {
+        if (size_t(st.st_size) != a.length) r = fail(EAGAIN, req.source);
+        else r = unpack_archive(p, req, fd, target, parent);
+    }
+    finish(fd, r);
+    return r;
+}
+
 // Keep the mount pinned across
 // both samples, including the journal sync (which can itself consume blocks).
 struct VolumeSample {
@@ -5155,8 +5447,11 @@ Result execute(Progress &progress, Request &request) {
     Result result;
     progress.journal.clear();
     if (request.operation == Operation::Usage) return UsageScan{progress, request}.run();
+    if (request.operation == Operation::PreviewArchive || request.operation == Operation::RecoverArchive)
+        return archive_operation(progress, request);
     if (request.operation == Operation::FindDuplicates)
         result = DuplicateSearch::Scan(progress, request.trash_root).run(request.sources);
+    else if (request.operation == Operation::ExtractArchive) result = archive_operation(progress, request);
     else if (request.operation == Operation::ScanTemplates) result = scan_templates(progress, request.source);
     else if (request.operation == Operation::SaveTemplate) result = save_template(progress, request);
     else if (request.operation == Operation::PreviewProject) result = preview_project(progress, request);
@@ -9402,7 +9697,7 @@ Result journaled(Progress &p, Request &request) {
     const bool recovery = op == Operation::Resume || op == Operation::Discard || op == Operation::Rollback;
     if (op != Operation::History && op != Operation::Forget && op != Operation::Undo &&
         op != Operation::ResumeTrash && op != Operation::StopTrash && op != Operation::OpenTrash &&
-        !transfer && !recovery && op != Operation::Rename && op != Operation::SplitLink && op != Operation::ClipboardDocument &&
+        !transfer && !recovery && op != Operation::Rename && op != Operation::SplitLink && op != Operation::ClipboardDocument && op != Operation::ExtractArchive &&
         op != Operation::RepairLink && op != Operation::RepairLinks && op != Operation::CreateLink && op != Operation::Trash && op != Operation::Restore && op != Operation::Empty && op != Operation::Purge)
         return execute(p, request);
 
@@ -10639,6 +10934,7 @@ Result Executor::join(RemovePlan &plan) {
     request_.resume.clear();
     request_.planned.clear();
     request_.clipboard_bytes.reset();
+    request_.archive.reset();
     if (!progress_.count && result_.ok && !result_.published && progress_.cancelled()) return cancelled();
     return std::move(result_);
 }
