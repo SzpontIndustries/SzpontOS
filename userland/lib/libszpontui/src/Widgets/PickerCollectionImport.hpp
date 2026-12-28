@@ -6,7 +6,8 @@ struct PickerCollectionImport {
     std::string source, base, from, to;
     file_version_t version{};
     PickerIdentity source_parent{};
-    bool report{};
+    bool report{}, versioned{};
+    static constexpr std::string_view header{"\0SZPOS1\0", 8};
     size_t hit_count{}, unique_count{};
     std::string snapshot{};
     std::vector<std::string> invalid{};
@@ -59,7 +60,7 @@ struct PickerCollectionImport {
         return true;
     }
 
-    bool current() const {
+    bool current(bool staged = false) const {
         auto epoch = szpont_tree_epoch();
         if (!check_folders(folders, [this] { return cancelled(); })) return false;
         if (transfer) return epoch == szpont_tree_epoch();
@@ -67,6 +68,7 @@ struct PickerCollectionImport {
         auto directory = parent_dir(source);
         return version.filesystem && !CollectionRelocation::directories(directory) &&
                !parent.read(directory, -1, false) && parent == source_parent &&
+               (!report || staged || parent.same_revision(source_parent)) &&
                PickerJournal::matches(source, version) && epoch == szpont_tree_epoch();
     }
 
@@ -88,13 +90,42 @@ struct PickerCollectionImport {
         bool discovered{};
     };
     struct Hit {
-        size_t document;
+        size_t document{};
         std::string line, column;
+        std::string metadata{}, encoding{}, context{};
+        file_version_t expected{};
+        enum State { Unchecked, Current, Stale, InvalidText, Outside, Limit, Unreadable } state{Unchecked};
+        bool included{};
+
+        bool parse_metadata() {
+            auto colon = metadata.find(':');
+            if (colon == metadata.npos || metadata.size() != colon + 65) return false;
+            encoding = metadata.substr(0, colon);
+            if (encoding != "UTF-8" && encoding != "UTF-16LE" && encoding != "UTF-16BE" &&
+                encoding != "Windows-1250" && encoding != "ISO-8859-2") return false;
+            size_t offset = colon + 1;
+            for (auto word : {&expected.filesystem, &expected.inode, &expected.generation, &expected.changes}) {
+                uint64_t value = 0;
+                for (unsigned i = 0; i < 16; ++i) {
+                    char c = metadata[offset++];
+                    unsigned digit;
+                    if (c >= '0' && c <= '9') digit = c - '0';
+                    else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+                    else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+                    else return false;
+                    value = (value << 4) | digit;
+                }
+                *word = value;
+            }
+            return expected.filesystem != 0;
+        }
+
         bool operator==(const Hit &other) const {
-            return document == other.document && line == other.line && column == other.column;
+            return document == other.document && line == other.line && column == other.column && metadata == other.metadata;
         }
     };
-    std::vector<Hit> export_hits{};
+    std::vector<Hit> reviewed_hits{}, export_hits{};
+    void verify_positions(std::vector<Record> &, std::vector<Hit> &);
 
     static bool coordinate(const std::string &field) {
         uint64_t value = 0;
@@ -124,7 +155,8 @@ struct PickerCollectionImport {
         if (fstat(file.fd, &st) || !S_ISREG(st.st_mode) || fversion(file.fd, &held) || !held.filesystem) return false;
         error = picker_text("List changed. Go back and preview again.");
         if (epoch != szpont_tree_epoch() || !picker_revision(named.object, held) ||
-            (version.filesystem && (!(source_parent == parent) || !picker_revision(version, held)))) return false;
+            (version.filesystem && (!(source_parent == parent) || (report && !source_parent.same_revision(parent)) ||
+                                    !picker_revision(version, held)))) return false;
         source_parent = parent;
         version = held;
 
@@ -148,7 +180,12 @@ struct PickerCollectionImport {
         remapped = collisions = 0;
         const auto &root = base.empty() ? directory : base;
         std::map<std::string, size_t> groups;
-        size_t offset = 0;
+        versioned = report && std::string_view(snapshot).substr(0, header.size()) == header;
+        size_t offset = versioned ? header.size() : 0;
+        if (report && (offset == snapshot.size() || snapshot[offset] == '\0')) {
+            error = picker_text("Invalid or empty SZPOS1 report.");
+            return false;
+        }
         auto field = [&](std::string &value) {
             auto end = snapshot.find('\0', offset);
             if (end == snapshot.npos) return false;
@@ -164,13 +201,18 @@ struct PickerCollectionImport {
             }
             // Consume the entire tuple before resolving anything. Only a fully
             // framed invalid record can be skipped without losing alignment.
-            std::string record, line, column;
-            if (!field(record) || (report && (!field(line) || !field(column)))) {
+            std::string record;
+            Hit hit;
+            if (!field(record) || (report && (!field(hit.line) || !field(hit.column)))) {
                 error = report ? picker_text("Incomplete positions0 record: expected path, line and column ending in NUL.")
                                : picker_text("Incomplete list or read error. Every path must end with NUL.");
                 return false;
             }
-            if (report && (!coordinate(line) || !coordinate(column))) {
+            if (versioned && (!field(hit.metadata) || !hit.parse_metadata())) {
+                error = picker_text("Invalid SZPOS1 encoding or revision at hit ") + std::to_string(number);
+                return false;
+            }
+            if (report && (!coordinate(hit.line) || !coordinate(hit.column))) {
                 invalid.push_back(picker_text("Invalid or overflowing line or column at hit ") + std::to_string(number));
                 continue;
             }
@@ -191,7 +233,8 @@ struct PickerCollectionImport {
             }
             if (report) {
                 auto [it, fresh] = groups.emplace(path, paths.size());
-                hits.push_back({it->second, std::move(line), std::move(column)});
+                hit.document = it->second;
+                hits.push_back(std::move(hit));
                 if (!fresh) {
                     auto &prior = paths[it->second];
                     // A mapped and an unmapped operand may now name one file.
@@ -272,6 +315,7 @@ struct PickerCollectionImport {
         std::vector<Record> rows;
         std::vector<size_t> remap;
         for (auto &path : paths) {
+            if (cancelled()) return false;
             size_t index = rows.size();
             if (preview) {
                 path.issue = inspect(path.resolved, path.approved, reader);
@@ -308,6 +352,17 @@ struct PickerCollectionImport {
                 row.first += hit.line.substr(hit.line.find_first_not_of('0')) + ":" +
                              hit.column.substr(hit.column.find_first_not_of('0'));
             }
+        }
+        if (preview) {
+            verify_positions(rows, hits);
+            if (cancelled() || !current()) {
+                error = picker_text("List or folder changed. Go back and preview again.");
+                return false;
+            }
+            reviewed_hits = std::move(hits);
+        } else if (hits != reviewed_hits) {
+            error = picker_text("List changed. Go back and preview again.");
+            return false;
         }
         paths.swap(rows);
         return true;

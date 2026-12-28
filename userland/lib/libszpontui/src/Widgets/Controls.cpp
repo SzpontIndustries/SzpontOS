@@ -989,7 +989,6 @@ struct CollectionIssue {
 #include "PickerDestination.hpp"
 #include "PickerCollectionExport.hpp"
 #include "PickerProjectScan.hpp"
-#include "PickerPositions.hpp"
 #include "PickerCollectionMerge.hpp"
 #include "PickerSetAppend.hpp"
 #include "RecentRelocation.hpp"
@@ -1175,6 +1174,7 @@ struct DocumentPreview {
     }
 };
 
+#include "PickerPositions.hpp"
 #include "PickerCloseState.hpp"
 #include "PickerDirectoryTree.hpp"
 #include "PickerRenameJournal.hpp"
@@ -2520,7 +2520,10 @@ struct PickerIO {
                     error != EACCES && error != EPERM && error != EINVAL && error != ELOOP && error != ENAMETOOLONG)
                     return error;
                 job.issues[i].reason = document_error(error);
-            } else if (!doc.approved.same_parent(current))
+            } else if (!doc.approved.same_parent(current) || (job.export_plan && job.export_plan->source.report &&
+                       (job.export_plan->phase == PickerExportPlan::Planned ||
+                        !PickerIdentity::same(job.export_plan->parent, current.parent.object)) &&
+                       !doc.approved.parent.same_revision(current.parent)))
                 job.issues[i] = {picker_text("Folder replaced"), current};
             else if (!(doc.approved.file == current.file))
                 job.issues[i] = {picker_text("File replaced"), current};
@@ -4368,9 +4371,9 @@ struct FilePicker::Content : Widget {
                  picker_text("Reading document sets…") : picker_text("Saving document sets…");
         if (set_review->is_visible()) {
             set_review->set_waiting(true);
-            if (edit->operation == CollectionEdit::Import && edit->preview && !edit->import.report) {
+            if (edit->operation == CollectionEdit::Import && edit->preview) {
                 auto type = size_t(types->selected());
-                if (type < filters.size()) edit->import.filter = filters[type];
+                if (!edit->import.report && type < filters.size()) edit->import.filter = filters[type];
                 import_stop = edit->import.stop = std::make_shared<std::atomic<bool>>(false);
                 set_review->cancel->set_enabled(true);
                 set_review->cancel->set_focus();
@@ -7700,6 +7703,7 @@ void FilePicker::on_key_down(KeyEvent &event) {
     }
     if (content_->set_review->is_visible()) {
         if (event.keysym() == XK_Escape) content_->dismiss_set_review();
+        if (event.keysym() == XK_F3) content_->set_review->move_hit(event.modifiers().shift ? -1 : 1);
         event.accept();
         return;
     }

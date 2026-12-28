@@ -54,10 +54,12 @@ struct PickerExportPlan {
             std::string bytes;
             if (plan.source.report) {
                 bytes.reserve(plan.report_bytes);
+                if (plan.source.versioned) bytes.append(PickerCollectionImport::header);
                 for (const auto &hit : plan.source.export_hits) {
                     bytes.append(plan.records[hit.document]).push_back('\0');
                     bytes.append(hit.line).push_back('\0');
                     bytes.append(hit.column).push_back('\0');
+                    if (plan.source.versioned) bytes.append(hit.metadata).push_back('\0');
                 }
                 if (bytes.size() != plan.report_bytes) return EINVAL;
             } else for (const auto &path : plan.records) if (!path.empty()) bytes.append(path).push_back('\0');
@@ -113,12 +115,13 @@ struct PickerExportPlan {
     }
 
     int measure_report() {
-        report_bytes = 0;
+        report_bytes = source.versioned ? PickerCollectionImport::header.size() : 0;
         if (source.export_hits.empty() || source.export_hits.size() > PickerCollectionImport::max_hits) return EINVAL;
         for (const auto &hit : source.export_hits) {
-            if (hit.document >= records.size() || records[hit.document].empty() ||
+            if (source.versioned != !hit.metadata.empty() || hit.document >= records.size() || records[hit.document].empty() ||
                 !PickerCollectionImport::coordinate(hit.line) || !PickerCollectionImport::coordinate(hit.column)) return EINVAL;
             report_bytes += records[hit.document].size() + hit.line.size() + hit.column.size() + 3;
+            if (source.versioned) report_bytes += hit.metadata.size() + 1;
             if (report_bytes > PickerCollectionImport::max_report_bytes) return EFBIG;
         }
         return 0;
@@ -132,7 +135,9 @@ struct PickerExportPlan {
         } else records.resize(docs.size());
         if (int error = verify()) return error;
         if (int error = inspect(profile, docs)) return error;
-        if (source.report && (skip || !source.current())) return EAGAIN;
+        // Creating the staged sibling can itself advance the parent revision.
+        if (source.report && (skip || !source.current(phase != Planned &&
+            PickerIdentity::same(parent, source.source_parent.object)))) return EAGAIN;
         for (size_t i = 0; i < docs.size(); ++i) {
             if (writing && records[i].empty()) continue;
             if (issues[i].reason) {
@@ -157,6 +162,8 @@ struct PickerExportPlan {
         }
         if (source.report) {
             if (int error = measure_report()) return error;
+            if (source.versioned) for (const auto &hit : source.export_hits)
+                if (!picker_revision(hit.expected, docs[hit.document].approved.file.object)) return EAGAIN;
         }
         // Recovery reuses an already allocated sibling once prepared.
         if (phase == Planned && count) {
@@ -247,7 +254,7 @@ struct PickerCollectionExport : Widget {
             std::vector<ListEntry> rows;
             for (const auto &hit : plan.source.export_hits) {
                 rows.push_back({std::to_string(rows.size() + 1) + ". " + display(plan.records[hit.document]),
-                                hit.line + ":" + hit.column, ":file"});
+                                hit.line + ":" + hit.column + "  " + hit.encoding + "  " + hit.context, ":file"});
             }
             list->set_entries(std::move(rows), true);
         };

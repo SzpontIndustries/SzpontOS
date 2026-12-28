@@ -14,10 +14,12 @@ struct PickerExportRecovery : private PickerJournal {
 
     bool process(PickerCollections::Codec &c, Plan &p, Documents &docs) const {
         constexpr uint64_t files = 0x315850454b505a53ULL, positions = 0x325850454b505a53ULL;
-        uint64_t tag = p.source.report ? positions : files, uid = profile.account, phase = p.phase, relative = !p.base.empty();
+        constexpr uint64_t versioned = 0x335850454b505a53ULL;
+        uint64_t tag = p.source.versioned ? versioned : p.source.report ? positions : files;
+        uint64_t uid = profile.account, phase = p.phase, relative = !p.base.empty();
         uint64_t skip = p.skip, n = docs.size();
         auto home = profile.pinned;
-        if (!c.number(tag) || (tag != files && tag != positions) || !c.number(uid) || uid != profile.account ||
+        if (!c.number(tag) || (tag != files && tag != positions && tag != versioned) || !c.number(uid) || uid != profile.account ||
             !c.version(home) || !PickerIdentity::same(home, profile.pinned) ||
             !c.number(phase) || phase > Plan::Installed || !c.text(p.target, 255, true) ||
             !CollectionRelocation::safe(p.target) || p.target == "/" || !c.version(p.parent) ||
@@ -25,8 +27,9 @@ struct PickerExportRecovery : private PickerJournal {
             !c.version(p.catalogue) || !c.number(relative) || relative > 1 ||
             (relative && (!c.text(p.base, 255, true) || !CollectionRelocation::safe(p.base) || !c.version(p.root))) ||
             !c.number(skip) || skip > 1 || !c.number(n) || !n ||
-            n > (tag == positions ? PickerCollectionImport::max_hits : FilePicker::collection_limit)) return false;
-        p.source.report = tag == positions;
+            n > (tag != files ? PickerCollectionImport::max_hits : FilePicker::collection_limit)) return false;
+        p.source.report = tag != files;
+        p.source.versioned = tag == versioned;
         p.phase = Plan::Phase(phase);
         p.skip = skip;
         if (phase != Plan::Planned) {
@@ -69,6 +72,8 @@ struct PickerExportRecovery : private PickerJournal {
                 if (!c.number(index) || index >= n || !c.text(hit.line, PickerCollectionImport::max_report_bytes) ||
                     !c.text(hit.column, PickerCollectionImport::max_report_bytes)) return false;
                 hit.document = index;
+                if (src.versioned && (!c.text(hit.metadata, 77) || !hit.parse_metadata() ||
+                    !picker_revision(hit.expected, docs[index].approved.file.object))) return false;
             }
             if (p.measure_report()) return false;
         }

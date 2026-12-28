@@ -152,9 +152,10 @@ struct CollectionEdit {
         std::string original{}; // Before any folder remapping.
 
         std::string locations{};
-        size_t hits{};
         bool collision{};
         bool discovered{};
+        std::vector<size_t> hit_indices{};
+        size_t cursor{};
 
         int check(Reader read_version) const {
             DocumentVersion now;
@@ -190,7 +191,7 @@ struct CollectionEdit {
                 continue;
             }
             selected += working() || row.set != name;
-            selected_hits += row.hits;
+            for (size_t index : row.hit_indices) selected_hits += import.reviewed_hits[index].included;
             auto [it, added] = positions.emplace(row.doc.path, documents.size());
             bool alias = false;
             if (added && operation == Import && !row.issue) {
@@ -224,9 +225,11 @@ struct CollectionEdit {
     }
 
     bool current_import(Reader read_version) {
+        auto epoch = szpont_tree_epoch();
         auto current = [&](const std::string &path, const DocumentVersion &approved) {
             DocumentVersion now;
             return !import.inspect(path, now, read_version) && approved.same_parent(now) &&
+                   (!import.report || approved.parent.same_revision(now.parent)) &&
                    approved.file.same_revision(now.file);
         };
         const size_t prefix = name.empty() ? 0 : std::count_if(inputs.begin(), inputs.end(),
@@ -245,7 +248,7 @@ struct CollectionEdit {
                 return false;
             }
         }
-        if (import.current()) return true;
+        if (import.current() && (!import.report || epoch == szpont_tree_epoch())) return true;
         error = picker_text("List or folder changed. Go back and preview again.");
         return false;
     }
@@ -287,7 +290,6 @@ struct CollectionEdit {
                 if (preview) {
                     inputs.push_back({{}, {std::move(record.resolved), record.approved}});
                     auto &row = inputs.back();
-                    row.hits = record.hits;
                     row.collision = record.collision;
                     row.discovered = record.discovered;
                     if (record.hits) row.locations = picker_text("Hits: ") + std::to_string(record.hits) + " · " + record.first +
@@ -299,6 +301,23 @@ struct CollectionEdit {
                 } else if (index >= inputs.size() || !inputs[index].set.empty() ||
                            inputs[index].doc.path != record.resolved || (inputs[index].included && inputs[index].issue)) return false;
                 ++index;
+            }
+            if (import.report) {
+                using Hit = PickerCollectionImport::Hit;
+                std::vector<bool> selected_rows(paths.size());
+                for (size_t i = 0; i < import.reviewed_hits.size(); ++i) {
+                    const auto &hit = import.reviewed_hits[i];
+                    auto &row = inputs[prefix + hit.document];
+                    if (preview) row.hit_indices.push_back(i);
+                    if (hit.included) selected_rows[hit.document] = true;
+                    if (hit.included && (hit.state != Hit::Current || !row.included ||
+                        (import.versioned && !picker_revision(hit.expected, row.doc.approved.file.object)))) {
+                        error = picker_text("Imported document changed. Go back and preview again.");
+                        return false;
+                    }
+                }
+                for (size_t i = 0; i < paths.size(); ++i)
+                    if (inputs[prefix + i].included != selected_rows[i]) return false;
             }
             if (exporting()) {
                 if (index == inputs.size() && !hits.empty()) save_positions(profile, read_version, hits, prefix);
