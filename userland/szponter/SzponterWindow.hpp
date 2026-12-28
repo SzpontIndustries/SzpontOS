@@ -282,6 +282,7 @@ private:
     std::optional<SzpontUI::FilePicker::OpenFile> position_source_;
     std::optional<SzpontUI::FilePicker::OpenFile> collection_source_;
     LocalButton import_list_{tr("Import .files0 or .positions0…", "Importuj .files0 lub .positions0…")};
+    LocalButton recover_list_{tr("Recover project export…", "Odzyskaj eksport projektu…")};
     LocalButton rebase_list_{tr("Change collection base…", "Zmień bazę kolekcji…")};
     LocalButton transfer_list_{tr("Copy or move .files0…", "Kopiuj lub przenieś .files0…")};
     LocalButton collect_files_{tr("Collect documents from folders…", "Zbierz dokumenty z katalogów…")};
@@ -292,6 +293,8 @@ private:
     void pick_manifest(bool save, bool all, bool positions = false, const OccurrencePanel *panel = nullptr, bool transfer = false);
     void pick_manifest_root(std::shared_ptr<Search> job, bool destination);
     void review_manifest(const SzpontUI::FilePicker::OpenFile &source, bool choose_base = false);
+    void recover_manifest();
+    void show_manifest_recovery(std::shared_ptr<Search> job);
     void choose_project_paths(std::shared_ptr<Search> job);
     void review_project(std::shared_ptr<Search> job);
     void confirm_manifest(bool change_base = false);

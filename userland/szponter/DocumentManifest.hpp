@@ -3,6 +3,7 @@
 #include "Locale.hpp"
 #include "DocumentExportPlan.hpp"
 #include "DocumentLaunch.hpp"
+#include "ManifestRecovery.hpp"
 
 #include "../szpontdesktop/src/OpenCollectionRoot.hpp"
 #include <SzpontUI/Widgets/Controls.hpp>
@@ -20,9 +21,8 @@
 namespace Szponter::DocumentManifest {
 
 // Both xdg-open collection formats count documents, not individual fields.
-constexpr size_t max_bytes = 512 * 1024, max_paths = 4096;
+constexpr size_t max_paths = 4096;
 using File = SzpontUI::FilePicker::OpenFile;
-using Target = SzpontUI::FilePicker::SaveTarget;
 
 struct Record {
     File file;
@@ -32,28 +32,6 @@ struct Record {
 
 inline bool positioned(const std::string &path) {
     return SzpontDesktop::DocumentLaunch::manifest(path) == SzpontDesktop::DocumentLaunch::Manifest::Positions;
-}
-
-inline bool valid(const std::string &path) {
-    if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX || path.back() == '/') return false;
-    for (size_t start = 1; start < path.size();) {
-        auto end = path.find('/', start);
-        auto part = std::string_view(path).substr(start, end - start);
-        if (part.empty() || part == "." || part == "..") return false;
-        if (end == std::string::npos) break;
-        start = end + 1;
-    }
-    return true;
-}
-
-inline std::string folder(const std::string &path) {
-    auto slash = path.rfind('/');
-    return path.substr(0, slash ? slash : 1);
-}
-
-inline bool matches(const file_version_t &a, const file_version_t &b, bool exact = true) {
-    return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode &&
-           a.generation == b.generation && (!exact || a.changes == b.changes);
 }
 
 inline bool current(const File &file) {
@@ -156,7 +134,7 @@ inline int ExportPlan::encode() {
     const auto offset = prefix();
     for (const auto &record : files) {
         const auto &file = record.file;
-        if (!valid(file.path) || file.path.find('\0') != file.path.npos) return EINVAL;
+        if (!valid(file.path)) return EINVAL;
         if (relative && (!base.contains(file.path) ||
             !base.valid_record(std::string_view(file.path).substr(offset)))) return EINVAL;
         bytes.append(file.path, offset).push_back('\0');
@@ -172,16 +150,21 @@ inline int ExportPlan::encode() {
 
 // Publication and durability are separate outcomes: never retry a successful
 // rename just because the directory barrier failed.
-inline int save(const Target &target, const ExportPlan &plan, bool &published, std::atomic_flag &commit_gate,
+inline int save(const Target &target, const ExportPlan &plan, bool &published, bool &pending, std::atomic_flag &commit_gate,
                 std::string &changed, const std::function<bool()> &still_current = {}) {
-    published = false;
+    published = pending = false;
     const auto &[files, bytes, source, base, positions, relative] = plan;
-    if (bytes.empty() || !valid(target.path) || positioned(target.path) != positions) return EINVAL;
+    if (bytes.empty() || bytes.size() > max_bytes || !valid(target.path) || positioned(target.path) != positions) return EINVAL;
     auto aliases = [&](const File &file) {
         return file.path == target.path || (target.version && matches(file.version, *target.version, false));
     };
     if (source && aliases(*source)) return EINVAL;
     for (const auto &record : files) if (aliases(record.file)) return EINVAL;
+    ManifestJournal journal;
+    if (int rc = journal.open_record(true)) {
+        pending = rc == EBUSY || rc == EINVAL;
+        return rc;
+    }
     auto dir = folder(target.path);
     int parent = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (parent < 0) return errno;
@@ -211,6 +194,10 @@ inline int save(const Target &target, const ExportPlan &plan, bool &published, s
         if (close(fd) && !error) error = errno;
     }
     if (!error && fsync(parent)) error = errno;
+    if (!error) {
+        error = journal.prepare(target, temp, staged, bytes, relative ? base.path() : "", base.version());
+        pending = !error || (journal.entry.ticket.filesystem && journal.attached());
+    }
     auto change = [&](bool publish) {
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
@@ -238,7 +225,7 @@ inline int save(const Target &target, const ExportPlan &plan, bool &published, s
                 }
                 if (source && !current(*source)) { changed = source->path; return EAGAIN; }
                 if (int rc = check_export_destination(parent, dir, target.path, bool(target.version), 0)) return rc;
-                if (target.conflict()) return EAGAIN;
+                if (target.conflict() || journal.placement() != Placement::Prepared) return EAGAIN;
                 if (still_current && !still_current()) return ECANCELED;
                 // Escape and the first publication attempt compete for this gate.
                 if (!attempt && commit_gate.test_and_set()) return ECANCELED;
@@ -251,15 +238,19 @@ inline int save(const Target &target, const ExportPlan &plan, bool &published, s
         return EAGAIN;
     };
     if (!error) error = change(true);
-    if (!error) {
-        published = true;
-        if (fsync(parent)) error = errno;
+    if (pending) {
+        // A late error may describe a rename that already took effect. Only
+        // a verified original pair permits cleanup of the staging name.
+        auto state = journal.placement();
+        published = !error || state == Placement::Published;
+        if (state == Placement::Published) {
+            error = journal.finish(RecoveryAction::Sync);
+            pending = error != 0 && journal.attached();
+        } else if (error && state == Placement::Prepared) {
+            pending = journal.finish(RecoveryAction::Clean) != 0;
+        } else error = EAGAIN;
     } else if (staged.filesystem) {
-        // A late filesystem error can arrive after the rename took effect.
-        file_version_t named{};
-        if (!szpont_lversion(target.path.c_str(), &named) && matches(named, staged) &&
-            szpont_lversion(temp.c_str(), &named) && errno == ENOENT) published = true;
-        else change(false);
+        change(false);
     }
     if (close(parent) && !error) error = errno;
     return error;

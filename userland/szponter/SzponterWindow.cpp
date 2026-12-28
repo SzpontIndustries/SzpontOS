@@ -2555,6 +2555,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     compare_.on_click.connect([this] { choose_directory(); });
     find_selected_.on_click.connect([this] { find_duplicates(true); });
     import_list_.on_click.connect([this] { pick_manifest(false, false); });
+    recover_list_.on_click.connect([this] { recover_manifest(); });
     rebase_list_.on_click.connect([this] {
         if (relative_collection_ && collection_source_) review_manifest(*collection_source_, true);
     });
@@ -3677,7 +3678,10 @@ struct SzponterWindow::Search {
     std::vector<FileItem> documents;
     std::vector<Message> failures;
     Message message;
-    bool recheck{}, sync_failed{}, relative_export{};
+    bool recheck{}, sync_failed{}, relative_export{}, pending_export{};
+    std::optional<DocumentManifest::RecoveryAction> recovery;
+    DocumentManifest::Intent intent;
+    DocumentManifest::Placement placement{DocumentManifest::Placement::Conflict};
     bool relative_import{};
     file_version_t import_base{};
     std::shared_ptr<FileOperations::ManifestTransfer> transfer;
@@ -3686,6 +3690,20 @@ struct SzponterWindow::Search {
 
     void process_manifest() {
         namespace M = DocumentManifest;
+        if (recovery) {
+            M::ManifestJournal journal;
+            save_error = journal.open_record(false);
+            if (save_error) return;
+            if (*recovery == M::RecoveryAction::Inspect) {
+                placement = journal.placement();
+                intent = journal.entry;
+            } else if (!M::matches(intent.ticket, journal.entry.ticket) || intent.encode() != journal.entry.encode()) {
+                save_error = EAGAIN;
+            } else if (!commit_gate.test_and_set()) {
+                save_error = journal.finish(*recovery);
+            }
+            return;
+        }
         if (destination) return publish_manifest();
         if (source) {
             if (int rc = M::load(*source, paths, message)) {
@@ -3850,12 +3868,14 @@ struct SzponterWindow::Search {
     void publish_manifest() {
         bool published = false;
         std::string changed;
-        int rc = DocumentManifest::save(*destination, *plan, published, commit_gate, changed,
+        int rc = DocumentManifest::save(*destination, *plan, published, pending_export, commit_gate, changed,
                                        [this] { return !criteria || criteria->current(); });
         if (rc == ECANCELED) { cancelled = true; return; }
         save_error = rc;
         sync_failed = published && rc;
-        if (sync_failed) message = tr("List published, but directory sync failed: ", "Lista opublikowana, błąd synchronizacji katalogu: ");
+        if (sync_failed && !pending_export) message = tr("Published. Check export journal cleanup: ", "Opublikowano. Sprawdź sprzątanie dziennika eksportu: ");
+        else if (sync_failed) message = tr("List published, but directory sync failed: ", "Lista opublikowana, błąd synchronizacji katalogu: ");
+        else if (pending_export && rc == EBUSY) message = tr("Resolve the previous export before saving: ", "Przed zapisem rozstrzygnij poprzedni eksport: ");
         else if (!changed.empty()) message = tr("Source changed: ", "Źródło zmienione: ") + FileOperations::encode_path(changed) + "\n";
         else if (rc == EAGAIN || rc == EEXIST) message = tr("Document or destination changed. Choose again: ", "Dokument lub cel zmieniony. Wybierz ponownie: ");
         else if (rc == EFBIG) message = tr("List exceeds 512 KiB. Select fewer matches: ", "Lista przekracza 512 KiB. Wybierz mniej trafień: ");
@@ -4164,7 +4184,7 @@ struct SzponterWindow::Search {
                       job.content_matches(fd, item) && directory_version(path, parent) && same_version(parent, item.parent);
             if (fd >= 0) ::close(fd);
             if (!ok) job.page_item.reset();
-        } else if (job.source || job.destination || !job.paths.empty()) job.process_manifest();
+        } else if (job.recovery || job.source || job.destination || !job.paths.empty()) job.process_manifest();
         else {
             if (job.filters.active() && !job.criteria) {
                 auto snapshot = std::make_shared<DocumentCriteria>();
@@ -4533,6 +4553,69 @@ void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool all)
     manifest_picker_->show();
 }
 
+void SzponterWindow::recover_manifest() {
+    auto job = std::make_shared<Search>();
+    job->generation = navigation_;
+    job->recovery = DocumentManifest::RecoveryAction::Inspect;
+    start_manifest(job);
+}
+
+void SzponterWindow::show_manifest_recovery(std::shared_ptr<Search> job) {
+    using Action = DocumentManifest::RecoveryAction;
+    using State = DocumentManifest::Placement;
+    auto title = tr("Project export recovery", "Odzyskiwanie eksportu projektu");
+    if (job->save_error) {
+        if (*job->recovery == Action::Inspect && job->save_error == ENOENT)
+            return paste_status(tr("No pending project exports.", "Brak oczekujących eksportów projektów."));
+        return dialog_->present(title, tr("Export recovery failed: ", "Błąd odzyskiwania eksportu: ") + error_text(job->save_error),
+            tr("Recheck", "Sprawdź ponownie"), [this] { recover_manifest(); });
+    }
+    if (*job->recovery != Action::Inspect) {
+        return paste_status(*job->recovery == Action::Sync ? tr("Project synchronized.", "Projekt zsynchronizowany.") :
+            *job->recovery == Action::Clean ? tr("Staging cleanup confirmed.", "Potwierdzono sprzątanie pliku tymczasowego.") :
+            tr("Export record forgotten. Files retained.", "Usunięto wpis eksportu. Pliki zachowano."));
+    }
+    auto run = [this, entry = job->intent](Action action) {
+        auto next = std::make_shared<Search>();
+        next->generation = navigation_;
+        next->intent = entry;
+        next->recovery = action;
+        start_manifest(next);
+    };
+    auto path = FileOperations::encode_path(job->intent.path);
+    if (job->placement == State::Published) {
+        return dialog_->present(title, tr("Published. Directory sync unconfirmed.\n", "Opublikowano. Synchronizacja katalogu niepotwierdzona.\n") + path,
+            tr("Retry sync", "Ponów synchronizację"), [run] { run(Action::Sync); },
+            tr("Review project", "Przejrzyj projekt"), [this, entry = job->intent] {
+                FilePicker::OpenFile source{entry.path, entry.staged, entry.parent};
+                if (entry.root.empty()) return review_manifest(source);
+                if (protected_path(entry.root) || protected_path(entry.path) || protected_path(current_path_))
+                    return paste_status(tr("Protected location.", "Chroniona lokalizacja."));
+                auto view = std::make_shared<Search>();
+                view->source = source;
+                view->root = entry.root;
+                view->import_base = entry.base;
+                view->identity = directory_;
+                view->generation = navigation_;
+                view->trash = trash_root_;
+                start_manifest(view);
+            });
+    }
+    if (job->placement == State::Conflict) {
+        return dialog_->present(tr("Export conflict", "Konflikt eksportu"),
+            tr("Folder, target or temporary file changed or unavailable. Files retained.\n", "Katalog, cel lub plik tymczasowy zmieniony lub niedostępny. Zachowano pliki.\n") + path + "\n" + FileOperations::encode_path(job->intent.temp),
+            tr("Recheck", "Sprawdź ponownie"), [this] { recover_manifest(); },
+            tr("Forget record…", "Zapomnij wpis…"), [this, run, path] {
+                dialog_->present(tr("Forget only the recovery record?", "Zapomnieć tylko wpis odzyskiwania?"), path,
+                    tr("Forget", "Zapomnij"), [run] { run(Action::Forget); });
+            });
+    }
+    auto detail = job->placement == State::Prepared ?
+        tr("Unpublished. Remove the verified temporary file?\n", "Nie opublikowano. Usunąć zweryfikowany plik tymczasowy?\n") + FileOperations::encode_path(job->intent.temp) :
+        tr("Temporary file absent. Confirm cleanup for:\n", "Brak pliku tymczasowego. Potwierdź sprzątanie dla:\n") + path;
+    dialog_->present(title, detail, tr("Finish cleanup", "Dokończ sprzątanie"), [run] { run(Action::Clean); });
+}
+
 void SzponterWindow::review_manifest(const FilePicker::OpenFile &source, bool choose_base) {
     if (protected_path(source.path) || protected_path(current_path_) || !DocumentManifest::current(source))
         return paste_status(tr("Document list changed or protected. Choose again.", "Lista zmieniona lub chroniona. Wybierz ponownie."));
@@ -4608,12 +4691,11 @@ void SzponterWindow::finish_manifest() {
     manifest_timer_ = 0;
     auto job = std::move(manifest_);
     if (manifest_picker_ && !manifest_picker_->is_visible()) manifest_picker_.reset();
-    if (job->cancelled) return paste_status(job->exporting ? tr("Export cancelled.", "Eksport anulowany.") : tr("Import cancelled.", "Import anulowany."));
-    if (job->sync_failed) {
-        FileOperations::Result report;
-        report.detail = tr("Document list synchronization unconfirmed", "Synchronizacja listy niepotwierdzona");
-        report.report = {job->destination->path, job->message, tr("Check the published list before saving again.", "Sprawdź opublikowaną listę przed ponownym zapisem.")};
-        return show_report(std::move(report), {});
+    if (job->cancelled && !job->pending_export) return paste_status(job->exporting ? tr("Export cancelled.", "Eksport anulowany.") : tr("Import cancelled.", "Import anulowany."));
+    if (job->recovery) return show_manifest_recovery(job);
+    if (job->sync_failed || job->pending_export) {
+        return dialog_->present(tr("Check pending project export", "Sprawdź oczekujący eksport projektu"), job->message + "\n" + FileOperations::encode_path(job->destination->path),
+            tr("Recovery…", "Odzyskiwanie…"), [this] { recover_manifest(); });
     }
     if (job->save_error) {
         return dialog_->present(tr("List not saved", "Lista niezapisana"), job->message + "\n" + job->destination->path,
@@ -8643,6 +8725,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
     if (!trash && !collection_) add(hidden_btn_.get());
     add(terminal_btn_.get());
     if (!context) {
+        if (!manifest_) add(&recover_list_);
         history_action_.set_enabled(!executor_.active() && !waiting_);
         add(&history_action_);
         add(new_window_.get());
