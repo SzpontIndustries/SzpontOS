@@ -112,7 +112,7 @@ struct Directory {
     bool publish(const std::string &from, const char *to, const file_version_t &source,
                  const file_version_t *destination = nullptr, const std::string *session = nullptr,
                  const file_version_t *lease = nullptr, const RecoveryStore *intent = nullptr,
-                 const std::vector<Relocation> *moves = nullptr, const struct stat *split_parent = nullptr) const {
+                 const std::vector<Relocation> *moves = nullptr, const struct stat *guarded_parent = nullptr) const {
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
             // Bind the entire mapping to the same namespace epoch as rename.
@@ -122,7 +122,7 @@ struct Directory {
             }
             file_version_t current{}, locked{};
             if (!valid() || fversion(fd, &current) || !same_generation(current, id) || (intent && !intent->current_intent()) ||
-                (split_parent && !same_folder_metadata(path, *split_parent)) ||
+                (guarded_parent && !same_folder_metadata(path, *guarded_parent)) ||
                 (session && (!lease || !private_folder() || szpont_lversion(session->c_str(), &locked) ||
                              !same_version(locked, *lease)))) {
                 errno = EAGAIN;
@@ -169,7 +169,15 @@ Inspection Document::inspect() const {
     struct stat current {};
     file_version_t observed {};
     auto state = open_snapshot(path, fd, current, observed);
-    if (state == FileResult::Missing) return {DiskChange::Deleted};
+    if (state == FileResult::Missing) {
+        file_version_t leaf{};
+        if (!attached(directory, parent)) return {DiskChange::Folder};
+        if (access(directory.c_str(), X_OK) || !szpont_lversion(path.c_str(), &leaf) || errno != ENOENT)
+            return {DiskChange::Unavailable};
+        if (!S_ISDIR(parent_info.identity.st_mode) || !same_folder_metadata(directory, parent_info.identity) ||
+            !attached(directory, parent)) return {DiskChange::Folder};
+        return {DiskChange::Deleted};
+    }
     if (state != FileResult::Ok) return {DiskChange::Unavailable};
     close(fd);
     if (!same_folder_metadata(directory, parent_info.identity)) return {DiskChange::Folder};
@@ -301,7 +309,7 @@ bool report_conflict(Conflict conflict, Phase phase, std::string &error) {
     const char *reason;
     switch (conflict) {
     case Conflict::Deleted:
-        error = "The file was deleted. Use Save as to recover your edits.";
+        error = opened ? "File deleted. Choose Recreate or save a copy." : "Destination deleted. Choose it again.";
         reason = "file deleted on disk";
         break;
     case Conflict::Unavailable:
@@ -409,8 +417,8 @@ StoreResult reconcile(const Directory &dir, const Publication &attempt, std::str
         return StoreResult::SyncPending;
     }
     if (!matches(stage)) return StoreResult::InspectPending;
-    if (attempt.split_parent && (!same_folder_metadata(dir.path, *attempt.split_parent) ||
-        access(target.path.c_str(), W_OK) || access(dir.path.c_str(), W_OK | X_OK))) {
+    if (attempt.guarded_parent && (!same_folder_metadata(dir.path, *attempt.guarded_parent) ||
+        (attempt.splits_link() && access(target.path.c_str(), W_OK)) || access(dir.path.c_str(), W_OK | X_OK))) {
         error = "Folder changed or write access denied. Retry Save or save a copy.";
         return StoreResult::InspectPending;
     }
@@ -1014,7 +1022,7 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
         if (reconcile(dir, *attempt, error) != StoreResult::NotPublished) return StoreResult::InspectPending;
         bool renamed = dir.publish(attempt->temporary, target.path.c_str(), attempt->staged,
                                    target.state == FileResult::Ok ? &target.version : nullptr, nullptr, nullptr, &store,
-                                   nullptr, attempt->split_parent ? &*attempt->split_parent : nullptr);
+                                   nullptr, attempt->guarded_parent ? &*attempt->guarded_parent : nullptr);
         int cause = errno;
         state = reconcile(dir, *attempt, error);
         if (!renamed && state == StoreResult::NotPublished)
@@ -1043,13 +1051,19 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
 }
 
 StoreResult Document::save(const Destination &target, const Buffer &buffer, std::string &error,
-                           RecoveryStore &store, bool rescue, bool split_link, FileJob *batch_job) {
+                           RecoveryStore &store, bool rescue, bool split_link, FileJob *batch_job, bool recreate) {
     error.clear();
     if (preview) {
         error = "Read-only preview. Export a selection to a new file.";
         return StoreResult::Rejected;
     }
     Directory dir(folder(target.path));
+    if (recreate && (rescue || split_link || batch_job || unresolved || sync_pending || path.empty() ||
+        path != target.path || target.state != FileResult::Missing || !same_generation(parent, target.parent) ||
+        inspect().change != DiskChange::Deleted || access(dir.path.c_str(), W_OK | X_OK))) {
+        error = "Name no longer free, folder changed or access denied. Buffer kept.";
+        return StoreResult::Conflict;
+    }
     if (split_link && (rescue || unresolved || sync_pending || path != target.path ||
         target.state != FileResult::Ok || !same_version(parent, dir.id) || !same_version(parent, target.parent) ||
         !S_ISDIR(parent_info.identity.st_mode) || !same_folder_metadata(dir.path, parent_info.identity) ||
@@ -1074,7 +1088,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         error = "Folder changed or unavailable. Use Save as to choose a new location.";
         return StoreResult::Conflict;
     }
-    if (target.path == path) {
+    if (target.path == path && !recreate) {
         const bool sync_only = sync_pending && (publication_barrier || text == saved);
         auto conflict = classify(target, saved, &identity, sync_only);
         if (split_link && conflict == Conflict::MultipleLinks)
@@ -1108,7 +1122,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     auto attempt = std::make_shared<Publication>();
     auto result = prepare_file(dir, target, text, buffer, *attempt, error);
     if (result != StoreResult::NotPublished) return result;
-    if (split_link) attempt->split_parent = parent_info.identity;
+    if (split_link || recreate) attempt->guarded_parent = parent_info.identity;
     if (rescue) {
         if (batch_job && !batch_job->batch->stage_copy(*batch_job, *attempt, error)) {
             dir.publish(attempt->temporary, nullptr, attempt->staged);
@@ -1221,7 +1235,7 @@ struct SaveIntent {
     char suffix[6];
 };
 
-// R9 adds the approved parent to a split intent. R8 never authorizes
+// R9 pins the approved parent for a split or a missing name. R8 never authorizes
 // replacing a shared inode, even if a malformed record claims otherwise.
 constexpr size_t intent_limit = sizeof(struct stat) + sizeof(SaveIntent) + 4096 + 3 * SzpontUI::max_text_bytes;
 bool valid_name(const std::string &name);
@@ -1251,7 +1265,7 @@ bool encode_intent(std::string &payload, const Publication &p, const file_versio
     h.written = p.written;
     std::memcpy(h.suffix, p.temporary.data() + prefix.size(), sizeof(h.suffix));
     std::string bytes;
-    if (p.split_parent) bytes.append(reinterpret_cast<const char *>(&*p.split_parent), sizeof(struct stat));
+    if (p.guarded_parent) bytes.append(reinterpret_cast<const char *>(&*p.guarded_parent), sizeof(struct stat));
     bytes.append(reinterpret_cast<const char *>(&h), sizeof(h));
     bytes += p.target.path;
     bytes += p.target.before;
@@ -1263,11 +1277,11 @@ bool encode_intent(std::string &payload, const Publication &p, const file_versio
 }
 
 bool decode_intent(std::string &payload, Document &doc, const file_version_t &directory,
-                   const file_version_t &lease, bool split_link) {
+                   const file_version_t &lease, bool guarded) {
     auto p = std::make_shared<Publication>();
-    if (split_link) {
+    if (guarded) {
         if (payload.size() < sizeof(struct stat)) return false;
-        auto &parent = p->split_parent.emplace();
+        auto &parent = p->guarded_parent.emplace();
         std::memcpy(&parent, payload.data(), sizeof(parent));
         if (!S_ISDIR(parent.st_mode)) return false;
         payload.erase(0, sizeof(parent));
@@ -1294,10 +1308,10 @@ bool decode_intent(std::string &payload, Document &doc, const file_version_t &di
     if (target.state == FileResult::Ok) {
         if (h.expected.filesystem != h.parent.filesystem || same_generation(h.expected, h.staged) ||
             !S_ISREG(h.original.st_mode) || h.original.st_size != off_t(h.before) ||
-            replacement_conflict(h.original, split_link) != Conflict::None ||
+            replacement_conflict(h.original, guarded) != Conflict::None ||
             !same_ownership(h.original, h.written) || h.original.st_mode != h.written.st_mode ||
             same_file(h.original, h.written)) return false;
-    } else if (split_link || h.before || !h.archived) return false;
+    } else if (h.before || !h.archived) return false;
     target.before = payload.substr(sizeof(h) + h.name, h.before);
     p->contents = payload.substr(sizeof(h) + h.name + h.before, h.contents);
     p->temporary = folder(target.path) + "/.szpontedit-" + std::string(h.suffix, sizeof(h.suffix));
@@ -3515,7 +3529,7 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
     std::memcpy(h.magic, recovery_magic, sizeof(h.magic));
     // R5 retains a mandatory sync-only retry even if the recovered buffer
     // already contains edits newer than the published snapshot.
-    h.magic[7] = !doc.unresolved ? '7' : doc.unresolved->split_parent ? '9' : '8';
+    h.magic[7] = !doc.unresolved ? '7' : doc.unresolved->guarded_parent ? '9' : '8';
     if (review_ && same_version(review_->versions.base, doc.version) && review_->versions.path == fingerprint(doc.path)) {
         const auto &parts = review_->parts;
         if (parts.size() > ConflictReview::limit || review_->active >= parts.size())
@@ -6366,6 +6380,12 @@ void FileJob::run() {
     }
     case Operation::Save:
         if (base->preview) { error = "Read-only preview. Export the selection instead."; break; }
+        if (recreate && (!external || external->change != DiskChange::Deleted || path != base->path ||
+                         automatic || batch || nano || selection || copy || reviewed || target || split_link)) {
+            error = "Review the missing file again (Ctrl+F7).";
+            result = StoreResult::Conflict;
+            break;
+        }
         if (split_link && (!reviewed || automatic || batch || selection || copy || target ||
                            !base->same_identity(*reviewed) || base->sync_pending)) {
             error = "Review the linked document again (F7).";
@@ -6459,7 +6479,7 @@ void FileJob::run() {
             }
         } else document = *base;
         if (batch && !batch->bind_revision(*this)) break;
-        result = document.save(*target, buffer, error, *store, rescue, split_link, batch ? this : nullptr);
+        result = document.save(*target, buffer, error, *store, rescue, split_link, batch ? this : nullptr, recreate);
         if (batch) {
             if (result == StoreResult::Saved) batch->complete(*this);
             else if (!rescue && (result == StoreResult::SyncPending || result == StoreResult::InspectPending)) {

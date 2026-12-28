@@ -140,9 +140,10 @@ struct Publication {
     unsigned long boot{};
     Encoding previous{Encoding::Utf8};
     bool archived{};
-    // Only a confirmed split carries the reviewed parent metadata. The exact
-    // name, version, bytes and original link count are in target.
-    std::optional<struct stat> split_parent{};
+    // A guarded missing target is a recreation; an existing one is a link split.
+    std::optional<struct stat> guarded_parent{};
+    bool splits_link() const { return guarded_parent && target.state == FileResult::Ok; }
+    bool recreates() const { return guarded_parent && target.state == FileResult::Missing; }
 };
 
 struct PageMark {
@@ -192,12 +193,16 @@ struct Document {
 
     bool dirty(const Buffer &buffer) const;
     bool can_autosave() const;
+    bool can_recreate(const Inspection &disk) const {
+        return disk.change == DiskChange::Deleted && !path.empty() && !preview && !unresolved && !sync_pending;
+    }
     bool same_identity(const Document &other) const;
     Inspection inspect() const;
     Inspection follow_move(const Document &source, const file_version_t &destination_parent,
                            const SzpontUI::FilePicker::OpenFile *picked, std::string &error);
     StoreResult save(const Destination &target, const Buffer &buffer, std::string &error,
-                     RecoveryStore &store, bool rescue, bool split_link, FileJob *batch_job = nullptr);
+                     RecoveryStore &store, bool rescue, bool split_link, FileJob *batch_job = nullptr,
+                     bool recreate = false);
 };
 
 struct SessionBase {
@@ -521,6 +526,7 @@ struct FileJob {
     size_t batch_index{};
     std::string batch_error;
     bool copy{false}, confirm{false}, automatic{false}, rescue{false};
+    bool recreate{false};
     bool nano{}; // Bound save, reload or three-way comparison for the handoff.
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;

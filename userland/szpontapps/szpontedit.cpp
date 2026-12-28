@@ -1225,7 +1225,7 @@ public:
 
 class DiskReview final : public Widget {
 public:
-    enum Action { Skip, Reload, Keep, Compare, Merge, Copy };
+    enum Action { Skip, Reload, Keep, Compare, Merge, Copy, Recreate };
     struct Row {
         unsigned long owner, generation, revision, watch;
         std::shared_ptr<const Document> base;
@@ -1242,6 +1242,7 @@ public:
             if (base->preview || disk.change == DiskChange::Unchanged) return false;
             if (a == Copy) return true;
             if (base->unresolved || base->sync_pending) return false;
+            if (a == Recreate) return base->can_recreate(disk);
             if (a == Keep) return true;
             if (!disk.version.filesystem) return false;
             return a != Reload || (!dirty && (disk.change == DiskChange::Contents || disk.change == DiskChange::Metadata));
@@ -1255,7 +1256,7 @@ public:
 
     DiskReview() : Widget("DiskReview") {
         add_child(list);
-        for (auto a : {Reload, Keep, Compare, Merge, Copy, Skip}) {
+        for (auto a : {Reload, Keep, Compare, Merge, Copy, Recreate, Skip}) {
             auto button = std::make_shared<Button>(label(a));
             add_child(button);
             buttons.push_back(button);
@@ -1298,12 +1299,13 @@ public:
     }
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
-        int h = ThemeManager::instance().control_height(), gap = ui_px(5), w = (width() - gap * 5) / 4;
+        int h = ThemeManager::instance().control_height(), gap = ui_px(5);
         int y = height() - 2 * (h + gap);
         list->set_bounds({gap, h, width() - 2 * gap, std::max(1, y - h - gap)});
-        for (int i = 0; i < 8; ++i) {
-            auto b = i == 7 ? cancel : i == 6 ? apply : buttons[i];
-            b->set_bounds({gap + i % 4 * (w + gap), y + i / 4 * (h + gap), w, h});
+        for (int i = 0; i < 9; ++i) {
+            auto b = i == 8 ? cancel : i == 7 ? apply : buttons[i];
+            int columns = i < 5 ? 5 : 4, w = (width() - gap) / columns - gap;
+            b->set_bounds({gap + i % 5 * (w + gap), y + i / 5 * (h + gap), w, h});
         }
     }
     void on_paint(Painter &p) override {
@@ -1317,12 +1319,12 @@ public:
 private:
     std::vector<std::shared_ptr<Button>> buttons;
     static const char *label(Action a) {
-        static const char *names[] = {"Skip", "Reload", "Keep local", "Compare", "Merge", "Save copy…"};
+        static const char *names[] = {"Skip", "Reload", "Keep local", "Compare", "Merge", "Save copy…", "Recreate"};
         return names[a];
     }
     void controls(int i) {
         for (size_t n = 0; n < buttons.size(); ++n)
-            buttons[n]->set_enabled(size_t(i) < rows.size() && rows[i].allows(Action((n + 1) % 6)));
+            buttons[n]->set_enabled(size_t(i) < rows.size() && rows[i].allows(Action((n + 1) % buttons.size())));
     }
     void choose(Action a) {
         size_t i = list->selected();
@@ -1575,7 +1577,7 @@ public:
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), history_(budget), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
-                 default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
+                 default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, recreate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_host_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
         text_host_->add_child(text_);
@@ -1640,6 +1642,8 @@ public:
         cr_->on_click.connect([this]() { convert(Buffer::cr); });
         save_->set_style(ButtonStyle::Primary);
         keep_->set_visible(false);
+        recreate_->set_visible(false);
+        recreate_->on_click.connect([this]() { recreate(); });
         locate_->set_visible(false);
         locate_->on_click.connect([this]() {
             if (observed_.change == DiskChange::Folder) tabs_.locate_folder(*this);
@@ -1944,7 +1948,9 @@ public:
         auto label = item->path.empty() ? "Untitled" : display_path(item->path);
         if (intent) {
             label = display_path(intent->target.path);
-            label += intent->split_parent && item->snapshot->publication == StoreResult::NotPublished ?
+            label += intent->recreates() && item->snapshot->publication == StoreResult::NotPublished ?
+                     "\nSave recreates the file only if the name is free." :
+                     intent->splits_link() && item->snapshot->publication == StoreResult::NotPublished ?
                      "\nSave finishes the approved split." :
                      item->snapshot->publication == StoreResult::SyncPending ? "\nSave retries folder sync only." :
                      item->snapshot->publication == StoreResult::NotPublished ? "\nSave finishes the prepared revision." :
@@ -2039,7 +2045,10 @@ public:
         case DiskChange::Unchanged: notice({}); break;
         case DiskChange::Contents: notice("File contents changed on disk."); break;
         case DiskChange::Replaced: notice("File replaced on disk."); break;
-        case DiskChange::Deleted: notice("File moved or deleted."); break;
+        case DiskChange::Deleted:
+            notice(document_->can_recreate(current) ? "File missing. Recreate from this buffer or locate the original."
+                   : "File missing. Check the pending save or save a copy.");
+            break;
         case DiskChange::Unavailable: notice("File unavailable or access denied."); break;
         case DiskChange::Metadata: notice("File metadata changed on disk."); break;
         case DiskChange::Folder: notice("Folder moved or replaced. Locate folder (Ctrl+Shift+L)."); break;
@@ -2179,6 +2188,7 @@ public:
             } else notice_rect_ = {pad, y, available, row};
             locate_->set_bounds({width() - pad - 4 * w - 3 * gap, y, w, row});
             compare_->set_bounds({width() - pad - 3 * w - 2 * gap, y, w, row});
+            recreate_->set_bounds({width() - pad - 3 * w - 2 * gap, y, w, row});
             keep_->set_bounds({width() - pad - 2 * w - gap, y, w, row});
             copy_->set_bounds({width() - pad - w, y, w, row});
             y += row + gap;
@@ -3208,7 +3218,9 @@ private:
         notice_ = std::move(message);
         locate_->set_text(observed_.change == DiskChange::Folder ? "Folder…" : "Locate…");
         locate_->set_visible(missing && !notice_.empty() && !document_->path.empty());
-        compare_->set_visible(reviewable && !notice_.empty() && !document_->path.empty());
+        const bool can_recreate = !notice_.empty() && document_->can_recreate(observed_);
+        recreate_->set_visible(can_recreate);
+        compare_->set_visible(!can_recreate && reviewable && !notice_.empty() && !document_->path.empty());
         keep_->set_visible(!document_->preview && !notice_.empty());
         copy_->set_visible(!document_->preview && !notice_.empty());
         arrange(bounds());
@@ -4103,6 +4115,16 @@ private:
         else save_to(document_->path, after);
     }
 
+    void recreate() {
+        if (closing_ || saving_ || modal() || !document_->can_recreate(observed_)) return;
+        // Even a previously clean buffer may now be the only remaining copy.
+        kept_local_ = true;
+        title();
+        cancel_recovery();
+        publish();
+        save_to(document_->path, Transition::Idle, false, nullptr, false, false, observed_);
+    }
+
     void save_to(const std::string &destination, Transition after, bool copy = false,
                  const FilePicker::SaveTarget *selection = nullptr, bool automatic = false, bool prepared = false,
                  std::optional<Inspection> external = {}) {
@@ -4115,6 +4137,7 @@ private:
         job->buffer = prepared ? document_->unresolved->submitted : buffer_;
         job->copy = copy;
         job->external = external;
+        job->recreate = external && external->change == DiskChange::Deleted && !copy;
         if (external && copy) job->rescue = true;
         job->nano = after == Transition::Nano;
         job->automatic = automatic;
@@ -4192,7 +4215,8 @@ private:
             reconcile_format();
             monitor_document();
             const auto &intent = job->base->unresolved;
-            bool split = job->split_link || (intent && intent->split_parent);
+            bool split = job->split_link || (intent && intent->splits_link());
+            bool recreated = job->recreate || (intent && intent->recreates());
             if (split) tabs_.link_split(id_, intent ? intent->target : *job->target);
             title();
             cancel_recovery();
@@ -4221,7 +4245,7 @@ private:
                 if (pending.action != Transition::Idle && dirty()) return transition(pending.action);
                 schedule_autosave();
                 status(dirty() ? "Earlier revision saved. New edits are unsaved." : split ? "Independent copy saved. Other links unchanged." :
-                       job->automatic ? "Autosaved" : "Saved");
+                       recreated ? "File recreated" : job->automatic ? "Autosaved" : "Saved");
             } else {
                 status(job->error, job->result != StoreResult::SyncedEarlier);
                 if (pending.action == Transition::Window || pending.action == Transition::Close)
@@ -4246,7 +4270,9 @@ private:
                 notice("Hard links: review (F7) to save independently under this name.");
                 status(job->error, true);
             } else if (job->result == StoreResult::Conflict) {
-                if (job->path == document_->path) notice("Save conflict. Review changes (F7).");
+                if (job->path == document_->path && document_->can_recreate(observed_))
+                    notice("File missing. Choose Recreate or save a copy.");
+                else if (job->path == document_->path) notice("Save conflict. Review changes (F7).");
                 else notice("Destination changed. Choose another name.", false);
                 status("Save conflict: " + job->error, true);
             } else status(job->error, true);
@@ -4524,6 +4550,7 @@ private:
     std::shared_ptr<Button> reload_{std::make_shared<Button>("Reload")};
     std::shared_ptr<Button> keep_{std::make_shared<Button>("Keep buffer")};
     std::shared_ptr<Button> locate_{std::make_shared<Button>("Locate…")};
+    std::shared_ptr<Button> recreate_{std::make_shared<Button>("Recreate")};
     std::shared_ptr<Button> compare_{std::make_shared<Button>("Review (F7)")};
     std::shared_ptr<Button> pair_{std::make_shared<Button>("Compare (Shift+F7)")};
     std::shared_ptr<Button> versions_{std::make_shared<Button>("Versions (F9)")};
@@ -4690,6 +4717,10 @@ void EditorTabs::finish_disk(bool apply) {
         }
         if (row.action == DiskReview::Compare || row.action == DiskReview::Merge) {
             comparisons_.push_back(std::move(row));
+            continue;
+        }
+        if (row.action == DiskReview::Recreate) {
+            tab->recreate();
             continue;
         }
         if (row.action == DiskReview::Copy) {
