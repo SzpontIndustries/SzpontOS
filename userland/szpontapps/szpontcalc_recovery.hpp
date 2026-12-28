@@ -4,6 +4,7 @@
 #pragma once
 
 #include "szpontcalc_history_codec.hpp"
+#include "szpontcalc_numbers.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
 #include <cstdlib>
 #include <cstring>
@@ -64,7 +65,9 @@ struct Snapshot {
         text(target.path);
         version(target.parent);
         version(target.version.value_or(file_version_t{}));
-        text(input);
+        auto cached = input;
+        if (!edited) canonicalize(cached, true);
+        text(cached);
         put(records.size());
         if (row_input) {
             if (!edited || review || row_input->index >= records.size()) return {};
@@ -138,6 +141,8 @@ struct Snapshot {
             !version(target.parent) || !version(source) || !text(input) || !get(count) || count > max_rows)
             return false;
         edited = flags & 1;
+        // Unfinished edits are verbatim; committed input is a result cache.
+        if (!edited) canonicalize(input, true);
         pending_sync = flags & 2;
         if (flags & 16) {
             size_t index, insert;
@@ -150,9 +155,13 @@ struct Snapshot {
             target.version = source;
         } else if (pending_sync || source.filesystem) return false;
         auto read_row = [&](Record &r) {
-            return text(r.expression) && text(r.result) && get(r.corrected_line) &&
-                   !r.expression.empty() && r.expression.find_first_of("\r\n=") == std::string::npos &&
-                   !r.result.empty() && r.result.find_first_not_of("0123456789.eE+-") == std::string::npos;
+            if (!text(r.expression) || !text(r.result) || !get(r.corrected_line) ||
+                r.expression.empty() || r.expression.find_first_of("\r\n=") != std::string::npos ||
+                r.result.empty() || r.result.find_first_not_of("0123456789.eE+-") != std::string::npos) return false;
+            // Older drafts kept the typed separator. Normalize before the
+            // history replay checks, including both sides of every edit.
+            canonicalize(r.expression, true);
+            return true;
         };
         for (size_t i = 0; i < count; ++i) {
             Record r;
@@ -166,6 +175,7 @@ struct Snapshot {
                 if (!text(expression) || expression.empty() || expression.size() > remaining ||
                     expression.find_first_of("\r\n=") != std::string::npos) return false;
                 remaining -= expression.size();
+                canonicalize(expression, true);
                 out.push_back(std::move(expression));
             }
             return true;
@@ -184,6 +194,7 @@ struct Snapshot {
                         std::string expression;
                         if (!text(expression) || expression.empty() ||
                             expression.find_first_of("\r\n=") != std::string::npos) return false;
+                        canonicalize(expression, true);
                         out.push_back(std::move(expression));
                     }
                     return true;

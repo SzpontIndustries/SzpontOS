@@ -20,7 +20,13 @@ using namespace SzpontUI;
 
 namespace {
 
-std::string format_result(double value) {
+using CalcDocument::canonicalize;
+using CalcDocument::decimal;
+using CalcDocument::display;
+using CalcDocument::format_result;
+
+// Only for authenticating cached results in pre-roundtrip drafts.
+std::string legacy_result(double value) {
     // SzpontOS printf uses fixed-point conversion for %g as well. Keep its
     // integer part in range and avoid rounding tiny nonzero results to zero.
     int scale = 0;
@@ -42,44 +48,12 @@ std::string format_result(double value) {
     return mantissa + (scale ? "e" + std::to_string(scale) : exponent);
 }
 
-// Validate before strtod: the native converter also accepts bare dots and
-// incomplete exponents, and performs work proportional to the exponent.
-bool decimal(const char *start, const char *&end, double &value) {
-    auto p = start;
-    if (*p == '+' || *p == '-') ++p;
-    auto digit = [&] { return *p >= '0' && *p <= '9'; };
-    bool digits = digit();
-    while (digit()) ++p;
-    if (*p == '.') {
-        ++p;
-        digits = digits || digit();
-        while (digit()) ++p;
-    }
-    if (!digits) return false;
-    if (*p == 'e' || *p == 'E') {
-        ++p;
-        if (*p == '-' || *p == '+') ++p;
-        if (!digit()) return false;
-        int exponent = 0;
-        while (digit()) {
-            exponent = exponent * 10 + (*p++ - '0');
-            if (exponent > 324) return false;
-        }
-    }
-    char *tail = nullptr;
-    errno = 0;
-    value = strtod(start, &tail);
-    end = tail;
-    return tail == p && errno != ERANGE && std::isfinite(value);
-}
-
 class Expression {
 public:
-    explicit Expression(std::string text) : text_(std::move(text)) {
+    explicit Expression(std::string text, bool legacy = false) : text_(std::move(text)), legacy_(legacy) {
         // Keep annotations in the record, but evaluate only the arithmetic.
         if (auto note = text_.find('#'); note != text_.npos && text_.find('=') == text_.npos)
             text_.resize(note);
-        for (auto &c : text_) if (c == ',') c = '.';
     }
 
     bool evaluate(double &result) {
@@ -148,6 +122,7 @@ private:
             const char *start = text_.c_str() + position_;
             const char *end = start;
             if (!decimal(start, end, result)) error_ = "Invalid or out-of-range number.";
+            else if (legacy_) result = strtod(start, nullptr);
             position_ += static_cast<size_t>(end - start);
         } else error_ = "Enter a valid expression.";
         while (error_.empty() && peek() == '%') { ++position_; result /= 100; }
@@ -156,6 +131,7 @@ private:
 
     std::string text_, error_;
     size_t position_{0};
+    bool legacy_;
 };
 
 struct Worksheet : CalcDocument::Snapshot {
@@ -173,6 +149,7 @@ struct Worksheet : CalcDocument::Snapshot {
         if (split == std::string::npos && !allow_expression) return "Expected expression = result.";
         row.expression = text.substr(0, split);
         row.expression.erase(row.expression.find_last_not_of(" \t") + 1);
+        if (!canonicalize(row.expression, !allow_expression)) return "Expected digits after decimal separator.";
         Expression parser(row.expression);
         double value;
         if (!parser.evaluate(value)) return parser.error();
@@ -183,6 +160,7 @@ struct Worksheet : CalcDocument::Snapshot {
         auto saved = text.substr(split + 1);
         saved.erase(0, saved.find_first_not_of(" \t"));
         saved.erase(saved.find_last_not_of(" \t") + 1);
+        if (!canonicalize(saved)) return "Invalid saved result.";
         const char *tail = nullptr;
         double number;
         if (!decimal(saved.c_str(), tail, number) || *tail) return "Invalid saved result.";
@@ -210,7 +188,7 @@ struct Worksheet : CalcDocument::Snapshot {
                 data.add(line, {std::move(text), {}}, std::move(error));
             } else if (row.corrected_line) {
                 auto saved = text.find_first_not_of(" \t", text.find('=') + 1);
-                auto label = "Mismatch · calculated " + row.result + " · pasted " + text.substr(saved, 48);
+                auto label = "Mismatch · calculated " + display(row.result) + " · pasted " + text.substr(saved, 48);
                 if (text.size() - saved > 48) label += "…";
                 data.add(line, std::move(row), std::move(label));
             } else data.add(line, std::move(row));
@@ -339,7 +317,7 @@ public:
         });
         copy_rows_->on_click.connect([this] { copy_history(); });
         paste_rows_->on_click.connect([this] { paste_history(); });
-        input_->set_placeholder("Enter an expression, e.g. 3 * 12 # Łódź");
+        input_->set_placeholder("Enter an expression, e.g. " + display("3.5 * 12 # Łódź"));
         input_->on_return_pressed.connect([this](const std::string &) { calculate(); });
         input_->on_text_changed.connect([this](const std::string &) { input_changed(); });
         history_->on_activated.connect([this](int index) {
@@ -347,18 +325,18 @@ public:
             if (sheet_.edited) return report("Finish or cancel the current input first.");
             if (index < 0 || static_cast<size_t>(index) >= sheet_.records.size()) return;
             result_ = sheet_.records[sheet_.records.size() - 1 - index].result;
-            input_->set_text(result_);
+            input_->set_text(display(result_));
             input_->set_focus();
             error_.clear();
             checkpoint();
             update();
         });
         copy_->on_click.connect([this]() {
-            if (!result_.empty() && window()) X11Backend::instance().copy_text(window()->backend_handle(), result_);
+            if (!result_.empty() && window()) X11Backend::instance().copy_text(window()->backend_handle(), display(result_));
         });
         copy_->set_enabled(false);
         for (const char *symbol : {"C", "(", ")", "⌫", "7", "8", "9", "÷", "4", "5", "6", "×",
-                                   "1", "2", "3", "−", "0", ".", "%", "+", "="}) {
+                                   "1", "2", "3", "−", "0", CalcDocument::polish_numbers() ? "," : ".", "%", "+", "="}) {
             auto button = std::make_shared<Button>(symbol);
             keys_.push_back(button);
             add_child(button);
@@ -557,7 +535,7 @@ protected:
             return;
         }
         Rect state{pad, input_->bounds().bottom() + ui_px(3), width() - 2 * pad, ui_px(30)};
-        auto status = error_.empty() ? result_ : error_;
+        auto status = error_.empty() ? display(result_) : error_;
         if (sheet_.row_input) {
             auto edit = *sheet_.row_input;
             status = (edit.insert ? "Insert before row " : "Edit row ") + std::to_string(edit.index + 1) +
@@ -707,8 +685,8 @@ private:
         for (auto it = sheet_.records.rbegin(); it != sheet_.records.rend(); ++it) {
             auto prefix = it->corrected_line ? "! L" + std::to_string(it->corrected_line) + " · " : "";
             auto detail = it->expression.size() > 256 ? it->expression.substr(0, 256) + "…" : it->expression;
-            rows.push_back({std::to_string(sheet_.records.size() - rows.size()) + " · " + prefix + it->result,
-                            std::move(detail), {}});
+            rows.push_back({std::to_string(sheet_.records.size() - rows.size()) + " · " + prefix + display(it->result),
+                            display(std::move(detail)), {}});
         }
         history_->set_entries(std::move(rows), true);
         size_t selection = sheet_.row_input ? sheet_.row_input->index : sheet_.selection;
@@ -745,6 +723,7 @@ private:
         bind_watch();
         result_ = sheet_.records.empty() ? "" :
             sheet_.records[std::min(sheet_.selection, sheet_.records.size() - 1)].result;
+        if (!sheet_.edited) sheet_.input = display(sheet_.input);
         input_->set_text(sheet_.input);
         error_.clear();
         refresh_history();
@@ -913,19 +892,19 @@ private:
             size_t cursor = 0, changes = 0;
             auto unchanged = [&](size_t end) {
                 while (cursor < end) {
-                    rows.push_back({"Unchanged · " + now[cursor], {}, {}});
+                    rows.push_back({"Unchanged · " + display(now[cursor]), {}, {}});
                     ++cursor;
                 }
             };
             for (const auto &edit : CalcDocument::edits(now, saved)) {
                 unchanged(edit.first);
-                auto current = edit.first == edit.end ? "(absent)" : now[edit.first];
+                auto current = edit.first == edit.end ? "(absent)" : display(now[edit.first]);
                 if (edit.replacement.empty()) {
                     rows.push_back({"Saved: (absent)", "Local: " + current, {}});
                     ++changes;
                 }
                 for (const auto &value : edit.replacement) {
-                    rows.push_back({"Saved: " + value, "Local: " + current, {}});
+                    rows.push_back({"Saved: " + display(value), "Local: " + current, {}});
                     ++changes;
                 }
                 cursor = edit.end;
@@ -1157,8 +1136,8 @@ private:
             if (snapshot.pending_sync) detail += " · retry Save";
             if (snapshot.row_input) detail += (snapshot.row_input->insert ? " · insert before " : " · edit row ") +
                                              std::to_string(snapshot.row_input->index + 1);
-            if (!snapshot.input.empty()) detail += " · " + snapshot.input;
-            else if (!snapshot.records.empty()) detail += " · " + snapshot.records.back().expression;
+            if (!snapshot.input.empty()) detail += " · " + (snapshot.edited ? snapshot.input : display(snapshot.input));
+            else if (!snapshot.records.empty()) detail += " · " + display(snapshot.records.back().expression);
             if (detail.size() > 128) detail.resize(Utf8::previous(detail, 128));
             entries.push_back({label, detail, {}});
             candidates.push_back(std::move(file));
@@ -1182,7 +1161,9 @@ private:
             if (!lease.acquire(file, snapshot)) return [this] { report("Draft changed or in use. Refresh Drafts."); };
             auto valid = [](const CalcDocument::Record &row) {
                 double value;
-                return Expression(row.expression).evaluate(value) && format_result(value) == row.result;
+                if (!Expression(row.expression).evaluate(value)) return false;
+                if (format_result(value) == row.result) return true;
+                return Expression(row.expression, true).evaluate(value) && legacy_result(value) == row.result;
             };
             if (!std::all_of(snapshot.records.begin(), snapshot.records.end(), valid))
                 return [this] { report("Invalid draft calculation. Draft kept."); };
@@ -1403,6 +1384,8 @@ private:
                                                 sheet_.records[i].result : "(absent)";
                 std::string other = has_disk ? disk[j] : "(absent)";
                 if (local == other) return;
+                local = display(std::move(local));
+                other = display(std::move(other));
                 // Keep the first changed token visible even for long expressions.
                 size_t prefix = 0;
                 while (prefix < std::min(local.size(), other.size()) && local[prefix] == other[prefix]) ++prefix;
@@ -1475,7 +1458,7 @@ private:
         const auto &part = plan_[part_];
         std::vector<ListEntry> entries;
         for (size_t i = part.first; i < part.end; ++i)
-            entries.push_back({"Base " + std::to_string(i + 1), (*sheet_.base)[i], {}});
+            entries.push_back({"Base " + std::to_string(i + 1), display((*sheet_.base)[i]), {}});
         auto add = [&](const char *label, const auto &rows, const auto &other) {
             if (rows.empty()) entries.push_back({label, "(deleted)", {}});
             for (size_t i = 0; i < rows.size(); ++i) {
@@ -1484,7 +1467,8 @@ private:
                     while (prefix < std::min(rows[i].size(), other[i].size()) && rows[i][prefix] == other[i][prefix])
                         ++prefix;
                 }
-                entries.push_back({label, prefix > 18 ? "…" + rows[i].substr(prefix - 12) : rows[i], {}});
+                auto detail = display(rows[i]);
+                entries.push_back({label, prefix > 18 ? "…" + detail.substr(prefix - 12) : std::move(detail), {}});
             }
         };
         add("Local", part.local, part.disk);
@@ -1514,7 +1498,8 @@ private:
             std::vector<ListEntry> entries;
             if (valid) {
                 for (const auto &row : next.records)
-                    entries.push_back({std::to_string(entries.size() + 1) + " · " + row.expression, "= " + row.result, {}});
+                    entries.push_back({std::to_string(entries.size() + 1) + " · " + display(row.expression),
+                                       "= " + display(row.result), {}});
                 if (entries.empty()) entries.push_back({"Empty worksheet", "All calculations removed", {}});
                 if (next.edited) entries.push_back({"Unfinished input (kept)", next.input, {}});
             } else entries.push_back({"Invalid or oversized merge", "Revise choices or save a local copy.", {}});
@@ -1884,7 +1869,8 @@ private:
                 checkpoint_pending_ = false;
                 draft_failed_ = status == BindingResult::RetrySync;
                 result_ = sheet_.input;
-                input_->set_text(result_);
+                sheet_.input = display(result_);
+                input_->set_text(sheet_.input);
                 error_.clear();
                 refresh_history();
             };
@@ -2215,7 +2201,7 @@ private:
         auto index = selected_row();
         if (!index) return report("Select a history row first.");
         sheet_.row_input = CalcDocument::RowInput{*index, insert};
-        input_->set_text(insert ? "" : sheet_.records[*index].expression);
+        input_->set_text(insert ? "" : display(sheet_.records[*index].expression));
         input_changed();
         input_->set_focus();
     }
@@ -2224,7 +2210,7 @@ private:
         sheet_.row_input.reset();
         sheet_.edited = false;
         result_ = sheet_.records.empty() ? "" : sheet_.records[std::min(index, sheet_.records.size() - 1)].result;
-        input_->set_text(result_);
+        input_->set_text(display(result_));
         error_.clear();
         checkpoint();
         refresh_history();
@@ -2283,6 +2269,7 @@ private:
         if (expression.empty()) return report("Enter an expression.");
         if (!Utf8::valid(expression) || expression.find_first_of("\r\n=") != std::string::npos)
             return report("Enter a single expression.");
+        if (!canonicalize(expression)) return report("Expected digits after decimal separator.");
         Expression parser(expression);
         double value;
         if (!parser.evaluate(value)) {

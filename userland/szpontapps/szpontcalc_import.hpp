@@ -79,10 +79,10 @@ struct SheetImport {
             }
             for (const auto &row : source.rows) {
                 bool skip = unique && !seen.insert(row.expression).second;
-                auto label = std::string(skip ? "Skip duplicate · " : "") + "= " + row.result;
+                auto label = std::string(skip ? "Skip duplicate · " : "") + "= " + display(row.result);
                 if (row.corrected_line) label += " · corrected L" + std::to_string(row.corrected_line);
                 label += " · " + name;
-                auto detail = row.expression;
+                auto detail = display(row.expression);
                 if (detail.size() > 256) {
                     detail.resize(SzpontUI::Utf8::previous(detail, 256));
                     detail += "…";

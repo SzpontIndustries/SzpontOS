@@ -23,8 +23,8 @@ struct TextTransfer {
     void add(size_t line, Record row, std::string error = {}) {
         if (row.result.empty()) ++invalid;
         else if (!error.empty()) ++mismatches;
-        auto label = std::to_string(line) + " · " + (error.empty() ? "= " + row.result : error);
-        auto detail = row.expression;
+        auto label = std::to_string(line) + " · " + (error.empty() ? "= " + display(row.result) : error);
+        auto detail = row.result.empty() ? row.expression : display(row.expression);
         if (detail.size() > 256) {
             detail.resize(SzpontUI::Utf8::previous(detail, 256));
             detail += "…";
@@ -161,10 +161,10 @@ inline std::string encode_text(const std::vector<Record> &rows, bool tsv) {
     std::string bytes;
     for (const auto &row : rows) {
         if (tsv) {
-            append_field(bytes, row.expression);
+            append_field(bytes, display(row.expression));
             bytes += '\t';
-            append_field(bytes, row.result);
-        } else bytes += row.expression + " = " + row.result;
+            append_field(bytes, display(row.result));
+        } else bytes += display(row.expression) + " = " + display(row.result);
         bytes += '\n';
     }
     return bytes;
@@ -217,6 +217,10 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
             if (tsv && saved.size() >= 2 && saved.front() == '"' && saved.back() == '"')
                 saved = saved.substr(1, saved.size() - 2);
         }
+        if (!canonicalize(expression) || !canonicalize(saved)) {
+            transfer.add(line, {std::move(text), {}}, "Expected digits after decimal separator.");
+            continue;
+        }
         Record row{std::move(expression), {}};
         auto diagnostic = calculate(row.expression, row.result);
         if (!diagnostic.empty()) row = {std::move(text), {}};
@@ -229,7 +233,7 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
             }
             if (normalized != row.result) {
                 row.corrected_line = line;
-                diagnostic = "Calculated " + row.result + " · file " + saved.substr(0, 48);
+                diagnostic = "Calculated " + display(row.result) + " · file " + display(saved.substr(0, 48));
                 if (saved.size() > 48) diagnostic += "…";
             }
         }
