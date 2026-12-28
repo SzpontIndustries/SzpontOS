@@ -384,16 +384,36 @@ int PngProof::copy(int input, int output, const std::atomic<bool> &cancelled, fi
     return verify(output, cancelled);
 }
 
-int stage_png(int fd, const std::string &bytes, PngSize size, const std::atomic<bool> &cancelled,
-              file_version_t &staged, PngProof &proof) {
-    Writer writer{fd, cancelled};
-    for (size_t at = 0; at < bytes.size(); at += idat_size) {
-        auto chunk = reinterpret_cast<const unsigned char *>(bytes.data() + at);
-        if (int error = writer.append(chunk, std::min<size_t>(idat_size, bytes.size() - at))) return error;
+int PreparedPng::stage(int fd, const std::atomic<bool> &cancelled, file_version_t &staged) const {
+    for (size_t at = 0; at < bytes.size();) {
+        if (cancelled) return ECANCELED;
+        auto n = write(fd, bytes.data() + at, std::min<size_t>(idat_size, bytes.size() - at));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n ? errno : EIO;
+        at += n;
     }
     if (fversion(fd, &staged) || fsync(fd)) return errno;
-    proof = {writer.length, uint32_t(writer.checksum)};
-    return proof.verify_png(fd, cancelled, size);
+    return proof.verify_png(fd, cancelled, dimensions);
+}
+
+int measure_png(std::shared_ptr<const PreparedPng> &result, size_t limit, const ImagePixels &image,
+                Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
+                const PngComparison *layout, const ImagePixels *reference) try {
+    auto png = std::make_shared<PreparedPng>();
+    if (int error = encode_png(png->bytes, limit, image, transform, region, cancelled, layout, reference))
+        return error;
+    png->dimensions = layout ? layout->dimensions(region.size, reference->oriented_size()) : region.size;
+    uLong crc = 0;
+    for (size_t at = 0; at < png->size(); at += idat_size) {
+        if (cancelled) return ECANCELED;
+        crc = crc32(crc, reinterpret_cast<const unsigned char *>(png->bytes.data() + at),
+                    std::min<size_t>(idat_size, png->size() - at));
+    }
+    png->proof = {int64_t(png->size()), uint32_t(crc)};
+    result = std::move(png);
+    return 0;
+} catch (const std::bad_alloc &) {
+    return ENOMEM;
 }
 
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,

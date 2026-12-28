@@ -635,6 +635,8 @@ private:
     void choose_export(std::function<void()> proceed = {}, std::shared_ptr<Transfer> transfer = {});
     void export_failed(Export &job, const std::string &reason);
     void review_export_space(const std::shared_ptr<Export> &job);
+    void pick_prepared_png(const std::shared_ptr<Export> &job,
+                           std::function<void(const SzpontUI::FilePicker::SaveTarget &)> accept);
     void resolve_sync(std::function<void()> proceed);
     void retry_sync(std::function<void()> proceed);
     bool needs_resolution() const { return unsaved_ || pending_sync_; }

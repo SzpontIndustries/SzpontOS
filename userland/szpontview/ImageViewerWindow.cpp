@@ -185,7 +185,7 @@ struct ImageViewerWindow::Export {
     std::string space_preview;
     bool single{}, recheck{}, space_blocked{}, destination_changed{};
     std::string suggested, picker_title;
-    std::shared_ptr<const std::string> prepared;
+    std::shared_ptr<const PreparedPng> prepared;
     size_t recipe_size{};
     const char *allocation{"PNG"};
     ExportCapacity::Single capacity() const {
@@ -246,7 +246,9 @@ struct ImageViewerWindow::Export {
     int resume(SingleExportJournal::Profile &lock);
     bool verified(int fd) const;
     int reconcile(int cause = EIO, bool inspect_only = false);
-    int resolve_space_failure(int cause);
+    int publication_error{};
+    int resolve_publication_failure(int cause);
+    void review_failure();
 };
 
 // Keep the exact frame adjacent to its version pin. Selection and page slicing
@@ -1043,15 +1045,9 @@ struct ImageViewerWindow::Worker {
                         decoder_ticket = output->generation;
                     }
                     output->error = output->batch_step ? output->batch_step(*this, *output) : save(*output);
-                    if (output->single && output->prepared && !output->pending() && !output->conflict &&
-                        SingleExportJournal::storage_error(output->error, 0)) {
-                        output->space_blocked = true;
-                        if (!output->sheet) output->space_preview = output->capacity().preview;
-                    }
-                    if (output->error && !output->target.path.empty() && !output->batch_step && !output->clipboard && !output->wallpaper && !output->pending() && !output->cancelled && !output->conflict) {
-                        output->conflict = output->target.conflict();
-                        output->destination_changed = output->conflict != nullptr;
-                    }
+                    if (output->error && !output->pending() && !output->cancelled && !output->conflict &&
+                        !output->target.path.empty() && !output->batch_step && !output->clipboard && !output->wallpaper)
+                        output->review_failure();
                 }
                 catch (const std::bad_alloc &) { output->error = ENOMEM; }
                 decoder_generation = nullptr;
@@ -6128,9 +6124,41 @@ void ImageViewerWindow::resolve_sync(std::function<void()> proceed) {
                       });
 }
 
+void ImageViewerWindow::Export::review_failure() {
+    conflict = target.conflict();
+    if (!conflict && single && prepared) {
+        if (SingleExportJournal::storage_error(error, 0)) {
+            space_blocked = true;
+            if (!sheet) space_preview = capacity().preview;
+        } else if (error == EACCES || error == EPERM || error == EROFS) {
+            conflict = tr("Choose a separate writable PNG file");
+        } else if (publication_error || error == EAGAIN || error == EEXIST || error == ENOENT || error == ENOTDIR ||
+                   error == EISDIR || error == ENAMETOOLONG) {
+            conflict = tr("File or folder changed; copy not saved");
+        }
+    }
+    destination_changed = conflict != nullptr;
+}
+
+void ImageViewerWindow::pick_prepared_png(const std::shared_ptr<Export> &job,
+                                         std::function<void(const FilePicker::SaveTarget &)> accept) {
+    if (job->pending() || pending_sync_ || exporting_ || worker_->stopping) return;
+    bool initial = job->target.path.empty();
+    picker_ = std::make_shared<FilePicker>(initial ? job->picker_title : tr("Save PNG as"), true,
+        initial ? job->suggested : job->target.path, this,
+        std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
+    picker_->set_save_extension(".png");
+    picker_->set_save_requirements({job->prepared->size()});
+    picker_->on_save().connect([accept = std::move(accept), picker = picker_.get()](const auto &target) {
+        picker->on_save().clear();
+        accept(target);
+    });
+    picker_->show();
+}
+
 void ImageViewerWindow::review_export_space(const std::shared_ptr<Export> &job) {
     auto resume = [this, job](bool check, const FilePicker::SaveTarget *selection) {
-        if (worker_->stopping || exporting_ || pending_sync_ || loading_ || transforming() ||
+        if (worker_->stopping || exporting_ || pending_sync_ || job->pending() || loading_ || transforming() ||
             job->generation != worker_->generation || job->document != current_ ||
             job->edit_generation != edit_generation_ || (!job->sheet && !(job->frame == painted_.frame())) ||
             (job->handoff && !transfer_current(*job->handoff)))
@@ -6155,6 +6183,9 @@ void ImageViewerWindow::review_export_space(const std::shared_ptr<Export> &job) 
         // frame, input pins, destination tokens and continuation intact.
         job->recheck = check;
         job->retry = false;
+        job->publication_error = 0;
+        job->checkpoint_unchanged = false;
+        job->directory.reset();
         job->space_blocked = false;
         job->destination_changed = false;
         job->allocation = "PNG";
@@ -6174,17 +6205,7 @@ void ImageViewerWindow::review_export_space(const std::shared_ptr<Export> &job) 
         fail(job->target.path, title);
     } else if (job->space_blocked) title = tr("Insufficient space for PNG export");
     auto choose = [this, resume, job] {
-        bool initial = job->target.path.empty();
-        picker_ = std::make_shared<FilePicker>(initial ? job->picker_title : tr("Save PNG as"), true,
-            initial ? job->suggested : job->target.path, this,
-            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
-        picker_->set_save_extension(".png");
-        picker_->set_save_requirements({job->prepared->size()});
-        picker_->on_save().connect([resume, picker = picker_.get()](const auto &target) {
-            picker->on_save().clear();
-            resume(false, &target);
-        });
-        picker_->show();
+        pick_prepared_png(job, [resume](const auto &target) { resume(false, &target); });
     };
     if (job->target.path.empty()) return choose();
     if (job->destination_changed) {
@@ -6243,7 +6264,15 @@ int ImageViewerWindow::Export::reconcile(int cause, bool inspect_only) {
     auto inspect = [&]() -> Outcome {
         auto epoch = szpont_tree_epoch();
         Snapshot start, end, stage, disk;
-        if (!bound(start) || !read_leaf(temporary, stage) || !read_leaf(target.path, disk) ||
+        if (!bound(start) || !read_leaf(temporary, stage)) return Unknown;
+        // A collision may be an unreadable file, directory or FIFO. Do not
+        // open it to abandon a failed rename: the intact, single-link stage
+        // in the pinned directory proves that rename did not consume it.
+        if (publication_error && inspect_only && outcome == Unknown && same(stage.version, staged)) {
+            if (!current(temporary, stage) || !bound(end) || !same(start.version, end.version)) return Unknown;
+            return NotPublished;
+        }
+        if (!read_leaf(target.path, disk) ||
             !current(temporary, stage) || !current(target.path, disk) || !bound(end) ||
             !same(start.version, end.version)) return Unknown;
         if (!stage.version.filesystem && same(disk.version, staged)) return Published;
@@ -6276,20 +6305,27 @@ int ImageViewerWindow::Export::reconcile(int cause, bool inspect_only) {
     return EAGAIN;
 }
 
-int ImageViewerWindow::Export::resolve_space_failure(int cause) {
-    // A rename error can mean success. Only release the intent after proving
-    // that both the stage and the approved destination are intact.
+int ImageViewerWindow::Export::resolve_publication_failure(int cause) {
+    // A failed rename may already have installed the PNG. Remember the
+    // failure across inconclusive inspections so Retry cannot rename again.
+    publication_error = cause;
     if (int error = reconcile(0, true)) return error;
-    if (outcome == Published) return 0;
+    if (outcome == Published) {
+        publication_error = 0;
+        return 0;
+    }
     outcome = Unknown;
     if (undo.phase ? undo.discard(journal) : journal.retire()) return cause;
     if (sheet) { rebuilding = false; recipe_size = 0; }
     allocation = "PNG";
-    // Remove only the pinned stage; even after retiring the log, never
-    // delete a file whose name was reused in the meantime.
-    int error = reconcile(cause);
-    if (outcome == NotPublished) conflict = nullptr;
-    return error;
+    // The intent is retired. Failure to unlink a private stage (e.g. due
+    // to lost write access) cannot turn this into a pending publication.
+    outcome = NotPublished;
+    auto epoch = szpont_tree_epoch();
+    Snapshot parent;
+    if (parent.capture(directory->fd) && parent.matches_token(target.parent))
+        szpont_publish_sibling(temporary.c_str(), nullptr, &staged, nullptr, &parent.version, epoch);
+    return cause;
 }
 
 // Called under the slot lock. A published file never enters the rename path,
@@ -6297,6 +6333,14 @@ int ImageViewerWindow::Export::resolve_space_failure(int cause) {
 int ImageViewerWindow::Export::resume(SingleExportJournal::Profile &lock) {
     conflict = tr("PNG recovery record changed");
     if (!journal.current()) return EAGAIN;
+    // A checkpoint may have failed before the rename. If the destination
+    // lost approval meanwhile, inspect and retire rather than publishing.
+    if (single && !publication_error && outcome == Unknown &&
+        (target.conflict() || (target.version && access(target.path.c_str(), W_OK))))
+        publication_error = EAGAIN;
+    if (publication_error) {
+        if (int error = resolve_publication_failure(publication_error)) return error;
+    }
     if (int error = reconcile(0, true)) return error;
     bool installed = outcome == Published;
     if (!installed) outcome = Unknown;
@@ -6341,8 +6385,8 @@ int ImageViewerWindow::Export::resume(SingleExportJournal::Profile &lock) {
         if (szpont_publish_sibling(temporary.c_str(), target.path.c_str(), &staged,
                                    target.version ? &*target.version : nullptr, &parent.version, epoch)) {
             int cause = errno;
-            if (!single || !SingleExportJournal::storage_error(cause, 0)) return cause;
-            if (int error = resolve_space_failure(cause)) return error;
+            if (!single) return cause;
+            if (int error = resolve_publication_failure(cause)) return error;
         }
         outcome = Published;
     }
@@ -6466,15 +6510,13 @@ int ImageViewerWindow::Worker::save(Export &job) {
             if (int error = job.check_sources()) return error;
             if (int error = compose(job, canvas)) return error;
         }
-        std::string bytes;
-        int error = encode_png(bytes, job.comparison ? (32U << 20) : (80U << 20),
+        int error = measure_png(job.prepared, job.comparison ? (32U << 20) : (80U << 20),
                                job.sheet ? canvas : job.pixels(), job.frame.transform, region, job.cancelled,
                                job.comparison ? &*job.comparison : nullptr,
                                job.reference ? &job.reference->original : nullptr);
         if (error == EFBIG && job.comparison) job.conflict = tr("Comparison PNG exceeds the viewer's 32 MiB limit");
         if (error) return error;
         if (int failure = job.check_sources()) return failure;
-        job.prepared = std::make_shared<const std::string>(std::move(bytes));
         if (job.target.path.empty()) return 0;
     }
     const auto &path = job.target.path;
@@ -6555,9 +6597,9 @@ int ImageViewerWindow::Worker::save(Export &job) {
     }
     if (out < 0) return errno;
     auto &staged = job.staged;
+    if (job.prepared) job.proof = job.prepared->proof;
     int error = job.copy_fd >= 0 ? job.proof.copy(job.copy_fd, out, job.cancelled, staged, bool(job.batch_step))
-                : job.prepared ? stage_png(out, *job.prepared, job.comparison ? job.composite : region.size,
-                                           job.cancelled, staged, job.proof)
+                : job.prepared ? job.prepared->stage(out, job.cancelled, staged)
                 : job.sheet ? encode_png(out, canvas, {}, {0, 0, canvas.oriented_size()}, job.cancelled, staged, &job.proof)
                           : encode_png(out, job.pixels(), job.frame.transform, region, job.cancelled, staged, &job.proof,
                                        job.comparison ? &*job.comparison : nullptr, job.reference ? &job.reference->original : nullptr);
@@ -6621,13 +6663,21 @@ int ImageViewerWindow::Worker::save(Export &job) {
     };
     auto epoch = szpont_tree_epoch();
     try {
-        if (!parent.capture(directory.fd) || !parent.same_object(selected_parent) ||
-            (journaled && !job.journal.current()) || (job.publication_guard && !job.publication_guard()) ||
+        if (!parent.capture(directory.fd) || !parent.same_object(selected_parent)) {
+            job.destination_changed = job.single;
+            job.conflict = tr("PNG destination or folder changed");
+            return stop(EAGAIN);
+        }
+        if ((journaled && !job.journal.current()) || (job.publication_guard && !job.publication_guard()) ||
             (job.undo.phase && !job.undo.current(job.journal.slot)) ||
             (job.document && !job.sheet && !job.document->detached() && !job.detached && !job.document->matches_path())) return stop(EAGAIN);
         if (job.sheet || job.comparison) {
             if (int failure = job.check_sources()) return stop(failure);
-            if (job.target.version && access(path.c_str(), W_OK)) return stop(EACCES);
+        }
+        if ((job.single || job.sheet || job.comparison) && job.target.version && access(path.c_str(), W_OK)) {
+            job.destination_changed = job.single;
+            job.conflict = tr("Choose a separate writable PNG file");
+            return stop(EACCES);
         }
         // A late collision is still a clean failure while we own the stage.
         // Never generate a different name behind the user's preview.
@@ -6650,8 +6700,8 @@ int ImageViewerWindow::Worker::save(Export &job) {
     if (rc && job.batch_step && !job.before_publish) return abandon(cause);
     if (!journaled) return job.reconcile(cause);
     if (rc) {
-        if (!job.single || !SingleExportJournal::storage_error(cause, 0)) return cause;
-        if (int error = job.resolve_space_failure(cause)) return error;
+        if (!job.single) return cause;
+        if (int error = job.resolve_publication_failure(cause)) return error;
     }
     if (int failure = job.reconcile()) return failure;
     return job.finish(*lock);

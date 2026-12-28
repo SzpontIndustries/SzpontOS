@@ -138,9 +138,20 @@ struct PngProof {
              bool record_checksum = false);
 };
 
+// Measurement freezes the actual encoder output. No destination or live
+// viewport state is needed to stage it again on a different volume.
+struct PreparedPng {
+    std::string bytes;
+    PngSize dimensions;
+    PngProof proof;
+    size_t size() const { return bytes.size(); }
+    int stage(int fd, const std::atomic<bool> &cancelled, file_version_t &staged) const;
+};
+int measure_png(std::shared_ptr<const PreparedPng> &result, size_t limit, const ImagePixels &image,
+                Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
+                const PngComparison *layout = nullptr, const ImagePixels *reference = nullptr);
+
 // Returns zero or an errno value. The caller owns the private staging fd.
-int stage_png(int fd, const std::string &bytes, PngSize size, const std::atomic<bool> &cancelled,
-              file_version_t &staged, PngProof &proof);
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
                file_version_t &staged, PngProof *proof = nullptr,
                const PngComparison *layout = nullptr, const ImagePixels *reference = nullptr);
