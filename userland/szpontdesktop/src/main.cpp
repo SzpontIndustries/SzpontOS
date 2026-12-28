@@ -9,6 +9,7 @@
 #include "ClipboardDocumentExport.hpp"
 #include "LaunchHistory.hpp"
 #include "DisplayProfile.hpp"
+#include "DisplayReview.hpp"
 #include "Shell.hpp"
 #include "PlacementExitDialog.hpp"
 #include "StartupReview.hpp"
@@ -22,6 +23,7 @@
 #include <SzpontSession/login_session.h>
 #include <SzpontSession/session_settings.h>
 #include <X11/extensions/dpms.h>
+#include <X11/extensions/randr.h>
 #include <X11/keysym.h>
 #include <deque>
 #include <set>
@@ -719,7 +721,7 @@ public:
             if (config_scan_ && config_scan_->done) complete_config();
             if (!config_scan_ && !config_timer_ && ++config_ticks_ >= 5) start_config();
             // A withdrawn frame or a missed RandR notification must also abort the trial.
-            if (trial_owner_ || recovery_.pending || settling_ || ++display_ticks_ >= 5) display_changed();
+            if (trial_owner_ || rejected_profile_ || recovery_.pending || settling_ || ++display_ticks_ >= 5) display_changed();
             if (scan_ && scan_->done) complete_scan();
             if (disable_job_ && disable_job_->done) complete_disable();
             if (pending_startup_ && pending_startup_->startup_changed()) invalidate_catalog();
@@ -1430,31 +1432,41 @@ private:
         if (now < settle_at_) return;
         settling_ = false;
         settling_modes_.clear();
-        DisplayProfile profile;
-        auto captured = profile.capture();
+        auto profile = std::make_unique<DisplayProfile>();
+        auto captured = profile->capture();
         if (captured != DisplayReply::Kept) {
             if (captured != DisplayReply::SaveFailed) retry_profile();
             return;
         }
-        if (!snapshot_valid(modes) || !profile.migrate(modes, [&] { return snapshot_valid(modes); }))
+        if (!snapshot_valid(modes) || !profile->migrate(modes, [&] { return snapshot_valid(modes); }))
             return retry_profile();
+        if (reviewed_.count(profile->revision(topology_))) return;
+        auto result = apply_display(*profile, std::move(modes));
+        if (result == LayoutResult::Unstable && profile_retries_ < 3) return retry_profile();
+        if (result != LayoutResult::Applied) review_display(std::move(profile), false);
+    }
 
+    enum class LayoutResult { Applied, Unstable, Rejected };
+
+    LayoutResult apply_display(DisplayProfile &profile, Modes modes) {
         // Freeze preferences before the first write. The preferred key may
         // belong to a different member of the same clone group.
         auto initial = active_modes(modes);
         std::vector<DisplayChange> plan;
         for (const auto &output : initial) {
             if (output.outputs.empty() || output.output != output.outputs.front()) continue;
-            auto target = profile.preferred(modes, output);
+            std::string missing;
+            auto target = profile.preferred(modes, output, &missing);
+            if (!missing.empty()) return LayoutResult::Rejected;
             if (!target || target->current) continue;
             auto old = std::find_if(initial.begin(), initial.end(), [&](const auto &m) {
                 return same_route(m, *target);
             });
-            if (old == initial.end()) return retry_profile();
+            if (old == initial.end()) return LayoutResult::Unstable;
             plan.push_back({*old, *target, {}});
         }
 
-        if (plan.empty()) return;
+        if (plan.empty()) return LayoutResult::Applied;
         size_t attempted = 0;
         bool retry = false;
         for (auto &step : plan) {
@@ -1500,15 +1512,127 @@ private:
                 break;
             }
             modes = std::move(after);
-            if (attempted == plan.size()) return;
+            if (attempted == plan.size()) return LayoutResult::Applied;
         }
         bool restored = true;
         while (attempted) {
             if (!restore_display(plan[--attempted])) restored = false;
         }
-        if (!restored) return recover_screen();
-        if (retry) retry_profile();
-        else fputs("[szpontdesktop] Saved display layout rejected; previous layout restored\n", stderr);
+        if (!restored) {
+            recover_screen();
+            return LayoutResult::Rejected;
+        }
+        return retry ? LayoutResult::Unstable : LayoutResult::Rejected;
+    }
+
+    bool same_active(const Modes &fresh) const {
+        // A rescan can add timings or regenerate mode IDs. Only retry may
+        // use that new inventory; permanent consent pins the entire snapshot.
+        auto active = active_modes(rejected_snapshot_);
+        return !active.empty() && applied(active, active.front(), fresh);
+    }
+
+    void close_display_review() {
+        if (!display_prompt_ || !display_prompt_->is_visible()) return;
+        auto *handle = static_cast<X11WindowData *>(display_prompt_->backend_handle());
+        Window_X11 focus{};
+        int revert{};
+        XGetInputFocus(backend_.display(), &focus, &revert);
+        bool focused = handle && focus == handle->x_win;
+        display_prompt_->hide();
+        rejected_profile_.reset();
+        rejected_snapshot_.clear();
+        if (focused) restore_focus();
+    }
+
+    void stale_review() {
+        close_display_review();
+        panel_.report("Displays or profile changed. Review cancelled.", "Zmieniono ekrany lub profil. Anulowano decyzję.");
+    }
+
+    void layout_display_review() {
+        // Center on a live output, not in a gap between monitors.
+        auto active = active_modes(rejected_snapshot_);
+        if (active.empty()) return;
+        const auto &m = active.front();
+        bool sideways = m.rotation & (RR_Rotate_90 | RR_Rotate_270);
+        int w = sideways ? m.height : m.width;
+        int h = sideways ? m.width : m.height;
+        Size size{std::min(w, ui_px(680)), std::min(h, ui_px(340))};
+        display_prompt_->set_title(shell_text("Display recovery", "Odzyskiwanie ustawień ekranu"));
+        if (display_prompt_->size() != size) display_prompt_->resize(size);
+        display_prompt_->set_position({m.origin.x + (w - size.width) / 2, m.origin.y + (h - size.height) / 2});
+    }
+
+    static std::string describe_mode(const DisplayMode &m) {
+        std::string label = m.name + "  " + std::to_string(m.width) + "×" + std::to_string(m.height);
+        if (m.millihertz > 0) {
+            char hz[40];
+            snprintf(hz, sizeof(hz), "  %d.%03d Hz", m.millihertz / 1000, m.millihertz % 1000);
+            label += hz;
+        }
+        return label;
+    }
+
+    void review_display(std::unique_ptr<DisplayProfile> profile, bool retried) {
+        auto fresh = backend_.display_modes();
+        auto active = active_modes(fresh);
+        if (active.empty() || topology(fresh) != topology_ || !profile->unchanged() ||
+            root_size() != active.front().framebuffer) return stale_review();
+        std::vector<ListEntry> rows;
+        for (const auto &m : active) {
+            std::string missing, detail;
+            auto wanted = profile->preferred(fresh, m, &missing);
+            if (!missing.empty()) detail = shell_text("Unavailable: ", "Niedostępny: ") + missing;
+            else if (wanted && !wanted->current) detail = shell_text("Rejected: ", "Odrzucony: ") + describe_mode(*wanted);
+            rows.push_back({shell_text("Active: ", "Aktywny: ") + describe_mode(m) + "  (" +
+                            std::to_string(m.origin.x) + ", " + std::to_string(m.origin.y) + ")", detail, {}});
+        }
+        reviewed_.insert(profile->revision(topology_));
+        rejected_profile_ = std::move(profile);
+        rejected_snapshot_ = std::move(fresh);
+        if (!display_prompt_) {
+            display_prompt_ = std::make_unique<SzpontUI::Window>(Size{1, 1}, "Display recovery");
+            display_prompt_->set_visible(false);
+            display_prompt_->set_override_redirect(true);
+            display_review_ = std::make_shared<DisplayReview>();
+            display_prompt_->set_root_widget(display_review_);
+            display_prompt_->set_close_guard([this] { close_display_review(); return false; });
+            display_review_->choose = [this](DisplayReview::Choice choice) { decide_display(choice); };
+        }
+        layout_display_review();
+        display_review_->present(std::move(rows), retried);
+        if (!display_prompt_->is_visible()) display_prompt_->show();
+        display_review_->focus_default();
+        focus_popup(*display_prompt_);
+    }
+
+    void decide_display(DisplayReview::Choice choice) {
+        if (!rejected_profile_ || trial_owner_ || logout_ != Logout::Idle) return;
+        if (choice == DisplayReview::Choice::Session) return close_display_review();
+        if (choice == DisplayReview::Choice::Retry) {
+            auto fresh = backend_.display_modes();
+            if (!same_active(fresh) || !rejected_profile_->unchanged()) return stale_review();
+            auto profile = std::move(rejected_profile_);
+            auto result = apply_display(*profile, std::move(fresh));
+            refresh_geometry();
+            if (result != LayoutResult::Applied) return review_display(std::move(profile), true);
+            close_display_review();
+            return panel_.report("Saved display modes applied", "Zastosowano zapisane tryby ekranów");
+        }
+        DisplayReply result = DisplayReply::Rejected;
+        {
+            DisplayGuard guard(backend_.display());
+            auto valid = [this] { return snapshot_valid(rejected_snapshot_) && same_active(rejected_snapshot_); };
+            if (valid()) result = rejected_profile_->commit_layout(rejected_snapshot_, valid);
+        }
+        if (result == DisplayReply::Rejected || result == DisplayReply::ProfileConflict) return stale_review();
+        close_display_review();
+        if (result == DisplayReply::Kept)
+            panel_.report("Active modes saved for future logins", "Zapisano aktywne tryby na kolejne logowania");
+        else if (result == DisplayReply::SaveFailed)
+            panel_.report("Could not save display modes", "Nie udało się zapisać trybów ekranów");
+        else panel_.report("Display profile save unconfirmed", "Nie potwierdzono zapisu profilu ekranów");
     }
 
     void display_changed() {
@@ -1520,6 +1644,7 @@ private:
         if (!trial_owner_ && logout_ == Logout::Idle) {
             std::vector<DisplayMode> modes;
             recovered = backend_.recover_display(recovery_, &modes);
+            if (rejected_profile_ && (!same_active(modes) || !rejected_profile_->unchanged())) stale_review();
             if (recovery_.snapshot_valid && !recovery_.pending) load_display(std::move(modes));
             else settling_modes_.clear();
         }
@@ -1576,6 +1701,7 @@ private:
             auto captured = profile->capture();
             if (captured != DisplayReply::Kept) return reply(owner, serial, captured);
             if (!profile->unchanged() || !display_owner(owner)) return reply(owner, serial, DisplayReply::Rejected);
+            close_display_review();
             trial_change_ = {{}, m, active_modes(modes)};
             bool changed;
             {
@@ -1654,6 +1780,7 @@ private:
 
     void refresh_shell() {
         refresh_panel();
+        if (rejected_profile_) layout_display_review();
         if (startup_prompt_ && startup_prompt_->is_visible()) show_startup_review();
         if (picker_ && picker_->is_visible()) layout_picker();
         if (launcher_.is_visible()) launcher_.open(workarea_, panel_.launcher_anchor_x());
@@ -2105,6 +2232,7 @@ private:
         close_ready();
         stop_startup();
         if (startup_prompt_) startup_prompt_->hide();
+        close_display_review();
         if (scan_ && scan_->include_autostart) scan_->cancelled = true;
         stop_documents();
         early_shortcuts_.clear();
@@ -2517,6 +2645,11 @@ private:
     bool refresh_pending_{};
     Atom display_atom_{};
     DisplayRecovery recovery_{};
+    std::set<decltype(std::declval<DisplayProfile>().revision({}))> reviewed_;
+    std::unique_ptr<DisplayProfile> rejected_profile_;
+    Modes rejected_snapshot_;
+    std::unique_ptr<SzpontUI::Window> display_prompt_;
+    std::shared_ptr<DisplayReview> display_review_;
     Modes settling_modes_;
     unsigned display_ticks_{};
     unsigned profile_retries_{};

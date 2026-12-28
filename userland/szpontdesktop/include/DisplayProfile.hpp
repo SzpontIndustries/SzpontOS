@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <tuple>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -302,16 +303,57 @@ public:
     DisplayProfile() = default;
     DisplayProfile(const DisplayProfile &) = delete;
     ~DisplayProfile() { if (dir_ >= 0) close(dir_); }
-    const DisplayMode *preferred(const std::vector<DisplayMode> &modes, const DisplayMode &current) const {
+    auto revision(const std::string &topology) const {
+        return std::make_tuple(before_.filesystem, before_.inode, before_.generation, before_.changes, topology);
+    }
+
+    const DisplayMode *preferred(const std::vector<DisplayMode> &modes, const DisplayMode &current,
+                                 std::string *unavailable = nullptr) const {
+        if (unavailable) unavailable->clear();
         // Newest confirmation wins across all outputs sharing a CRTC.
         for (auto &entry : entries_) {
             if (entry.topology != current.topology_id) continue;
-            for (auto &mode : modes)
-                if (mode.crtc == current.crtc && mode.monitor_id == entry.id && mode.key == entry.key) return &mode;
+            auto prefix = output_length(entry.key);
+            const DisplayMode *peer = nullptr;
+            for (auto &mode : modes) {
+                if (mode.crtc != current.crtc || mode.monitor_id != entry.id ||
+                    entry.key.compare(0, prefix, mode.name)) continue;
+                if (mode.key == entry.key) return &mode;
+                peer = &mode;
+            }
+            if (peer) {
+                if (unavailable) {
+                    // The first two validated fields of a timing key are width and height.
+                    auto split = entry.key.find(' ', prefix + 1);
+                    *unavailable = peer->name + "  " + entry.key.substr(prefix + 1, split - prefix - 1) + "×" +
+                        entry.key.substr(split + 1, entry.key.find(' ', split + 1) - split - 1);
+                }
+                return nullptr;
+            }
         }
         return nullptr;
     }
     bool unchanged() const { return matches({{leaf, before_}, {pending, {}}, {confirmed, {}}}); }
+
+    DisplayReply commit_layout(const std::vector<DisplayMode> &snapshot, const std::function<bool()> &valid) {
+        if (snapshot.empty() || snapshot.front().topology_id.empty()) return DisplayReply::Rejected;
+        const auto &layout = snapshot.front().topology_id;
+        std::vector<Entry> next;
+        for (const auto &m : snapshot) {
+            if (!m.current) continue;
+            if (m.topology_id != layout || m.outputs.empty() || m.monitor_id.empty() || !output_length(m.key))
+                return DisplayReply::Rejected;
+            if (m.output == m.outputs.front()) next.push_back({m.monitor_id, m.key, layout});
+        }
+        if (next.empty()) return DisplayReply::Rejected;
+        for (const auto &entry : entries_) if (entry.topology != layout) next.push_back(entry);
+        // Never evict a different dock's preferences to make room for a repair.
+        if (next.size() > limit) return DisplayReply::SaveFailed;
+        entries_.swap(next);
+        auto result = save(valid);
+        if (result != DisplayReply::Kept) entries_.swap(next);
+        return result;
+    }
 
     DisplayReply capture() {
         auto home = getenv("HOME");
