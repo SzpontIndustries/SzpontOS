@@ -24,7 +24,7 @@ struct Comparison {
     Revisions revisions;
     Draft account, source;
     SettingsTransfer::Mime::Registry::Choices associations;
-    std::optional<SzpontUI::DisplayMode> saved_mode;
+    std::vector<SzpontUI::DisplayMode> saved_modes;
     bool display_readable{};
     bool identical_image{};
 

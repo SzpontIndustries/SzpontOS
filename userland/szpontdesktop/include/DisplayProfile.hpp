@@ -13,6 +13,15 @@
 
 namespace SzpontDesktop {
 
+// Local X11 only. The WM resolves each pair against the reviewed server snapshot.
+struct DisplayGroupRequest {
+    static constexpr const char *property = "_SZPONT_DISPLAY_GROUP_V1";
+    static constexpr uint32_t marker = 0xffffffffu;
+    uint64_t fingerprint{};
+    uint32_t serial{}, count{};
+    struct Selection { uint32_t output, mode; } selections[16]{};
+};
+
 class DisplayProfile {
     using DisplayMode = SzpontUI::DisplayMode;
     using DisplayReply = SzpontUI::DisplayReply;
@@ -394,17 +403,39 @@ public:
 
     DisplayReply commit(const DisplayMode &mode, const std::vector<DisplayMode> &snapshot,
                         const std::function<bool()> &valid) {
-        if (!output_length(mode.key) || mode.monitor_id.empty() || mode.topology_id.empty()) return DisplayReply::SaveFailed;
-        entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry &entry) {
-            if (entry.topology != "-" && entry.topology != mode.topology_id) return false;
-            return std::any_of(snapshot.begin(), snapshot.end(), [&](const DisplayMode &peer) {
-                return peer.current && peer.crtc == mode.crtc && (entry.id == peer.monitor_id || entry.id == "legacy") &&
-                       !entry.key.compare(0, output_length(entry.key), peer.name);
+        return commit_group({mode}, snapshot, valid);
+    }
+
+    DisplayReply commit_group(const std::vector<DisplayMode> &targets, const std::vector<DisplayMode> &snapshot,
+                              const std::function<bool()> &valid) {
+        if (targets.empty() || targets.size() > limit) return DisplayReply::Rejected;
+        // Build one ordered profile and publish it under a single journal intent.
+        std::vector<Entry> next;
+        for (const auto &mode : targets) {
+            if (!output_length(mode.key) || mode.monitor_id.empty() || mode.topology_id.empty()) return DisplayReply::SaveFailed;
+            next.push_back({mode.monitor_id, mode.key, mode.topology_id});
+        }
+        for (const auto &entry : entries_) {
+            bool replaced = std::any_of(snapshot.begin(), snapshot.end(), [&](const DisplayMode &peer) {
+                if (!peer.current || (entry.topology != "-" && entry.topology != peer.topology_id) ||
+                    (entry.id != peer.monitor_id && entry.id != "legacy") ||
+                    entry.key.compare(0, output_length(entry.key), peer.name)) return false;
+                return std::any_of(targets.begin(), targets.end(), [&](auto &m) { return m.crtc == peer.crtc; });
             });
-        }), entries_.end());
-        entries_.insert(entries_.begin(), Entry{mode.monitor_id, mode.key, mode.topology_id});
-        if (entries_.size() > limit) entries_.pop_back();
-        return save(valid);
+            if (!replaced) next.push_back(entry);
+        }
+        // Preserve skipped outputs even when the account has filled all slots.
+        while (next.size() > limit) {
+            auto oldest = std::find_if(next.rbegin(), next.rend(), [&](auto &entry) {
+                return entry.topology != targets.front().topology_id && entry.topology != "-";
+            });
+            if (oldest == next.rend()) return DisplayReply::SaveFailed;
+            next.erase(std::prev(oldest.base()));
+        }
+        entries_.swap(next);
+        auto result = save(valid);
+        if (result != DisplayReply::Kept) entries_.swap(next);
+        return result;
     }
 
 private:

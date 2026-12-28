@@ -1818,7 +1818,12 @@ private:
             plan.push_back({*old, *target, {}});
         }
 
+        return apply_plan(profile, modes, plan);
+    }
+
+    LayoutResult apply_plan(DisplayProfile &profile, Modes &modes, std::vector<DisplayChange> &plan) {
         if (plan.empty()) return LayoutResult::Applied;
+        auto initial = active_modes(modes);
         size_t attempted = 0;
         bool retry = false;
         for (auto &step : plan) {
@@ -2112,44 +2117,63 @@ private:
         if (owner == trial_owner_ && serial == trial_serial_) return;
         if (trial_owner_ || logout_ != Logout::Idle || !serial) return reply(owner, serial, DisplayReply::Rejected);
         auto modes = backend_.display_modes();
-        for (auto &m : modes) {
-            if (m.output != uint32_t(data[2]) || m.mode != uint32_t(data[3]) ||
-                m.config_time != uint32_t(data[4])) continue;
-            auto profile = std::make_unique<DisplayProfile>();
-            auto captured = profile->capture();
-            if (captured != DisplayReply::Kept) return reply(owner, serial, captured);
-            if (!profile->unchanged() || !display_owner(owner)) return reply(owner, serial, DisplayReply::Rejected);
-            close_display_review();
-            trial_change_ = {{}, m, active_modes(modes)};
-            bool changed;
-            {
-                DisplayGuard guard(backend_.display());
-                if (!snapshot_valid(modes)) break;
-                changed = backend_.change_mode(m, trial_change_.previous);
+        Modes targets;
+        bool group = uint32_t(data[2]) == DisplayGroupRequest::marker;
+        if (group) {
+            DisplayGroupRequest request{};
+            auto atom = XInternAtom(backend_.display(), DisplayGroupRequest::property, False);
+            if (!DisplayRecoveryStatus::read(backend_.display(), owner, atom, request) || request.serial != serial ||
+                !request.count || request.count > std::size(request.selections) || !request.fingerprint ||
+                request.fingerprint != DisplayRecoveryStatus::fingerprint(modes)) return reply(owner, serial, DisplayReply::Rejected);
+            for (unsigned i = 0; i < request.count; ++i) {
+                const auto &item = request.selections[i];
+                auto target = std::find_if(modes.begin(), modes.end(), [&](const auto &m) {
+                    return m.output == item.output && m.mode == item.mode;
+                });
+                if (target == modes.end() || std::any_of(targets.begin(), targets.end(), [&](const auto &m) {
+                    return m.crtc == target->crtc;
+                })) return reply(owner, serial, DisplayReply::Rejected);
+                targets.push_back(*target);
             }
-            if (!changed) {
-                if (trial_change_.previous.current && !restore_display(trial_change_)) recover_screen();
-                refresh_geometry();
-                break;
-            }
-            trial_profile_ = std::move(profile);
-            trial_owner_ = owner;
-            trial_serial_ = serial;
-            trial_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-            trial_timer_ = app_.set_timeout(15000, [this, owner, serial] {
-                if (trial_owner_ == owner && trial_serial_ == serial) end_trial(false);
-            });
-            trial_modes_ = backend_.display_modes();
-            if (!applied(modes, m, trial_modes_) || !display_owner(owner) || !trial_profile_->unchanged() ||
-                !resolve(trial_modes_, trial_change_.previous)) return end_trial(false);
-            settling_modes_.clear();
-            trial_size_ = m.framebuffer;
-            refresh_geometry();
-            wm_.activate_window(client);
-            publish_recovery(trial_modes_);
-            return reply(owner, serial, DisplayReply::Preview);
+        } else for (auto &m : modes) {
+            if (m.output == uint32_t(data[2]) && m.mode == uint32_t(data[3]) &&
+                m.config_time == uint32_t(data[4])) targets.push_back(m);
         }
-        reply(owner, serial, DisplayReply::Rejected);
+        if (targets.empty()) return reply(owner, serial, DisplayReply::Rejected);
+        auto profile = std::make_unique<DisplayProfile>();
+        auto captured = profile->capture();
+        if (captured != DisplayReply::Kept) return reply(owner, serial, captured);
+        if (!profile->unchanged() || !display_owner(owner) || !snapshot_valid(modes))
+            return reply(owner, serial, DisplayReply::Rejected);
+        std::vector<DisplayChange> plan;
+        for (auto &target : targets) {
+            auto old = std::find_if(modes.begin(), modes.end(), [&](auto &m) { return m.current && same_route(m, target); });
+            if (old == modes.end()) return reply(owner, serial, DisplayReply::Rejected);
+            if (!target.current) plan.push_back({*old, target, {}});
+        }
+        close_display_review();
+        if (apply_plan(*profile, modes, plan) != LayoutResult::Applied) {
+            refresh_geometry();
+            return reply(owner, serial, DisplayReply::Rejected);
+        }
+        trial_changes_ = std::move(plan);
+        trial_targets_ = std::move(targets);
+        trial_group_ = group;
+        trial_profile_ = std::move(profile);
+        trial_owner_ = owner;
+        trial_serial_ = serial;
+        trial_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        trial_timer_ = app_.set_timeout(15000, [this, owner, serial] {
+            if (trial_owner_ == owner && trial_serial_ == serial) end_trial(false);
+        });
+        trial_modes_ = std::move(modes);
+        trial_size_ = active_modes(trial_modes_).front().framebuffer;
+        if (!trial_valid() || !trial_profile_->unchanged()) return end_trial(false);
+        settling_modes_.clear();
+        refresh_geometry();
+        wm_.activate_window(client);
+        publish_recovery(trial_modes_);
+        reply(owner, serial, DisplayReply::Preview);
     }
 
     bool trial_valid() const {
@@ -2165,13 +2189,16 @@ private:
         if (keep) {
             auto valid = [this] { return trial_valid(); };
             if (!valid()) result = DisplayReply::Rejected;
-            else if (safe_display_) {
+            else if (safe_display_ && !trial_group_) {
                 // Replace stale routes for this topology together. Other docks
                 // retain their profiles; only a durable save ends safe mode.
                 result = repair_layout(*trial_profile_, trial_modes_, valid);
-            } else result = trial_profile_->commit(trial_change_.target, trial_modes_, valid);
+            } else result = trial_profile_->commit_group(trial_targets_, trial_modes_, valid);
         }
-        if (result != DisplayReply::Kept && !restore_display(trial_change_)) {
+        bool restored = true;
+        if (result != DisplayReply::Kept) for (auto it = trial_changes_.rbegin(); it != trial_changes_.rend(); ++it)
+            if (!restore_display(*it)) restored = false;
+        if (!restored) {
             recover_screen();
             if (result == DisplayReply::Reverted || result == DisplayReply::Rejected || result == DisplayReply::SaveFailed)
                 result = DisplayReply::RestoreFailed;
@@ -2183,7 +2210,8 @@ private:
         publish_recovery(backend_.display_modes());
         reply(owner, trial_serial_, result);
         trial_profile_.reset();
-        trial_change_ = {};
+        trial_changes_.clear();
+        trial_targets_.clear();
         trial_modes_.clear();
     }
 
@@ -3463,7 +3491,9 @@ private:
     unsigned trial_serial_{};
     TimerId trial_timer_{};
     std::chrono::steady_clock::time_point trial_until_{};
-    DisplayChange trial_change_;
+    std::vector<DisplayChange> trial_changes_;
+    Modes trial_targets_;
+    bool trial_group_{};
     std::unique_ptr<DisplayProfile> trial_profile_;
     std::vector<DisplayMode> trial_modes_;
     Size trial_size_{};

@@ -73,7 +73,7 @@ inline bool artwork(const std::string &path) {
 // V1 wraps the checksummed, fixed-size field list of SzpontPreset/1. Reserve
 // two slots instead of transferring an executable or a personal image path.
 inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = {},
-                          const std::optional<Screen::Mode> &screen = {},
+                          const std::optional<Screen::Layout> &screen = {},
                           const std::optional<Directories::Locations> &dirs = {}, std::string_view image = {},
                           const Startup::Choices &startup = {}, bool include_shell = true,
                           const Viewer::Section &viewer = {}, const Workspaces::Section &workspaces = {},
@@ -158,7 +158,7 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
 }
 
 inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registry::Choices &choices,
-                   std::optional<Screen::Mode> *screen = nullptr,
+                   std::optional<Screen::Layout> *screen = nullptr,
                    std::optional<Directories::Locations> *dirs = nullptr,
                    std::string_view *image = nullptr, Startup::Choices *startup = nullptr, std::string *shell = nullptr,
                    Viewer::Section *viewer = nullptr, Workspaces::Section *workspaces = nullptr,
@@ -209,7 +209,7 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
         (lines[13] != "/-" && lines[13] != "/+" && !artwork(lines[13])) || !SzpontUI::PinIntent::valid_id(lines[10]))
         return false;
     auto tail = std::string_view(bytes).substr(pos);
-    std::optional<Screen::Mode> mode;
+    std::optional<Screen::Layout> mode;
     std::optional<Directories::Locations> locations;
     std::string_view data;
     if (lines[13] == "/+" && !Wallpaper::consume(tail, data)) return false;
@@ -255,7 +255,7 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
 }
 
 inline const char *decode(const std::string &bytes, const Draft &local, Draft &out,
-                          Mime::Registry::Choices *mime = nullptr, std::optional<Screen::Mode> *screen = nullptr,
+                          Mime::Registry::Choices *mime = nullptr, std::optional<Screen::Layout> *screen = nullptr,
                           std::optional<Directories::Locations> *dirs = nullptr,
                           Wallpaper::Snapshot *image = nullptr, Startup::Choices *startup = nullptr,
                           std::string *shell = nullptr, Viewer::Section *viewer = nullptr, Workspaces::Section *workspaces = nullptr,

@@ -2711,9 +2711,34 @@ private:
 
     bool preview_matches() const {
         auto modes = X11Backend::instance().display_modes();
-        return std::any_of(modes.begin(), modes.end(), [this](const auto &m) {
-            return m.current && same_mode(m, requested_);
-        });
+        if (trial_routes_.empty()) return false;
+        for (const auto &route : trial_routes_) {
+            if (std::none_of(modes.begin(), modes.end(), [&](const auto &m) {
+                // The combined framebuffer is recomputed after each CRTC change.
+                auto target = route.target;
+                target.framebuffer = m.framebuffer;
+                return m.current && same_mode(m, target);
+            })) return false;
+        }
+        return true;
+    }
+
+    bool restore_trial() {
+        if (!preview_matches()) return false;
+        auto &backend = X11Backend::instance();
+        bool restored = true;
+        for (auto it = trial_routes_.rbegin(); it != trial_routes_.rend(); ++it) {
+            if (it->target.current) continue;
+            auto modes = backend.display_modes();
+            auto old = std::find_if(modes.begin(), modes.end(), [&](const auto &m) {
+                auto previous = it->current;
+                previous.framebuffer = m.framebuffer;
+                return same_mode(m, previous);
+            });
+            DisplayMode ignored;
+            if (old == modes.end() || !backend.change_mode(*old, ignored)) restored = false;
+        }
+        return restored && backend.restore_mode(previous_mode_);
     }
 
     using RecoveryStatus = SzpontDesktop::DisplayRecoveryStatus;
@@ -2860,11 +2885,19 @@ private:
             preview_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             preview_ = true;
             if (!preview_matches()) return decide_display(false);
-            mode_dialog_->present(tr("Keep this display mode?"), mode_label(requested_) + tr("\nReverts automatically after 15 seconds."),
+            std::string summary;
+            for (auto &route : trial_routes_) summary += (summary.empty() ? "" : " · ") + mode_label(route.target);
+            mode_dialog_->present(tr("Keep this display mode?"), summary + tr("\nReverts automatically after 15 seconds."),
                                   tr("Keep changes"), [this] { decide_display(true); });
             return;
         }
         Application::instance()->cancel_timer(mode_response_timer_);
+        if (group_trial_ && !confirming_layout_) {
+            auto &backend = X11Backend::instance();
+            auto *owner = static_cast<X11WindowData *>(window_.backend_handle());
+            if (owner) XDeleteProperty(backend.display(), owner->x_win,
+                XInternAtom(backend.display(), SzpontDesktop::DisplayGroupRequest::property, False));
+        }
         pending_mode_ = preview_ = false;
         mode_dialog_->dismiss();
         mode_wait_->set_visible(saving_);
@@ -2919,6 +2952,7 @@ private:
     void start_preview() {
         if (pending_mode_ || mode_dialog_->is_visible()) return;
         refresh_modes();
+        if (group_trial_ && (!imported_screen_ || !imported_screen_->available(modes_) || !window_.backend_handle())) return;
         if (std::none_of(modes_.begin(), modes_.end(), [this](const auto &mode) {
                 return mode.current && same_mode(mode, previous_mode_);
             })) return;
@@ -2945,7 +2979,23 @@ private:
         if (!serial_ && getentropy(&serial_, sizeof(serial_))) serial_ = 0;
         if (!++serial_) ++serial_;
         transaction_serial_ = serial_;
-        X11Backend::instance().request_mode(window_.backend_handle(), serial_, requested_);
+        auto &backend = X11Backend::instance();
+        auto message = requested_;
+        if (group_trial_) {
+            SzpontDesktop::DisplayGroupRequest group{};
+            group.serial = serial_;
+            group.fingerprint = RecoveryStatus::fingerprint(modes_);
+            for (auto &route : trial_routes_) {
+                auto m = std::find_if(modes_.begin(), modes_.end(), [&](auto &item) { return same_mode(item, route.target); });
+                group.selections[group.count++] = {uint32_t(m->output), uint32_t(m->mode)};
+            }
+            auto atom = XInternAtom(backend.display(), group.property, False);
+            auto *owner = static_cast<X11WindowData *>(window_.backend_handle());
+            XChangeProperty(backend.display(), owner->x_win, atom, atom, 8, PropModeReplace,
+                            reinterpret_cast<const unsigned char *>(&group), sizeof(group));
+            message.output = group.marker;
+        }
+        backend.request_mode(window_.backend_handle(), serial_, message);
         watch_mode(5000);
     }
 
@@ -5936,7 +5986,7 @@ private:
     std::shared_ptr<Switch> include_dir_{std::make_shared<Switch>("", false)};
     std::shared_ptr<ListBox> folder_comparison_{std::make_shared<ListBox>()};
     std::shared_ptr<Button> map_folder_;
-    std::optional<SettingsTransfer::Screen::Mode> backup_screen_;
+    std::optional<SettingsTransfer::Screen::Layout> backup_screen_;
     std::optional<SettingsPresets::PresetDisplay> named_screen_;
     std::optional<DisplayMode> preset_capture_;
     std::shared_ptr<Switch> save_screen_{std::make_shared<Switch>("", false)};
@@ -5945,10 +5995,25 @@ private:
         ImportField field;
         DisplayMode current, target;
         bool named{};
+        struct Route { DisplayMode current, target; };
+        std::vector<Route> others{};
+        bool portable{};
+
+        bool available(const std::vector<DisplayMode> &modes) const {
+            auto valid = [&](const DisplayMode &old, const DisplayMode &next) {
+                return std::any_of(modes.begin(), modes.end(), [&](auto &m) { return m.current && same_mode(m, old); }) &&
+                       std::any_of(modes.begin(), modes.end(), [&](auto &m) { return same_mode(m, next); });
+            };
+            return valid(current, target) && std::all_of(others.begin(), others.end(), [&](auto &r) {
+                return valid(r.current, r.target);
+            });
+        }
     };
+    std::vector<std::string> assignments_, local_outputs_;
+    std::shared_ptr<ListBox> screen_targets_{std::make_shared<ListBox>()};
     std::optional<ScreenImport> reviewed_screen_;
     std::optional<ScreenImport> imported_screen_;
-    std::optional<ScreenImport> interrupted_screen_;
+    std::map<std::string, ScreenImport> interrupted_screens_;
 
     enum class LiveAction { None, Layout, Repeat, Speed, Threshold, Display, Terminal, Regional, Activate };
     struct EffectiveRow {
@@ -6311,14 +6376,18 @@ private:
             std::string missing;
             auto preferred = captured ? profile.preferred(modes, mode, &missing) : nullptr;
             auto proposal = preferred && !preferred->current ? screen_selection(*preferred) : std::optional<ScreenImport>{};
-            bool staged = imported_screen_ && imported_screen_->target.monitor_id == mode.monitor_id;
-            draft_shown |= staged;
+            const DisplayMode *staged = nullptr;
+            if (imported_screen_) {
+                if (imported_screen_->target.output == mode.output) staged = &imported_screen_->target;
+                for (auto &r : imported_screen_->others) if (r.target.output == mode.output) staged = &r.target;
+            }
+            draft_shown |= staged != nullptr;
             bool valid = captured && profile.unchanged();
             bool allow = valid && proposal && mode_key_.empty();
             auto topology = tr("Topology") + " " + mode.topology_id;
             rows.push_back({tr("Resolution") + " · " + mode.name, !valid ? unavailable : preferred ? mode_label(*preferred) :
                 missing.empty() ? tr("No matching display profile") : missing + " · " + unavailable,
-                live_mode(mode) + " · " + topology, staged ? mode_label(imported_screen_->target) : "", !valid ? unavailable :
+                live_mode(mode) + " · " + topology, staged ? mode_label(*staged) : "", !valid ? unavailable :
                 safe ? tr("Safe login paused automatic display selection.") : !preferred ? tr("No matching display profile") :
                 preferred->current ? active : !mode_key_.empty() ? tr("Display draft already pending") : mismatch,
                 allow ? LiveAction::Display : LiveAction::None, std::move(proposal)});
@@ -6502,9 +6571,9 @@ private:
         return restored ? "Cannot activate session settings." : "Input changed. Check current values.";
     }
 
-    std::optional<ScreenImport> screen_selection(const DisplayMode &target) const {
+    std::optional<ScreenImport> screen_selection(const DisplayMode &target, bool allow_current = false) const {
         const char *home = getenv("HOME");
-        if (!home || target.current) return {};
+        if (!home || (target.current && !allow_current)) return {};
         auto current = std::find_if(modes_.begin(), modes_.end(), [&](const auto &m) {
             return m.current && m.output == target.output;
         });
@@ -6565,7 +6634,7 @@ private:
 
     const char *decode_preset(const std::string &bytes, SettingsPresets::Draft &draft, bool portable = false,
                               XdgRegistry::Choices *mime = nullptr,
-                              std::optional<SettingsTransfer::Screen::Mode> *screen = nullptr,
+                              std::optional<SettingsTransfer::Screen::Layout> *screen = nullptr,
                               std::optional<FoldersTransfer::Locations> *dirs = nullptr,
                               SettingsTransfer::Wallpaper::Snapshot *image = nullptr,
                               SettingsTransfer::Startup::Choices *startup = nullptr,
@@ -6708,7 +6777,7 @@ private:
     }
 
     bool capture_comparison(const FileSnapshot &file, SettingsBackup::Comparison &review,
-                            SettingsTransfer::Mime::Preview &mime, const std::optional<SettingsTransfer::Screen::Mode> &display, FileSnapshot &desktop,
+                            SettingsTransfer::Mime::Preview &mime, const std::optional<SettingsTransfer::Screen::Layout> &display, FileSnapshot &desktop,
                             TerminalChoice &emulator, bool local, const SettingsTransfer::Wallpaper::Snapshot &image) {
         auto &versions = review.revisions;
         auto home = getenv("HOME");
@@ -6719,11 +6788,11 @@ private:
         if (display) {
             SzpontDesktop::DisplayProfile profile;
             auto modes = X11Backend::instance().display_modes();
-            auto active = display->current(modes);
-            if (active && profile.capture() == DisplayReply::Kept &&
+            if (profile.capture() == DisplayReply::Kept &&
                 versions.observe(std::string(home) + "/.szpontos-display") && profile.unchanged()) {
                 review.display_readable = true;
-                if (auto preferred = profile.preferred(modes, *active)) review.saved_mode = *preferred;
+                for (auto &m : modes) if (m.current)
+                    if (auto preferred = profile.preferred(modes, m)) review.saved_modes.push_back(*preferred);
             }
         }
         ProfileRead status;
@@ -6779,7 +6848,7 @@ private:
         SettingsPresets::Draft check;
         XdgRegistry::Choices choices;
         SettingsTransfer::Mime::Preview preview;
-        std::optional<SettingsTransfer::Screen::Mode> screen;
+        std::optional<SettingsTransfer::Screen::Layout> screen;
         std::optional<FoldersTransfer::Locations> dirs;
         WallpaperSource source;
         SettingsTransfer::Startup::Choices startup;
@@ -7000,21 +7069,11 @@ private:
             if (s.mime && !SettingsTransfer::Mime::capture(choices)) {
                 return "Cannot read saved associations. Check Default apps or exclude them from export.";
             }
-            std::optional<SettingsTransfer::Screen::Mode> screen;
+            std::optional<SettingsTransfer::Screen::Layout> screen;
             if (s.screen) {
-                if (profile.capture() == DisplayReply::Kept) {
-                    for (const auto &active : modes) {
-                        if (!active.current) continue;
-                        auto saved = profile.preferred(modes, active);
-                        if (!saved) continue;
-                        screen = SettingsTransfer::Screen::Mode{saved->name, saved->width, saved->height, saved->millihertz};
-                        break;
-                    }
-                }
-                if (!configuration.empty() && screen && screen->encode().empty()) screen.reset();
-                if (configuration.empty() && (!screen || screen->encode().empty() || !profile.unchanged())) {
-                    return "No confirmed display mode. Save a mode or exclude it from export.";
-                }
+                if (profile.capture() == DisplayReply::Kept) screen = SettingsTransfer::Screen::capture(modes);
+                if (configuration.empty() && (!screen || !profile.unchanged()))
+                    return "Cannot capture active displays. Check displays or exclude them from export.";
             }
             std::optional<FoldersTransfer::Locations> dirs;
             if (s.dirs) {
@@ -7605,54 +7664,98 @@ private:
         sync_mime_switch();
     }
 
-    void set_screen_source(std::optional<SettingsTransfer::Screen::Mode> screen,
+    void set_screen_source(std::optional<SettingsTransfer::Screen::Layout> screen,
                            std::optional<SettingsPresets::PresetDisplay> named = {}) {
         named_screen_ = std::move(named);
-        backup_screen_ = named_screen_ ? named_screen_->mode : std::move(screen);
+        backup_screen_ = std::move(screen);
+        if (named_screen_) backup_screen_ = SettingsTransfer::Screen::Layout{{named_screen_->mode}};
+        assignments_.clear();
         include_screen_->set_checked(false, false);
         reviewed_screen_.reset();
         screen_profile_ = {};
         if (!backup_screen_) return;
         refresh_modes();
+        assignments_ = backup_screen_->suggest(modes_);
         if (auto home = getenv("HOME"); home && *home == '/') {
             screen_profile_.path = std::string(home) + "/.szpontos-display";
             if (session_probe_name(screen_profile_.path.c_str(), &screen_profile_.base)) screen_profile_ = {};
         }
     }
 
-    const DisplayMode *screen_target(const std::vector<DisplayMode> &modes) const {
-        return named_screen_ ? named_screen_->match(modes) : backup_screen_ ? backup_screen_->match(modes) : nullptr;
+    const DisplayMode *screen_target(size_t i) const {
+        if (named_screen_) return named_screen_->match(modes_);
+        if (i >= assignments_.size() || assignments_[i].empty()) return nullptr;
+        return backup_screen_->outputs[i].match(modes_, assignments_[i]);
+    }
+
+    void show_screen_targets(int index) {
+        local_outputs_.clear();
+        std::vector<ListEntry> rows;
+        int selected = -1;
+        if (backup_screen_ && !named_screen_ && index >= 0 && size_t(index) < assignments_.size()) {
+            const auto &src = backup_screen_->outputs[index];
+            rows.push_back({tr("Skip this monitor"), src.connector, {}});
+            local_outputs_.push_back({});
+            selected = 0;
+            for (auto &m : modes_) if (m.current && src.match(modes_, m.name)) {
+                if (assignments_[index] == m.name) selected = int(rows.size());
+                auto used = std::find(assignments_.begin(), assignments_.end(), m.name);
+                auto label = used == assignments_.end() ? std::string{} : backup_screen_->outputs[used - assignments_.begin()].connector;
+                rows.push_back({mode_label(m), label.empty() ? tr("Available display mode") : tr("Mode in backup") + " · " + label, {}});
+                local_outputs_.push_back(m.name);
+            }
+        }
+        screen_targets_->set_entries(std::move(rows));
+        screen_targets_->set_selected(selected, false);
     }
 
     void preview_screen(std::vector<ListEntry> &changes) {
         std::vector<ListEntry> rows;
         reviewed_screen_.reset();
-        auto current = backup_screen_ ? backup_screen_->current(modes_) : nullptr;
-        auto target = screen_target(modes_);
-        bool ready = target && current && mode_key_.empty() && !screen_profile_.path.empty() &&
-                     (!portable_ || comparison_.display_readable);
+        int selected = screen_comparison_->selected();
+        bool ready = mode_key_.empty() && !screen_profile_.path.empty() && (!portable_ || comparison_.display_readable);
+        std::set<unsigned long> routes;
+        if (backup_screen_) for (size_t i = 0; i < assignments_.size(); ++i) {
+            auto &src = backup_screen_->outputs[i];
+            DisplayMode saved{};
+            saved.name = src.connector; saved.width = src.width; saved.height = src.height; saved.millihertz = src.millihertz;
+            auto target = screen_target(i);
+            auto current = std::find_if(modes_.begin(), modes_.end(), [&](auto &m) {
+                return target && m.current && m.output == target->output;
+            });
+            // A clone group is one hardware change. Never include a skipped peer.
+            if (target && !named_screen_) for (auto peer : target->outputs) {
+                bool included = false;
+                for (size_t j = 0; j < assignments_.size(); ++j) {
+                    auto other = screen_target(j);
+                    if (other && other->output == peer && other->mode == target->mode) included = true;
+                }
+                if (!included) { target = nullptr; break; }
+            }
+            std::string status = tr("Monitor or mode unavailable. Display skipped.");
+            if (target && current != modes_.end()) {
+                status = mode_label(*current) + " → " + mode_label(*target);
+                if (!mode_key_.empty()) status = tr("Display draft already pending");
+                else if (!ready) status = tr("Cannot save display profile.");
+                if (ready && routes.insert(target->crtc).second && include_screen_->is_checked()) {
+                    if (!reviewed_screen_) {
+                        reviewed_screen_ = ScreenImport{{target->key, preset_file_.path, preset_file_.base, screen_profile_},
+                                                        *current, *target, bool(named_screen_)};
+                        reviewed_screen_->portable = !named_screen_;
+                    } else reviewed_screen_->others.push_back({*current, *target});
+                    changes.push_back({tr("Resolution"), status, {}});
+                }
+            }
+            rows.push_back({mode_label(saved), status, {}});
+        }
+        ready = ready && !routes.empty();
         include_screen_->set_enabled(ready);
         if (!ready) include_screen_->set_checked(false, false);
-        if (backup_screen_) {
-            DisplayMode saved;
-            saved.name = backup_screen_->connector;
-            saved.width = backup_screen_->width;
-            saved.height = backup_screen_->height;
-            saved.millihertz = backup_screen_->millihertz;
-            rows.push_back({tr("Current display mode"), current ? mode_label(*current) : tr("Unavailable"), {}});
-            rows.push_back({tr(named_screen_ ? "Mode in preset" : "Mode in backup"), mode_label(saved), {}});
-            auto status = tr("Available display mode");
-            if (!target && named_screen_) status = tr("Monitor or mode unavailable. Display skipped.");
-            else if (!mode_key_.empty()) status = tr("Display draft already pending");
-            else if (screen_profile_.path.empty()) status = tr("Cannot save display profile.");
-            rows.push_back({status, target ? mode_label(*target) : tr("Unavailable"), {}});
-            if (ready && include_screen_->is_checked()) {
-                reviewed_screen_ = ScreenImport{{target->key, preset_file_.path, preset_file_.base, screen_profile_},
-                                                *current, *target, bool(named_screen_)};
-                changes.push_back({tr("Resolution"), mode_label(*current) + " → " + mode_label(*target), {}});
-            }
-        } else rows.push_back({tr("No display mode to import."), {}, {}});
+        if (rows.empty()) rows.push_back({tr("No display mode to import."), {}, {}});
+        if (selected < 0 || size_t(selected) >= rows.size()) selected = 0;
         screen_comparison_->set_entries(std::move(rows));
+        screen_comparison_->set_selected(selected, false);
+        show_screen_targets(selected);
     }
 
     bool folder_editable(int i) const {
@@ -7811,9 +7914,10 @@ private:
         if (backup_screen_) {
             bool keep = include_screen_->is_checked();
             auto prior = reviewed_screen_;
+            auto assignments = assignments_;
             set_screen_source(backup_screen_);
-            auto target = screen_target(modes_);
-            include_screen_->set_checked(keep && prior && target && same_mode(prior->target, *target), false);
+            assignments_ = std::move(assignments);
+            include_screen_->set_checked(keep && prior && prior->available(modes_), false);
         }
         int index = shell_target_->selected();
         auto program = index > 0 && size_t(index) <= local_shells_.size() ? local_shells_[index - 1].path : std::string{};
@@ -7890,13 +7994,20 @@ private:
         section("Desktop", states[SettingsBackup::desktop], desktop_section_, false, details[SettingsBackup::desktop]);
         section("Shell (new tabs)", states[SettingsBackup::shell], include_shell_, true,
                 mapped ? details[SettingsBackup::shell] : backup_shell_);
-        auto screen = screen_target(modes_);
-        auto active = backup_screen_ ? backup_screen_->current(modes_) : nullptr;
-        State display = !backup_screen_ ? State::Absent : !screen || !active || screen->name != backup_screen_->connector ? State::Remap :
-            !mode_key_.empty() ? State::Conflict : screen_profile_.path.empty() || !comparison_.display_readable ? State::Absent :
-            same_mode(*screen, comparison_.saved_mode ? *comparison_.saved_mode : *active) ? State::Same : State::Changed;
-        section("Resolution", display, include_screen_, true, backup_screen_ ? backup_screen_->connector + " " +
-            std::to_string(backup_screen_->width) + "×" + std::to_string(backup_screen_->height) : std::string{});
+        State display = State::Same;
+        std::string detail;
+        for (size_t i = 0; i < assignments_.size(); ++i) {
+            auto target = screen_target(i);
+            auto &src = backup_screen_->outputs[i];
+            if (!detail.empty()) detail += ", ";
+            detail += src.connector + " → " + (target ? target->name : tr("Unavailable"));
+            if (!target || target->name != src.connector) display = State::Remap;
+            else if (display == State::Same && std::none_of(comparison_.saved_modes.begin(), comparison_.saved_modes.end(),
+                [&](auto &saved) { return same_mode(saved, *target); })) display = State::Changed;
+        }
+        if (!backup_screen_ || screen_profile_.path.empty() || !comparison_.display_readable) display = State::Absent;
+        else if (!mode_key_.empty()) display = State::Conflict;
+        section("Resolution", display, include_screen_, true, detail);
         auto current = history_emulator_.records.empty() ? std::string{} : history_emulator_.records.back();
         section("Default terminal", !history_local_ ? State::Absent : emulator_draft_ ? State::Conflict :
             current == history_local_->emulator ? State::Same : !history_local_->emulator.empty() &&
@@ -8422,16 +8533,14 @@ private:
         // merges and let Apply perform validation, journal and activation.
         if (backup_screen_ && include_screen_->is_checked()) {
             auto fresh = X11Backend::instance().display_modes();
-            auto target = screen_target(fresh), current = backup_screen_->current(fresh);
-            if (!target || !current || !reviewed_screen_ || !mode_key_.empty() ||
-                !same_mode(*target, reviewed_screen_->target) || !same_mode(*current, reviewed_screen_->current)) {
+            if (!reviewed_screen_ || !mode_key_.empty() || !reviewed_screen_->available(fresh)) {
                 include_screen_->set_checked(false, false);
                 refresh_modes();
                 preview_preset();
                 return set_status(tr("Preview changed. Review the differences again."), true);
             }
             if (!screen_profile_.matches(screen_profile_.base)) return set_status(tr(profile_changed), true);
-            mode_key_ = target->key;
+            mode_key_ = reviewed_screen_->target.key;
             imported_screen_ = reviewed_screen_;
             refresh_modes();
         }
@@ -9189,7 +9298,7 @@ private:
         });
         backup->add_full_widget(mark_set, 38);
         backup->add_row("Export workspace rules", "Select individual rules on Desktop. No window geometry.", export_rules_);
-        backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
+        backup->add_row("Export display mode", "All active outputs and refresh rates", export_screen_);
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
         backup->add_row("Export directory bookmarks", "HOME and XDG are portable; other paths stay absolute", export_bookmarks_);
         backup->add_row("Export custom wallpaper", "Include the original PNG or JPEG (up to 32 MiB)", export_wallpaper_);
@@ -9637,7 +9746,20 @@ private:
         compare->add_full_widget(backup_preview_, 96);
         include_wallpaper_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include custom wallpaper", "Save a private copy with Appearance", include_wallpaper_);
+        compare->add_row("Display mapping", "Select a saved monitor, then a compatible local output or Skip.", nullptr);
         compare->add_full_widget(screen_comparison_, 148);
+        screen_comparison_->on_selected.connect([this](int i) { show_screen_targets(i); });
+        screen_targets_->on_selected.connect([this](int i) {
+            int index = screen_comparison_->selected();
+            if (saving_ || named_screen_ || index < 0 || size_t(index) >= assignments_.size() ||
+                i < 0 || size_t(i) >= local_outputs_.size()) return;
+            auto name = local_outputs_[i];
+            for (auto &assigned : assignments_) if (assigned == name) assigned.clear();
+            assignments_[index] = name;
+            include_screen_->set_checked(false, false);
+            preview_preset();
+        });
+        compare->add_full_widget(screen_targets_, 116);
         include_screen_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include display mode", "Apply starts a 15-second preview", include_screen_);
         startup_comparison_->on_selected.connect([this](int) { sync_startup_switch(); });
@@ -10704,8 +10826,14 @@ private:
             }
         }
         // Freeze the proposal, never the live state of a temporary RandR trial.
-        if (!mode_key_.empty() && imported_screen_)
+        if (!mode_key_.empty() && imported_screen_) {
             edits["mode"] = {imported_screen_->current.key, mode_key_, screen_context(*imported_screen_)};
+            size_t index = 0;
+            for (const auto &r : imported_screen_->others) {
+                ScreenImport entry{imported_screen_->field, r.current, r.target};
+                edits["mode:" + std::to_string(++index)] = {r.current.key, r.target.key, screen_context(entry)};
+            }
+        }
         return edits;
     }
 
@@ -10818,7 +10946,7 @@ private:
             if (it == interrupted_.end()) return;
             const auto &edit = it->second;
             ++known;
-            if (current == edit.value) return;
+            if (current == edit.value && section != Screen) return;
             bool conflict = edit.base != current || edit.context != context;
             auto &card = cards[section];
             if (!card) {
@@ -10832,8 +10960,8 @@ private:
             row.include = std::make_shared<Switch>("", true);
             card->add_row("Include field", label, row.include);
             if (conflict) label = tr("Conflict: ") + label;
-            if (key == "mode")
-                add_difference(card, label, mode_label(interrupted_screen_->current), mode_label(interrupted_screen_->target));
+            if (auto mode = interrupted_screens_.find(key); mode != interrupted_screens_.end())
+                add_difference(card, label, mode_label(mode->second.current), mode_label(mode->second.target));
             else if (key.rfind("mime:", 0) == 0 && current.empty()) {
                 auto inherited = interrupted_defaults_.find(key.substr(5));
                 auto effective = inherited == interrupted_defaults_.end() ? std::string{} : inherited->second;
@@ -10877,14 +11005,20 @@ private:
                 offer(key, ShortcutSection, tr(def.label), edit.field(edit.base.profile, i), edit.context(i));
             }
         }
-        interrupted_screen_.reset();
-        if (auto it = interrupted_.find("mode"); it != interrupted_.end()) {
-            refresh_modes();
+        interrupted_screens_.clear();
+        refresh_modes();
+        std::set<unsigned long> recovered_routes;
+        for (size_t i = 0; i < SettingsTransfer::Screen::max_outputs; ++i) {
+            auto key = i ? "mode:" + std::to_string(i) : std::string("mode");
+            auto it = interrupted_.find(key);
+            if (it == interrupted_.end()) continue;
             for (const auto &target : modes_) {
-                if (target.key != it->second.value || it->second.context.rfind(target.monitor_id + '\n', 0)) continue;
-                if (target.current) ++known;
-                else if ((interrupted_screen_ = screen_selection(target)))
-                    offer("mode", Screen, tr("Resolution"), interrupted_screen_->current.key, screen_context(*interrupted_screen_));
+                if (target.key != it->second.value || it->second.context.rfind(target.monitor_id + '\n', 0) ||
+                    !recovered_routes.insert(target.crtc).second) continue;
+                if (auto selection = screen_selection(target, true)) {
+                    interrupted_screens_[key] = *selection;
+                    offer(key, Screen, tr("Resolution"), selection->current.key, screen_context(*selection));
+                }
                 break;
             }
         }
@@ -11068,8 +11202,14 @@ private:
             select_wallpaper(pending_app_.wallpaper, true);
             wall_copy_->set_checked(copy, false);
         }
-        if (selected.count("mode")) {
-            imported_screen_ = interrupted_screen_;
+        std::optional<ScreenImport> recovered_screen;
+        for (const auto &[key, entry] : interrupted_screens_) if (selected.count(key)) {
+            if (!recovered_screen) recovered_screen = entry;
+            else recovered_screen->others.push_back({entry.current, entry.target});
+        }
+        if (recovered_screen) {
+            imported_screen_ = std::move(recovered_screen);
+            imported_screen_->portable = true;
             mode_key_ = imported_screen_->target.key;
             refresh_modes();
         }
@@ -11194,6 +11334,8 @@ private:
                 break;
             }
             add(Screen, tr("Resolution"), current, next);
+            if (imported_screen_) for (auto &route : imported_screen_->others)
+                add(Screen, tr("Resolution"), mode_label(route.current), mode_label(route.target));
         }
         for (auto &[id, value] : startup_drafts_) {
             auto base = find_startup(startup_entries_, id);
@@ -11695,12 +11837,7 @@ private:
             }
             SettingsTransfer::Startup::Choices startup;
             if (!SettingsTransfer::Startup::capture(startup)) return false;
-            std::optional<SettingsTransfer::Screen::Mode> screen;
-            for (const auto &mode : draft.displays) {
-                if (!mode.current) continue;
-                SettingsTransfer::Screen::Mode candidate{mode.name, mode.width, mode.height, mode.millihertz};
-                if (!candidate.encode().empty()) { screen = candidate; break; }
-            }
+            auto screen = SettingsTransfer::Screen::capture(draft.displays);
             ViewerTransfer::Section viewer;
             if (draft.viewer) viewer = draft.viewer->base.values;
             Desks::Snapshot captured;
@@ -13345,7 +13482,7 @@ private:
         bool restored = tx.restored;
         if (tx.mode_kept) {
             // A failed disk rollback must not strand the user in the trial mode.
-            bool reverted = preview_matches() && X11Backend::instance().restore_mode(previous_mode_);
+            bool reverted = restore_trial();
             if (!tx.display_restored || !reverted) {
                 restored = false;
                 save_error_ = tr("Cannot undo display profile. Check settings.");
@@ -13680,8 +13817,16 @@ private:
             if (imported_screen_ && (!same_mode(selected_mode_, imported_screen_->target) ||
                                      !same_mode(previous_mode_, imported_screen_->current)))
                 return set_status(tr("Selected display mode unavailable. Select another or revert."), true);
-            display_record = "SzpontDisplay 3\n" + selected_mode_.topology_id + "\t" +
-                             selected_mode_.monitor_id + "\t" + selected_mode_.key + "\n";
+            trial_routes_ = {{previous_mode_, selected_mode_}};
+            group_trial_ = !replay && imported_screen_ && imported_screen_->portable;
+            if (group_trial_) {
+                if (!imported_screen_->available(modes_) || imported_screen_->others.size() >= SettingsTransfer::Screen::max_outputs)
+                    return set_status(tr("Selected display mode unavailable. Select another or revert."), true);
+                trial_routes_.insert(trial_routes_.end(), imported_screen_->others.begin(), imported_screen_->others.end());
+            }
+            display_record = "SzpontDisplay 3\n";
+            for (const auto &route : trial_routes_)
+                display_record += route.target.topology_id + "\t" + route.target.monitor_id + "\t" + route.target.key + "\n";
         }
         if ((applying_ & Look) && wallpaper_edited_ && !wall_preview_->valid()) {
             set_status(wall_preview_->validating() ? tr("Checking wallpaper. Please try again shortly.")
@@ -13799,7 +13944,7 @@ private:
             } else draft.wallpaper->destination.clear();
         }
         if (draft.mode.empty()) draft.displays = X11Backend::instance().display_modes();
-        else draft.displays.push_back(previous_mode_);
+        else draft.displays = modes_;
         start_transaction(std::move(draft), close_after);
     }
 
@@ -13885,6 +14030,8 @@ private:
     SzpontUI::Window &window_;
     std::vector<DisplayMode> modes_;
     DisplayMode selected_mode_, requested_, previous_mode_;
+    std::vector<ScreenImport::Route> trial_routes_;
+    bool group_trial_{};
     std::shared_ptr<ListBox> mode_list_{std::make_shared<ListBox>()};
     std::vector<std::pair<std::shared_ptr<SegmentedControl>, std::shared_ptr<SegmentedControl>>> terminal_choices_;
 

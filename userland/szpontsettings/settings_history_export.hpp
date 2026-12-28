@@ -42,7 +42,7 @@ struct Export {
         Draft core;
         std::string payload;
         Mime::Registry::Choices apps;
-        std::optional<Screen::Mode> screen;
+        std::optional<Screen::Layout> screen;
         std::optional<Directories::Locations> dirs;
         std::string_view image;
         Startup::Choices startup;
