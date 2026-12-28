@@ -112,6 +112,88 @@ inline const char *prepare(std::string_view text, const std::string &cwd, bool f
 
 namespace Launch = SzpontDesktop::DocumentLaunch;
 
+// Resolve paths from selection text, never from the launcher's process cwd.
+inline const char *selection_path(std::string_view name, const std::string &base, std::string &path, bool &relative) {
+    path.clear();
+    relative = false;
+    if (name.empty()) return "Missing document path";
+    if (name.size() >= 6 && !strncasecmp(name.data(), "file:/", 6)) {
+        if (!decode_uri(name, path)) return "Invalid or non-local file URI";
+    } else if (name.front() == '/') path = name;
+    else {
+        if (name.find("://") != name.npos) return "Only local documents can be opened";
+        relative = true;
+        if (base.empty()) return "Session directory unavailable";
+        path = base;
+        if (path.back() != '/') path += '/';
+        path += name;
+    }
+    if (path.size() >= PATH_MAX || path.compare(0, 2, "//") == 0 || !printable(path)) return "Invalid document path";
+    return nullptr;
+}
+
+inline std::string_view unquote(std::string_view name) {
+    if (name.size() >= 2 && (name.front() == '"' || name.front() == '\'') && name.front() == name.back())
+        return name.substr(1, name.size() - 2);
+    return name;
+}
+
+inline const char *selection_record(std::string_view text, const std::string &base, Launch::File &file, bool &relative) {
+    auto literal = [&](std::string_view name) -> const char * {
+        if (auto reason = selection_path(name, base, file.path, relative)) return reason;
+        struct stat st{};
+        if (!lstat(file.path.c_str(), &st)) return nullptr;
+        return errno == ENOENT || errno == ENOTDIR ? "Document unavailable" : "Document path inaccessible";
+    };
+    if (printable(text) && !literal(text)) return nullptr;
+    text.remove_prefix(text.find_first_not_of(" \t")); // Caller discards blank records.
+    text = text.substr(0, text.find_last_not_of(" \t") + 1);
+    auto reason = literal(text);
+    if (!reason || !literal(unquote(text))) return nullptr;
+    for (std::string_view prefix : {"In file included from ", "from ", "--> "}) {
+        if (text.substr(0, prefix.size()) == prefix) {
+            text.remove_prefix(prefix.size());
+            break;
+        }
+    }
+
+    // Match path:line[:column], optionally followed by a compiler message.
+    // Keep colons inside names and check the longest literal operand first.
+    auto digits = [&](size_t start) { return std::min(text.size(), text.find_first_not_of("0123456789", start)); };
+    auto number = [&](size_t first, size_t last, size_t &value) {
+        const char *end = text.data() + last;
+        auto parsed = std::from_chars(text.data() + first, end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end && value && value <= LONG_MAX;
+    };
+    for (size_t colon = text.find(':'); colon < 3 * PATH_MAX && colon < text.size(); colon = text.find(':', colon + 1)) {
+        auto end_line = digits(colon + 1);
+        if (end_line == colon + 1) continue;
+        auto end = end_line;
+        if (end < text.size() && text[end] == ':') {
+            auto next = digits(end + 1);
+            if (next > end + 1) end = next;
+        }
+        if (end < text.size() && std::string_view(":, \t").find(text[end]) == text.npos) continue;
+        if (!literal(text.substr(0, end))) return nullptr;
+        size_t line{}, column{};
+        if (end != end_line && !literal(text.substr(0, end_line))) {
+            if (!number(end_line + 1, end, file.line)) return "Invalid line number";
+            return nullptr;
+        }
+        if (auto failure = literal(unquote(text.substr(0, colon)))) {
+            reason = failure;
+            colon = end - 1;
+            continue;
+        }
+        if (!number(colon + 1, end_line, line)) return "Invalid line number";
+        if (end != end_line && !number(end_line + 1, end, column)) return "Invalid column number";
+        file.line = line;
+        file.column = column;
+        return nullptr;
+    }
+    return reason;
+}
+
 inline void append_position(std::string &stream, const std::string &path, size_t line, size_t column) {
     stream.append(path).append(1, '\0').append(std::to_string(line)).append(1, '\0')
           .append(std::to_string(column)).append(1, '\0');
@@ -120,8 +202,9 @@ inline void append_position(std::string &stream, const std::string &path, size_t
 struct Diagnostic {
     size_t row{};
     Launch::File source;
-    std::string canonical, directory;
+    std::string canonical, directory, label;
     const char *skip{};
+    bool relative{};
 
     // Also used in the forked child: no allocations or UI state here.
     bool current() const {
@@ -154,10 +237,12 @@ struct Diagnostic {
 };
 
 struct Diagnostics {
+    static constexpr size_t max_bytes = 512 * 1024, max_records = 4096;
     std::vector<Diagnostic> items;
     std::string base;
     file_version_t version{};
     size_t eligible{};
+    bool selection{}, limited{};
 
     bool base_current() const {
         file_version_t now{};
@@ -167,6 +252,11 @@ struct Diagnostics {
     }
 
     bool current() const {
+        if (selection) {
+            for (const auto &item : items)
+                if (!item.skip && ((item.relative && !base_current()) || !item.current())) return false;
+            return true;
+        }
         if (!base_current()) return false;
         for (const auto &item : items) if (!item.skip && !item.current()) return false;
         return base_current();
@@ -177,14 +267,20 @@ struct Diagnostics {
     const char *stage(int &input) const {
         std::set<std::tuple<unsigned long, unsigned long, unsigned long>> tabs;
         std::string stream;
+        if (selection) stream = Launch::position_header;
         size_t count = 0;
         for (const auto &item : items) {
             if (item.skip) continue;
             const auto &file = item.source;
             const auto &v = file.version;
             tabs.emplace(v.filesystem, v.inode, v.generation);
-            append_position(stream, item.canonical, file.line, file.column);
-            if (++count > 4096 || stream.size() > 512 * 1024 || tabs.size() > 512)
+            append_position(stream, item.canonical, file.line ? file.line : 1, file.column ? file.column : 1);
+            if (selection) {
+                stream += ':'; // SZPOS1: keep automatic decoding, but bind the exact file version.
+                for (auto word : {v.filesystem, v.inode, v.generation, v.changes}) Launch::append_word(stream, word);
+                stream += '\0';
+            }
+            if (++count > max_records || stream.size() > max_bytes || tabs.size() > 512)
                 return "Select fewer positions (512 tabs / 4096 records / 512 KiB)";
         }
         if (!count) return "No available diagnostics";
