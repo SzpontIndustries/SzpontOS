@@ -57,6 +57,10 @@ Result transfer_access(Progress &p, const LogItem &item, bool moving) {
 Result plan_collection(Progress &p, Request &request, TransferLog &log, bool recovering) {
     const bool approved = !request.planned.empty();
     const bool moving = request.operation == Operation::Move;
+    if (!recovering && request.operation != Operation::Copy &&
+        (!request.included.empty() || std::any_of(request.planned.begin(), request.planned.end(),
+            [](const auto &plan) { return plan && (plan->subset || plan->continuation); })))
+        return fail(EINVAL, "Branch selection requires Copy");
     if (!request.held.empty() && request.held.size() != request.sources.size()) return fail(EINVAL, "invalid root selection");
     if (approved && request.planned.size() != request.sources.size()) return fail(EINVAL, "invalid transfer plan");
     std::set<std::string> paths;
@@ -197,7 +201,7 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                     file_version_t v{};
                     if (szpont_lversion(path.c_str(), &v)) return fail(errno, "inspect merge folder");
                     if (!same_object(v, step.folder)) return fail(EAGAIN, "merge folder replaced");
-                    if (approved && plan.local_merge(moving) && !same(v, step.folder))
+                    if (approved && (plan.subset || plan.local_merge(moving)) && !same(v, step.folder))
                         return fail(EAGAIN, "reviewed merge folder changed");
                     plan.tree[step.index].staged = v;
                 } else {
@@ -295,7 +299,7 @@ Result collection_review(Request &request, TransferLog &log, Result r) {
         for (const auto &source : request.sources) r.report.push_back(encode_path(source.path));
     }
     r.report.insert(r.report.begin(), "Destination: " + encode_path(request.destination));
-    if (request.branch_rows.size() >= r.report.size()) request.branch_rows.clear();
+    if (!request.planned.empty() || request.branch_rows.size() >= r.report.size()) request.branch_rows.clear();
     if (!request.branch_rows.empty())
         r.report.insert(r.report.begin() + 1, "Enter or double-click to toggle a branch or expand folders. [~] = partial. Unchecked branches stay pending.");
     if (request.sources.size() > 1) {

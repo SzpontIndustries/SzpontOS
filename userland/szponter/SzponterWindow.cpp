@@ -6178,7 +6178,7 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
         if (!directory_version(parent, version)) return paste_status("Cannot identify move source folder.");
         parents.push_back(version);
     }
-    const bool folder_review = requested_name.empty() && !lstat(first.path.c_str(), &incoming) && S_ISDIR(incoming.st_mode);
+    const bool folder_review = !group.cut && requested_name.empty() && !lstat(first.path.c_str(), &incoming) && S_ISDIR(incoming.st_mode);
     if (group.files.size() > 1 || !parents.empty() || merge_move || folder_review) {
         FileOperations::Request batch{group.cut ? Operation::Move : Operation::Copy, {}, current_path_, {}, directory};
         batch.source_parents = parents;

@@ -2,14 +2,15 @@
 // projections only when it has descendants on both sides of the selection.
 Result select_branches(Progress &p, Request &request, TransferPlan &plan, Result &report) {
     auto &tree = plan.tree;
-    if (request.sources.size() != 1 || request.operation == Operation::Duplicate || tree.size() < 2) return ok();
+    if (request.sources.size() != 1 || request.operation != Operation::Copy || tree.size() < 2) {
+        request.branch_rows.clear();
+        return ok();
+    }
     struct Cost {
-        size_t bytes{}, count{1}, depth{};
+        size_t bytes{}, count{1}, depth{}, selected_count{};
         bool enabled{}, selected{}, held{}, visible{}, open{};
     };
     std::vector<Cost> costs(tree.size());
-    std::map<VersionKey, size_t> links;
-    std::string split;
     for (size_t i = 0; i < tree.size(); ++i) {
         if (p.stop) return cancelled();
         const auto &e = tree[i];
@@ -22,20 +23,17 @@ Result select_branches(Progress &p, Request &request, TransferPlan &plan, Result
         auto choice = request.included.find(e.suffix);
         c.enabled = choice == request.included.end() ? !i || parent.enabled : choice->second;
         c.bytes = payload(e);
-        if (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1) {
-            auto [it, first] = links.emplace(version_key(e.source), i);
-            if (!first && costs[it->second].enabled != c.enabled && split.empty())
-                split = encode_path(tree[it->second].suffix) + " and " + encode_path(e.suffix);
-        }
     }
     for (size_t i = tree.size(); i-- > 0;) {
         auto &c = costs[i];
         if (c.count == 1) { c.selected = c.enabled; c.held = !c.enabled; }
+        if (c.selected) ++c.selected_count;
         if (!i) break;
         auto &parent = costs[tree[i].parent];
         parent.selected |= c.selected;
         parent.held |= c.held;
         parent.count += c.count;
+        parent.selected_count += c.selected_count;
         parent.bytes += c.bytes;
     }
     auto &rows = request.branch_rows;
@@ -59,12 +57,15 @@ Result select_branches(Progress &p, Request &request, TransferPlan &plan, Result
             report.report.push_back(indent + text);
         };
         row(false, c.selected && !c.held, std::string(!c.selected ? "[ ] " : c.held ? "[~] " : "[x] ") + label +
-            " · " + std::to_string(c.count) + " entries · " + std::to_string(c.bytes) + " B logical");
+            " · " + std::to_string(c.selected_count) + "/" + std::to_string(c.count) + " entries · " +
+            std::to_string(c.bytes) + " B logical" +
+            (S_ISREG(tree[i].st.st_mode) && tree[i].st.st_nlink > 1 ? " · hard link" : ""));
         if (c.count > 1) row(true, c.open, c.open ? "  − Collapse" : "  + Expand");
     }
     if (!costs.front().selected) return fail(EINVAL, "Select at least one branch");
-    if (!split.empty()) return fail(EINVAL, ("Select linked names together: " + split).c_str());
     if (!costs.front().held) return ok();
+    // Each projection gets local owner indices. On resume, index_copies
+    // supplies the verified owner for aliases already published in part one.
     Tree now;
     std::vector<size_t> current(tree.size()), pending(tree.size());
     for (size_t i = 0; i < tree.size(); ++i) {
