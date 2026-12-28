@@ -1,5 +1,6 @@
 #include "XdgApp.hpp"
 #include "MimeHistoryUpdate.hpp"
+#include "OpenCollectionRoot.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -15,6 +16,7 @@ using namespace SzpontDesktop::XdgCli;
 namespace {
 constexpr const char *tool = "xdg-mime";
 constexpr std::string_view files_prefix = "--files0-from=";
+constexpr std::string_view base_prefix = "--base-directory=";
 constexpr const char *usage =
     "Usage: xdg-mime query filetype [--] PATH|file:///PATH\n"
     "       xdg-mime query default MIME\n"
@@ -37,6 +39,8 @@ constexpr const char *usage =
     "PLAN uses the backup format below and also accepts MIME=keep. Only broken\n"
     "local defaults are eligible. Review confirms the entire repair on /dev/tty.\n"
     "FILE contains NUL-terminated literal paths (- for stdin; 4096 paths, 512 KiB max).\n"
+    "With any --files0-from, add --base-directory=DIR to resolve records beneath DIR.\n"
+    "Use relative records only (no .. or symlinks). DIR does not affect FILE lookup.\n"
     "Collection reports count each input record under its detected MIME type.\n"
     "Repair skips healthy and inherited choices. Effective shows the current opener.\n"
     "       xdg-mime export [MIME... | --files0-from=FILE] > BACKUP\n"
@@ -168,12 +172,32 @@ std::string quoted_id(const std::string &value) {
 }
 
 struct Collection {
-    std::vector<Document> documents;
+    struct Entry : Document {
+        std::string record;
+        using Document::Document;
+    };
+    std::vector<Entry> documents;
     std::map<std::string, size_t> counts;
-    std::string manifest;
+    std::string file, base_directory, manifest;
+    OpenCollectionRoot root;
     file_version_t snapshot{};
 
-    int read_paths(int fd) {
+    bool option(const std::string &arg) {
+        auto take = [&](std::string_view prefix, std::string &value) {
+            if (!value.empty() || arg.size() <= prefix.size() || arg.compare(0, prefix.size(), prefix)) return false;
+            value = arg.substr(prefix.size());
+            return true;
+        };
+        return take(files_prefix, file) || take(base_prefix, base_directory);
+    }
+
+    bool valid() const {
+        if (base_directory.empty() || !file.empty()) return true;
+        fputs("xdg-mime: --base-directory requires --files0-from\n", stderr);
+        return false;
+    }
+
+    int read_paths(int fd, off_t expected_size = -1) {
         auto fail = [&](const char *message, int status = Usage) {
             fprintf(stderr, "xdg-mime: --files0-from: record %zu: %s\n", documents.size() + 1, message);
             return status;
@@ -195,21 +219,46 @@ struct Collection {
                     continue;
                 }
                 if (path.empty()) return fail("empty path");
-                // Like xdg-open, keep a literal colon from triggering URI decoding.
-                if (path.find(':') < path.find('/')) path.insert(0, "./");
-                Document doc(tool);
-                if (!doc.prepare(path.c_str())) return DocumentError;
+                Entry doc(tool);
+                if (!base_directory.empty()) {
+                    if (!root.valid_record(path)) return fail("expected a relative path beneath --base-directory (no ..)");
+                    if (!root.snapshot(path, doc.path, doc.directory, doc.version, &doc.operand)) {
+                        int error = errno;
+                        if (!root.current()) return fail("--base-directory changed", Conflict);
+                        return fail(error == ELOOP ? "symlink in project path" : strerror(error), DocumentError);
+                    }
+                    // Probe the exact snapshot obtained from the held directory, without URI decoding.
+                    doc.record = std::move(path);
+                    auto slash = doc.path.rfind('/');
+                    doc.parent = doc.path.substr(0, slash ? slash : 1);
+                    doc.approved = true;
+                    if (!doc.probe(doc.mime)) return DocumentError;
+                    if (doc.mime.empty()) return fail("unsupported or unreadable document", DocumentError);
+                } else {
+                    // Like xdg-open, keep a literal colon from triggering URI decoding.
+                    if (path.find(':') < path.find('/')) path.insert(0, "./");
+                    if (!doc.prepare(path.c_str())) return DocumentError;
+                }
                 if (!supported(doc.mime)) return AssociationError;
                 ++counts[doc.mime];
                 documents.push_back(std::move(doc));
                 path.clear();
             }
         }
+        if (!manifest.empty()) {
+            file_version_t end{};
+            if (static_cast<off_t>(total) != expected_size || fversion(fd, &end) || memcmp(&end, &snapshot, sizeof(end)))
+                return fail("collection list changed or incomplete", Conflict);
+        }
         if (!path.empty()) return fail("missing final NUL");
         return documents.empty() ? fail("empty collection") : 0;
     }
 
-    int load(const std::string &file) {
+    int load() {
+        if (!base_directory.empty() && !root.prepare(base_directory.c_str())) {
+            perror("xdg-mime: --base-directory");
+            return DocumentError;
+        }
         if (file == "-") return read_paths(STDIN_FILENO);
         int fd;
         do fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
@@ -224,7 +273,7 @@ struct Collection {
                 return DocumentError;
             }
             if (S_ISREG(st.st_mode)) manifest = file;
-            int status = read_paths(fd);
+            int status = read_paths(fd, st.st_size);
             if (!close(fd) || status) return status;
         }
         fprintf(stderr, "xdg-mime: %s: %s\n", file.c_str(), strerror(errno));
@@ -233,6 +282,10 @@ struct Collection {
 
     int recheck() const {
         for (const auto &doc : documents) {
+            if (!doc.record.empty() && !root.matches(doc.record, doc.path, doc.directory, doc.version)) {
+                doc.fail("--base-directory, parent or document changed");
+                return EAGAIN;
+            }
             std::string type;
             if (!doc.probe(type)) return EAGAIN;
             if (type != doc.mime) {
@@ -250,6 +303,21 @@ struct Collection {
                 return EAGAIN;
             }
         }
+        if (!root.current()) {
+            fputs("xdg-mime: --base-directory changed\n", stderr);
+            return EAGAIN;
+        }
+        return 0;
+    }
+
+    int check_report(const XdgRegistry::Version &base) const {
+        if (recheck()) return Conflict;
+        if (counts.empty()) return 0;
+        const auto &mime = counts.begin()->first;
+        XdgRegistry::Version current;
+        int error = 0;
+        XdgRegistry::read_only_default(mime, current, error);
+        if (error || !current.require_profile(base)) return registry_error(tool, mime, error ? error : EAGAIN);
         return 0;
     }
 };
@@ -268,16 +336,15 @@ int review_history(HistoryMode mode, int count, char **args) {
     const bool undo = mode == HistoryMode::Undo, redo = mode == HistoryMode::Redo;
     bool preview = false;
     unsigned long id = 0;
-    std::string file;
+    Collection collection;
+    const auto &file = collection.file;
     std::map<std::string, size_t> filter;
     auto invalid = [] { fputs(usage, stderr); return Usage; };
     for (int i = 0; i < count; ++i) {
         std::string arg = args[i];
         if ((undo || redo) && !preview && arg == "--dry-run") preview = true;
-        else if (filter.empty() && file.empty() && !arg.compare(0, files_prefix.size(), files_prefix)) {
-            file = arg.substr(files_prefix.size());
-            if (file.empty()) return invalid();
-        } else if (!arg.compare(0, 5, "--id=") || arg == "--id" ||
+        else if (filter.empty() && collection.option(arg)) continue;
+        else if (!arg.compare(0, 5, "--id=") || arg == "--id" ||
                    (!arg.empty() && arg.find_first_not_of("0123456789") == arg.npos)) {
             if (id) return invalid();
             if (arg == "--id") {
@@ -294,17 +361,17 @@ int review_history(HistoryMode mode, int count, char **args) {
         }
     }
 
+    if (!collection.valid()) return Usage;
     Journal journal;
     if (int status = journal.read_history()) return status;
     MimeHistory::Review review(journal);
     auto &base = review.base;
-    Collection collection;
     if (!file.empty()) {
         int error = 0;
         const auto &first = XdgRegistry::document_types().front();
         XdgRegistry::read_only_default(first, base, error);
         if (error) return registry_error(tool, first, error);
-        if (int status = collection.load(file)) return status;
+        if (int status = collection.load()) return status;
         filter = collection.counts;
     }
     std::string report;
@@ -446,7 +513,8 @@ int review_history(HistoryMode mode, int count, char **args) {
         return Usage;
     }
     auto validate = [&] { return collection.recheck() ? Conflict : desktops.check(); };
-    if (int status = validate()) return status;
+    if (int status = collection.check_report(base)) return status;
+    if (int status = desktops.check()) return status;
     if (preview) {
         for (const auto &[mime, value] : changes) {
             XdgRegistry::Version current;
@@ -465,17 +533,17 @@ int review_history(HistoryMode mode, int count, char **args) {
 
 int inspect(bool repair, int count, char **args) {
     bool preview = false, action = false, all = false;
-    std::string replacement, file;
+    std::string replacement;
+    Collection collection;
+    const auto &file = collection.file;
     std::vector<std::string> types;
     auto invalid = [] { fputs(usage, stderr); return Usage; };
     for (int i = 0; i < count; ++i) {
         std::string arg = args[i];
         if (arg == "--dry-run" && !preview) preview = true;
         else if (arg == "--all" && !all) all = true;
-        else if (file.empty() && arg.compare(0, files_prefix.size(), files_prefix) == 0) {
-            file = arg.substr(files_prefix.size());
-            if (file.empty()) return invalid();
-        } else if (repair && !action && (arg == "--inherit" || arg == "--replace")) {
+        else if (collection.option(arg)) continue;
+        else if (repair && !action && (arg == "--inherit" || arg == "--replace")) {
             action = true;
             if (arg == "--replace") {
                 if (++i == count) return invalid();
@@ -488,10 +556,10 @@ int inspect(bool repair, int count, char **args) {
             types.push_back(std::move(arg));
         }
     }
+    if (!collection.valid()) return Usage;
     if ((all && !types.empty()) || (!file.empty() && (all || !types.empty())) ||
         (repair && (!action || (!all && types.empty() && file.empty())))) return invalid();
 
-    Collection collection;
     XdgRegistry::Version base;
     XdgRegistry::Versions versions;
     if (!file.empty()) {
@@ -500,7 +568,7 @@ int inspect(bool repair, int count, char **args) {
         const auto &first = XdgRegistry::document_types().front();
         XdgRegistry::read_only_default(first, base, error);
         if (error) return registry_error(tool, first, error);
-        if (int status = collection.load(file)) return status;
+        if (int status = collection.load()) return status;
         for (const auto &group : collection.counts) {
             const auto &mime = group.first;
             auto &version = versions[mime];
@@ -551,7 +619,7 @@ int inspect(bool repair, int count, char **args) {
         }
         if (!preview && !changes.empty()) {
             if (int status = record_changes("repair", changes, versions, &collection, &issues)) return status;
-        } else if (collection.recheck()) return Conflict;
+        } else if (int status = collection.check_report(base)) return status;
         return output(report);
     }
     XdgRegistry::Choices changes;
@@ -578,7 +646,9 @@ int export_defaults(const Types &types, const Collection &collection, XdgRegistr
     std::string data(header);
     for (const auto &mime : types) {
         XdgRegistry::Version version;
-        if (int error = XdgRegistry::read_version(mime, version)) return registry_error(tool, mime, error);
+        int error = 0;
+        XdgRegistry::read_only_default(mime, version, error);
+        if (error) return registry_error(tool, mime, error);
         if (!base.valid()) base = version;
         else if (!version.require_profile(base)) return registry_error(tool, mime, EAGAIN);
         std::string id;
@@ -593,7 +663,7 @@ int export_defaults(const Types &types, const Collection &collection, XdgRegistr
         }
     }
     data += trailer;
-    if (collection.recheck()) return Conflict;
+    if (int status = collection.check_report(base)) return status;
     return output(data);
 }
 
@@ -825,10 +895,10 @@ int apply_map(const Types &types, bool repair, bool preview, bool review, const 
             }
         } else if (filtered && !id.empty()) row.value += " (available)";
     }
-    if (collection.recheck()) return Conflict;
+    if (int status = collection.check_report(base)) return status;
     if (review && !choices.empty()) {
         if (int error = review_choices(choices, plan, skipped, preview)) return error;
-        if (collection.recheck()) return Conflict;
+        if (int status = collection.check_report(base)) return status;
     }
     std::string changes;
     for (const auto &[mime, row] : plan) {
@@ -873,16 +943,15 @@ int apply_map(const Types &types, bool repair, bool preview, bool review, const 
 int transfer(Transfer mode, int count, char **args) {
     const bool importing = mode != Transfer::Export;
     Types types;
-    std::string file;
+    Collection collection;
+    const auto &file = collection.file;
     bool preview = false, review = false, plan = false;
     for (int i = 0; i < count; ++i) {
         std::string arg = args[i];
         if (mode == Transfer::Repair && !plan && arg == "--plan") plan = true;
         else if (importing && !preview && arg == "--dry-run") preview = true;
         else if (importing && !review && (arg == "--review" || arg == "--interactive")) review = true;
-        else if (file.empty() && types.empty() && arg.compare(0, files_prefix.size(), files_prefix) == 0 &&
-                 arg.size() > files_prefix.size()) {
-            file = arg.substr(files_prefix.size());
+        else if (types.empty() && collection.option(arg)) {
             if (importing && file == "-") {
                 fputs("xdg-mime: MIME map uses stdin; --files0-from requires a named file\n", stderr);
                 return Usage;
@@ -895,18 +964,18 @@ int transfer(Transfer mode, int count, char **args) {
             types.push_back(std::move(arg));
         }
     }
+    if (!collection.valid()) return Usage;
     // Pin the profile before blocking on either input.
     XdgRegistry::Version base;
     if (importing || !file.empty()) {
         const auto &first = XdgRegistry::document_types().front();
         int error = 0;
-        if (preview || mode == Transfer::Repair) XdgRegistry::read_only_default(first, base, error);
+        if (preview || mode != Transfer::Import || !file.empty()) XdgRegistry::read_only_default(first, base, error);
         else error = XdgRegistry::read_version(first, base);
         if (error) return registry_error(tool, first, error);
     }
-    Collection collection;
     if (!file.empty()) {
-        if (int error = collection.load(file)) return error;
+        if (int error = collection.load()) return error;
     }
     if (importing) return apply_map(types, mode == Transfer::Repair, preview, review, collection, base);
     for (const auto &group : collection.counts) types.push_back(group.first);
