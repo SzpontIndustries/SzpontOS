@@ -16,10 +16,11 @@
 #include <unistd.h>
 #include <wchar.h>
 #include "more_encoding.h"
+#include "more_positions.h"
 
 enum { BLOCK = 16384, HISTORY = 2 * 1024 * 1024, MAX_ROWS = 512, QUERY = 512 };
 static int tty, rows, cols;
-static off_t match, match_end;
+static off_t match, match_end, target = -1;
 static struct termios saved;
 static volatile sig_atomic_t exiting, suspend_job, resize;
 static bool quit, active;
@@ -184,7 +185,7 @@ static void detect_encoding(void) {
 
 static int unit_at(off_t pos) {
     int a = byte_at(pos);
-    if (a < 0 || src.encoding == UTF8) return a;
+    if (a < 0 || (src.encoding != UTF16LE && src.encoding != UTF16BE)) return a;
     int b = byte_at(pos + 1);
     if (b < 0) return -1;
     return src.encoding == UTF16LE ? a | (b << 8) : (a << 8) | b;
@@ -321,7 +322,7 @@ static off_t row(off_t pos, bool paint) {
             if (col + width > cols) break;
         }
         if (paint) {
-            bool highlight = match >= 0 && pos >= match && pos < match_end;
+            bool highlight = pos == target || (match >= 0 && pos >= match && pos < match_end);
             if (highlight != highlighted) text(highlight ? "\033[7m" : "\033[0m");
             highlighted = highlight;
             if (c == '\t') emit("        ", width);
@@ -366,21 +367,27 @@ static void dimensions(void) {
     cols = ws.ws_col ? ws.ws_col : 80;
 }
 
-static void status(const char *s) {
-    char seq[40];
-    snprintf(seq, sizeof seq, "\033[%d;1H\033[2K\033[7m", rows + 1);
-    text(seq);
-    int room = cols;
+static void label(const char *s, int room) {
     while (*s && room > 0) {
         mbstate_t state = {0};
         wchar_t wc;
         size_t n = mbrtowc(&wc, s, 4, &state);
-        if (n > 4 || !n) break;
-        int w = wcwidth(wc);
+        if (n > 4 || !n) { text("?"); --room; ++s; continue; }
+        int w = wc < 32 || (wc >= 127 && wc < 160) ? -1 : wcwidth(wc);
         if (w > room) break;
-        if (w >= 0) { emit(s, n); room -= w; }
+        if (w < 0) {
+            if (wc == '\n' && room >= 2) { text("\\n"); room -= 2; }
+            else { text("?"); --room; }
+        } else { emit(s, n); room -= w; }
         s += n;
     }
+}
+
+static void status(const char *s) {
+    char seq[40];
+    snprintf(seq, sizeof seq, "\033[%d;1H\033[2K\033[7m", rows + 1);
+    text(seq);
+    label(s, cols);
     text("\033[0m");
     flush();
 }
@@ -402,8 +409,6 @@ static int event(bool need_data, int timeout) {
 }
 
 /* Wrapped rows and byte offsets are only valid for one version of a file. */
-typedef struct { off_t line, column; } position_t;
-
 static position_t position(off_t anchor) {
     position_t pos = {0};
     scalar_t s;
@@ -414,17 +419,18 @@ static position_t position(off_t anchor) {
     return pos;
 }
 
-static off_t locate(position_t pos) {
+static off_t locate(position_t pos, bool exact) {
     off_t p = src.first, last = p;
     scalar_t s;
     while ((pos.line || pos.column) && decode(p, &s)) {
         if (s.wc == '\n') {
-            if (!pos.line || s.next == src.end) break;
+            if (!pos.line || (!exact && s.next == src.end)) break;
             --pos.line;
         } else if (!pos.line) --pos.column;
         last = p;
         p = s.next;
     }
+    if (exact) return pos.line || pos.column ? -1 : p;
     return p == src.end ? last : p;
 }
 
@@ -434,7 +440,7 @@ static int foreground(pid_t group) {
     return rc;
 }
 
-static void exec_editor(const char *name, off_t line) {
+static void exec_editor(const char *name, position_t pos, bool positioned, bool graphical) {
     /* Claim the tty before exec, so even an immediate read runs in foreground. */
     if (setpgid(0, 0) || foreground(getpid())) _exit(126);
     for (size_t i = 0; i < sizeof signals / sizeof *signals; ++i)
@@ -445,16 +451,33 @@ static void exec_editor(const char *name, off_t line) {
     if (tty > STDERR_FILENO) close(tty);
     if (src.fd > STDERR_FILENO) close(src.fd);
 
+    char number[128], literal[PATH_MAX + 2];
+    if (positioned && (*name == '-' || *name == '+')) {
+        snprintf(literal, sizeof literal, "./%s", name);
+        name = literal;
+    }
+    long long line = pos.line + 1, column = pos.column + 1;
+    if (graphical) {
+        snprintf(number, sizeof number, "+%lld:%lld", line, column);
+        char *args[] = {"xdg-open", "--app", "szpontedit", number, "--", (char *)name, NULL};
+        execvp(args[0], args);
+        _exit(127);
+    }
     const char *editor = getenv("VISUAL");
     if (!editor || !*editor) editor = getenv("EDITOR");
     if (!editor || !*editor) editor = access("/bin/nano", X_OK) == 0 ? "/bin/nano" : "nano";
     const char *base = strrchr(editor, '/');
     base = base ? base + 1 : editor;
-    char number[32];
     char *args[5] = {(char *)editor};
     int n = 1;
-    if (!strcmp(base, "nano") || !strcmp(base, "vi") || !strcmp(base, "vim")) {
-        snprintf(number, sizeof number, "+%lld", (long long)line + 1);
+    if (positioned && (!strcmp(base, "nano") || !strcmp(base, "pico") || !strcmp(base, "szpontedit"))) {
+        snprintf(number, sizeof number, !strcmp(base, "szpontedit") ? "+%lld:%lld" : "+%lld,%lld", line, column);
+        args[n++] = number;
+    } else if (positioned && (!strcmp(base, "vim") || !strcmp(base, "nvim"))) {
+        snprintf(number, sizeof number, "+call cursor(%lld,byteidxcomp(getline(%lld),%lld)+1)", line, line, column - 1);
+        args[n++] = number;
+    } else if (!strcmp(base, "nano") || !strcmp(base, "vi") || !strcmp(base, "vim")) {
+        snprintf(number, sizeof number, "+%lld", line);
         args[n++] = number;
     }
     if (*name == '-' || *name == '+') args[n++] = "--";
@@ -463,7 +486,7 @@ static void exec_editor(const char *name, off_t line) {
     _exit(127);
 }
 
-static int run_editor(const char *name, off_t line, const char **message) {
+static int run_editor(const char *name, position_t pos, bool positioned, bool graphical, const char **message) {
     if (leave()) return -1;
     /* Both the child taking the tty and the parent reclaiming it may be
      * background processes at the time of TIOCSPGRP. */
@@ -472,7 +495,7 @@ static int run_editor(const char *name, off_t line, const char **message) {
     sigemptyset(&ignore.sa_mask);
     if (sigaction(SIGTTOU, &ignore, &old)) return -1;
     pid_t child = fork();
-    if (!child) exec_editor(name, line);
+    if (!child) exec_editor(name, pos, positioned, graphical);
     if (child < 0) *message = "Cannot start editor";
     int rc = 0;
     while (child > 0) {
@@ -502,11 +525,17 @@ static int run_editor(const char *name, off_t line, const char **message) {
     return rc;
 }
 
-static int reload(const char *name, off_t *top, const char **message) {
-    position_t pos = position(match >= *top ? match : *top);
+static int reload(const char *name, off_t *top, const result_t *item, bool graphical, const char **message) {
+    position_t pos = position(!item && match >= *top ? match : *top);
     if (src.error || exiting || suspend_job) return 0;
     struct stat before, after;
-    if (fstat(src.fd, &before) || run_editor(name, pos.line, message)) return -1;
+    if (fstat(src.fd, &before)) return -1;
+    if (item && (stat(name, &after) || !S_ISREG(after.st_mode) ||
+                 before.st_dev != after.st_dev || before.st_ino != after.st_ino || after.st_size != src.end)) {
+        *message = "File changed or unavailable; l list to reopen  ] next";
+        return 0;
+    }
+    if (run_editor(name, item ? item->pos : pos, item != NULL, graphical, message)) return -1;
     if (exiting) return 0;
 
     /* A save can replace the inode, truncate it, or rewrite it at equal size.
@@ -531,7 +560,11 @@ static int reload(const char *name, off_t *top, const char **message) {
     match = -1;
     if (enter()) return -1;
     detect_encoding();
-    *top = locate(pos);
+    *top = locate(pos, false);
+    if (item) {
+        target = locate(item->pos, true);
+        if (target < 0) *message = "Position no longer available; ] next  l list";
+    }
     return 0;
 fail: {
         int error = errno;
@@ -541,8 +574,12 @@ fail: {
     }
 }
 
-static int page(int fd, const char *name) {
+enum { LIST = 0, NEXT, PREVIOUS, OUT_OF_RANGE };
+
+static int page(int fd, const char *name, int encoding, const results_t *list, int action) {
+    const result_t *item = list ? &list->items[list->current] : NULL;
     memset(&src, 0, sizeof src);
+    src.encoding = encoding;
     src.fd = fd;
     src.block = -1;
     struct stat st;
@@ -557,6 +594,7 @@ static int page(int fd, const char *name) {
             src.end = st.st_size;
         }
     }
+    if (item && !src.file) { errno = EINVAL; return -1; }
     off_t top = src.first, scan = 0;
     off_t origins[QUERY];
     size_t cursor = 0;
@@ -570,6 +608,8 @@ static int page(int fd, const char *name) {
     bool editing = false, searching = false, dirty = true, waiting = false;
     off_t next = top, bottom = top;
     const char *message = NULL;
+    bool jump = item != NULL;
+    target = -1;
     while (!quit && !exiting && !src.error) {
         if (suspend_job) {
             suspend_job = 0;
@@ -582,6 +622,13 @@ static int page(int fd, const char *name) {
             dimensions();
             top = rewind_rows(match >= top ? match : top, 0);
             dirty = true;
+        }
+        if (jump) {
+            target = locate(item->pos, true);
+            if (suspend_job || exiting || src.error) continue;
+            if (target < 0) return OUT_OF_RANGE;
+            top = rewind_rows(target, 0);
+            jump = false;
         }
         if (searching) {
             /* KMP consumes UTF-8, but its last QUERY bytes carry source
@@ -634,13 +681,18 @@ static int page(int fd, const char *name) {
             }
             waiting = (bottom >= src.end || src.pending) && !src.eof;
             dirty = false;
-            status(editing ? prompt : message ? message : waiting ? "Reading...  q quit" :
+            char info[PATH_MAX + 160];
+            if (item) snprintf(info, sizeof info, "%d/%d +%lld:%lld  [/] prev/next  l list  r jump  v edit  o GUI  q quit  %s",
+                               list->current + 1, list->count, (long long)item->pos.line + 1,
+                               (long long)item->pos.column + 1, name);
+            status(editing ? prompt : message ? message : item ? info : waiting ? "Reading...  q quit" :
                     bottom >= src.end ? "(END)  b back  /? search  n/N repeat  e encoding  m/' mark  v edit  q quit" :
                     "--More--  Space next  b back  /? search  n/N repeat  e encoding  m/' mark  v edit  q quit");
         }
         if (src.error || suspend_job || exiting || resize) continue;
         off_t old_end = src.end;
-        int key = event(waiting, 150);
+        int key = action ? action : event(waiting, 150);
+        action = 0;
         if (key < 0) {
             if (waiting && (old_end != src.end || src.eof)) dirty = true;
             continue;
@@ -698,14 +750,22 @@ static int page(int fd, const char *name) {
             int code = event(false, 40);
             if (code == 'A') key = 'k';
             if (code == 'B') key = 'j';
+            if (item && code == 'C') key = ']';
+            if (item && code == 'D') key = '[';
             if ((code == '5' || code == '6') && event(false, 40) == '~')
                 key = code == '5' ? 'b' : ' ';
         }
         dirty = true;
+        if (item) {
+            if (key == 'l') return LIST;
+            if (key == ']') return NEXT;
+            if (key == '[') return PREVIOUS;
+            if (key == 'r') { jump = true; match = -1; continue; }
+        }
         switch (key) {
         case 'q': case 'Q': quit = true; break;
         case ' ': case 'f': case '\r': case '\n': case 'j':
-            if (bottom >= src.end && src.eof) return 0;
+            if (bottom >= src.end && src.eof) return item ? NEXT : 0;
             if (!waiting && bottom < src.end) top = key == ' ' || key == 'f' ? bottom : next;
             match = -1;
             break;
@@ -721,7 +781,8 @@ static int page(int fd, const char *name) {
             while (i < sizeof encodings / sizeof *encodings && encodings[i] != (int)src.encoding) ++i;
             src.encoding = encodings[(i + 1) % (sizeof encodings / sizeof *encodings)];
             src.pending = false;
-            top = locate(keep);
+            top = locate(keep, false);
+            if (item) target = locate(item->pos, true);
             match = -1;
             message = src.encoding == UTF8 ? "Encoding: UTF-8" : src.encoding == UTF16LE ? "Encoding: UTF-16LE" :
                       src.encoding == UTF16BE ? "Encoding: UTF-16BE" : src.encoding == WINDOWS1250 ? "Encoding: Windows-1250" : "Encoding: ISO-8859-2";
@@ -732,9 +793,11 @@ static int page(int fd, const char *name) {
             mark_command = key;
             message = key == 'm' ? "Set mark (a-z)" : "Go to mark (a-z)";
             break;
-        case 'v':
+        case 'o': case 'v':
+            if (key == 'o' && !item) { dirty = false; break; }
             if (!src.file || !name) { message = "Editing requires a named regular file"; break; }
-            if (reload(name, &top, &message)) return -1;
+            if (item && target < 0) { message = "Position no longer available; ] next  l list"; break; }
+            if (reload(name, &top, item, key == 'o', &message)) return -1;
             memset(marked, 0, sizeof marked);
             break;
         case '/': case '?':
@@ -776,10 +839,105 @@ static int page(int fd, const char *name) {
     return 0;
 }
 
+static void draw_results(const results_t *list, const char *message) {
+    text("\033[H\033[2J");
+    int start = list->current / rows * rows;
+    for (int i = start; i < list->count && i < start + rows; ++i) {
+        const result_t *item = &list->items[i];
+        char prefix[80];
+        int width = snprintf(prefix, sizeof prefix, "%c %d  +%lld:%lld  ",
+                             i == list->current ? '>' : ' ', i + 1,
+                             (long long)item->pos.line + 1, (long long)item->pos.column + 1);
+        if (i != start) text("\r\n");
+        if (i == list->current) text("\033[7m");
+        label(prefix, cols);
+        label(item->path, cols - width);
+        if (i == list->current) text("\033[0m");
+    }
+    char info[160];
+    snprintf(info, sizeof info, "Results %d/%d  j/k move  Enter view  v edit  o GUI  q quit",
+             list->current + 1, list->count);
+    status(message ? message : info);
+}
+
+static int browse(results_t *list, int encoding) {
+    if (enter()) return -1;
+    bool menu = true, dirty = true;
+    int action = 0;
+    char skipped[80];
+    snprintf(skipped, sizeof skipped, "Skipped %d invalid records  j/k move  Enter view  q quit", list->skipped);
+    const char *message = list->skipped ? skipped : NULL;
+    while (!quit && !exiting) {
+        if (suspend_job) {
+            suspend_job = 0;
+            if (leave() || kill(getpid(), SIGSTOP) || enter()) return -1;
+        }
+        if (resize) { dimensions(); dirty = true; }
+        if (menu) {
+            if (dirty) draw_results(list, message);
+            dirty = false;
+            if (src.error) { errno = src.error; return -1; }
+            int key = event(false, 150);
+            if (key < 0) continue;
+            if (key == 27 && event(false, 40) == '[') {
+                int code = event(false, 40);
+                if (code == 'A') key = 'k';
+                if (code == 'B') key = 'j';
+                if ((code == '5' || code == '6') && event(false, 40) == '~')
+                    key = code == '5' ? 'b' : ' ';
+            }
+            message = NULL;
+            dirty = true;
+            switch (key) {
+            case 'q': case 'Q': return 0;
+            case 'j': case ']': ++list->current; break;
+            case 'k': case '[': --list->current; break;
+            case ' ': list->current += rows; break;
+            case 'b': list->current -= rows; break;
+            case 'g': list->current = 0; break;
+            case 'G': list->current = list->count - 1; break;
+            case '\n': case '\r': case 'v': case 'o':
+                menu = false;
+                action = key == 'v' || key == 'o' ? key : 0;
+                break;
+            }
+            if (list->current < 0) list->current = 0;
+            if (list->current >= list->count) list->current = list->count - 1;
+            continue;
+        }
+
+        const char *path = list->items[list->current].path;
+        int fd = open(path, O_RDONLY | O_NOCTTY | O_NONBLOCK);
+        int rc = fd < 0 ? -1 : page(fd, path, encoding, list, action);
+        if (fd >= 0) close(fd);
+        action = 0;
+        if (quit || exiting) break;
+        /* Reopening after a save may fail while still in the editor's tty mode. */
+        if (!active && enter()) return -1;
+        src.error = 0;
+        if (rc == NEXT && list->current + 1 < list->count) { ++list->current; continue; }
+        if (rc == PREVIOUS && list->current) { --list->current; continue; }
+        if (rc < 0) message = "Cannot read document  j/k move  Enter retry  q quit";
+        else if (rc == OUT_OF_RANGE) message = "Position outside document  j/k move  Enter retry  q quit";
+        menu = dirty = true;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int first = 1, selected = UNKNOWN;
+    const char *positions = NULL;
     while (first < argc) {
         if (!strcmp(argv[first], "--")) { ++first; break; }
+        const char option[] = "--positions0-from=";
+        if (!strncmp(argv[first], option, sizeof option - 1)) {
+            if (positions || !argv[first][sizeof option - 1]) {
+                fprintf(stderr, "more: expected one --positions0-from=FILE\n");
+                return 2;
+            }
+            positions = argv[first++] + sizeof option - 1;
+            continue;
+        }
         if (!strcmp(argv[first], "--encoding") && first + 1 < argc) {
             const char *e = argv[first + 1];
             if (!strcmp(e, "auto")) selected = UNKNOWN;
@@ -793,6 +951,16 @@ int main(int argc, char **argv) {
         } else break;
     }
     bool interactive = isatty(STDOUT_FILENO);
+    results_t *list = NULL;
+    if (positions) {
+        if (first != argc || !interactive) {
+            fprintf(stderr, "more: --positions0-from requires terminal output and no file operands\n");
+            return 2;
+        }
+        list = calloc(1, sizeof *list);
+        if (!list) { perror("more"); return 1; }
+        if (!read_results(list, positions)) { free(list); return 1; }
+    }
     if (interactive) {
         setlocale(LC_CTYPE, "C.UTF-8");
         tty = open("/dev/tty", O_RDWR);
@@ -804,6 +972,13 @@ int main(int argc, char **argv) {
             if (sigaction(signals[i], &sa, NULL)) { perror("more: sigaction"); return 1; }
     }
     int result = 0;
+    if (list) {
+        int rc = browse(list, selected);
+        if (leave() || rc) { perror("more: terminal"); result = 1; }
+        free(list);
+        close(tty);
+        return exiting ? 128 + exiting : result;
+    }
     for (int i = first; (i == first || i < argc) && !quit && !exiting; ++i) {
         const char *name = i < argc ? argv[i] : "-";
         bool standard = !strcmp(name, "-");
@@ -814,9 +989,8 @@ int main(int argc, char **argv) {
             result = 1;
         } else {
             src.problem = NULL;
-            src.encoding = selected;
             int rc = interactive ? enter() : 0;
-            if (!rc) rc = interactive ? page(fd, standard ? NULL : name) : copy_input(fd);
+            if (!rc) rc = interactive ? page(fd, standard ? NULL : name, selected, NULL, 0) : copy_input(fd);
             int error = errno;
             leave();
             if (rc) {
