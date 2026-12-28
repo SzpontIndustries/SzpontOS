@@ -55,7 +55,7 @@ struct Entry {
     Entry *parent, *child, *next, *previous, *owner;
     Entry *space_next, *link_next, *stage_root, *shared;
     Entry *previous_alias;
-    unsigned journal_index;
+    unsigned journal_index, list_number; /* one-based; zero for implicit nodes */
 };
 
 typedef struct {
@@ -68,7 +68,7 @@ static struct {
     const char *name;
     bool inspecting;
     bool recursive, preserve, backup, numbered, dry_run, verify, update, parents, guarded, journal;
-    Path base_path;
+    Path base_path, retry_path;
     Version base;
     Path source_root;
     Version source_root_version;
@@ -1252,7 +1252,7 @@ static int plan_backup(Entry *e, Operation *plan, int count) {
         Version occupied;
         if (RETRY(szpont_lversion(b->dst, &occupied))) {
             if (errno != ENOENT) return errno;
-            bool taken = false;
+            bool taken = !strcmp(b->dst, opt.retry_path);
             if (e->parent) {
                 for (Entry *c = e->parent->child; c && !taken; c = c->next)
                     if (c != e) taken = reserved(c, b->folder, name);
@@ -1795,6 +1795,8 @@ static int recover_prefix(Entry *e, bool metadata, Version *version) {
  * Its log describes staging and publication, never removal of a source. */
 #define COPY_MAGIC 0x535a50434f505931ULL
 #define NO_NODE UINT32_MAX
+#define RETRY_SKIPPED (NO_NODE - 1)
+#define RETRY_CONFLICT (NO_NODE - 2)
 
 enum { COPY_PRESERVE = 1, COPY_VERIFY = 2, COPY_GUARDED = 4 };
 enum { CD_PREFIX = 1, CD_SKIP = 2, CD_BACKUP = 4 };
@@ -1816,7 +1818,7 @@ typedef struct {
 enum CopyStep {
     CP_CREATED, CP_DATA, CP_PARTIAL, CP_OWNER, CP_MODE, CP_TIMES, CP_READY,
     CP_LINK, CP_LINKED, CP_PUBLISH, CP_PUBLISHED, CP_CONFIRM,
-    CP_REMOVE, CP_REMOVED, CP_NO_CHANGE, CP_CANCEL, CP_UNSEAL, CP_UNSEALED
+    CP_REMOVE, CP_REMOVED, CP_NO_CHANGE, CP_CANCEL, CP_UNSEAL, CP_UNSEALED, CP_REPORT, CP_REPORT_RETRY
 };
 
 typedef struct {
@@ -1827,7 +1829,21 @@ typedef struct {
 } CopyNode;
 
 typedef struct {
+    Path path;
+    Version parent, input;
+    uint32_t count, bytes;
+} RetryHeader;
+
+typedef struct {
+    RetryHeader header;
+    Version current, previous;
+    uint32_t node[TRANSFER_LIST_RECORDS];
+    char data[TRANSFER_LIST_BYTES];
+} RetryManifest;
+
+typedef struct {
     Journal file;
+    RetryManifest *retry;
     CopyNode *nodes;
     JournalEvent intent;
     bool pending, cancelling;
@@ -1836,6 +1852,7 @@ typedef struct {
 } CopyJournal;
 
 static CopyJournal *copy_writer;
+static int list_path(const char *path);
 
 static int copy_tmp(Journal *j, Entry *e, unsigned root) {
     if (root == e->journal_index) {
@@ -1855,6 +1872,7 @@ static int save_copy(CopyJournal *c, Entry *e, unsigned parent, unsigned root, b
     if (error) return error;
     Journal *j = &c->file;
     unsigned i = e->journal_index = j->current++;
+    if (c->retry && e->list_number) c->retry->node[e->list_number - 1] = i;
     if (root == NO_NODE) root = i;
     CopyRecord r = { .st = e->st, .original = e->original, .folder = e->folder,
         .source_folder = e->source_folder, .dest = e->dest, .parent = parent, .root = root,
@@ -1882,8 +1900,10 @@ static int start_copy(CopyJournal *c, Operation *plan, int count) {
         .uid = geteuid(), .mask = opt.mask }, .base = opt.base, .sparse = opt.sparse,
         .flags = (opt.preserve ? COPY_PRESERVE : 0) | (opt.verify ? COPY_VERIFY : 0) |
                  (opt.guarded ? COPY_GUARDED : 0) };
+    if (c->retry) h.common.format = 2;
     strcpy(h.base_path, opt.base_path);
     for (int i = 0; i < count; ++i) {
+        if (plan[i].invalid) continue;
         if ((h.common.count += node_count(&plan[i].root)) > COPY_LIMIT) return E2BIG;
     }
     Path draft;
@@ -1891,8 +1911,21 @@ static int start_copy(CopyJournal *c, Operation *plan, int count) {
     if (error) return error;
     j->checksum = digest(COPY_MAGIC, &h, sizeof(h));
     error = journal_io(j->fd, &h, sizeof(h), true);
+    if (!error && c->retry) {
+        RetryHeader *r = &c->retry->header;
+        j->checksum = digest(j->checksum, r, sizeof(*r));
+        error = journal_io(j->fd, r, sizeof(*r), true);
+    }
     for (int i = 0; !error && i < count; ++i)
-        error = save_copy(c, &plan[i].root, NO_NODE, NO_NODE, false);
+        if (!plan[i].invalid) error = save_copy(c, &plan[i].root, NO_NODE, NO_NODE, false);
+    if (!error && c->retry) {
+        RetryManifest *r = c->retry;
+        size_t bytes = r->header.count * sizeof(*r->node);
+        j->checksum = digest(j->checksum, r->node, bytes);
+        j->checksum = digest(j->checksum, r->data, r->header.bytes);
+        error = journal_io(j->fd, r->node, bytes, true);
+        if (!error) error = journal_io(j->fd, r->data, r->header.bytes, true);
+    }
     if (!error) error = journal_io(j->fd, &j->checksum, sizeof(j->checksum), true);
     return publish_draft(j, draft, error);
 }
@@ -1954,6 +1987,11 @@ static int copy_reduce(CopyJournal *c, JournalEvent ev) {
     Entry *e = &n->e;
     Version *parent = copy_parent(n);
     switch (ev.step) {
+    case CP_REPORT: case CP_REPORT_RETRY:
+        if (!c->retry || !ev.version.filesystem) return EINVAL;
+        if (ev.step == CP_REPORT) c->retry->previous = c->retry->current;
+        c->retry->current = ev.version;
+        break;
     case CP_CREATED:
         if (e->copy.filesystem || !ev.version.filesystem) return EINVAL;
         e->copy = ev.version;
@@ -2103,7 +2141,7 @@ static int load_copy(CopyJournal *c, bool list) {
     if (error) return error;
     JournalHeader *p = &h.common;
     snprintf(j->id, sizeof(j->id), "%016lx", (unsigned long)p->id);
-    if (p->magic != COPY_MAGIC || p->format != 1 || p->record_size != sizeof(CopyRecord) || p->uid != geteuid() ||
+    if (p->magic != COPY_MAGIC || (p->format != 1 && p->format != 2) || p->record_size != sizeof(CopyRecord) || p->uid != geteuid() ||
         !p->count || p->count > COPY_LIMIT || p->mask > 0777 || strcmp(j->id, leaf(j->path)) ||
         h.sparse > SPARSE_NEVER || (h.flags & ~(COPY_PRESERVE | COPY_VERIFY | COPY_GUARDED))) return EINVAL;
     uint64_t size = sizeof(h) + p->count * sizeof(CopyRecord) + sizeof(uint64_t);
@@ -2123,11 +2161,37 @@ static int load_copy(CopyJournal *c, bool list) {
     c->nodes = calloc(j->count, sizeof(*c->nodes));
     if (!c->nodes) return ENOMEM;
     j->checksum = digest(COPY_MAGIC, &h, sizeof(h));
+    if (p->format == 2) {
+        if (!c->retry) c->retry = calloc(1, sizeof(*c->retry));
+        if (!c->retry) return ENOMEM;
+        RetryHeader *r = &c->retry->header;
+        if ((error = journal_io(j->fd, r, sizeof(*r), false))) return error;
+        if (!safe_path(r->path) || overlaps(j->dir, r->path) || !r->parent.filesystem ||
+            !r->count || r->count > TRANSFER_LIST_RECORDS || r->bytes > TRANSFER_LIST_BYTES) return EINVAL;
+        j->checksum = digest(j->checksum, r, sizeof(*r));
+        size += sizeof(*r) + r->bytes + r->count * sizeof(uint32_t);
+        if ((uint64_t)st.st_size < size) return EINVAL;
+    }
     for (unsigned i = 0; i < j->count; ++i) {
         CopyRecord r;
         if ((error = journal_io(j->fd, &r, sizeof(r), false))) return error;
         j->checksum = digest(j->checksum, &r, sizeof(r));
         if ((error = restore_copy(c, i, &r))) return error;
+    }
+    if (c->retry) {
+        RetryManifest *r = c->retry;
+        size_t bytes = r->header.count * sizeof(*r->node);
+        if ((error = journal_io(j->fd, r->node, bytes, false)) ||
+            (error = journal_io(j->fd, r->data, r->header.bytes, false))) return error;
+        j->checksum = digest(j->checksum, r->node, bytes);
+        j->checksum = digest(j->checksum, r->data, r->header.bytes);
+        char *name = r->data, *end = name + r->header.bytes;
+        for (unsigned k = 0; k < r->header.count; ++k) {
+            if ((r->node[k] >= j->count && r->node[k] < RETRY_SKIPPED) || !memchr(name, 0, end - name) ||
+                strlen(name) >= sizeof(Path) || list_path(name)) return EINVAL;
+            name += strlen(name) + 1;
+        }
+        if (name != end) return EINVAL;
     }
     uint64_t checksum;
     error = journal_io(j->fd, &checksum, sizeof(checksum), false);
@@ -2469,8 +2533,14 @@ static int publish_copy(CopyJournal *c, CopyNode *n) {
     return error ? error : confirm_copy(c, n);
 }
 
+#include "cp_retry_manifest.h"
+
 static int finish_copy(CopyJournal *c) {
     Journal *j = &c->file;
+    if (c->retry) {
+        int rc = retry_report(c->retry, c);
+        if (rc) return copy_problem(c, c->retry->header.path, rc);
+    }
     unsigned long epoch = szpont_tree_epoch();
     Version dir;
     int error = verify(j->path, -1, j->manifest);
@@ -2550,16 +2620,30 @@ static int run_copy(CopyJournal *c, bool cancel) {
 }
 
 static int close_copy(CopyJournal *c, int error) {
+    free(c->retry);
     free(c->nodes);
     return journal_close(&c->file, error);
 }
 
-static int journal_copy(Operation *plan, int count, int space_error) {
-    CopyJournal c = {0};
+static int journal_copy(Operation *plan, int count, int space_error, RetryManifest *retry, bool explicit_journal) {
+    CopyJournal c = { .retry = retry };
     int error = journal_directory(&c.file, true);
     if (!error) error = start_copy(&c, plan, count);
-    if (!error) error = space_error ? space_error : load_copy(&c, false);
-    if (!error) error = run_copy(&c, false);
+    bool started = !error;
+    if (!error) error = (!retry && space_error) ? space_error : load_copy(&c, false);
+    if (!error) {
+        error = space_error ? space_error : run_copy(&c, false);
+        if (retry && error && !retry->current.filesystem && c.confirmed < c.publications) {
+            if (c.pending && !verify(c.file.path, -1, c.file.manifest)) settle_copy(&c, false);
+            if (!explicit_journal && (error == ENOSPC || error == EACCES) && retry_independent(&c)) {
+                int cancel = run_copy(&c, true);
+                if (cancel && !retry->current.filesystem) retry_report(retry, &c);
+            } else retry_report(retry, &c);
+        }
+    } else if (retry && !started && (!c.file.path[0] || !absent(c.file.path))) {
+        for (int i = 0; i < count; ++i) retry_skips(retry, &plan[i].root, false);
+        retry_report(retry, NULL);
+    }
     if (error) {
         DisplayPath out;
         fprintf(stderr, "cp: %s: %s\n", display(out, c.problem ? c.problem : "copy journal"), reason(error));
@@ -2654,6 +2738,11 @@ static int inspect_copy(CopyJournal *c) {
     Journal *j = &c->file;
     unsigned long epoch = szpont_tree_epoch();
     printf("cp: %s (%s)\n", j->id, c->cancelling ? "cancelling" : "copy");
+    if (c->retry) {
+        DisplayPath out;
+        printf("retry0: %s (%u records; resolve this journal before reuse)\n",
+               display(out, c->retry->header.path), c->retry->header.count);
+    }
     /* Resolve an interrupted syscall using the normal reducer, in memory
      * only. A surviving stage can prove cancellation safe even when the
      * intended destination no longer matches the publication intent. */
@@ -2714,7 +2803,12 @@ static int copy_recovery(CopyRecovery action, const char *id) {
     } else if (!error) {
         opt.inspecting = action == COPY_INSPECT;
         error = open_copy(&c, id, opt.inspecting);
-        if (!error) error = opt.inspecting ? inspect_copy(&c) : run_copy(&c, action == COPY_ABORT);
+        if (!error) {
+            unsigned confirmed = c.confirmed;
+            error = opt.inspecting ? inspect_copy(&c) : run_copy(&c, action == COPY_ABORT);
+            if (error && !opt.inspecting && c.retry && c.confirmed < c.publications &&
+                (confirmed != c.confirmed || !c.retry->current.filesystem)) retry_report(c.retry, &c);
+        }
     }
     if (error) {
         DisplayPath out;
@@ -2815,11 +2909,20 @@ static int read_list(TransferList *list, const char *file, int *count, Version *
 
 static int run_transfer(int argc, char **argv, TransferList *list) {
     const char *list_file = NULL;
+    const char *retry_file = NULL;
+    RetryManifest *retry = NULL;
     const char *source_root = NULL;
     opt.name = "cp";
     int first = 1;
     for (; first < argc && argv[first][0] == '-' && argv[first][1]; ++first) {
         if (!strcmp(argv[first], "--")) { ++first; break; }
+        if (!strncmp(argv[first], "--retry0=", 9)) {
+            const char *file = argv[first] + 9;
+            if (retry_file || !*file || !strcmp(file, "-") || file[strlen(file)-1] == '/' ||
+                !strcmp(leaf(file), ".") || !strcmp(leaf(file), "..")) goto usage;
+            retry_file = file;
+            continue;
+        }
         if (!strncmp(argv[first], "--files0-from=", 14)) {
             if (list_file || !argv[first][14]) goto usage;
             list_file = argv[first] + 14;
@@ -2860,7 +2963,9 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
             }
         }
     }
-    if (source_root && !list_file) goto usage;
+    if ((source_root || retry_file) && !list_file) goto usage;
+    bool explicit_journal = opt.journal;
+    if (retry_file && !opt.dry_run) opt.journal = true;
     if (list_file ? argc - first != 1 : argc - first < 2) goto usage;
     if (list_file && !strcmp(list_file, "-") && opt.policy == 'i' && !opt.dry_run) {
         fprintf(stderr, "%s: -i and --files0-from=- cannot share standard input; nothing changed\n", opt.name);
@@ -2902,9 +3007,14 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
     Version manifest = {0};
     Path journal = "", list_pathname = "";
     if (!error && opt.journal) error = recovery_path(journal);
+    if (!error && retry_file && !opt.dry_run) error = absolute(opt.retry_path, retry_file);
     if (!error && list_file) {
+        if (!opt.dry_run && (error = retry_pending(list_file))) {
+            fprintf(stderr, "cp: checking pending reports: %s; nothing changed\n", reason(error));
+            return 1;
+        }
         if (read_list(list, list_file, &count, &manifest)) return 1;
-        if (!count) return 0;
+        if (!count && (!retry_file || opt.dry_run)) return 0;
         sources = list->paths;
         if (opt.journal) {
             if (!error && strcmp(list_file, "-")) {
@@ -2923,10 +3033,27 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
                 return 1;
             }
         }
+        if (retry_file && !opt.dry_run) {
+            retry = calloc(1, sizeof(*retry));
+            if (retry) retry->header.input = manifest;
+            error = retry ? retry_init(retry, retry_file, list, count, journal, list_pathname) : ENOMEM;
+            if (error) {
+                fprintf(stderr, "cp: retry0 conflict or invalid output: %s; nothing changed\n", reason(error));
+                free(retry);
+                return 1;
+            }
+            if (!count) {
+                error = retry_report(retry, NULL);
+                free(retry);
+                return error ? 1 : 0;
+            }
+        }
     }
     Operation *plan = error ? NULL : calloc(count, sizeof(*plan));
     if (!plan) {
         fprintf(stderr, "%s: planning '%s': %s; nothing changed\n", opt.name, target, reason(error ? error : ENOMEM));
+        if (retry) retry_report(retry, NULL);
+        free(retry);
         return 1;
     }
     Binding *index[BUCKETS] = {0};
@@ -2943,6 +3070,7 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
             opt.failed = NULL;
             switch (phase) {
             case PATHS:
+                if (retry) e->list_number = i + 1;
                 if (opt.rooted_list) {
                     Path rooted;
                     strcpy(rooted, opt.source_root);
@@ -2961,8 +3089,23 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
             const char *from = opt.failed ? opt.failed->src : phase == PATHS ? sources[i] : e->src;
             const char *to = opt.failed ? opt.failed->dst : e->dst[0] ? e->dst : target;
             DisplayPath src, dest;
-            fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name,
-                    list_file ? display(src, from) : from, list_file ? display(dest, to) : to, reason(error));
+            /* Only isolate permissions failures after all paths and inode
+             * aliases have been checked. Update chains depend on every link. */
+            bool isolate = retry && !opt.update && phase >= APPROVE && error == EACCES;
+            fprintf(stderr, "%s: planning '%s' -> '%s': %s; %s\n", opt.name,
+                    list_file ? display(src, from) : from, list_file ? display(dest, to) : to, reason(error),
+                    isolate ? "not started" : "nothing changed");
+            if (isolate) {
+                retry_skips(retry, e, false);
+                conflicts = plan[i].invalid = true;
+                continue;
+            }
+            if (retry && (error == EAGAIN || error == EEXIST || error == EINVAL || error == EISDIR ||
+                          error == ENOTDIR || error == ELOOP)) {
+                const Entry *failed = opt.failed ? opt.failed : e;
+                while (failed && !failed->list_number) failed = failed->parent;
+                if (failed) retry->node[failed->list_number - 1] = RETRY_CONFLICT;
+            }
             if (!opt.dry_run) goto done;
             conflicts = plan[i].invalid = true;
         }
@@ -2977,13 +3120,18 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
             }
         }
     }
+    if (retry && conflicts) {
+        int i = 0;
+        while (i < count && plan[i].invalid) ++i;
+        if (i == count) { error = EACCES; goto done; }
+    }
     error = capacity(plan, count);
     int space_error = 0;
     if (error) {
         const Entry *failed = opt.failed ? opt.failed : &plan[0].root;
         fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name,
                  failed->src, failed->dst, reason(error));
-        if (!opt.journal || opt.dry_run || error != ENOSPC) goto done;
+        if (!opt.journal || opt.dry_run || error != ENOSPC || (retry && !explicit_journal)) goto done;
         space_error = error;
     }
     if (manifest.filesystem) {
@@ -2996,7 +3144,9 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
     if (opt.dry_run) { error = conflicts ? EINVAL : 0; goto done; }
     opt.failed = NULL;
     if (opt.journal) {
-        error = journal_copy(plan, count, space_error);
+        error = journal_copy(plan, count, space_error, retry, explicit_journal);
+        if (!error && conflicts) error = EACCES;
+        retry = NULL; /* journal_copy owns the record mapping */
         goto done;
     }
     for (int i = 0; i < count; ++i) {
@@ -3012,6 +3162,11 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
         break;
     }
 done:
+    if (retry) {
+        for (int i = 0; i < count; ++i) retry_skips(retry, &plan[i].root, false);
+        if (retry_report(retry, NULL)) error = EIO;
+        free(retry);
+    }
     for (int j = 0; j < count; ++j) {
         release(plan[j].root.child);
         free(plan[j].root.backup);
@@ -3027,6 +3182,8 @@ usage:
     fprintf(stderr, "usage: %s [options] --files0-from=FILE [--] existing-directory\n"
                               "  Read up to %d NUL-terminated relative paths (%d bytes total); no '..' or symlink ancestors.\n"
                               "  --files0-from-root=DIR anchors source paths there and preserves their relative hierarchy.\n"
+                              "  --retry0=FILE writes unresolved NUL records to a new file and enables recovery.\n"
+                              "  Resolve pending journals before reuse; repeat the same root, destination and options.\n"
                               "  FILE=- reads standard input and cannot prompt with -i.\n",
                       opt.name, TRANSFER_LIST_RECORDS, TRANSFER_LIST_BYTES);
     fprintf(stderr, "usage: %s [--dry-run] [-Rrp] [-i|-f|-n] [-b|--backup=numbered]%s [--] source ... destination\n"
