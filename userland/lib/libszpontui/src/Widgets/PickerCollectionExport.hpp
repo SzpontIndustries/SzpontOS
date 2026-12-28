@@ -3,6 +3,11 @@
 // The preview freezes both membership and overwrite authority. A later check
 // may veto the write, but must never silently shorten the approved list.
 struct PickerExportPlan {
+    enum Request { Preview, Publish, Review, Sync, Discard } request{Preview};
+    enum Phase : uint64_t { Planned, Prepared, Installed } phase{Planned};
+    file_version_t ticket{}, staged{};
+    std::string temporary;
+    bool conflict{};
     std::string target, base;
     file_version_t catalogue{}, parent{}, destination{}, root{};
     std::vector<std::string> records;
@@ -93,14 +98,11 @@ struct PickerExportPlan {
     }
 
     template<class Verify>
-    int run(const PickerViewProfile &profile, const PickerCollections::Documents &docs,
+    int validate(const PickerViewProfile &profile, const PickerCollections::Documents &docs,
             const std::vector<CollectionIssue> &issues, Verify verify) {
-        Stage stage;
         if (writing) {
             if (!count || records.size() != docs.size() || (!skip && count != docs.size())) return EINVAL;
-            if (int error = stage.prepare(*this)) return error;
         } else records.resize(docs.size());
-        auto epoch = szpont_tree_epoch();
         if (int error = verify()) return error;
         if (int error = inspect(profile, docs)) return error;
         for (size_t i = 0; i < docs.size(); ++i) {
@@ -124,28 +126,24 @@ struct PickerExportPlan {
                 ++count;
             }
         }
-        if (!writing) return 0;
-        file_version_t held{};
-        if (fversion(stage.dir, &held)) return errno;
-        if (!picker_revision(parent, held)) return EAGAIN;
-        if (szpont_publish_sibling(stage.name.c_str(), target.c_str(), &stage.token,
-                                   destination.filesystem ? &destination : nullptr, &held, epoch)) return errno;
-        stage.name.clear();
-        published = true;
-        if (int error = sync(stage.dir)) return error;
-        return PickerJournal::matches(target, stage.token) ? 0 : EAGAIN;
+        return 0;
     }
 };
+
+#include "PickerExportRecovery.hpp"
 
 struct PickerCollectionExport : Widget {
     PickerCollections::Documents documents;
     file_version_t catalogue{};
     std::optional<PickerExportPlan> preview;
+    std::optional<PickerExportPlan> recovery;
+    bool confirming{}, needs_review{};
     std::string title, message;
     bool waiting{};
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> target{std::make_shared<TextBox>()}, base{std::make_shared<TextBox>()};
     std::shared_ptr<Switch> skip{std::make_shared<Switch>(picker_text("Skip unavailable"))};
+    std::shared_ptr<Button> discard{std::make_shared<Button>(picker_text("Discard"))};
     std::shared_ptr<Button> cancel{std::make_shared<Button>(picker_text("Back"))}, check{std::make_shared<Button>(picker_text("Preview"))},
                             save{std::make_shared<Button>(picker_text("Export"))};
 
@@ -154,6 +152,8 @@ struct PickerCollectionExport : Widget {
         add_child(target);
         add_child(base);
         add_child(skip);
+        add_child(discard);
+        discard->set_visible(false);
         for (auto &button : {cancel, check, save}) add_child(button);
         target->set_placeholder(picker_text("Absolute list filename"));
         base->set_placeholder(picker_text("Leave blank for absolute paths, or enter a common folder"));
@@ -164,6 +164,8 @@ struct PickerCollectionExport : Widget {
     }
 
     void reset() {
+        confirming = false;
+        discard->set_text(picker_text("Discard"));
         preview.reset();
         list->set_entries({}, true);
         save->set_enabled(false);
@@ -175,9 +177,13 @@ struct PickerCollectionExport : Widget {
     void set_waiting(bool value) {
         waiting = value;
         for (auto &button : {cancel, check}) button->set_enabled(!value);
-        target->set_enabled(!value);
-        base->set_enabled(!value);
-        skip->set_enabled(!value);
+        target->set_enabled(!value && !needs_review);
+        base->set_enabled(!value && !recovery && !needs_review);
+        skip->set_enabled(!value && !recovery && !needs_review);
+        skip->set_visible(!recovery);
+        discard->set_visible(bool(recovery));
+        discard->set_enabled(!value);
+        check->set_text(needs_review ? picker_text("Review again") : picker_text("Preview"));
         save->set_enabled(false);
         update();
     }
@@ -194,10 +200,32 @@ struct PickerCollectionExport : Widget {
         return result;
     }
 
-    void receive(PickerExportPlan plan, int error, const std::vector<CollectionIssue> &issues) {
-        set_waiting(false);
+    void receive(PickerExportPlan plan, int error, const std::vector<CollectionIssue> &issues, bool pending) {
+        using Plan = PickerExportPlan;
+        confirming = false;
+        discard->set_text(picker_text("Discard"));
         preview.reset();
-        if (plan.published) {
+        needs_review = pending && error;
+        if (!pending || error) recovery.reset();
+        if (!error && plan.request == Plan::Review) {
+            title = picker_text("Recover files0 export");
+            target->set_text(plan.target);
+            base->set_text(plan.base);
+            skip->set_checked(plan.skip);
+            recovery = plan;
+            needs_review = (plan.conflict && plan.phase != Plan::Planned) || plan.phase == Plan::Installed;
+            std::vector<ListEntry> rows;
+            for (const auto &record : plan.records) if (!record.empty()) rows.push_back({display(record), {}, ":file"});
+            list->set_entries(std::move(rows), true);
+            message = plan.conflict && plan.phase == Plan::Planned ? picker_text("Export conflict. Choose a different folder or discard the journal.") :
+                plan.conflict ? picker_text("Export conflict. Check the folder and files or discard the journal.") :
+                plan.phase == Plan::Installed ? picker_text("Published. Retry directory sync without rewriting the list.") :
+                picker_text("Not published. Preview the approved paths here or choose another destination.");
+            save->set_text(plan.phase == Plan::Installed ? picker_text("Sync only") : picker_text("Export"));
+        } else if (!error && plan.request == Plan::Discard) {
+            message = picker_text("Export journal discarded. The destination was left untouched.");
+            list->set_entries({});
+        } else if (plan.published) {
             message = error ? picker_text("Published, but directory sync or verification failed. Check the destination.") :
                 picker_text("Exported ") + std::to_string(plan.count) + picker_text(" paths. Use --files0-from with this list.");
         } else if (error) {
@@ -219,8 +247,15 @@ struct PickerCollectionExport : Widget {
                       (plan.skip ? picker_text(" skipped") : picker_text(" unavailable"));
             if (ready && plan.destination.filesystem) message += picker_text(" · Replace existing file?");
             save->set_text(plan.destination.filesystem ? picker_text("Replace") : picker_text("Export"));
-            save->set_enabled(ready);
             if (ready) preview = std::move(plan);
+        }
+        set_waiting(false);
+        save->set_enabled(bool(preview) || (recovery && !recovery->conflict && recovery->phase == Plan::Installed));
+        if (!pending && (plan.published || plan.request == Plan::Discard || plan.request == Plan::Review || plan.ticket.filesystem)) {
+            check->set_enabled(false);
+            target->set_enabled(false);
+            base->set_enabled(false);
+            skip->set_enabled(false);
         }
         update();
     }
@@ -234,6 +269,7 @@ struct PickerCollectionExport : Widget {
             x -= w + gap;
         }
         skip->set_bounds({gap, y, x - gap, h});
+        discard->set_bounds(skip->bounds());
         int label = ui_px(92);
         target->set_bounds({label, ui_px(46), width() - label - gap, h});
         base->set_bounds({label, target->bounds().bottom() + gap, target->width(), h});

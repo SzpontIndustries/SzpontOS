@@ -1205,6 +1205,7 @@ struct PickerIO {
         std::vector<FilePicker::OpenFile> paths;
         std::vector<CollectionIssue> issues;
         std::optional<PickerExportPlan> export_plan;
+        bool pending_export{};
         std::optional<file_version_t> append_catalogue;
         std::optional<size_t> filter_from;
         std::optional<CollectionRelocation> relocation;
@@ -2595,6 +2596,7 @@ struct PickerIO {
 
     int execute(Job &job) {
         if (job.action == Action::Initial && !temporary) {
+            job.pending_export = PickerExportRecovery(profile).pending();
             Rename journal(profile);
             Rename::Intent item;
             if (journal.load(item) == ProfileRead::Loaded) {
@@ -2610,8 +2612,16 @@ struct PickerIO {
         if (job.action == Action::Rename) return rename_entry(job);
         if (job.action == Action::Preview) return job.review_only ? validate(job) : read_preview(job);
         if (job.action == Action::Recent) return load_recent(job);
-        if (job.export_plan)
-            return job.export_plan->run(profile, job.documents, job.issues, [&] { return verify_collection(job); });
+        if (job.export_plan) {
+            PickerExportRecovery journal(profile);
+            int error = journal.run(*job.export_plan, job.documents, job.issues, [&] {
+                job.paths.clear();
+                job.issues.clear();
+                return verify_collection(job);
+            });
+            job.pending_export = journal.pending();
+            return error;
+        }
         if (job.append_catalogue) {
             PickerJournal sets(profile, "file-picker-sets-" + std::to_string(profile.account));
             auto current = [&] {
@@ -3004,6 +3014,8 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<PickerCollectionMerge> set_review{std::make_shared<PickerCollectionMerge>()};
     std::shared_ptr<PickerSetAppend> append_review{std::make_shared<PickerSetAppend>()};
     std::shared_ptr<PickerCollectionExport> exporter{std::make_shared<PickerCollectionExport>()};
+    bool pending_export{};
+    std::shared_ptr<Button> recover_export{std::make_shared<Button>(picker_text("Recover export…"))};
     std::shared_ptr<Button> export_set{std::make_shared<Button>(picker_text("Export set…"))};
     std::shared_ptr<Button> export_list{std::make_shared<Button>(picker_text("Export list…"))};
     std::shared_ptr<Button> import_list{std::make_shared<Button>(picker_text("Import list…"))};
@@ -3352,6 +3364,9 @@ struct FilePicker::Content : Widget {
         }
         add_child(collected);
         add_child(recover_draft);
+        add_child(recover_export);
+        recover_export->set_visible(false);
+        recover_export->on_click.connect([this] { begin_export(false); });
         recover_draft->set_visible(false);
         recover_draft->on_click.connect([this] {
             if (!io || !collection.empty() || !draft_review->offer || sets_busy ||
@@ -3576,8 +3591,19 @@ struct FilePicker::Content : Widget {
             set_review->organize(saved_sets, {}, source);
         });
         exporter->cancel->on_click.connect([this] { dismiss_export(); });
-        exporter->check->on_click.connect([this] { submit_export(false); });
-        exporter->save->on_click.connect([this] { submit_export(true); });
+        exporter->check->on_click.connect([this] {
+            submit_export(exporter->needs_review ? PickerExportPlan::Review : PickerExportPlan::Preview);
+        });
+        exporter->save->on_click.connect([this] {
+            submit_export(exporter->preview ? PickerExportPlan::Publish : PickerExportPlan::Sync);
+        });
+        exporter->discard->on_click.connect([this] {
+            if (!std::exchange(exporter->confirming, true)) {
+                exporter->discard->set_text(picker_text("Confirm delete"));
+                exporter->message = picker_text("Discard recovery? The destination will not be deleted.");
+                exporter->update();
+            } else submit_export(PickerExportPlan::Discard);
+        });
         add_child(draft_review);
         draft_review->later->on_click.connect([this] { dismiss_draft(); });
         draft_review->next->on_click.connect([this] {
@@ -4148,11 +4174,15 @@ struct FilePicker::Content : Widget {
 
     void begin_export(bool saved) {
         if (!io || sets_busy || relocation || filter_pending || (busy && active != Action::Refresh) ||
-            !collected->is_visible() || exporter->is_visible()) return;
+            (!collected->is_visible() && !pending_export) || exporter->is_visible()) return;
         auto &panel = *exporter;
         panel.documents.clear();
         panel.catalogue = {};
-        if (saved) {
+        panel.recovery.reset();
+        panel.needs_review = pending_export;
+        if (pending_export) {
+            panel.title = picker_text("Recover files0 export");
+        } else if (saved) {
             int index = set_list->selected();
             if (!sets_loaded || index < 0 || !saved_sets.version.filesystem) return;
             const auto &name = set_list->item_at(index).title;
@@ -4165,17 +4195,19 @@ struct FilePicker::Content : Widget {
             panel.title = picker_text("Export current list");
         }
         panel.base->set_text({});
-        panel.target->set_text(join_path(directory, "documents.files0"));
+        panel.target->set_text(pending_export ? std::string{} : join_path(directory, "documents.files0"));
         panel.skip->set_checked(false);
         panel.reset();
         panel.set_visible(true);
         picker.set_focus_scope(&panel);
-        submit_export(false);
+        submit_export(pending_export ? PickerExportPlan::Review : PickerExportPlan::Preview);
     }
 
-    void submit_export(bool write) {
+    void submit_export(PickerExportPlan::Request request) {
         auto &panel = *exporter;
+        bool write = request == PickerExportPlan::Publish;
         if (!io || !panel.is_visible() || panel.waiting || (write && !panel.preview)) return;
+        if ((request == PickerExportPlan::Discard || request == PickerExportPlan::Sync) && !panel.recovery) return;
         auto job = std::make_unique<PickerIO::Job>();
         job->action = Action::VerifyCollection;
         job->review_only = true;
@@ -4186,11 +4218,13 @@ struct FilePicker::Content : Widget {
             panel.preview.reset();
             plan.writing = true;
         } else {
+            if (panel.recovery) plan.ticket = panel.recovery->ticket;
             plan.catalogue = panel.catalogue;
             plan.target = panel.target->text();
             plan.base = panel.base->text();
             plan.skip = panel.skip->is_checked();
         }
+        plan.request = request;
         panel.message = write ? picker_text("Checking and publishing list…") : picker_text("Checking documents and destination…");
         panel.set_waiting(true);
         if (searching || (busy && active == Action::Refresh)) dirty = true;
@@ -4207,7 +4241,8 @@ struct FilePicker::Content : Widget {
         exporter->set_visible(false);
         exporter->documents.clear();
         exporter->reset();
-        if (exporter->catalogue.filesystem) set_list->set_focus();
+        if (!collected->is_visible()) files->set_focus();
+        else if (exporter->catalogue.filesystem) set_list->set_focus();
         else collected->set_focus();
         update();
     }
@@ -4377,6 +4412,8 @@ struct FilePicker::Content : Widget {
     }
 
     void update_collection_buttons() {
+        recover_export->set_visible(files->multiple_ && !collected->is_visible() && !relocation && pending_export);
+        recover_export->set_enabled(io && !sets_busy && (!busy || active == Action::Refresh));
         recover_draft->set_visible(files->multiple_ && !collected->is_visible() && !relocation &&
                                    collection.empty() && bool(draft_review->offer));
         recover_draft->set_enabled(io && !sets_busy && (!busy || active == Action::Refresh));
@@ -4400,9 +4437,10 @@ struct FilePicker::Content : Widget {
         load_set->set_enabled(named);
         append_set->set_enabled(named && saved_sets.version.filesystem);
         organize_sets->set_enabled(named);
-        export_set->set_enabled(named && saved_sets.version.filesystem);
+        export_set->set_enabled(!pending_export && named && saved_sets.version.filesystem);
         import_list->set_enabled(ready);
-        export_list->set_enabled(io && idle && !sets_busy && !collection.empty());
+        export_list->set_text(pending_export ? picker_text("Recover export…") : picker_text("Export list…"));
+        export_list->set_enabled(io && idle && !sets_busy && (pending_export || !collection.empty()));
         delete_set->set_enabled(named);
         update_set->set_enabled(named && !collection.empty() && can_update(set_list->item_at(set_list->selected()).title));
         save_set->set_enabled(writable);
@@ -6192,6 +6230,10 @@ struct FilePicker::Content : Widget {
             update();
             return;
         }
+        if (job->action == Action::Initial) {
+            pending_export = job->pending_export;
+            update_collection_buttons();
+        }
         if (job->action == Action::Initial && job->pending_rename) {
             pending_rename = std::move(job->pending_rename);
             update_create_label();
@@ -6222,9 +6264,15 @@ struct FilePicker::Content : Widget {
         }
         if (job->export_plan) {
             busy = false;
-            exporter->receive(std::move(*job->export_plan), job->error, job->issues);
+            pending_export = job->pending_export;
+            if (job->export_plan->request == PickerExportPlan::Review && !job->error)
+                exporter->documents = std::move(job->documents);
+            exporter->receive(std::move(*job->export_plan), job->error, job->issues, pending_export);
             auto *focus = picker.focused_widget();
-            if (!focus || focus->parent() != exporter.get() || !focus->is_enabled()) exporter->target->set_focus();
+            if (!focus || focus->parent() != exporter.get() || !focus->is_enabled()) {
+                if (exporter->target->is_enabled()) exporter->target->set_focus();
+                else exporter->cancel->set_focus();
+            }
             update_collection_buttons();
             return;
         }
@@ -6640,7 +6688,9 @@ struct FilePicker::Content : Widget {
             } else {
                 basket->set_bounds({width() - gap - action, y, action, row});
                 collect->set_bounds({width() - 2 * (gap + action), y, action, row});
-                recover_draft->set_bounds({gap, y, std::min(ui_px(164), collect->bounds().x - 2 * gap), row});
+                int offer = std::min(ui_px(164), (collect->bounds().x - 3 * gap) / 2);
+                recover_draft->set_bounds({gap, y, offer, row});
+                recover_export->set_bounds({gap * 2 + offer, y, offer, row});
                 int label = ui_px(88);
                 old_base->set_bounds({gap + label, y, collect->bounds().x - 2 * gap - label, row});
             }
