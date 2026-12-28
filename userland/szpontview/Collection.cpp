@@ -418,6 +418,27 @@ struct ImageViewerWindow::CollectionJournal {
 
 int ImageViewerWindow::ProfileTask::scan() {
     auto &target = session->named;
+    const bool preview = operation == Library::Browse;
+    if (review && review->legacy) {
+        ProfileIO::ProfileFile file(profile_name());
+        ProfileVersion observed;
+        auto state = file.open_locked(false);
+        if (state == ProfileRead::Loaded)
+            state = file.snapshot([&](int fd, const std::string &) {
+                return !fversion(fd, &observed.token) && observed.token.filesystem && load_bytes(fd, observed.bytes);
+            });
+        if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return EIO;
+        if (!preview) {
+            if (!(observed == *review->legacy)) return EEXIST;
+        } else {
+            *review->legacy = std::move(observed);
+            auto disk = std::make_shared<Session>();
+            if (state == ProfileRead::Loaded) {
+                if (!disk->decode(review->legacy->bytes)) review->damaged = true;
+                else if (!disk->files.empty()) review->disk = std::move(disk);
+            }
+        }
+    }
     for (int slot = 0; slot < library_slots; ++slot) {
         ProfileIO::ProfileFile file(slot_name(slot));
         auto state = file.open_locked(false);
@@ -428,9 +449,13 @@ int ImageViewerWindow::ProfileTask::scan() {
             });
         }
         if (state != ProfileRead::Loaded && state != ProfileRead::Missing) {
-            if (operation != Library::Browse) return EIO;
+            if (!preview || review) return EIO;
             ++unreadable;
             continue;
+        }
+        if (review) {
+            if (preview) review->versions.push_back(observed.token);
+            else if (!exact(review->versions.at(slot), observed.token)) return EEXIST;
         }
         NamedList row{slot, {}, observed.token};
         if (state == ProfileRead::Loaded) {
@@ -439,6 +464,7 @@ int ImageViewerWindow::ProfileTask::scan() {
             if (!unwrap(observed.bytes, row.name, payload) || !decoded.decode(payload) ||
                 row.name.empty() != decoded.files.empty()) {
                 // Never recycle damaged slots without explicit deletion.
+                if (review && preview && slot == review->slot) review->damaged = true;
                 if (operation == Library::Browse) catalog.push_back({slot, {}, observed.token});
                 continue;
             }
@@ -446,6 +472,13 @@ int ImageViewerWindow::ProfileTask::scan() {
                 if (operation == Library::Browse) {
                     row.count = decoded.files.size();
                     row.position = decoded.active;
+                    // Follow an update by slot, never by a recycled name. A
+                    // colliding Create has only a name and no original slot.
+                    if (review && !review->legacy && (slot == review->slot ||
+                        (review->slot < 0 && row.name == review->name))) {
+                        decoded.named = row;
+                        review->disk = std::make_shared<Session>(std::move(decoded));
+                    }
                     catalog.push_back(std::move(row));
                 } else if (row.name == target.name && slot != target.slot) {
                     message = "A collection with this name already exists";
@@ -469,11 +502,28 @@ int ImageViewerWindow::ProfileTask::run() {
     const bool writing = action == Action::Save || action == Action::Clear;
     const bool named = operation != Library::Legacy;
     auto &target = session->named;
+    if (writing && validate_tree && !validate_tree(*session)) {
+        message = "Paths changed; review tree again";
+        return EBUSY;
+    }
+    // Pin folder entries on the first save, before a name or version check
+    // can divert the request to review. Never re-enumerate the live canvas.
+    if (writing && folder_selection) {
+        for (auto &entry : session->files) {
+            if (entry.version.inode) continue;
+            if (!entry.pinned.lookup(entry.path) || !S_ISREG(entry.pinned.info.st_mode)) {
+                message = "Cannot identify image: " + entry.path;
+                return ENOENT;
+            }
+            entry.version = entry.pinned.token();
+        }
+        folder_selection = false;
+    }
     // Serialize allocation and uniqueness checks through publication. No
     // shared index needs rewriting when a single collection changes.
     CollectionJournal journal;
     if (int error = journal.recover(action == Action::Read)) return error;
-    if (operation == Library::Browse || (writing && (operation == Library::Create || operation == Library::Rename))) {
+    if (operation == Library::Browse || (writing && (review || operation == Library::Create || operation == Library::Rename))) {
         int error = scan();
         if (error || operation == Library::Browse) return error;
     }
@@ -502,6 +552,7 @@ int ImageViewerWindow::ProfileTask::run() {
             return unwrap(observed.bytes, name, payload) && name == target.name && session->decode(payload) &&
                    !session->files.empty() ? 0 : EINVAL;
         }
+        if (base && !(observed == *base)) return EEXIST;
         *candidate = std::move(observed);
         return resume && state == ProfileRead::Loaded && !session->decode(candidate->bytes) ? EINVAL : 0;
     }
@@ -525,16 +576,6 @@ int ImageViewerWindow::ProfileTask::run() {
             std::string old;
             if (!unwrap(observed.bytes, old, bytes) || old.empty()) return EINVAL;
         } else {
-            if (folder_selection) {
-                for (auto &entry : session->files) {
-                    if (entry.version.inode) continue;
-                    if (!entry.pinned.lookup(entry.path) || !S_ISREG(entry.pinned.info.st_mode)) {
-                        message = "Cannot identify image: " + entry.path;
-                        return ENOENT;
-                    }
-                    entry.version = entry.pinned.token();
-                }
-            }
             if (!session->encode(bytes, selection.get())) return EINVAL;
         }
         if (named) wrap(bytes, clear ? std::string{} : target.name);
@@ -610,16 +651,15 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
         catch (const std::bad_alloc &) { error = ENOMEM; }
     }
     if (error) {
-        if (task->repair && error == ENOENT && task->action == Action::Save) {
+        if (task->repair && !task->review && error == ENOENT && task->action == Action::Save) {
             fail("collection", task->message + " · Resume to review again");
             return;
         }
         pending_profile_ = task;
         if (error == EEXIST) {
             task->conflict = true;
-            if (!named) profile_base_.reset();
-            profile_error_ = named ? (task->message.empty() ? "Collection changed; reopen Collections" : task->message)
-                                   : "Saved list changed in another window. Resume to reload.";
+            profile_error_ = "Collection changed · Resume to review";
+            if (!closing_ && !refresh_blocked()) resolve_profile(false);
         } else if (task->action == Action::Sync) profile_error_ = "List published; Resume to retry folder sync";
         else if (task->action == Action::Verify) profile_error_ = "Publication uncertain; Resume to verify";
         else profile_error_ = (task->message.empty() ? std::string(strerror(error)) : task->message) + " · Resume to retry";
@@ -630,16 +670,35 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
         auto &row = task->session->named;
         const bool same_list = row.slot == opened_list_.slot && exact(row.version, opened_list_.version);
         row.version = task->candidate->token;
-        if (same_list) opened_list_ = task->clear ? NamedList{} : row;
+        if (same_list || (task->saves_canvas && current &&
+                          task->session->edit_generation == edit_generation_))
+            opened_list_ = task->clear ? NamedList{} : row;
+    }
+    if (task->saves_canvas && current && current_ && task->session->edit_generation == edit_generation_)
+        collection_saved();
+    if (task->open_disk) {
+        // Only after journal recovery and the final directory barrier. A
+        // subsequent change must not silently switch which list we open.
+        notice_ = "Local copy saved: " + task->session->named.name;
+        if (!current || closing_ || refresh_blocked()) return;
+        auto read = std::make_shared<ProfileTask>();
+        read->resume = true;
+        read->ticket = worker_ticket();
+        read->revision = worker_revision();
+        if (task->review->legacy) read->base = task->review->legacy;
+        else {
+            read->operation = Library::Open;
+            read->session->named = task->review->disk->named;
+        }
+        submit_profile(read);
+        return;
     }
     if (task->repair) {
-        if (current && !refresh_blocked() && task->session->edit_generation == edit_generation_)
+        if (!task->validate_tree && current && !refresh_blocked() && task->session->edit_generation == edit_generation_)
             open_reviewed(task->session);
         else if (!closing_) notice_ = named ? "Repaired list saved · use Collections to open" : "Repaired list saved · Resume to open";
         return;
     }
-    if (task->saves_canvas && current && current_ && task->session->edit_generation == edit_generation_)
-        collection_saved();
     if (current && !closing_) {
         status_.clear();
         if (named) {
@@ -651,33 +710,38 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
 
 void ImageViewerWindow::resolve_profile(bool closing) {
     using Action = ProfileTask::Action;
-    const bool conflict = pending_profile_->conflict;
-    const bool named = pending_profile_->operation != Library::Legacy;
+    if (pending_profile_->conflict) {
+        if (!pending_profile_->clear && pending_profile_->operation != Library::Rename)
+            return review_profile(closing);
+        // Rename and removal carry no local list. Never apply them to a
+        // different revision or open another document as a side effect.
+        confirm_->present("Collection changed", "Cancel this rename or removal and keep the disk version?",
+            "Keep disk", [this, closing] {
+                pending_profile_.reset();
+                profile_error_.clear();
+                if (closing) close();
+                else update();
+            });
+        return;
+    }
     const auto action = pending_profile_->action;
     const bool sync = action == Action::Sync, verify = action == Action::Verify;
-    const char *title = conflict ? "Saved list conflict" : sync ? "List published; folder sync pending" :
+    const char *title = sync ? "List published; folder sync pending" :
                         verify ? "List publication uncertain" : "List not published";
-    const char *retry = conflict ? "Reload" : sync ? "Sync folder" : verify ? "Verify" :
+    const char *retry = sync ? "Sync folder" : verify ? "Verify" :
                         pending_profile_->clear ? "Retry clear" : "Retry save";
     std::string detail = profile_error_;
-    if (!conflict && !sync && !verify && !pending_profile_->clear &&
+    if (!sync && !verify && !pending_profile_->clear &&
         (!session_current(pending_profile_->ticket) || pending_profile_->revision != worker_revision()))
         detail += "\nRetry saves the earlier list, view and edits.";
     confirm_->present(title, detail, retry,
-        [this, closing, conflict, named] {
-            if (conflict) {
-                pending_profile_.reset();
-                profile_error_.clear();
-                if (named) browse_collections();
-                else resume_collection();
-                return;
-            }
+        [this, closing] {
             try { submit_profile(pending_profile_); }
             catch (const std::bad_alloc &) { fail("collection", "Not enough memory to retry"); return; }
             pending_profile_.reset();
             profile_error_.clear();
             closing_ = closing;
-        }, closing ? "Close anyway" : "Dismiss failure", [this, closing] {
+        }, closing ? "Close anyway" : "Discard request", [this, closing] {
             pending_profile_.reset();
             profile_error_.clear();
             if (closing) close();
@@ -685,8 +749,167 @@ void ImageViewerWindow::resolve_profile(bool closing) {
         });
 }
 
+struct ImageViewerWindow::ConflictWindow : Window {
+    ImageViewerWindow &viewer;
+    std::shared_ptr<ProfileTask> pending, probe;
+    std::shared_ptr<const ProfileTask> local;
+    std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
+    std::shared_ptr<Label> hint = std::make_shared<Label>("");
+
+    ConflictWindow(ImageViewerWindow &owner, std::shared_ptr<ProfileTask> read)
+        : Window({ui_px(700), ui_px(456)}, "Review collection conflict"), viewer(owner),
+          pending(owner.pending_profile_), probe(std::move(read)),
+          local(pending->original ? pending->original : pending) {
+        set_app_id("szpontview");
+        auto place = [this](std::shared_ptr<Widget> w, int x, int y, int width, int height = 32) {
+            add_child(w);
+            w->set_bounds({ui_px(x), ui_px(y), ui_px(width), ui_px(height)});
+        };
+        auto button = [&](const char *text, int x, int y, int width, auto run) {
+            auto b = std::make_shared<Button>(text);
+            b->on_click.connect(run);
+            place(b, x, y, width);
+        };
+        auto &review = *probe->review;
+        const auto &disk = review.disk;
+        auto title = review.legacy ? std::string("Resume list") : review.name;
+        place(std::make_shared<Label>((pending->review ? "Library changed again · " : "Save conflict · ") + title), 12, 4, 676);
+        auto column = [&](int x, std::string title, const Session &session, const Files &files) {
+            place(std::make_shared<Label>(title), x, 40, 332);
+            auto zoom = session.view.fit ? "Fit" : std::to_string(int(session.view.zoom * 100)) + "%";
+            place(std::make_shared<Label>(std::to_string(files.size()) + " images · Start " +
+                  std::to_string(session.active + 1) + " · " + zoom + (session.damaged_edits ? " · Edit damage" : "")), x, 72, 332);
+            auto list = std::make_shared<ListBox>();
+            std::vector<ListEntry> entries;
+            for (const auto &entry : files) {
+                auto label = std::to_string(entries.size() + 1) + (entry.edit ? " · Edited · " : " · ");
+                entries.push_back({label + viewer.filename_only(entry.path), entry.path, {}});
+            }
+            list->set_entries(std::move(entries));
+            list->set_selected(int(session.active));
+            place(list, x, 104, 332, 152);
+        };
+        column(12, "Local · at save time", *local->session, local->selection ? *local->selection : local->session->files);
+        if (disk) {
+            const bool changed = !review.legacy && disk->named.name != title;
+            column(356, changed ? "Renamed or reused · " + disk->named.name : "Disk · " + title, *disk, disk->files);
+        } else place(std::make_shared<Label>(review.damaged ? "Disk · damaged slot" : "Disk · removed or cleared"), 356, 40, 332);
+        place(std::make_shared<Label>("Copy name"), 12, 268, 108);
+        name->set_text(title.size() + 5 <= name_limit ? title + " copy" : "");
+        place(name, 124, 268, 564);
+        place(hint, 12, 304, 676);
+        hint->set_text("Save & open disk saves your copy first. Later keeps this save pending.");
+        button(review.closing ? "Save copy & close" : "Save copy", 12, 346, 186, [this] { choose(false, false); });
+        if (disk) {
+            button("Save & open disk", 206, 346, 186, [this] { choose(false, true); });
+            button("Replace disk…", 400, 346, 172, [this] { choose(true, false); });
+        }
+        button("Later", 580, 346, 108, [this] { close(); });
+        button("Discard request…", 12, 402, 186, [this] {
+            close();
+            viewer.confirm_->present("Discard pending collection save?", "The local snapshot will be released. Images stay on disk.",
+                "Discard", [owner = &viewer, request = pending, closing = probe->review->closing] {
+                    if (owner->pending_profile_ != request) return;
+                    owner->pending_profile_.reset();
+                    owner->profile_error_.clear();
+                    owner->update();
+                    if (closing) owner->close();
+                });
+        });
+        set_focused_widget(name.get());
+    }
+
+    void on_key_down(KeyEvent &event) override {
+        if (event.keysym() == XK_Escape) close();
+    }
+
+    void choose(bool replace, bool open) try {
+        auto review = probe->review;
+        auto copy = ProfileIO::trim(name->text());
+        if (!replace) {
+            if (!valid_name(copy)) { hint->set_text("Enter a name of 1–80 bytes without control characters."); return; }
+            for (const auto &row : probe->catalog)
+                if (row.name == copy) { hint->set_text("Choose an unused name."); return; }
+            if (probe->catalog.size() >= library_slots) { hint->set_text("Library full. Free a slot in another window, then review again."); return; }
+        }
+        // Rebuild only the destination and publication state. The original
+        // request survives repeated conflicts, including a racing Save copy.
+        auto task = std::make_shared<ProfileTask>();
+        task->original = local;
+        task->review = review;
+        task->open_disk = open;
+        task->action = ProfileTask::Action::Save;
+        task->ticket = local->ticket;
+        task->revision = local->revision;
+        task->selection = local->selection;
+        task->session = std::make_shared<Session>(*local->session);
+        task->folder_selection = local->folder_selection;
+        task->saves_canvas = local->saves_canvas;
+        task->repair = local->repair;
+        task->validate_tree = local->validate_tree;
+        task->operation = replace ? (review->legacy ? Library::Legacy : Library::Update) : Library::Create;
+        task->session->named = replace ? review->disk->named : NamedList{-1, copy};
+        task->base = review->legacy;
+        auto apply = [owner = &viewer, request = pending, task] {
+            if (owner->pending_profile_ != request || owner->profile_busy_ || !owner->worker_available()) return;
+            try { owner->submit_profile(task); }
+            catch (const std::bad_alloc &) { owner->fail("collection", "Not enough memory to save"); return; }
+            owner->pending_profile_.reset();
+            owner->profile_error_.clear();
+            owner->closing_ = task->review->closing && !task->open_disk;
+        };
+        close();
+        if (replace) viewer.confirm_->present("Replace reviewed disk version?",
+            (review->legacy ? std::string("Resume list") : review->disk->named.name) +
+            "\nIts list, view and edits will be replaced by your snapshot.", "Replace", apply);
+        else apply();
+    } catch (const std::bad_alloc &) { hint->set_text("Not enough memory to save. Try again."); }
+};
+
+void ImageViewerWindow::review_profile(bool closing) try {
+    if (profile_busy_ || !worker_available()) return;
+    stop_slides();
+    auto pending = pending_profile_;
+    auto local = pending->original ? pending->original : pending;
+    auto probe = std::make_shared<ProfileTask>();
+    probe->operation = Library::Browse;
+    probe->review = std::make_shared<ProfileReview>();
+    auto &review = *probe->review;
+    review.closing = closing;
+    if (local->operation == Library::Legacy) review.legacy = std::make_shared<ProfileVersion>();
+    else {
+        review.slot = local->operation == Library::Create ? -1 : local->session->named.slot;
+        review.name = local->session->named.name;
+    }
+    dispatch([probe] { return probe->run(); }, [this, pending, probe](int error) {
+        profile_busy_ = false;
+        probe->review->closing |= closing_;
+        closing_ = false;
+        update();
+        if (pending_profile_ != pending || refresh_blocked()) return;
+        if (error) {
+            confirm_->present("Cannot review collection", "The local snapshot is still pending.", "Retry",
+                [this, pending, closing = probe->review->closing] {
+                    if (pending_profile_ == pending) review_profile(closing);
+                }, "Discard request", [this, pending, closing = probe->review->closing] {
+                    if (pending_profile_ != pending) return;
+                    pending_profile_.reset();
+                    profile_error_.clear();
+                    if (closing) close();
+                    else update();
+                });
+            return;
+        }
+        library_window_ = std::make_shared<ConflictWindow>(*this, probe);
+        library_window_->show();
+    });
+    ++profile_generation_;
+    profile_busy_ = true;
+    update();
+} catch (const std::bad_alloc &) { fail("collection", "Not enough memory to review"); }
+
 void ImageViewerWindow::read_profile(bool resume, bool startup) try {
-    if (!worker_available() || closing_) return;
+    if (!worker_available() || closing_ || profile_busy_ || pending_profile_) return;
     auto task = std::make_shared<ProfileTask>();
     task->resume = resume;
     task->startup = startup;
@@ -939,10 +1162,8 @@ struct ImageViewerWindow::LibraryWindow : Window {
             // Refreshing the catalog is not approval to overwrite a newer
             // revision with the stale contents still on this canvas.
             const auto &opened = viewer.opened_list_;
-            if (op == Library::Update && opened.slot == row.slot && !exact(opened.version, row.version)) {
-                hint->set_text("Collection changed. Open it again or save a new list.");
-                return;
-            }
+            if (op == Library::Update && opened.slot == row.slot && !exact(opened.version, row.version))
+                row = opened;
         }
         if (op == Library::Create || op == Library::Rename) {
             row.name = ProfileIO::trim(name->text());

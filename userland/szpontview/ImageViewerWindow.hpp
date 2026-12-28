@@ -171,15 +171,28 @@ private:
     };
     enum class Library { Legacy, Browse, Create, Open, Rename, Update, Remove };
     struct CollectionJournal;
+    struct ProfileReview {
+        std::vector<file_version_t> versions;
+        std::shared_ptr<ProfileVersion> legacy;
+        std::shared_ptr<Session> disk;
+        int slot{-1};
+        std::string name;
+        bool damaged{}, closing{};
+    };
+    struct ConflictWindow;
     struct ProfileTask {
         Library operation{Library::Legacy};
         std::vector<NamedList> catalog;
         unsigned unreadable{};
         bool conflict{}, folder_selection{}, saves_canvas{};
+        std::shared_ptr<ProfileReview> review;
+        std::shared_ptr<const ProfileTask> original;
+        bool open_disk{};
         int scan();
         enum class Action { Read, Save, Clear, Verify, Sync } action{Action::Read};
         uint64_t generation{}, ticket{}, revision{};
         bool resume{}, startup{}, clear{}, repair{};
+        std::function<bool(const Session &)> validate_tree;
         std::shared_ptr<const Files> selection;
         std::shared_ptr<Session> session = std::make_shared<Session>();
         std::shared_ptr<const ProfileVersion> base;
@@ -194,6 +207,7 @@ private:
     void submit_profile(const std::shared_ptr<ProfileTask> &task);
     void finish_profile(const std::shared_ptr<ProfileTask> &task, int error);
     void resolve_profile(bool closing);
+    void review_profile(bool closing);
     void read_profile(bool resume, bool startup = false);
     void resume_collection(bool startup = false);
     void review_recovery(bool startup, unsigned first = 0, RecoveryWindow separate = {});

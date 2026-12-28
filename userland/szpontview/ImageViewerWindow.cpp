@@ -729,15 +729,18 @@ struct ImageViewerWindow::Relocation {
     }
 
     int publish() {
-        auto &session = *task->session;
-        Snapshot now;
-        if (!directory(to, now) || !root.same_object(now)) return EBUSY;
-        for (size_t i = 0; i < original->size(); ++i) {
-            if (session.skipped.count(i)) continue;
-            auto check = session.files[i];
-            if (probe((*original)[i], check) != Match || !check.pinned.matches_choice(session.files[i]))
-                return EBUSY;
-        }
+        // Conflict resolution may retry after this relocation job is gone.
+        task->validate_tree = [to = to, root = root, original = original](const Session &session) {
+            Snapshot now;
+            if (!directory(to, now) || !root.same_object(now)) return false;
+            for (size_t i = 0; i < original->size(); ++i) {
+                if (session.skipped.count(i)) continue;
+                auto check = session.files[i];
+                if (probe((*original)[i], check) != Match || !check.pinned.matches_choice(session.files[i]))
+                    return false;
+            }
+            return true;
+        };
         // The profile writer repeats the accepted-slot checks under its lock.
         task->repair = true;
         int error = task->run();
@@ -7283,8 +7286,9 @@ void ImageViewerWindow::run_tree(const std::shared_ptr<Relocation> &job, bool pu
                 (job->saved || (current_ && current_->collection == job->original));
             auto &session = *task->session;
             if (error) {
+                if (publish && task->repair && error != EBUSY && error != ENOENT)
+                    return finish_profile(task, error);
                 fail("collection", !publish ? "Cannot verify new folder; use a real directory without links" :
-                    error == EEXIST ? "Collection changed elsewhere; reopen it before repairing" :
                     error == EBUSY || error == ENOENT ? "Paths changed; review tree again" :
                     "Save not confirmed; reopen the saved collection to verify");
                 return;
