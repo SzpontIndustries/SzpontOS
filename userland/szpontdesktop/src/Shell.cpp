@@ -1,6 +1,7 @@
 #include "Shell.hpp"
 #include "SearchCollectionExport.hpp"
 #include "LauncherCollectionRecovery.hpp"
+#include "LauncherCollectionImport.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontSession/session_clock.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
@@ -1198,6 +1199,9 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     reports_button_ = std::make_shared<Button>();
     add_child(reports_button_);
     reports_button_->on_click.connect([this] { if (on_collection_reports) on_collection_reports(); });
+    project_button_ = std::make_shared<Button>();
+    add_child(project_button_);
+    project_button_->on_click.connect([this] { open_project(); });
     new_path_ = std::make_shared<TextBox>();
     add_child(new_path_);
     for (auto *button : {&forget_, &relocate_, &duplicate_}) {
@@ -1698,6 +1702,7 @@ struct LauncherWindow::FailureJob {
 };
 
 LauncherWindow::~LauncherWindow() {
+    close_project();
     cancel_clipboard_pins();
     if (failure_timer_ && Application::instance()) Application::instance()->cancel_timer(failure_timer_);
     if (failure_job_) {
@@ -2357,6 +2362,263 @@ static auto marked_file(std::vector<DocumentLaunch::File> &files, const Document
     });
 }
 
+static const char *collection_reason(const Collection::OpenCollectionReport::Item &item);
+
+class LauncherWindow::ProjectPreview final : public SzpontUI::Window {
+    using Job = LauncherCollectionImport;
+    using Report = Job::Report;
+    LauncherWindow &owner_;
+    std::shared_ptr<Job> job_;
+    std::shared_ptr<ListBox> list_ = std::make_shared<ListBox>();
+    std::shared_ptr<Button> format_ = std::make_shared<Button>(), base_ = std::make_shared<Button>(),
+        mark_ = std::make_shared<Button>(), all_ = std::make_shared<Button>(), app_ = std::make_shared<Button>(),
+        cancel_ = std::make_shared<Button>(), open_ = std::make_shared<Button>();
+    std::string heading_, status_;
+    bool working_{}, ready_{}, dispatching_{}, failed_{};
+    size_t next_{};
+
+    void start(bool apply) {
+        ready_ = false;
+        for (auto &button : {format_, base_, mark_, all_, app_, open_}) button->set_enabled(false);
+        list_->set_entries({});
+        status_ = apply ? shell_text("Rechecking documents…", "Ponowne sprawdzanie dokumentów…") :
+                          shell_text("Reading project…", "Wczytywanie projektu…");
+        format_->set_text(job_->positions ? "✓ positions0 → files0" : "✓ files0 → positions0");
+        job_->applying = apply;
+        job_->done = false;
+        working_ = true;
+        pthread_t thread;
+        pthread_attr_t attr;
+        int error = pthread_attr_init(&attr);
+        if (!error) {
+            auto owner = new std::shared_ptr<Job>(job_);
+            error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (!error) error = pthread_create(&thread, &attr, Job::run, owner);
+            pthread_attr_destroy(&attr);
+            if (error) delete owner;
+        }
+        if (error) {
+            job_->result = Job::Result::ThreadError;
+            job_->done = true;
+        }
+        update();
+    }
+
+    Job::Row *active(int i) {
+        if (!ready_ || i < 0 || size_t(i) >= job_->rows.size()) return nullptr;
+        auto &row = job_->rows[i];
+        return row.item.reason == Report::Unsent ? &row : nullptr;
+    }
+
+    void controls(int i) {
+        auto row = active(i);
+        mark_->set_enabled(row != nullptr);
+        app_->set_enabled(row && job_->handlers.at(row->item.mime).apps.size() > 1);
+    }
+
+    void render(bool preserve = true) {
+        std::vector<ListEntry> entries;
+        size_t marked = 0, eligible = 0;
+        for (const auto &row : job_->rows) {
+            auto &item = row.item;
+            if (job_->applying && !row.selected && item.reason == Report::Unsent) continue;
+            std::string title, detail;
+            if (item.reason == Report::Unsent) {
+                ++eligible;
+                marked += row.selected;
+                title = row.selected ? "[✓] " : "[ ] ";
+                const auto &choice = job_->handlers.at(item.mime).apps[row.choice];
+                detail = Report::escaped(choice.second.empty() ? choice.first : choice.second);
+            } else {
+                title = "[–] ";
+                detail = row.outside ? shell_text("Outside base or linked", "Poza bazą lub dowiązanie") :
+                         item.reason == Report::Duplicate ? shell_text("Duplicate", "Duplikat") : collection_reason(item);
+            }
+            if (item.position.line) title += "+" + std::to_string(item.position.line) + ":" + std::to_string(item.position.column) + " · ";
+            title += Report::escaped(row.record.substr(row.record.rfind('/') + 1));
+            entries.push_back({title, detail + " · " + Report::escaped(item.path.empty() ? row.record : item.path), ":file"});
+        }
+        list_->set_entries(std::move(entries), preserve);
+        if (!ready_) return;
+        controls(list_->selected());
+        all_->set_enabled(eligible != 0);
+        all_->set_text(marked ? shell_text("Clear marks", "Odznacz wszystkie") : shell_text("Mark all", "Zaznacz wszystkie"));
+        open_->set_enabled(marked != 0);
+        status_ = shell_text("Selected: ", "Zaznaczono: ") + std::to_string(marked) + " / " + std::to_string(eligible) +
+                  shell_text(" · skipped: ", " · pominięto: ") + std::to_string(job_->rows.size() - eligible);
+        update();
+    }
+
+    void toggle(int index) {
+        if (auto row = active(index)) {
+            row->selected = !row->selected;
+            render();
+        }
+    }
+
+public:
+    ProjectPreview(LauncherWindow &owner, const std::vector<Job::Source> &files)
+        : Window({1, 1}, shell_text("Open project", "Otwórz projekt")), owner_(owner) {
+        set_visible(false);
+        add_child(list_);
+        for (auto &button : {format_, base_, mark_, all_, app_, cancel_, open_}) {
+            add_child(button);
+            button->set_enabled(button == cancel_);
+        }
+        cancel_->set_text(shell_text("Cancel", "Anuluj"));
+        cancel_->on_click.connect([this] { hide(); });
+        base_->set_text(shell_text("Choose base folder…", "Wybierz katalog bazowy…"));
+        mark_->set_text(shell_text("Toggle (Enter)", "Zaznacz/odznacz (Enter)"));
+        all_->set_text(shell_text("Mark all", "Zaznacz wszystkie"));
+        app_->set_text(shell_text("Next application", "Następna aplikacja"));
+        open_->set_text(shell_text("Open selected", "Otwórz zaznaczone"));
+        if (files.size() != 1) {
+            status_ = shell_text("Choose a single manifest", "Wybierz jeden manifest");
+            return;
+        }
+        job_ = std::make_shared<Job>(files.front());
+        heading_ = Report::escaped(job_->source.path);
+        base_->on_click.connect([this] {
+            auto picker = std::make_shared<FilePicker>(base_->text(), false, job_->base.empty() ? job_->parent() : job_->base);
+            picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
+                if (path.empty()) return;
+                job_->base = path;
+                job_->directory = version;
+                job_->explicit_base = true;
+                start(false);
+            });
+            owner_.project_picker_ = picker;
+            hide();
+            owner_.show_export_dialog(*picker);
+        });
+        format_->on_click.connect([this] { job_->positions = !job_->positions; start(false); });
+        list_->on_selected.connect([this](int i) { controls(i); });
+        list_->on_activated.connect([this](int i) { toggle(i); });
+        mark_->on_click.connect([this] { toggle(list_->selected()); });
+        all_->on_click.connect([this] {
+            bool select = std::none_of(job_->rows.begin(), job_->rows.end(), [](const auto &row) { return row.selected; });
+            for (auto &row : job_->rows) row.selected = select && row.item.reason == Report::Unsent;
+            render();
+        });
+        app_->on_click.connect([this] {
+            if (auto row = active(list_->selected())) {
+                row->choice = (row->choice + 1) % job_->handlers.at(row->item.mime).apps.size();
+                render();
+            }
+        });
+        open_->on_click.connect([this] { if (ready_) start(true); });
+        start(false);
+    }
+
+    ~ProjectPreview() override { if (job_) job_->stop = true; }
+
+    void poll() {
+        if (dispatching_) {
+            if (next_ < job_->commands.size()) {
+                if (job_->account.uid != geteuid() || XdgApp::launch_command(std::move(job_->commands[next_])) <= 0)
+                    failed_ = true;
+                ++next_;
+                return;
+            }
+            dispatching_ = false;
+            status_ = failed_ ? shell_text("Could not start opener. Check Reports (F12).", "Błąd uruchamiania. Sprawdź Raporty (F12).") :
+                shell_text("For individual results and retries, see Reports (F12).", "Wyniki i ponowienia: Raporty (F12).");
+            cancel_->set_text(shell_text("Close", "Zamknij"));
+            update();
+            return;
+        }
+        if (!working_ || !job_->done) return;
+        working_ = false;
+        format_->set_enabled(!job_->applying);
+        base_->set_enabled(!job_->applying);
+        using Result = Job::Result;
+        switch (job_->result) {
+        case Result::Ready:
+            if (job_->applying) {
+                render(false);
+                dispatching_ = true;
+                status_ = shell_text("Sending to xdg-open…", "Przekazywanie do xdg-open…");
+            } else {
+                ready_ = true;
+                heading_ = shell_text("Base: ", "Baza: ") + Report::escaped(job_->base) + " · " + Report::escaped(job_->source.path);
+                render(false);
+                list_->set_focus();
+            }
+            break;
+        case Result::Invalid: status_ = shell_text("Invalid list. Check files0 / positions0.", "Błędna lista. Sprawdź format files0 / positions0."); break;
+        case Result::ManifestChanged: status_ = shell_text("Manifest changed, unreadable or over 512 KiB", "Manifest zmieniony, nieczytelny lub ponad 512 KiB"); break;
+        case Result::BaseChanged: status_ = shell_text("Choose the base folder again", "Wybierz katalog bazowy ponownie"); break;
+        case Result::ReportError: status_ = shell_text("Cannot save report. Nothing launched.", "Nie można zapisać raportu. Nic nie otwarto."); break;
+        case Result::ThreadError: status_ = shell_text("Cannot start worker", "Nie można rozpocząć pracy"); break;
+        }
+        update();
+    }
+
+private:
+    void on_resize(ResizeEvent &event) override {
+        Window::on_resize(event);
+        int pad = ui_px(12), row = ThemeManager::instance().control_height(), half = (width() - 3 * pad) / 2;
+        int bottom = height() - pad - row, third = (width() - 4 * pad) / 3;
+        format_->set_bounds({pad, pad, half, row});
+        base_->set_bounds({2 * pad + half, pad, half, row});
+        int top = pad + row + ui_px(52);
+        list_->set_bounds({pad, top, width() - 2 * pad, std::max(0, bottom - row - 2 * pad - top)});
+        int x = pad;
+        for (auto &button : {mark_, all_, app_}) {
+            button->set_bounds({x, bottom - pad - row, third, row});
+            x += third + pad;
+        }
+        cancel_->set_bounds({pad, bottom, half, row});
+        open_->set_bounds({2 * pad + half, bottom, half, row});
+    }
+    void on_paint(Painter &p) override {
+        auto &theme = current_theme();
+        p.fill_rect({0, 0, width(), height()}, theme.surface());
+        Rect line{ui_px(12), base_->bounds().bottom(), width() - ui_px(24), ui_px(25)};
+        p.push_clip(line);
+        p.draw_text(line, heading_, theme.default_font(), theme.text_primary());
+        p.pop_clip();
+        line.y += line.height;
+        p.draw_text(line, status_, theme.caption_font(), theme.text_secondary());
+    }
+    void on_key_down(KeyEvent &event) override {
+        if (event.keysym() == XK_Escape) hide();
+        else Window::on_key_down(event);
+    }
+};
+
+void LauncherWindow::open_project() {
+    if (project_timer_ || !is_visible() || !on_collection_reports || !suspend_launcher()) return;
+    auto title = shell_text("Choose one project", "Wybierz jeden projekt");
+    project_picker_ = std::make_shared<FilePicker>(title, false, "", nullptr,
+        std::vector<FilePicker::Filter>{{shell_text("Projects", "Projekty"), {"files0", "positions0"}}});
+    // on_paths includes both versions, unlike the path-only single-file signal.
+    project_picker_->set_multiple(true);
+    project_picker_->on_paths.connect([this](const auto &files) { project_ = std::make_shared<ProjectPreview>(*this, files); });
+    show_export_dialog(*project_picker_);
+    project_timer_ = Application::instance()->set_interval(30, [this] { poll_project(); });
+}
+
+void LauncherWindow::close_project() {
+    if (project_timer_ && Application::instance()) Application::instance()->cancel_timer(project_timer_);
+    project_timer_ = 0;
+    project_picker_.reset();
+    project_.reset();
+}
+
+void LauncherWindow::poll_project() {
+    if (project_picker_) {
+        if (project_picker_->is_visible()) return;
+        project_picker_.reset();
+        if (project_) show_export_dialog(*project_);
+    }
+    if (project_ && project_->is_visible()) return project_->poll();
+    close_project();
+    show();
+    list_->set_focus();
+    focus_popup(*this);
+}
+
 class LauncherWindow::ExportPreview final : public SzpontUI::Window {
     using Job = SearchCollectionExport;
     LauncherWindow &owner_;
@@ -2631,19 +2893,24 @@ void LauncherWindow::export_collection(bool clipboard) {
     // The shell normally dismisses this popup on FocusOut. Suspend just that
     // notification for our own unmap so the picker can take focus without
     // destroying the search, including on Cancel or a failed write.
-    auto &backend = X11Backend::instance();
-    auto *handle = static_cast<X11WindowData *>(backend_handle());
-    XWindowAttributes attrs{};
-    if (!handle || !XGetWindowAttributes(backend.display(), handle->x_win, &attrs)) {
+    if (!suspend_launcher()) {
         export_status_ = shell_text("Cannot show preview", "Nie można otworzyć podglądu");
         return update();
     }
-    XSelectInput(backend.display(), handle->x_win, attrs.your_event_mask & ~FocusChangeMask);
-    hide();
-    XSelectInput(backend.display(), handle->x_win, attrs.your_event_mask);
     export_preview_ = std::make_shared<ExportPreview>(*this, job);
     show_export_dialog(*export_preview_);
     export_timer_ = Application::instance()->set_interval(30, [this] { poll_export(); });
+}
+
+bool LauncherWindow::suspend_launcher() {
+    auto &backend = X11Backend::instance();
+    auto *handle = static_cast<X11WindowData *>(backend_handle());
+    XWindowAttributes attrs{};
+    if (!handle || !XGetWindowAttributes(backend.display(), handle->x_win, &attrs)) return false;
+    XSelectInput(backend.display(), handle->x_win, attrs.your_event_mask & ~FocusChangeMask);
+    hide();
+    XSelectInput(backend.display(), handle->x_win, attrs.your_event_mask);
+    return true;
 }
 
 void LauncherWindow::show_export_dialog(SzpontUI::Window &dialog) {
@@ -3055,6 +3322,8 @@ void LauncherWindow::update_button() {
     bool showing = reviewing_ || !action_app_.empty();
     reports_button_->set_visible(!files_ && !recent_ && !showing && !browsing_pins_ && bool(on_collection_reports));
     reports_button_->set_text(shell_text("Reports (F12)", "Raporty (F12)"));
+    project_button_->set_visible(reports_button_->is_visible());
+    project_button_->set_text(shell_text("Open project… (F11)", "Otwórz projekt… (F11)"));
     bool pinnable = files_ && !browsing_saved_ && !choosing_location_ && documents_ &&
                     index >= 0 && size_t(index) < documents_->results.size();
     pins_button_->set_visible(pinnable || (!files_ && !recent_ && !showing));
@@ -3407,6 +3676,8 @@ void LauncherWindow::launch(int index) {
 }
 
 void LauncherWindow::open(Rect area, int anchor_center_x) {
+    if (project_picker_) return focus_popup(*project_picker_);
+    if (project_) return focus_popup(*project_);
     if (!failures_.current_account()) {
         ++failure_generation_;
         if (failure_job_) failure_job_->stop = true;
@@ -3453,6 +3724,7 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 }
 
 void LauncherWindow::dismiss() {
+    close_project();
     cancel_clipboard_pins();
     browsing_pins_ = false;
     relocation_.reset();
@@ -3601,6 +3873,10 @@ void LauncherWindow::layout_controls() {
     pick_->set_bounds({pick_x, footer, pick_end - pick_x, row});
     update_button_->set_bounds(pick_->bounds());
     int bottom = pick_->bounds().y - gap;
+    if (project_button_->is_visible()) {
+        project_button_->set_bounds({pad, bottom - row, width() - 2 * pad, row});
+        bottom -= row + gap;
+    }
     if (files_) {
         int nav = std::min(tab, ui_px(62));
         previous_page_->set_bounds({pad, bottom - row, nav, row});
@@ -3704,6 +3980,7 @@ void LauncherWindow::on_paint(Painter &painter) {
 }
 
 void LauncherWindow::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_F11 && project_button_->is_visible()) return open_project();
     if (event.keysym() == XK_F12 && on_collection_reports) return on_collection_reports();
     if (event.modifiers().ctrl && event.keysym() == XK_p) return toggle_pins();
     if (browsing_pins_) {

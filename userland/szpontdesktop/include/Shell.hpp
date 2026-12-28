@@ -294,7 +294,15 @@ private:
     void start_review(std::shared_ptr<FailureJob> job);
     void poll_review();
     void dispatch_hits(DocumentSearch::Selection selection);
-    std::shared_ptr<SzpontUI::Button> review_button_, reports_button_;
+    std::shared_ptr<SzpontUI::Button> review_button_, reports_button_, project_button_;
+    class ProjectPreview;
+    std::shared_ptr<ProjectPreview> project_;
+    std::shared_ptr<SzpontUI::FilePicker> project_picker_;
+    SzpontUI::TimerId project_timer_{};
+    bool suspend_launcher();
+    void open_project();
+    void poll_project();
+    void close_project();
     bool reviewing_{};
     void toggle_review();
     void retry_search(int index);
