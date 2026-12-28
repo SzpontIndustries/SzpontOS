@@ -16,6 +16,7 @@ namespace CalcDocument {
 struct Observation {
     file_version_t parent{}, file{};
     int error{};
+    unsigned links{};
 
     bool lost_binding(const Target &target) const {
         return target.version && (error || !same(parent, target.parent) || !same(file, *target.version));
@@ -30,7 +31,7 @@ struct Observation {
         auto equal = [](const auto &a, const auto &b) {
             return (!a.filesystem && !b.filesystem) || same(a, b);
         };
-        return error == other.error && equal(parent, other.parent) && equal(file, other.file) &&
+        return error == other.error && links == other.links && equal(parent, other.parent) && equal(file, other.file) &&
                file.changes == other.file.changes;
     }
 };
@@ -46,6 +47,7 @@ inline Observation observe(const std::string &path) {
         file_version_t opened{};
         if (fd.fd < 0 || fversion(fd.fd, &opened)) state.error = errno;
         else if (!same(opened, state.file) || opened.changes != state.file.changes) state.error = EAGAIN;
+        else state.links = st.st_nlink;
     }
     return state;
 }

@@ -131,22 +131,60 @@ inline std::string confirm_sync(const Target &target) {
     return current(target) ? std::string{} : failure(EAGAIN);
 }
 
+// One-shot consent for the open worksheet only. Never persist this alongside
+// a draft: a restored worksheet must ask again, even for the same inode.
+struct LinkReview {
+    enum class State { Inspect, Ask, Approved, Stale } state = State::Inspect;
+    Target target;
+    struct stat metadata{};
+
+    bool matches(const Target &file, const file_version_t &parent, const struct stat &st) const {
+        return file.path == target.path && same(parent, target.parent) && parent.changes == target.parent.changes &&
+               file.version && target.version && same(*file.version, *target.version) &&
+               file.version->changes == target.version->changes && metadata.st_nlink > 1 &&
+               same_metadata(metadata, st);
+    }
+
+    static bool same_metadata(const struct stat &a, const struct stat &b) {
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_nlink == b.st_nlink &&
+               a.st_mode == b.st_mode && a.st_uid == b.st_uid && a.st_gid == b.st_gid && a.st_size == b.st_size &&
+               a.st_mtime == b.st_mtime && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
+               a.st_ctime == b.st_ctime && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
+    }
+};
+
 inline std::string save_sheet(Target &target, const std::string &bytes, bool &published,
-                              Descriptor *draft_lock = nullptr) {
+                              Descriptor *draft_lock = nullptr, LinkReview *links = nullptr) {
     published = false;
     const auto dir = folder(target.path);
     Descriptor parent(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     file_version_t id{};
     if (parent.fd < 0 || fversion(parent.fd, &id)) return failure(errno);
     if (!same(id, target.parent)) return failure(EAGAIN);
+    const bool approved = links && links->state == LinkReview::State::Approved;
+    if (approved && (!target.version || draft_lock)) return failure(EINVAL);
     struct stat original{};
     if (target.version) {
         if (!current(target)) return "File changed. Reopen it or use Save As.";
-        if (lstat(target.path.c_str(), &original) || access(target.path.c_str(), W_OK)) return failure(errno);
+        if (lstat(target.path.c_str(), &original)) return failure(errno);
+        if (approved && !links->matches(target, id, original)) {
+            links->state = LinkReview::State::Stale;
+            return failure(EAGAIN);
+        }
+        if (access(target.path.c_str(), W_OK)) return failure(errno);
         if (draft_lock && (original.st_uid != geteuid() || (original.st_mode & 0777) != 0600))
             return failure(EPERM);
-        if (!S_ISREG(original.st_mode) || original.st_nlink != 1 || !(original.st_mode & 0222) ||
-            (original.st_mode & 07000)) return "Protected or linked file. Use Save As.";
+        if (!S_ISREG(original.st_mode) || !original.st_nlink || !(original.st_mode & 0222) ||
+            (original.st_mode & 07000)) return "Protected file. Use Save As.";
+        if (original.st_nlink > 1 && !approved) {
+            if (links && !draft_lock && current(target)) {
+                links->target = target;
+                links->target.parent = id;
+                links->metadata = original;
+                links->state = LinkReview::State::Ask;
+            }
+            return "Multiple hard links. Use Save As.";
+        }
     }
     unsigned long nonce;
     if (getentropy(&nonce, sizeof(nonce))) return failure(errno);
@@ -171,6 +209,16 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
             auto epoch = szpont_tree_epoch();
             if (fversion(parent.fd, &id)) return errno;
             if (!same(id, target.parent)) return EAGAIN;
+            if (path && expected) {
+                struct stat now{};
+                if (lstat(path, &now)) return errno;
+                if (!LinkReview::same_metadata(original, now) || !current(target)) {
+                    if (links) links->state = LinkReview::State::Stale;
+                    return EAGAIN;
+                }
+            }
+            // The sibling guard requires a single-name staging inode. The
+            // destination can have aliases; only this directory entry moves.
             if (!szpont_publish_sibling(temporary.c_str(), path, &staged, expected, &id, epoch)) return 0;
             if (errno != EAGAIN) return errno;
         }

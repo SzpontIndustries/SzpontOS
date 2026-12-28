@@ -1156,12 +1156,12 @@ private:
                 plan_ = std::move(plan);
                 external_ = std::move(external);
                 external_change_ = line;
-                show_comparison(disk, error);
+                show_comparison(disk, error, state.links);
             };
         });
     }
 
-    void show_comparison(const std::vector<std::string> &disk, const std::string &error) {
+    void show_comparison(const std::vector<std::string> &disk, const std::string &error, unsigned links) {
         std::vector<ListEntry> entries;
         if (external_.target.path != sheet_.target.path)
             entries.push_back({"Different file · reload or merge to use this location", external_.target.path, {}});
@@ -1204,6 +1204,9 @@ private:
             }
             if (entries.empty()) entries.push_back({"All calculation rows match.", "File identity or formatting changed.", {}});
         }
+        if (links > 1 && external_.target.version)
+            entries.insert(entries.begin(), {std::to_string(links) + " hard links on disk",
+                "Saving after review will ask before replacing just this name.", {}});
         if (sheet_.edited) entries.push_back({sheet_.row_input ? "Back: finish or cancel row edit before merging" :
                                                                "Unfinished input", sheet_.input, {}});
         auto conflicts = std::count_if(plan_.begin(), plan_.end(), [](const auto &part) { return part.conflict; });
@@ -1731,11 +1734,23 @@ private:
         }, "Rows only", commit);
     }
 
-    void write_sheet(CalcDocument::Target target, Action after) {
+    void confirm_split(CalcDocument::LinkReview links, Action after, uint64_t generation) {
+        if (generation != generation_) return report("Local edits kept. Save again to review hard links.");
+        auto title = std::to_string(links.metadata.st_nlink) + " hard links";
+        dialog_->present(title, "Split replaces only the open name.\nOther names keep the old calculations.",
+            "Split & save", [this, links = std::move(links), after, generation]() mutable {
+                if (generation != generation_) return report("Local edits kept. Save again.");
+                links.state = CalcDocument::LinkReview::State::Approved;
+                auto target = links.target;
+                write_sheet(std::move(target), after, std::move(links));
+            }, "Save copy…", [this, after] { save(true, after, true); });
+    }
+
+    void write_sheet(CalcDocument::Target target, Action after, CalcDocument::LinkReview links = {}) {
         bool retry = sheet_.pending_sync && target.path == sheet_.target.path;
         auto from = target.path == sheet_.target.path ? pending_move_ : CalcDocument::Target{};
         command([this, target = std::move(target), after, retry, from, snapshot = sheet_, position = sheet_.history.position(),
-                 generation = generation_](CalcDocument::Draft &) mutable -> Action {
+                 generation = generation_, links = std::move(links)](CalcDocument::Draft &) mutable -> Action {
             bool published = false;
             std::string error;
             if (retry) {
@@ -1744,9 +1759,15 @@ private:
                 if (error.empty() && bytes != snapshot.serialize()) return [this] { compare(); };
                 if (error.empty()) error = CalcDocument::confirm_sync(target);
             } else {
-                error = CalcDocument::save_sheet(target, snapshot.serialize(), published);
+                auto *review = target.version && target.path == snapshot.target.path ? &links : nullptr;
+                error = CalcDocument::save_sheet(target, snapshot.serialize(), published, nullptr, review);
+                if (links.state == CalcDocument::LinkReview::State::Ask)
+                    return [this, links = std::move(links), after, generation]() mutable {
+                        confirm_split(std::move(links), after, generation);
+                    };
             }
-            bool conflict = !error.empty() && target.version && !CalcDocument::current(target);
+            bool conflict = links.state == CalcDocument::LinkReview::State::Stale ||
+                            (!error.empty() && target.version && !CalcDocument::current(target));
             bool recorded = error.empty() && Recent::remember(target, from);
             return [this, generation, position, base = snapshot.expressions(), target = std::move(target),
                     after, error, published, conflict, recorded]() mutable {
@@ -1765,6 +1786,8 @@ private:
                     if (error.empty() && generation == generation_) return saved(after);
                     // Rebase edits made during publication on the new file version.
                     // Never run a destructive continuation for an older generation.
+                    checkpoint();
+                } else if (sheet_.needs_draft() && draft_failed_ && !checkpoint_pending_) {
                     checkpoint();
                 }
                 if (conflict) return compare();
