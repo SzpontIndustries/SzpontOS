@@ -8,6 +8,7 @@
 
 #include "../szpontdesktop/src/OpenCollectionRoot.hpp"
 #include <SzpontUI/Widgets/Controls.hpp>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -36,18 +37,10 @@ struct Record {
 };
 
 inline bool metadata(std::string_view field, Record &record) {
-    auto colon = field.find(':');
-    if (colon == field.npos || field.size() != colon + 65 || !Launch::position_encoding(field.substr(0, colon))) return false;
-    record.encoding = field.substr(0, colon);
-    field.remove_prefix(colon + 1);
-    auto &v = record.expected;
-    for (auto word : {&v.filesystem, &v.inode, &v.generation, &v.changes}) {
-        auto end = field.data() + 16;
-        auto parsed = std::from_chars(field.data(), end, *word, 16);
-        if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
-        field.remove_prefix(16);
-    }
-    return v.filesystem != 0;
+    std::string_view encoding;
+    if (!Launch::position_metadata(field, encoding, record.expected)) return false;
+    record.encoding = encoding;
+    return true;
 }
 
 // The journal owns one item per canonical document. Keep the hit stream
@@ -55,18 +48,20 @@ inline bool metadata(std::string_view field, Record &record) {
 inline bool index_positions(std::vector<Record> &records, FileOperations::ManifestTransfer &transfer) {
     std::map<std::string, size_t> indices;
     std::vector<Record> documents;
-    transfer.hits.clear();
+    std::vector<FileOperations::PositionHit> hits;
     for (const auto &record : records) {
         const auto &file = record.file;
+        if (!file.version.filesystem || (record.expected.filesystem && !matches(record.expected, file.version))) return false;
         auto [it, added] = indices.emplace(file.path, documents.size());
         if (added) documents.push_back(record);
         else {
             const auto &first = documents[it->second].file;
             if (!matches(first.version, file.version) || !matches(first.parent, file.parent, false)) return false;
         }
-        transfer.hits.push_back({it->second, record.line, record.column, record.encoding});
+        hits.push_back({it->second, record.line, record.column, record.encoding, file.version});
     }
     records.swap(documents);
+    transfer.hits.swap(hits);
     return true;
 }
 
@@ -191,7 +186,9 @@ inline int ExportPlan::encode() {
     if (files.size() > max_paths) return EFBIG;
     if (files.empty()) return EINVAL;
     std::string encoded;
-    const bool versioned = positions && !files.front().encoding.empty();
+    const bool versioned = positions && std::any_of(files.begin(), files.end(), [](const Record &r) {
+        return r.expected.filesystem || !r.encoding.empty();
+    });
     if (versioned) encoded.append(Launch::position_header);
     if (relative && base.path().empty()) return EINVAL;
     const auto offset = prefix();
@@ -205,10 +202,9 @@ inline int ExportPlan::encode() {
             if (record.directory || !record.line || !record.column || record.line > LONG_MAX || record.column > LONG_MAX) return EINVAL;
             encoded.append(std::to_string(record.line)).push_back('\0');
             encoded.append(std::to_string(record.column)).push_back('\0');
-            if (versioned != !record.encoding.empty()) return EINVAL;
             if (versioned) {
                 const auto &v = file.version;
-                if (!Launch::position_encoding(record.encoding) || !v.filesystem ||
+                if ((!record.encoding.empty() && !Launch::position_encoding(record.encoding)) || !v.filesystem ||
                     (record.expected.filesystem && !matches(record.expected, v))) return EINVAL;
                 encoded.append(record.encoding).push_back(':');
                 for (auto word : {v.filesystem, v.inode, v.generation, v.changes}) Launch::append_word(encoded, word);

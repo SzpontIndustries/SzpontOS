@@ -145,6 +145,12 @@ bool same_object(file_version_t expected, const file_version_t &current) {
     return same(expected, current);
 }
 
+Result position_conflict(const std::string &path) {
+    auto result = fail(EAGAIN, tr("Position version conflict · recheck source: ", "Konflikt wersji pozycji · sprawdź źródło ponownie: ") + encode_path(path));
+    result.position_conflict = true;
+    return result;
+}
+
 Result check(const std::string &path, const file_version_t &expected, int fd = -1) {
     file_version_t actual{};
     if (retry([&] { return fd < 0 ? szpont_lversion(path.c_str(), &actual) : fversion(fd, &actual); }))
@@ -5840,11 +5846,15 @@ struct Archive {
 
     bool positions(std::vector<PositionHit> &hits, size_t documents) {
         size_t n = hits.size();
-        constexpr size_t encoded = 1UL << 32;
-        if (!reading && n && !hits.front().encoding.empty()) n |= encoded;
+        // Legacy streams contain triples, or triples with a mandatory encoding.
+        // Bound streams also allow automatic encoding and pin each revision.
+        constexpr size_t encoded = 1UL << 32, bound = 1UL << 33;
+        if (!reading) n |= encoded | bound;
         if (!number(n)) return false;
         bool versioned = n & encoded;
-        n &= ~encoded;
+        bool pinned = n & bound;
+        if (pinned && !versioned) return false;
+        n &= ~(encoded | bound);
         if (!documents || documents > n || n > 4096) return false;
         if (reading) hits.resize(n);
         std::vector<bool> referenced(documents);
@@ -5853,8 +5863,10 @@ struct Archive {
                 !number(hit.line) || !hit.line || hit.line > LONG_MAX ||
                 !number(hit.column) || !hit.column || hit.column > LONG_MAX) return false;
             if (versioned) {
-                if (!text(hit.encoding, 16) || !SzpontDesktop::DocumentLaunch::position_encoding(hit.encoding)) return false;
+                if (!text(hit.encoding, 16) || ((!pinned || !hit.encoding.empty()) &&
+                    !SzpontDesktop::DocumentLaunch::position_encoding(hit.encoding))) return false;
             } else if (!hit.encoding.empty()) return false;
+            if (pinned && !version(hit.expected)) return false;
             referenced[hit.document] = true;
         }
         return std::find(referenced.begin(), referenced.end(), false) == referenced.end();
@@ -5920,6 +5932,11 @@ struct Archive {
             if (!tree(r)) return false;
             if (project && (r.tree.size() != 1 || !S_ISREG(r.tree.front().st.st_mode))) return false;
             if (r.empty_container && (!r.original.empty() || r.tree.size() != 1 || !S_ISDIR(r.tree.front().st.st_mode))) return false;
+        }
+        for (auto &hit : g.hits) {
+            const auto &published = g.transfers[hit.document]->tree.front().source;
+            if (reading && !hit.expected.filesystem) hit.expected = published;
+            if (!same(hit.expected, published)) return false;
         }
         return true;
     }
@@ -6345,6 +6362,11 @@ Result manifest_fence(const TransferLog &log) {
     auto &m = *log.manifest;
     auto r = manifest_roots(m, false);
     if (!r.ok || !log.current) return r;
+    if (!m.hits.empty()) {
+        const auto &src = log.current->source;
+        auto checked = check(src.path, src.version);
+        if (!checked.ok) return checked.error == EAGAIN ? position_conflict(src.path) : checked;
+    }
     for (auto path = parent_of(log.current->target); path != m.destination.path; path = parent_of(path)) {
         auto branch = m.folders.find(path);
         file_version_t id{};
@@ -6805,6 +6827,12 @@ bool archive_transfer(Archive &a, TransferLog &log) {
                 return s.skipped || (!s.folder.filesystem && !s.done);
             })))) return false;
     }
+    if (batch == 6) for (auto &hit : log.manifest->hits) {
+        const auto &approved = log.items[hit.document].source.version;
+        // Upgrade old journals from their immutable snapshot, never from disk.
+        if (a.reading && !hit.expected.filesystem) hit.expected = approved;
+        if (!same(hit.expected, approved)) return false;
+    }
     if (batch == 4) {
         auto &old = log.items[log.split - 1];
         auto &tail = log.items.back();
@@ -7075,6 +7103,22 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
         auto &m = *log.manifest;
         if (request.destination != m.destination.path || !same_object(request.directory, m.destination.version))
             return fail(EAGAIN, tr("collection destination changed", "cel kolekcji zmieniony"));
+        if (!recovering && !m.hits.empty()) {
+            for (const auto &hit : m.hits) {
+                if (hit.document >= request.sources.size()) return fail(EINVAL, tr("Invalid position index", "Błędny indeks pozycji"));
+                const auto &src = request.sources[hit.document];
+                if (!same(hit.expected, src.version)) return position_conflict(src.path);
+            }
+            for (const auto &src : request.sources) {
+                if (p.stop) return cancelled();
+                auto checked = check(src.path, src.version);
+                if (!checked.ok) return checked.error == EAGAIN ? position_conflict(src.path) : checked;
+            }
+            if (approved) {
+                auto checked = check(m.list.path, m.list.version);
+                if (!checked.ok) return checked;
+            }
+        }
         if (!approved && !recovering) {
             auto r = manifest_roots(m, true);
             if (r.ok) r = map_manifest(p, request, paths);
@@ -8034,7 +8078,10 @@ std::shared_ptr<PositionProject> published_positions(const TransferLog &log) {
     }
     for (auto hit : log.manifest->hits) {
         hit.document = indices.at(hit.document);
-        if (hit.document < project->documents.size()) project->hits.push_back(hit);
+        if (hit.document < project->documents.size()) {
+            hit.expected = project->documents[hit.document].file.version;
+            project->hits.push_back(std::move(hit));
+        }
     }
     return project->hits.empty() ? nullptr : project;
 }
@@ -8132,6 +8179,7 @@ Result review_pending(Progress &p, TransferLog &log, LogItem &item) {
             if (!r.ok && r.error != EAGAIN) return r;
         }
         if (!same(actual, item.source.version) || plan.tree.empty() || !r.ok) {
+            if (log.manifest && !log.manifest->hits.empty()) return position_conflict(item.source.path);
             if (log.manifest) return fail(EAGAIN, tr("collection source changed", "źródło kolekcji zmienione"));
             auto candidate = std::make_shared<TransferPlan>();
             candidate->source_parent = parent;
@@ -9817,6 +9865,8 @@ Result journaled(Progress &p, Request &request) {
                 auto it = remaining.find(selected->transfers[hit.document].get());
                 if (it == remaining.end()) continue;
                 hit.document = it->second;
+                // Removing a hard link advances the surviving receipt version.
+                hit.expected = result.receipts[hit.document]->tree.front().source;
                 hits.push_back(hit);
             }
             selected->hits.swap(hits);

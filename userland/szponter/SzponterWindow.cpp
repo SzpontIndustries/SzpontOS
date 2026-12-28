@@ -377,6 +377,7 @@ static std::vector<ListEntry> wrapped_rows(const std::vector<Message> &lines, in
 class TrashReport final : public Widget {
 public:
     std::function<void(size_t)> toggle_open;
+    std::function<void()> recheck_positions;
     TrashReport() : Widget("TrashReport") {
         add_child(rows);
         add_child(done);
@@ -395,6 +396,7 @@ public:
         undo_confirmed->set_visible(false);
         recalculate->set_visible(false);
         recalculate->on_click.connect([this] {
+            if (auto action = recheck_positions) return action();
             if (!pending.pending_transfers.empty()) {
                 recheck = true;
                 return retry->on_click();
@@ -2247,6 +2249,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             button->set_visible(false);
         open_report_.reset();
         report_->toggle_open = {};
+        report_->recheck_positions = {};
         if (report_->reviewing) release_cut({});
         report_->reviewing = false;
         report_->stop_balance();
@@ -3710,6 +3713,7 @@ struct SzponterWindow::Search {
     bool reviewing_positions{}, source_changed{}, opening_positions{}, choose_position_app{}, collection_relative{};
     file_version_t import_base{};
     std::shared_ptr<FileOperations::ManifestTransfer> transfer;
+    std::map<size_t, file_version_t> previous_positions;
     bool move_manifest{}, transferred{};
     std::atomic_flag commit_gate = ATOMIC_FLAG_INIT;
 
@@ -3742,12 +3746,15 @@ struct SzponterWindow::Search {
         if (transfer) {
             const auto &folder = transfer->base;
             if (!base.prepare(folder.path.c_str(), true) || base.path() != folder.path ||
-                !same_version(folder.version, base.version())) {
+                !(reviewing_positions ? same_object(folder.version, base.version()) : same_version(folder.version, base.version()))) {
                 message = tr("Source folder changed or linked. Choose again.", "Katalog źródłowy zmieniony lub dowiązany. Wybierz ponownie.");
                 return;
             }
+            if (reviewing_positions) transfer->base.version = base.version();
             for (auto &record : paths) {
                 if (cancelled) return;
+                auto reviewed = transfer->reviewed.find(record.ordinal);
+                if (!transfer->reviewed.empty() && reviewed == transfer->reviewed.end()) continue;
                 auto &file = record.file;
                 auto relative = file.path;
                 if (base.contains(relative)) relative.erase(0, folder.path.size() + (folder.path != "/"));
@@ -3771,7 +3778,11 @@ struct SzponterWindow::Search {
                     item.match_line = record.line;
                     item.match_column = record.column;
                     item.match_encoding = record.encoding;
-                    item.needs_review = record.expected.filesystem && !same_version(record.expected, file.version);
+                    item.position_expected = record.expected;
+                    if (reviewed != transfer->reviewed.end()) item.position_expected = reviewed->second;
+                    if (auto old = previous_positions.find(record.ordinal); !item.position_expected.filesystem && old != previous_positions.end())
+                        item.position_expected = old->second;
+                    item.needs_review = item.position_expected.filesystem && !same_version(item.position_expected, file.version);
                     documents.push_back(std::move(item));
                 }
             }
@@ -3873,6 +3884,7 @@ struct SzponterWindow::Search {
                 item.match_line = record.line;
                 item.match_column = record.column;
                 item.match_encoding = record.encoding;
+                item.position_expected = record.expected;
                 item.needs_review = changed;
                 if (record.line) item.record = record.ordinal;
                 documents.push_back(std::move(item));
@@ -3932,7 +3944,7 @@ struct SzponterWindow::Search {
         if (!exporting || !message.empty() || cancelled) return;
         prepared->files = std::move(output);
         prepared->source = position_source;
-        if (exporting_positions && (!documents.empty() || !failures.empty())) {
+        if (exporting_positions && !transferred && (!documents.empty() || !failures.empty())) {
             draft = std::move(prepared);
             reviewing_positions = true;
             return;
@@ -4147,7 +4159,9 @@ struct SzponterWindow::Search {
                     verified[i].push_back(std::move(candidate));
                 }
                 if (!verified[i].empty()) continue;
-                failures.push_back(tr("Record ", "Wpis ") + std::to_string(row.record) + tr(": Cannot verify line ", ": Nie można sprawdzić wiersza ") +
+                failures.push_back(tr("Record ", "Wpis ") + std::to_string(row.record) +
+                    (row.position_expected.filesystem && !same_version(row.position_expected, row.version) ?
+                        tr(": Version conflict", ": Konflikt wersji") : Message{}) + tr(": Cannot verify line ", ": Nie można sprawdzić wiersza ") +
                     std::to_string(row.match_line) + ":" + std::to_string(row.match_column) + tr(" in ", " w ") +
                     FileOperations::encode_path(path));
             }
@@ -4572,7 +4586,7 @@ void SzponterWindow::export_transfer(std::shared_ptr<const FileOperations::Posit
     job->exporting = job->exporting_positions = job->transferred = true;
     for (const auto &hit : project->hits) {
         const auto &doc = project->documents.at(hit.document);
-        job->paths.push_back({{doc.file.path, doc.file.version, doc.parent}, hit.line, hit.column, job->paths.size() + 1, false, hit.encoding});
+        job->paths.push_back({{doc.file.path, doc.file.version, doc.parent}, hit.line, hit.column, job->paths.size() + 1, false, hit.encoding, hit.expected});
     }
     start_manifest(job);
 }
@@ -4592,7 +4606,8 @@ void SzponterWindow::review_project(std::shared_ptr<Search> job) {
     for (const auto &record : draft.files) {
         Message label = record.directory ? tr("[x] Folder: ", "[x] Katalog: ") : tr("[x] File: ", "[x] Plik: ");
         auto line = label + FileOperations::encode_path(record.file.path.substr(prefix));
-        if (record.line) line += ":" + std::to_string(record.line) + ":" + std::to_string(record.column);
+        if (record.line) line += ":" + std::to_string(record.line) + ":" + std::to_string(record.column) +
+            " · " + (record.encoding.empty() ? tr("Automatic", "Automatyczne") : Message(record.encoding));
         report.report.push_back(std::move(line));
     }
     job->included.assign(draft.files.size(), true);
@@ -4631,7 +4646,9 @@ void SzponterWindow::review_positions(std::shared_ptr<Search> job) {
         Message label = row.needs_review ? "[ ] #" : "[x] #";
         label += std::to_string(row.record) + " " + FileOperations::encode_path(row.full_path) + ":" +
             std::to_string(row.match_line) + ":" + std::to_string(row.match_column) + " · " + row.match_encoding;
-        if (row.needs_review) label += tr(" · Confirm current interpretation", " · Potwierdź aktualną interpretację");
+        if (row.position_expected.filesystem && !same_version(row.position_expected, row.version))
+            label += tr(" · Version conflict — select to approve this revision", " · Konflikt wersji — zaznacz, by zatwierdzić tę wersję");
+        else if (row.needs_review) label += tr(" · Confirm current interpretation", " · Potwierdź aktualną interpretację");
         label += ": " + row.excerpt;
         report.report.push_back(std::move(label));
     }
@@ -4644,6 +4661,24 @@ void SzponterWindow::review_positions(std::shared_ptr<Search> job) {
     report_->retry->set_visible(std::count(job->included.begin(), job->included.end(), true) != 0);
     report_->discard->set_text(tr("Change base…", "Zmień bazę…"));
     report_->discard->set_visible(job->transfer || (job->relative_import && bool(job->source)));
+    if (job->transfer && job->position_source) {
+        report_->recalculate->set_text(tr("Recheck", "Sprawdź ponownie"));
+        report_->recalculate->set_enabled(true);
+        report_->recalculate->set_visible(true);
+        report_->recheck_positions = [this, job] {
+            auto next = std::make_shared<Search>();
+            next->generation = job->generation;
+            next->source = job->source;
+            next->trash = job->trash;
+            next->transfer = std::make_shared<FileOperations::ManifestTransfer>(*job->transfer);
+            next->move_manifest = job->move_manifest;
+            next->reviewing_positions = true;
+            next->previous_positions = job->previous_positions;
+            for (const auto &row : job->documents) next->previous_positions.emplace(row.record, row.version);
+            report_->done->on_click();
+            start_manifest(next);
+        };
+    }
     report_->toggle_open = [this](size_t index) {
         if (!review_ || index >= review_->included.size()) return;
         auto &marks = review_->included;
@@ -4672,6 +4707,7 @@ void SzponterWindow::confirm_manifest(bool change_base) {
         std::vector<FileItem> approved;
         for (size_t i = 0; i < job->documents.size(); ++i) if (job->included[i]) {
             auto row = job->documents[i];
+            row.position_expected = row.version;
             row.needs_review = false;
             approved.push_back(std::move(row));
         }
@@ -4925,6 +4961,7 @@ void SzponterWindow::start_manifest(std::shared_ptr<Search> job) {
         // A new thread and cancellation gate per attempt; only the snapshot is shared.
         auto attempt = std::make_shared<Search>();
         attempt->plan = job->plan;
+        attempt->transferred = job->transferred;
         attempt->criteria = job->criteria;
         attempt->generation = job->generation;
         attempt->destination = job->destination;
@@ -4962,6 +4999,7 @@ void SzponterWindow::finish_manifest() {
             check->paths = job->plan->files;
             check->position_source = job->plan->source;
             check->exporting = check->exporting_positions = true;
+            check->transferred = job->transferred;
             check->relative_export = job->plan->relative;
             return start_manifest(check);
         }
@@ -5013,9 +5051,18 @@ void SzponterWindow::transfer_manifest(std::shared_ptr<Search> job) {
     if (job->generation != navigation_ || closing_ || request_ || waiting_ || executor_.active() || !current_directory())
         return paste_status(tr("View changed. Choose the collection again.", "Widok zmieniony. Wybierz kolekcję ponownie."));
     if (job->position_source) {
+        auto records = std::move(job->paths);
         job->paths.clear();
-        for (const auto &row : job->documents) job->paths.push_back({{row.full_path, row.version, row.parent},
-            row.match_line, row.match_column, row.record, false, row.match_encoding});
+        job->transfer->list_parent = job->position_source->parent;
+        job->transfer->reviewed.clear();
+        for (const auto &row : job->documents) {
+            const auto &original = records.at(row.record - 1);
+            job->transfer->reviewed.emplace(row.record, row.version);
+            // Automatic SZPOS1 encoding is a transport choice, independent of
+            // the decoder used for preview. Classic triples gain a checked encoding.
+            job->paths.push_back({{row.full_path, row.version, row.parent}, row.match_line, row.match_column,
+                row.record, false, original.expected.filesystem ? original.encoding : row.match_encoding, row.position_expected});
+        }
         if (!DocumentManifest::current(*job->position_source) || job->paths.empty() ||
             !DocumentManifest::index_positions(job->paths, *job->transfer))
             return paste_status(tr("Report or documents changed. Import again.", "Raport lub dokumenty zmienione. Importuj ponownie."));
@@ -8665,6 +8712,7 @@ void SzponterWindow::prompt_trash_action(bool empty) {
 void SzponterWindow::show_report(FileOperations::Result result, FileOperations::Request retry) {
     open_report_.reset();
     report_->toggle_open = {};
+    report_->recheck_positions = {};
     report_->undo_confirmed->set_text(tr("Undo confirmed", "Cofnij potwierdzone"));
     terminal_plan_.reset();
     bool recovery = result.recovery.id != 0;
@@ -8827,6 +8875,23 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         report_->recalculate->set_enabled(true);
         report_->retry->set_visible(true);
         report_->recalculate->set_visible(result.ok);
+        if (result.position_conflict && report_->pending.manifest) {
+            report_->recalculate->set_text(tr("Recheck", "Sprawdź ponownie"));
+            report_->recalculate->set_visible(true);
+            report_->recheck_positions = [this] {
+                const auto &request = report_->pending;
+                const auto &m = *request.manifest;
+                auto next = std::make_shared<Search>();
+                next->generation = navigation_;
+                next->source = DocumentManifest::File{m.list.path, m.list.version, m.list_parent};
+                next->trash = trash_root_;
+                next->transfer = std::make_shared<FileOperations::ManifestTransfer>(m);
+                next->move_manifest = request.operation == Operation::Move;
+                next->reviewing_positions = true;
+                report_->done->on_click();
+                start_manifest(next);
+            };
+        }
         auto branches = !report_->pending.branch_rows.empty();
         report_->discard->set_text(branches ? tr("Toggle row", "Przełącz wiersz") : tr("Toggle root", "Przełącz korzeń"));
         report_->discard->set_visible(branches || !report_->pending.held.empty());

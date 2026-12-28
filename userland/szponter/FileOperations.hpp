@@ -20,6 +20,7 @@ struct Source {
 struct PositionHit {
     size_t document{}, line{}, column{};
     std::string encoding{};
+    file_version_t expected{}; // Approved source until promotion, then the published receipt.
 };
 
 struct PositionProject {
@@ -30,6 +31,9 @@ struct PositionProject {
 
 struct ManifestTransfer {
     Source base, destination, list;
+    // Preview only: re-open the same list and revisit just the approved rows.
+    file_version_t list_parent{};
+    std::map<size_t, file_version_t> reviewed;
     bool flatten{};
     // Missing directories have zero identity until created and synced.
     std::map<std::string, file_version_t> folders;
@@ -270,6 +274,7 @@ struct Result {
     std::vector<PendingTransfer> pending_transfers{};
     size_t deferred{};
     std::shared_ptr<DiskUsage> usage{};
+    bool position_conflict{};
 };
 
 struct Transfer {

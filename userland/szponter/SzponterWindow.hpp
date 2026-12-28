@@ -149,6 +149,7 @@ struct FileItem {
     // Imported positions can repeat even the exact same path and coordinates.
     size_t record{};
     bool needs_review{};
+    file_version_t position_expected{};
     std::string row_key() const { return record ? std::to_string(record) : full_path; }
 };
 
