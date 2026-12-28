@@ -64,7 +64,7 @@ class ExportCapacity {
 public:
     struct Single {
         std::string preview;
-        bool blocked{}, tight{};
+        bool blocked{};
     };
     Single single(uint64_t bytes, uint64_t previous, size_t record) const {
         // The private payload and the intent live in the account directory.
@@ -79,10 +79,10 @@ public:
         auto png = output.shortage(image, 1);
         auto account = profile.shortage(history, nodes);
         auto undo = profile.shortage(copy + (shared ? image : 0), copy_nodes + unsigned(shared));
-        return {"PNG: " + png + " · ≤" + std::to_string(bytes) + " B" + (shared ? tr(" · shared") : "") +
-                "\n" + (previous ? tr("Undo: ") + undo + " · " : "") + tr("Account log: ") + account,
-                output.insufficient(image, 1) || profile.insufficient(history, nodes),
-                output.low(image) || (shared && profile.low(history))};
+        return {"PNG: " + png + " · " + std::to_string(bytes) + " B" + (shared ? tr(" · shared") : "") +
+                "\n" + (previous ? tr("Undo: ") + undo + " · " + std::to_string(previous) + " B · " : "") +
+                tr("Account log: ") + account + " ≤" + std::to_string(record * (previous ? 2 : 1)) + " B",
+                output.insufficient(image, 1) || profile.insufficient(history, nodes)};
     }
     explicit ExportCapacity(const std::string &folder)
         : output(folder), profile(SzpontUI::ProfileIO::profile_directory(), true),
@@ -118,7 +118,7 @@ public:
     }
     bool insufficient() const {
         return output.insufficient(output.blocks, output.nodes) ||
-               (!shared && profile.insufficient(profile.blocks, profile.nodes));
+               (!shared && profile.nodes && profile.insufficient(profile.blocks, profile.nodes));
     }
     std::string summary(bool originals = false) const {
         return std::to_string(files) + (originals ? tr(" copies · est./free: ") : tr(" new PNG · est./free: ")) + output.describe() +
@@ -129,8 +129,9 @@ public:
         return shared ? tr("Journal included · PNG upper bound, actual size may be smaller") :
                         tr("Journal est./free: ") + profile.describe();
     }
+    std::string destination() const { return output.describe(true); }
     std::string sheet_preview() const {
-        return output.describe(true) + "\n" + (shared ? tr("1 PNG + log · upper estimate / free") :
+        return destination() + "\n" + (shared ? tr("1 PNG + log · upper estimate / free") :
             tr("Log: ") + profile.describe(true));
     }
 };

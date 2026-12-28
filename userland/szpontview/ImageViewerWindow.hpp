@@ -633,9 +633,6 @@ private:
     std::string notice_;
     std::string status_;
     void choose_export(std::function<void()> proceed = {}, std::shared_ptr<Transfer> transfer = {});
-    void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, Frame frame,
-                        std::function<void()> proceed, std::shared_ptr<Transfer> transfer,
-                        std::optional<PngComparison> layout);
     void export_failed(Export &job, const std::string &reason);
     void review_export_space(const std::shared_ptr<Export> &job);
     void resolve_sync(std::function<void()> proceed);

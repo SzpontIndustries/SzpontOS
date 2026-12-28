@@ -1,5 +1,7 @@
 #include "ImageViewerWindow.hpp"
 #include "CollectionInput.hpp"
+#include "ExportCapacity.hpp"
+#include "SingleExportJournal.hpp"
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <cerrno>
@@ -2388,6 +2390,19 @@ struct ImageViewerWindow::Project {
         return current(list) ? 0 : EAGAIN;
     }
 
+    // Keep a small immutable manifest and pinned source versions rather than
+    // retaining every original in memory. Recheck each digest while copying.
+    struct Plan {
+        Files inputs, records;
+        std::vector<size_t> owners;
+        std::vector<uint32_t> digests;
+        std::string bytes;
+        uint64_t total{};
+    };
+    std::shared_ptr<const Plan> plan;
+    std::string capacity;
+    bool confirmed{};
+
     int recover() {
         if (!review->base->matches(review->manifest_path, review->manifest_version)) return EAGAIN;
         const auto &list = *review->session;
@@ -2406,7 +2421,7 @@ struct ImageViewerWindow::Project {
         }
         if (source.files.empty()) return EINVAL;
         source.active = std::min(source.active, source.files.size() - 1);
-        return publish(source, &expected);
+        return prepare(source, &expected);
     }
 
     int save() {
@@ -2418,39 +2433,19 @@ struct ImageViewerWindow::Project {
         auto &source = *read.session;
         if (source.damaged_edits) return EINVAL;
         message.clear();
-        return publish(source);
+        return prepare(source);
     }
 
-    int publish(const Session &source, const std::vector<uint32_t> *checks = nullptr) {
-        if (target.version) return EEXIST;
-        if (target.conflict()) return EAGAIN;
-        auto folder = folder_of(target.path);
-        Handle parent{open(folder.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
-        file_version_t parent_stamp{};
-        if (parent.fd < 0 || fversion(parent.fd, &parent_stamp) || !same(parent_stamp, target.parent)) return EAGAIN;
-        struct statvfs fs{};
-        bool known = !fstatvfs(parent.fd, &fs);
-        uint64_t unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
-        uint64_t available = fs.f_bavail;
-        auto fits = [&](uint64_t size) {
-            if (!known || !unit || !fs.f_blocks) return true;
-            auto blocks = size / unit + (size % unit != 0);
-            if (blocks > available) return false;
-            available -= blocks;
-            return true;
-        };
-        Files records = source.files;
-        std::vector<uint32_t> digests(records.size());
-        Stage stage;
-        uint64_t nonce;
-        if (getentropy(&nonce, sizeof nonce)) return errno;
-        stage.root = folder + (folder == "/" ? "" : "/") + ".sv-project-" + std::to_string(nonce);
-        // Both the verification and the final name must fit VFS path[256].
-        size_t longest = std::max(stage.root.size(), target.path.size());
-        if (longest + 1 + strlen(manifest) >= 256) return ENAMETOOLONG;
-        size_t leaf_limit = 254 - longest;
+    int prepare(const Session &source, const std::vector<uint32_t> *checks = nullptr) {
+        auto next = std::make_shared<Plan>();
+        next->inputs = source.files;
+        auto &records = next->records;
+        records = source.files;
+        auto &digests = next->digests;
+        digests.resize(records.size());
+        // Leaf names must not change when redirecting to a longer path.
+        constexpr size_t leaf_limit = 96;
         std::map<std::tuple<uint64_t, uint64_t, uint64_t>, size_t> unique;
-        std::vector<size_t> owners;
         for (size_t i = 0; i < records.size(); ++i) {
             if (phase == ListExport::Cancelled) return ECANCELED;
             auto &record = records[i];
@@ -2462,21 +2457,83 @@ struct ImageViewerWindow::Project {
             record.pinned = now;
             auto token = now.token();
             auto [it, first] = unique.emplace(std::make_tuple(token.filesystem, token.inode, token.generation), i);
-            owners.push_back(it->second);
+            next->owners.push_back(it->second);
             if (!first) {
                 if (!records[it->second].pinned.matches(now)) return EAGAIN;
                 record.path = records[it->second].path;
+                digests[i] = digests[it->second];
                 continue;
             }
-            if (!fits(now.info.st_size)) return ENOSPC;
+            if (uint64_t(now.info.st_size) > UINT64_MAX - next->total) return EOVERFLOW;
+            next->total += now.info.st_size;
+            Handle in{record.base ? record.base->open_image(record.path) :
+                      open(record.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY)};
+            Snapshot stamp;
+            if (!stamp.capture(in.fd) || !now.matches(stamp)) return EAGAIN;
+            if (int error = stream(in.fd, -1, now.info.st_size, digests[i])) return error;
+            if (!stamp.capture(in.fd) || !now.matches(stamp)) return EAGAIN;
             auto leaf = record.path.substr(record.path.rfind('/') + 1);
             auto prefix = std::to_string(i + 1) + "-";
             if (leaf.size() + prefix.size() > leaf_limit) leaf.erase(0, leaf.size() + prefix.size() - leaf_limit);
             record.path = prefix + leaf;
         }
-        std::string bytes;
+        if (checks && digests != *checks) return EAGAIN;
+        auto &bytes = next->bytes;
         if (!source.encode(bytes, &records, &digests)) return E2BIG;
-        if (!fits(bytes.size() + row.name.size() + 9) || (known && fs.f_files && unique.size() + 2 > fs.f_favail)) return ENOSPC;
+        bytes.insert(0, "SVJ1" + std::string(1, char(row.name.size())) + row.name);
+        auto crc = checksum(bytes, bytes.size());
+        bytes.append(reinterpret_cast<const char *>(&crc), sizeof crc);
+        if (bytes.size() > UINT64_MAX - next->total) return EOVERFLOW;
+        next->total += bytes.size();
+        plan = std::move(next);
+        return 0;
+    }
+
+    bool source_current() const {
+        if (review) return review->base->direct_directory() &&
+            review->base->matches(review->manifest_path, review->manifest_version);
+        file_version_t token{};
+        auto path = ProfileIO::profile_directory() + "/" + slot_name(row.slot) + ".conf";
+        return !szpont_lversion(path.c_str(), &token) && exact(token, row.version);
+    }
+
+    int publish() {
+        message.clear();
+        if (target.version) return EEXIST;
+        if (!source_current()) {
+            message = tr("Saved collection changed or damaged; reopen Collections");
+            return EAGAIN;
+        }
+        if (target.conflict()) return EEXIST;
+        auto folder = folder_of(target.path);
+        Handle parent{open(folder.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
+        file_version_t parent_stamp{};
+        if (parent.fd < 0 || fversion(parent.fd, &parent_stamp) || !same(parent_stamp, target.parent)) return EAGAIN;
+        const auto &records = plan->records;
+        const auto &bytes = plan->bytes;
+        ExportCapacity disk(folder);
+        disk.original(1); // directory inode and initial block
+        disk.original(bytes.size());
+        size_t longest = strlen(manifest);
+        for (size_t i = 0; i < records.size(); ++i) {
+            if (phase == ListExport::Cancelled) return ECANCELED;
+            Snapshot now;
+            if (plan->inputs[i].audit(now) != Entry::Valid || !records[i].pinned.matches(now)) {
+                message = tr("Missing or changed original: ") + plan->inputs[i].path;
+                return EAGAIN;
+            }
+            if (plan->owners[i] != i) continue;
+            disk.original(now.info.st_size);
+            longest = std::max(longest, records[i].path.size());
+        }
+        capacity = std::to_string(plan->total) + " B · " + disk.destination();
+        Stage stage;
+        uint64_t nonce;
+        if (getentropy(&nonce, sizeof nonce)) return errno;
+        stage.root = folder + (folder == "/" ? "" : "/") + ".sv-project-" + std::to_string(nonce);
+        if (std::max(stage.root.size(), target.path.size()) + 1 + longest >= 256) return ENAMETOOLONG;
+        if (disk.insufficient()) return ENOSPC;
+        if (!confirmed) return 0;
         if (stage.root == target.path || target.conflict()) return EAGAIN;
         if (szpont_stage(stage.root.c_str(), nullptr, &stage.identity)) return errno;
         stage.directory.fd = open(stage.root.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -2484,37 +2541,35 @@ struct ImageViewerWindow::Project {
         if (stage.directory.fd < 0 || fversion(stage.directory.fd, &directory) || !same(directory, stage.identity)) return EAGAIN;
         for (size_t i = 0; i < records.size(); ++i) {
             if (phase == ListExport::Cancelled) return ECANCELED;
-            if (owners[i] != i) { digests[i] = digests[owners[i]]; continue; }
-            const auto &entry = source.files[i];
+            if (plan->owners[i] != i) continue;
+            const auto &entry = plan->inputs[i];
             Handle in{entry.base ? entry.base->open_image(entry.path) :
                       open(entry.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY)};
             Snapshot before, after;
             if (!before.capture(in.fd) || !records[i].pinned.matches(before)) return EAGAIN;
-            int error = stage.add(records[i].path, [&](int fd) { return stream(in.fd, fd, before.info.st_size, digests[i]); });
+            uint32_t digest{};
+            int error = stage.add(records[i].path, [&](int fd) { return stream(in.fd, fd, before.info.st_size, digest); });
             if (error) return error;
-            if (!after.capture(in.fd) || !before.matches(after)) return EAGAIN;
+            if (!after.capture(in.fd) || !before.matches(after) || digest != plan->digests[i]) return EAGAIN;
         }
-        if (checks && digests != *checks) return EAGAIN;
-        if (!source.encode(bytes, &records, &digests)) return EINVAL;
-        bytes.insert(0, "SVJ1" + std::string(1, char(row.name.size())) + row.name);
-        auto crc = checksum(bytes, bytes.size());
-        bytes.append(reinterpret_cast<const char *>(&crc), sizeof crc);
         if (int error = stage.add(manifest, [&](int fd) { return transfer(fd, bytes.c_str(), bytes.size()); })) return error;
         if (fsync(stage.directory.fd)) return errno;
         base = std::make_shared<PortableCollection>();
+        session = std::make_shared<Session>();
+        originals.clear();
+        original_for.clear();
         if (!base->pin(stage.root, &stage.identity)) return EAGAIN;
         if (int error = load(&bytes)) return error;
 
         // Bind the short final identity sweep to a no-replace directory rename.
         auto epoch = szpont_tree_epoch();
-        if (review && (!review->base->direct_directory() ||
-                       !review->base->matches(review->manifest_path, review->manifest_version))) return EAGAIN;
+        if (!source_current()) return EAGAIN;
         if (fversion(parent.fd, &parent_stamp) || !same(parent_stamp, target.parent) ||
             fversion(stage.directory.fd, &directory) || !same(directory, stage.identity)) return EAGAIN;
-        for (const auto &entry : source.files) {
+        for (size_t i = 0; i < records.size(); ++i) {
             if (phase == ListExport::Cancelled) return ECANCELED;
             Snapshot now;
-            if (entry.audit(now) != Entry::Valid) return EAGAIN;
+            if (plan->inputs[i].audit(now) != Entry::Valid || !records[i].pinned.matches(now)) return EAGAIN;
         }
         for (const auto &file : stage.created) {
             if (phase == ListExport::Cancelled) return ECANCELED;
@@ -2522,7 +2577,13 @@ struct ImageViewerWindow::Project {
         }
         auto expected = ListExport::Reviewing;
         if (!phase.compare_exchange_strong(expected, ListExport::Publishing)) return ECANCELED;
-        if (szpont_publish_tree(stage.root.c_str(), target.path.c_str(), &directory, &parent_stamp, epoch)) return errno;
+        if (szpont_publish_tree(stage.root.c_str(), target.path.c_str(), &directory, &parent_stamp, epoch)) {
+            int error = errno;
+            file_version_t still_staged{};
+            if (!szpont_lversion(stage.root.c_str(), &still_staged) && exact(still_staged, directory) && !target.conflict())
+                phase = ListExport::Reviewing;
+            return error;
+        }
         stage.identity = {};
         phase = ListExport::Published;
         return fsync(parent.fd) ? errno : 0;
@@ -2537,15 +2598,9 @@ void ImageViewerWindow::cancel_project() {
 void ImageViewerWindow::export_project(const NamedList &row) {
     stop_slides();
     if (!worker_available() || profile_busy_ || refresh_blocked()) return;
-    picker_ = std::make_shared<FilePicker>(tr("Export saved project · New folder name"), true, "Photos.svproject", this);
-    picker_->on_save().connect([this, row](const FilePicker::SaveTarget &target) {
-        if (target.version) return (void)fail(target.path, tr("Choose a new project folder name"));
-        auto job = std::make_shared<Project>();
-        job->row = row;
-        job->target = target;
-        run_project(job);
-    });
-    picker_->show();
+    auto job = std::make_shared<Project>();
+    job->row = row;
+    run_project(job);
 }
 
 void ImageViewerWindow::choose_project(ProjectMode mode) {
@@ -2640,20 +2695,13 @@ void ImageViewerWindow::review_project(const std::shared_ptr<Project> &job, cons
         });
         picker_->show();
     });
-    save->on_click.connect([this, weak, job, status] {
-        picker_ = std::make_shared<FilePicker>(tr("Recover into a new folder"), true, "Recovered.svproject", this);
-        picker_->on_save().connect([this, weak, job, status](const FilePicker::SaveTarget &target) {
-            auto ui = weak.lock();
-            if (!ui || !ui->is_visible()) return;
-            if (target.version || same(target.parent, job->session->files.front().parent))
-                return status->set_text(tr("Choose a new folder outside the original project."));
-            auto output = std::make_shared<Project>();
-            output->review = job;
-            output->target = target;
-            ui->close();
-            run_project(output);
-        });
-        picker_->show();
+    save->on_click.connect([this, weak, job] {
+        auto ui = weak.lock();
+        if (!ui || !ui->is_visible()) return;
+        auto output = std::make_shared<Project>();
+        output->review = job;
+        ui->close();
+        run_project(output);
     });
     transfer_window_ = window;
     window->show();
@@ -2666,6 +2714,7 @@ void ImageViewerWindow::run_project(const std::shared_ptr<Project> &job) try {
     const bool exporting = job->row.slot >= 0 || (job->review && !job->replacement);
     dispatch([job, exporting] {
         if (job->replacement) return job->check_replacement();
+        if (job->plan) return job->publish();
         if (job->review) return job->recover();
         if (exporting) return job->save();
         if (int error = job->load()) return error;
@@ -2680,6 +2729,31 @@ void ImageViewerWindow::run_project(const std::shared_ptr<Project> &job) try {
         if (job->phase == ListExport::Cancelled) { notice_ = tr("Project operation cancelled"); return; }
         if (job->replacement) return review_project(job->review, error ?
             (job->message.empty() ? viewer_error(error) : job->message) : tr("Replacement verified for all uses."));
+        if (exporting && job->plan && job->phase == ListExport::Reviewing &&
+            (!error || SingleExportJournal::storage_error(error, 0) || error == ENAMETOOLONG || error == EEXIST)) {
+            auto choose = [this, job] {
+                auto label = job->review ? tr("Recover into a new folder") : tr("Export saved project · New folder name");
+                picker_ = std::make_shared<FilePicker>(label, true, job->review ? "Recovered.svproject" : "Photos.svproject", this);
+                picker_->set_save_requirements({job->plan->total});
+                picker_->on_save().connect([this, job, picker = picker_.get()](const FilePicker::SaveTarget &target) {
+                    picker->on_save().clear();
+                    if (job->review && same(target.parent, job->review->session->files.front().parent))
+                        return (void)fail(target.path, tr("Choose a new folder outside the original project."));
+                    job->target = target;
+                    job->confirmed = false;
+                    run_project(job);
+                });
+                picker_->show();
+            };
+            if (job->target.path.empty()) return choose();
+            job->confirmed = false;
+            auto title = !error ? tr("Project") : error == EEXIST ? tr("Choose a new project folder name") :
+                error == ENAMETOOLONG ? tr("Choose a shorter file path.") : error == ENOSPC ?
+                tr("Not enough space for project") : tr("Disk quota exceeded");
+            confirm_->present(title, job->capacity + "\n" + job->target.path, error ? tr("Recheck") : tr("Save"),
+                [this, job, error] { job->confirmed = !error; run_project(job); }, tr("Save as…"), choose);
+            return;
+        }
         if (error) {
             fail(exporting ? job->target.path : job->base->root(), job->phase == ListExport::Published ?
                  tr("Project published; folder sync failed") : !job->message.empty() ? job->message :

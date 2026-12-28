@@ -61,13 +61,8 @@ struct Writer {
     size_t limit{};
     off_t length{};
     uLong checksum{};
-    bool counting{};
 
     int append(const unsigned char *bytes, size_t count) {
-        if (counting) {
-            length += count;
-            return cancelled ? ECANCELED : 0;
-        }
         if (buffer) {
             if (cancelled.load()) return ECANCELED;
             if (count > limit - buffer->size()) return EFBIG;
@@ -389,14 +384,16 @@ int PngProof::copy(int input, int output, const std::atomic<bool> &cancelled, fi
     return verify(output, cancelled);
 }
 
-// Use the actual encoder, including chunk overhead, only for tight volumes.
-int measure_png(uint64_t &bytes, const ImagePixels &image, Orientation transform, PngRegion region,
-                const std::atomic<bool> &cancelled, const PngComparison *layout, const ImagePixels *reference) {
-    Writer writer{-1, cancelled};
-    writer.counting = true;
-    if (int error = write_png(writer, image, transform, region, layout, reference)) return error;
-    bytes = writer.length;
-    return 0;
+int stage_png(int fd, const std::string &bytes, PngSize size, const std::atomic<bool> &cancelled,
+              file_version_t &staged, PngProof &proof) {
+    Writer writer{fd, cancelled};
+    for (size_t at = 0; at < bytes.size(); at += idat_size) {
+        auto chunk = reinterpret_cast<const unsigned char *>(bytes.data() + at);
+        if (int error = writer.append(chunk, std::min<size_t>(idat_size, bytes.size() - at))) return error;
+    }
+    if (fversion(fd, &staged) || fsync(fd)) return errno;
+    proof = {writer.length, uint32_t(writer.checksum)};
+    return proof.verify_png(fd, cancelled, size);
 }
 
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
@@ -420,7 +417,7 @@ int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, Orien
     if (!size.valid()) return EFBIG;
     limit = std::min<uint64_t>(limit, size.png_bound());
     if (limit > result.max_size()) return EFBIG;
-    result.reserve(limit);
+    result.reserve(std::min<size_t>(limit, 2 * idat_size));
     Writer writer{-1, cancelled, &result, limit};
     if (int error = write_png(writer, image, transform, region, layout, reference)) return error;
     bytes.swap(result);
