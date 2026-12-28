@@ -29,12 +29,13 @@ struct Snapshot {
     std::string input;
     std::optional<RowInput> row_input;
     bool edited{}, pending_sync{};
+    BindingConflict conflict{}; // diagnostic only; never restores publication consent
     RowHistory history;
     size_t selection = max_rows; // default to the newest row on a fresh open
     std::vector<size_t> marks; // additional multiple selection in newest-first view order
     bool history_lost{};
 
-    bool unsaved() const { return history.dirty() || edited || pending_sync || review; }
+    bool unsaved() const { return history.dirty() || edited || pending_sync || review || conflict != BindingConflict::None; }
     bool needs_draft() const { return unsaved() || !history.empty(); }
 
     Expressions expressions() const {
@@ -56,12 +57,15 @@ struct Snapshot {
     // paths or partially typed text. Never serialize optional or object padding.
     std::string encode() const {
         if (input.size() > max_bytes || target.path.size() > 4096) return {};
-        std::string bytes = "SZCALC06";
+        // Detached working copies retain the canonical v6 payload.
+        bool unresolved = target.version && conflict != BindingConflict::None;
+        std::string bytes = unresolved ? "SZCALC07" : "SZCALC06";
         auto put = [&](unsigned long n) { bytes.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         auto text = [&](const std::string &s) { put(s.size()); bytes += s; };
         auto version = [&](file_version_t v) { put(v.filesystem); put(v.inode); put(v.generation); put(v.changes); };
         put(edited | (pending_sync << 1) | (base.has_value() << 2) | (review.has_value() << 3) |
-            (row_input.has_value() << 4) | (history.dirty() << 5));
+            (row_input.has_value() << 4) | (history.dirty() << 5) |
+            (unresolved ? static_cast<size_t>(conflict) << 6 : 0));
         text(target.path);
         version(target.parent);
         version(target.version.value_or(file_version_t{}));
@@ -112,7 +116,8 @@ struct Snapshot {
     bool decode(const std::string &bytes) {
         if (bytes.size() > max_snapshot_bytes || bytes.size() < 8) return false;
         *this = Snapshot{};
-        bool modern = bytes.compare(0, 8, "SZCALC06") == 0;
+        bool unresolved = bytes.compare(0, 8, "SZCALC07") == 0;
+        bool modern = unresolved || bytes.compare(0, 8, "SZCALC06") == 0;
         bool positional = bytes.compare(0, 8, "SZCALC05") == 0;
         size_t allowed = (modern || positional) ? 63 : bytes.compare(0, 8, "SZCALC01") == 0 ? 3 :
                          bytes.compare(0, 8, "SZCALC02") == 0 ? 7 :
@@ -137,7 +142,14 @@ struct Snapshot {
         };
         size_t flags, count;
         file_version_t source{};
-        if (!get(flags) || flags > allowed || !text(target.path) || target.path.size() > 4096 ||
+        if (!get(flags)) return false;
+        if (unresolved) {
+            auto kind = flags >> 6;
+            if (!kind || kind > static_cast<size_t>(BindingConflict::Modified)) return false;
+            conflict = static_cast<BindingConflict>(kind);
+            flags &= 63;
+        }
+        if (flags > allowed || !text(target.path) || target.path.size() > 4096 ||
             !version(target.parent) || !version(source) || !text(input) || !get(count) || count > max_rows)
             return false;
         edited = flags & 1;
@@ -153,7 +165,7 @@ struct Snapshot {
         if (!target.path.empty()) {
             if (target.path.front() != '/' || !source.filesystem || !target.parent.filesystem) return false;
             target.version = source;
-        } else if (pending_sync || source.filesystem) return false;
+        } else if (unresolved || pending_sync || source.filesystem) return false;
         auto read_row = [&](Record &r) {
             if (!text(r.expression) || !text(r.result) || !get(r.corrected_line) ||
                 r.expression.empty() || r.expression.find_first_of("\r\n=") != std::string::npos ||

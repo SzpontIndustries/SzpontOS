@@ -38,6 +38,26 @@ public:
         if (!current(source)) return failure(EAGAIN);
         entries_.insert(entries_.begin(), {*source.version, next, static_cast<size_t>(std::time(nullptr)),
                                            std::move(bytes)});
+        return store();
+    }
+
+    // The deleted head's original bytes are unavailable. Fork its last
+    // verified predecessor without claiming reconstructed rows were on disk.
+    std::string inherit(const file_version_t &head, const file_version_t &next) {
+        auto error = load();
+        if (!error.empty()) return error;
+        for (const auto &entry : entries_) {
+            if (!same(entry.after, head)) continue;
+            auto branch = entry;
+            branch.after = next;
+            entries_.insert(entries_.begin(), std::move(branch));
+            return store();
+        }
+        return {};
+    }
+
+private:
+    std::string store() {
         std::string data = "SZCV0001";
         auto put = [&](size_t n) { data.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         auto identity = [&](const file_version_t &id) {
@@ -58,7 +78,6 @@ public:
         return save_sheet(file_, data, published, &lease_);
     }
 
-private:
     static constexpr size_t budget = 8 * max_bytes, limit = 48;
     Target file_{};
     Descriptor lease_{-1};

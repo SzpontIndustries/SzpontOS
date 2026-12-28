@@ -15,6 +15,7 @@
 
 namespace CalcDocument {
 using Target = SzpontUI::FilePicker::SaveTarget;
+enum class BindingConflict { None, Missing, Replaced, Unavailable, Modified };
 constexpr size_t max_bytes = 1024 * 1024;
 // Quoting may double a TSV field; UTF-16 adds two bytes per ASCII character.
 constexpr size_t max_transfer_bytes = 4 * max_bytes + 2;
@@ -170,11 +171,11 @@ struct LinkReview {
     }
 };
 
-using BeforeReplace = std::function<std::string(Target, const file_version_t &)>;
+using BeforePublish = std::function<std::string(Target, const file_version_t &)>;
 
 inline std::string save_sheet(Target &target, const std::string &bytes, bool &published,
                               Descriptor *draft_lock = nullptr, LinkReview *links = nullptr,
-                              const BeforeReplace &preserve = {}) {
+                              const BeforePublish &preserve = {}) {
     published = false;
     const auto dir = folder(target.path);
     Descriptor parent(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -257,7 +258,7 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
     };
     // The staged identity is known, but the old file is still authoritative.
     // Recheck both names during publication after the archive is durable.
-    if (!error && target.version && preserve) {
+    if (!error && preserve) {
         auto problem = preserve(target, staged);
         if (!problem.empty()) {
             publish(nullptr, nullptr);

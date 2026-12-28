@@ -18,6 +18,14 @@ struct Observation {
     int error{};
     unsigned links{};
 
+    BindingConflict conflict(const Target &target) const {
+        if (!target.version || matches(target)) return BindingConflict::None;
+        if (error == ENOENT && !file.filesystem && same(parent, target.parent))
+            return BindingConflict::Missing;
+        if (error) return BindingConflict::Unavailable;
+        return lost_binding(target) ? BindingConflict::Replaced : BindingConflict::Modified;
+    }
+
     bool lost_binding(const Target &target) const {
         return target.version && (error || !same(parent, target.parent) || !same(file, *target.version));
     }

@@ -27,6 +27,7 @@ std::string save_document(Target &target, const std::string &image, bool &publis
     Versions archive;
     return save_sheet(target, image, published, nullptr, links,
         [&](Target old, const file_version_t &next) {
+            if (!old.version) return std::string{};
             std::string bytes;
             auto error = read_sheet(old, bytes);
             if (!error.empty()) return error;
@@ -36,6 +37,20 @@ std::string save_document(Target &target, const std::string &image, bool &publis
             if (!error.empty()) return error;
             return archive.add(old, next, std::move(bytes));
         });
+}
+
+inline std::string recreate_document(Target &target, const std::string &image, bool &published) {
+    auto state = observe(target.path);
+    if (state.conflict(target) != BindingConflict::Missing) return failure(EAGAIN);
+    const auto original = *target.version;
+    // Keep the archive lease through the atomic publish-if-absent. No retry
+    // may promote a newly arrived file to an approved replacement target.
+    Versions archive;
+    Target vacant{target.path, state.parent, std::nullopt};
+    auto error = save_sheet(vacant, image, published, nullptr, nullptr,
+        [&](const Target &, const file_version_t &next) { return archive.inherit(original, next); });
+    if (published) target = std::move(vacant);
+    return error;
 }
 
 // Protect both the original inode and the active name, even if the file or

@@ -433,6 +433,7 @@ public:
         tools_[8]->on_click.connect([this] { recent(); });
         tools_[9]->on_click.connect([this] { versions(); });
         review_->on_selected.connect([this](int row) {
+            if (locating_) location_button(row);
             if (!candidates_.empty() && project_roots_.empty() && !deleted_preview_) draft_buttons(row);
             if (restore_ && !restore_->result) restore_heading();
             if (review_->transfer && !review_->transfer->rows.empty()) transfer_heading();
@@ -467,8 +468,21 @@ public:
         input_->set_focus();
         window()->set_close_guard([this] {
             if (closed_) return true;
-            if (modal() || review_->is_visible()) return false;
+            if (modal()) return false;
             if (working_) { close_requested_ = true; return false; }
+            if (sheet_.conflict != CalcDocument::BindingConflict::None) {
+                dialog_->present("Unresolved worksheet", "Keep calculations and unfinished input for recovery at next start?",
+                    "Keep draft", [this] {
+                        command([this, snapshot = sheet_](CalcDocument::Draft &draft) -> Action {
+                            if (!draft.store(snapshot)) return [this] {
+                                dialog_->present("Cannot keep draft", "Save a copy or retry before closing.", "OK", {});
+                            };
+                            return [this] { closed_ = true; window()->close(); };
+                        }, true);
+                    });
+                return false;
+            }
+            if (review_->is_visible()) return false;
             if (io_.fd() < 0 && !unsaved()) return true;
             confirm([this] {
                 if (io_.fd() < 0) { closed_ = true; return window()->close(); }
@@ -497,7 +511,12 @@ public:
             check_disk();
         });
         auto timer = Application::instance()->set_interval(2000, [this] {
-            if (busy() || review_->is_visible() || closed_) return;
+            if (busy() || closed_) return;
+            if (review_->is_visible()) {
+                if (draft_failed_ && !checkpoint_pending_ && sheet_.conflict != CalcDocument::BindingConflict::None)
+                    store_checkpoint();
+                return;
+            }
             if (startup_drafts_) {
                 startup_drafts_ = false;
                 return drafts(true);
@@ -654,10 +673,20 @@ private:
         stale_ = false;
     }
 
+    void note_disk(const CalcDocument::Observation &state) {
+        observed_ = state;
+        auto conflict = state.conflict(sheet_.target);
+        changed_ = conflict != CalcDocument::BindingConflict::None;
+        if (sheet_.conflict != conflict) {
+            sheet_.conflict = conflict;
+            checkpoint();
+        } else refresh_title();
+    }
+
     void check_disk() {
         if (closed_ || !sheet_.target.version) return;
         watch_.tick();
-        if (checking_ || busy() || recent_ || locating_ || review_->transfer || batch_ || !candidates_.empty() || !watch_.take()) return;
+        if (checking_ || busy() || recent_ || review_->transfer || batch_ || !candidates_.empty() || !watch_.take()) return;
         checking_ = true;
         io_.submit([this, path = sheet_.target.path, operation = operation_](CalcDocument::Draft &) {
             auto state = CalcDocument::observe(path);
@@ -671,9 +700,8 @@ private:
                 if (observed_ && state.equivalent(*observed_)) return;
                 if (observed_ && state.parent.filesystem && !CalcDocument::same(state.parent, observed_->parent))
                     watch_.reset(sheet_.target);
-                observed_ = state;
-                changed_ = !state.matches(sheet_.target);
-                refresh_title();
+                note_disk(state);
+                if (locating_) return compare();
                 if (!versions_.empty()) {
                     if (!changed_) return;
                     end_review();
@@ -690,6 +718,7 @@ private:
 
     void invalidate_review() {
         stale_ = true;
+        comparing_ = locating_ = false;
         preview_.reset();
         show_review({{"Disk version changed or unavailable", "Local rows and merge choices kept.", {}}},
                     "Review out of date", "Refresh", "Save copy…", "");
@@ -741,6 +770,10 @@ private:
         refresh_controls();
         sheet_.input = input_->text();
         ++generation_;
+        store_checkpoint();
+    }
+
+    void store_checkpoint() {
         if (io_.fd() < 0) draft_failed_ = sheet_.needs_draft();
         else {
             checkpoint_pending_ = true;
@@ -765,7 +798,9 @@ private:
     void refresh_title() {
         auto &target = sheet_.target;
         auto name = target.path.empty() ? "Untitled" : target.path.substr(target.path.rfind('/') + 1);
-        if (changed_) name += " [changed or unavailable]";
+        if (sheet_.conflict == CalcDocument::BindingConflict::Missing) name += " [missing]";
+        else if (sheet_.conflict == CalcDocument::BindingConflict::Replaced) name += " [replaced]";
+        else if (changed_) name += " [changed or unavailable]";
         if (draft_failed_) name += " [draft failed]";
         if (recent_failed_) name += " [history unavailable]";
         if (sheet_.pending_sync) name += " [retry Save]";
@@ -814,6 +849,7 @@ private:
         arrange(bounds());
         checkpoint_pending_ = draft_failed_ = changed_ = false;
         sheet_ = std::move(next);
+        changed_ = sheet_.conflict != CalcDocument::BindingConflict::None;
         bind_watch();
         result_ = sheet_.records.empty() ? "" :
             sheet_.records[std::min(sheet_.selection, sheet_.records.size() - 1)].result;
@@ -1320,6 +1356,9 @@ private:
             if (!probe.acquire(file, snapshot)) return;
             auto label = snapshot.target.path.empty() ? "Untitled" : snapshot.target.path;
             auto detail = std::to_string(snapshot.records.size()) + " rows";
+            if (snapshot.conflict == CalcDocument::BindingConflict::Missing) detail += " · missing file";
+            else if (snapshot.conflict == CalcDocument::BindingConflict::Replaced) detail += " · replaced file";
+            else if (snapshot.conflict != CalcDocument::BindingConflict::None) detail += " · check disk";
             if (snapshot.history_lost) detail += " · damaged history";
             else if (!snapshot.unsaved()) detail += " · saved rows";
             if (snapshot.history.can_undo()) detail += " · Undo";
@@ -1397,10 +1436,6 @@ private:
             if (!CalcDocument::HistoryCodec::valid_results(snapshot.history, Worksheet::valid_result))
                 snapshot.drop_history(snapshot.history.dirty());
             CalcDocument::Merge plan;
-            if (copy) {
-                snapshot.review.reset();
-                if (!snapshot.target.version) snapshot.base.reset();
-            }
             if (snapshot.review) {
                 plan = CalcDocument::merge(*snapshot.base, snapshot.expressions(), snapshot.review->disk);
                 if (!snapshot.review->legacy_decisions.empty()) {
@@ -1419,43 +1454,68 @@ private:
                 }
                 snapshot.review->decisions = std::move(valid);
             }
+            bool stale_review = false;
+            if (snapshot.target.version) {
+                auto state = CalcDocument::observe(snapshot.target.path);
+                snapshot.conflict = state.conflict(snapshot.target);
+                if (snapshot.review) stale_review = !state.matches({snapshot.target.path, snapshot.review->parent,
+                                                                     snapshot.review->version});
+            }
             if (!draft.discard()) return [this] { removal_failed(); };
             draft = std::move(lease);
-            return [this, snapshot = std::move(snapshot), copy, plan = std::move(plan)]() mutable {
+            return [this, snapshot = std::move(snapshot), copy, stale_review, plan = std::move(plan)]() mutable {
                 display_sheet(std::move(snapshot));
                 if (sheet_.history_lost) report("Recovered worksheet rows and input; undo history was damaged.");
-                if (sheet_.review) {
+                if (stale_review) {
+                    checkpoint();
+                    invalidate_review();
+                } else if (sheet_.review) {
                     changed_ = sheet_.target.version.has_value();
                     plan_ = std::move(plan);
                     part_ = 0;
-                    while (part_ < plan_.size() && (!plan_[part_].conflict ||
-                           CalcDocument::decision_index(sheet_.review->decisions, plan_[part_].identity) <
-                           sheet_.review->decisions.size())) ++part_;
-                    return next_conflict();
+                    return next_conflict(copy);
+                } else if (changed_) {
+                    checkpoint();
+                    if (!copy) return compare();
                 }
-                if (copy) save(true, {}, true);
+                if (copy) choose_output(prepare(Output::Review, sheet_.serialize()));
             };
         }, true);
     }
 
+    void location_button(int row) {
+        bool valid = row >= 0 && static_cast<size_t>(row) < locations_.size();
+        actions_[0]->set_enabled(valid);
+        actions_[0]->set_text(!valid || locations_[row].path != sheet_.target.path ? "Inspect…" :
+                              locations_[row].version ? "Compare…" : "Recreate…");
+    }
+
     void show_locations(CalcDocument::Locations found, const CalcDocument::Observation &state) {
         locating_ = true;
+        comparing_ = stale_ = false;
+        external_ = {};
         preview_.reset();
-        locations_ = std::move(found.matches);
+        locations_.clear();
         std::vector<ListEntry> rows;
-        for (const auto &file : locations_) {
+        bool missing = state.conflict(sheet_.target) == CalcDocument::BindingConflict::Missing;
+        if (missing) {
+            locations_.push_back({sheet_.target.path, state.parent, std::nullopt});
+            rows.push_back({"Recreate from local rows · original name free", sheet_.target.path, {}});
+        } else if (!state.error) {
+            locations_.push_back({sheet_.target.path, state.parent, state.file});
+            rows.push_back({"Compare replacement with local calculations", sheet_.target.path, {}});
+        }
+        for (auto &file : found.matches) {
             auto detail = file.version->changes == sheet_.target.version->changes ?
                 "Same file · inspect new location" : "Same file · version changed";
             rows.push_back({file.path, detail, {}});
-        }
-        if (!state.error) {
-            locations_.push_back({sheet_.target.path, state.parent, state.file});
-            rows.push_back({sheet_.target.path, "Old path replaced · compare separately", {}});
+            locations_.push_back(std::move(file));
         }
         rows.push_back({found.status, "Previous path: " + sheet_.target.path, {}});
         if (sheet_.edited) rows.push_back({"Unfinished input kept", sheet_.input, {}});
-        show_review(std::move(rows), "Worksheet moved or replaced", "Inspect…", "Locate…", "Save copy…");
-        actions_[0]->set_enabled(!locations_.empty());
+        show_review(std::move(rows), missing ? "Worksheet missing" : state.error ? "Worksheet unavailable" :
+                    "Worksheet replaced", "Inspect…", "Locate…", "Save copy…");
+        location_button(0);
     }
 
     void choose_location() {
@@ -1473,6 +1533,7 @@ private:
     }
 
     void inspect_location(CalcDocument::Target file) {
+        if (file.path == sheet_.target.path && file.version) return compare(file);
         if (!file.version || file.path.empty() || file.path.front() != '/' || file.path.size() > 4096 ||
             !Utf8::valid(file.path)) return dialog_->present("Invalid location", "Choose another file.", "OK", {});
         command([this, file, local = sheet_](CalcDocument::Draft &) -> Action {
@@ -1507,6 +1568,7 @@ private:
         auto next = sheet_;
         bool modified = kind == CalcDocument::Relation::Modified;
         next.target = disk.target;
+        next.conflict = modified ? CalcDocument::BindingConflict::Modified : CalcDocument::BindingConflict::None;
         // Never bless unseen edits as a save baseline. Until reload or merge,
         // the old change counter forces even a later Save through comparison.
         if (modified) next.target.version = sheet_.target.version;
@@ -1561,7 +1623,7 @@ private:
                         observed_.reset();
                         return watch_.request();
                     }
-                    observed_ = state;
+                    note_disk(state);
                     show_locations(std::move(found), state);
                 };
             }
@@ -1580,18 +1642,18 @@ private:
                 // A manually selected different object is only a comparison
                 // until Reload or an explicit merge. Keep watching the source.
                 bool alternate = external.target.path != sheet_.target.path;
-                if (!alternate) observed_ = state;
+                if (!alternate) note_disk(state);
                 locating_ = false;
                 locations_.clear();
                 watch_.request();
                 stale_ = false;
                 changed_ = alternate || !state.matches(sheet_.target);
                 refresh_title();
-                if (sheet_.review) {
+                if (sheet_.review && !state.lost_binding(sheet_.target)) {
                     if (!error.empty() || !state.matches(external.target)) return invalidate_review();
                     return resume_merge(std::move(external), std::move(plan));
                 }
-                compared_generation_ = generation;
+                compared_generation_ = generation_;
                 plan_ = std::move(plan);
                 external_ = std::move(external);
                 external_change_ = line;
@@ -1676,16 +1738,18 @@ private:
         review.disk = std::move(*external.base);
         plan_ = std::move(plan);
         stale_ = false;
+        part_ = 0;
         next_conflict();
     }
 
-    void next_conflict() {
+    void next_conflict(bool export_copy = false) {
+        comparing_ = false;
         checkpoint();
         compared_generation_ = generation_;
         while (part_ < plan_.size() && (!plan_[part_].conflict ||
                CalcDocument::decision_index(sheet_.review->decisions, plan_[part_].identity) <
                sheet_.review->decisions.size())) ++part_;
-        if (part_ == plan_.size()) return preview_merge();
+        if (part_ == plan_.size()) return preview_merge(export_copy);
         const auto &part = plan_[part_];
         std::vector<ListEntry> entries;
         for (size_t i = part.first; i < part.end; ++i)
@@ -1709,9 +1773,10 @@ private:
                     std::to_string(part.first + 1), "Use local", sheet_.target.version ? "Use disk" : "Use imported", "Keep both");
         actions_[2]->set_enabled(!part.local.empty() && !part.disk.empty());
         actions_[3]->set_text("Cancel");
+        if (export_copy) save(true, {}, true);
     }
 
-    void preview_merge() {
+    void preview_merge(bool export_copy) {
         const auto &state = *sheet_.review;
         Worksheet next;
         if (sheet_.target.version) {
@@ -1720,7 +1785,7 @@ private:
         }
         next.edited = sheet_.edited;
         next.input = sheet_.input;
-        command([this, next = std::move(next), plan = plan_, decisions = state.decisions]
+        command([this, next = std::move(next), plan = plan_, decisions = state.decisions, export_copy]
                 (CalcDocument::Draft &) mutable -> Action {
             bool valid = CalcDocument::render_merge(plan, decisions, next, [](const auto &expression, auto &result) {
                 double value;
@@ -1736,13 +1801,14 @@ private:
                 if (entries.empty()) entries.push_back({"Empty worksheet", "All calculations removed", {}});
                 if (next.edited) entries.push_back({"Unfinished input (kept)", next.input, {}});
             } else entries.push_back({"Invalid or oversized merge", "Revise choices or save a local copy.", {}});
-            return [this, valid, next = std::move(next), entries = std::move(entries)]() mutable {
+            return [this, valid, next = std::move(next), entries = std::move(entries), export_copy]() mutable {
                 preview_ = std::move(next);
                 show_review(std::move(entries), "Merge preview · " + std::to_string(preview_->records.size()) + " rows",
                             "Apply", "Revise…", "Save local…");
                 actions_[0]->set_enabled(valid);
                 actions_[1]->set_enabled(!sheet_.review->decisions.empty());
                 actions_[3]->set_text("Cancel");
+                if (export_copy) save(true, {}, true);
             };
         }, true);
     }
@@ -2194,7 +2260,7 @@ private:
             case Output::Text: return transfer_action(0);
             case Output::Tsv: return transfer_action(1);
             case Output::Work: return export_work();
-            case Output::Review: case Output::Version: return save(true, {}, true);
+            case Output::Review: case Output::Version: return choose_output(image);
             case Output::Save: case Output::SaveCopy:
                 return choose_output(prepare(image->mode, sheet_.serialize(), 0, image->after));
             }
@@ -2331,6 +2397,13 @@ private:
             auto row = review_->selected();
             if (row < 0 || static_cast<size_t>(row) >= locations_.size())
                 return dialog_->present("Locate worksheet", "Select a file or use Locate.", "OK", {});
+            if (!locations_[row].version) {
+                auto image = prepare(Output::Review, sheet_.serialize());
+                dialog_->present("Recreate missing worksheet?", "Save local rows only if the name is still free.\n"
+                    "Keep unfinished input and undo history locally.\n" + sheet_.target.path,
+                    "Recreate", [this, image] { recreate(image); });
+                return;
+            }
             return inspect_location(locations_[row]);
         }
         if (stale_) {
@@ -2350,7 +2423,7 @@ private:
             part_ = 0;
             return next_conflict();
         }
-        if (sheet_.review) {
+        if (sheet_.review && !comparing_) {
             sheet_.review->decisions.push_back({plan_[part_].identity, "LDB"[index]});
             ++part_;
             return next_conflict();
@@ -2380,16 +2453,14 @@ private:
             confirm([this, file, index] { recover(file, index == 1); });
             return;
         }
-        if (!index) {
-            end_review();
-            return save(true, {}, true);
-        }
+        if (!index) return save(true, {}, true);
         if (index == 1) {
             dialog_->present("Reload from disk?", external_change_ ?
                 "Load the recalculated disk rows? Undo can restore the local rows." :
                 "Load the disk version? Undo can restore the local rows.",
                 "Reload", [this] { adopt_rows(external_, false); });
         } else if (unsaved() && sheet_.base && external_.target.version && !sheet_.row_input) {
+            if (sheet_.review) return resume_merge(std::move(external_), std::move(plan_));
             if (sheet_.target.path != external_.target.path)
                 return dialog_->present("Merge at new location?", "Use this path for the draft and merge?\n" + external_.target.path,
                                         "Merge", [this] { merge_at_location(); });
@@ -2428,7 +2499,7 @@ private:
     void save(bool as, Action after = {}, bool copy = false) {
         if (busy()) return;
         if (!as && changed_ && sheet_.target.version) return compare();
-        if (copy && review_->is_visible()) {
+        if (copy && (review_->is_visible() || changed_)) {
             if (version_index_) return choose_output(prepare(Output::Version, versions_[*version_index_].bytes));
             return choose_output(prepare(Output::Review, sheet_.serialize()));
         }
@@ -2443,6 +2514,44 @@ private:
             calculate();
             if (!sheet_.edited) commit();
         }, "Rows only", commit);
+    }
+
+    void recreate(Image image, std::optional<CalcDocument::Target> sync = {}) {
+        if (!valid_image(image) || sheet_.conflict != CalcDocument::BindingConflict::Missing) return;
+        command([this, image, next = sheet_, sync](CalcDocument::Draft &draft) mutable -> Action {
+            using CalcDocument::BindingResult;
+            auto original = next.target;
+            bool published = sync.has_value();
+            if (sync) next.target = *sync;
+            auto error = sync ? CalcDocument::confirm_sync(next.target) :
+                CalcDocument::recreate_document(next.target, image->bytes, published);
+            if (!error.empty()) {
+                if (published && CalcDocument::current(next.target)) return [this, target = next.target, image, error] {
+                    dialog_->present("Worksheet published", error, "Retry sync", [this, target, image] { recreate(image, target); });
+                };
+                if (CalcDocument::observe(original.path).conflict(original) != CalcDocument::BindingConflict::Missing)
+                    return [this] { compare(); };
+                return [this, error, image] { retry_output(image, error); };
+            }
+            next.base = next.expressions();
+            next.review.reset();
+            next.pending_sync = false;
+            next.conflict = CalcDocument::BindingConflict::None;
+            next.history.published(next.history.position(), true);
+            for (auto &row : next.records) row.corrected_line = 0;
+            auto result = CalcDocument::commit_binding(draft, next, next.target);
+            if (result == BindingResult::Stale) return [this] { compare(); };
+            bool recorded = Recent::remember(next.target, original);
+            return [this, next = std::move(next), result, recorded]() mutable {
+                sheet_.review.reset();
+                end_review();
+                recent_failed_ = !recorded;
+                display_sheet(std::move(next));
+                draft_failed_ = result != BindingResult::Ready;
+                refresh_title();
+                if (draft_failed_) report("Recreated worksheet. Retrying recovery checkpoint.");
+            };
+        }, true);
     }
 
     void confirm_split(CalcDocument::LinkReview links, Image image) {
@@ -2498,6 +2607,7 @@ private:
                 pending_move_ = {};
                 sheet_.target = std::move(target);
                 sheet_.base = sheet_.expressions();
+                sheet_.conflict = CalcDocument::BindingConflict::None;
                 changed_ = false;
                 bind_watch();
                 sheet_.history.published(sheet_.history.position(), true);
