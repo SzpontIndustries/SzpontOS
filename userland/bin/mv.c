@@ -1630,7 +1630,8 @@ enum { MOVE_SKIP = 1, MOVE_COPY_LINKS = 2 };
 enum MoveStep {
     CREATED, READY, PUBLISHING, COMMITTED, UNLINKING, UNLINKED,
     DISCARDING, DISCARDED, ABORTING, CANCELLED, CHECKED,
-    OWNER_INTENT, MODE_INTENT, TIMES_INTENT, LINKING
+    OWNER_INTENT, MODE_INTENT, TIMES_INTENT, LINKING,
+    REDIRECT, CLEANING_OLD, CLEANED_OLD
 };
 typedef struct {
     Version version;
@@ -1641,8 +1642,17 @@ typedef struct {
 typedef struct {
     Entry e;
     unsigned root, end, parent, metadata;
-    bool ready, keep;
+    bool ready, keep, frozen;
 } MoveNode;
+
+typedef struct Residue Residue;
+struct Residue {
+    Path tmp, dst, base;
+    Version copy, parent, volume, cleaning, link_parent;
+    unsigned index, metadata;
+    bool uncertain, partial;
+    Residue *next;
+};
 
 typedef struct {
     Path dir, path;
@@ -1654,6 +1664,8 @@ typedef struct {
     Version manifest;
     MoveEvent intent;
     bool pending, aborting, irreversible;
+    unsigned route;
+    Residue *old;
 } Journal;
 
 #define MOVE_MAGIC 0x535a504d4f564531ULL
@@ -1678,6 +1690,11 @@ static int journal_io(int fd, void *data, size_t length, bool save) {
 }
 
 static int journal_close(Journal *j, int error) {
+    while (j->old) {
+        Residue *r = j->old;
+        j->old = r->next;
+        free(r);
+    }
     free(j->nodes);
     if (j->fd >= 0) error = finish(j->fd, error);
     return j->lock < 0 ? error : finish(j->lock, error);
@@ -1888,6 +1905,27 @@ static int apply_event(Journal *j, MoveEvent ev) {
     Entry *e = &n->e;
     Version *parent = output_parent(n, i);
     switch (ev.step) {
+    case CLEANING_OLD:
+    case CLEANED_OLD: {
+        Residue *r = j->old;
+        if (!r || r->index != i) return EINVAL;
+        if (ev.step == CLEANING_OLD) {
+            if (!identical(r->parent, ev.version)) return EINVAL;
+            r->cleaning = ev.version;
+            break;
+        }
+        if (r->cleaning.filesystem) {
+            for (Residue *p = r->next; p; p = p->next)
+                if (identical(p->copy, r->parent) || identical(p->copy, r->copy))
+                    p->copy.changes += 1 + !!r->link_parent.filesystem;
+            for (unsigned k = 0; k < j->count; ++k)
+                if (identical(j->nodes[k].e.copy, r->copy))
+                    j->nodes[k].e.copy.changes += 1 + !!r->link_parent.filesystem;
+        }
+        j->old = r->next;
+        free(r);
+        break;
+    }
     case CREATED:
         e->copy = ev.version;
         if (parent) ++parent->changes;
@@ -1934,7 +1972,7 @@ static int apply_event(Journal *j, MoveEvent ev) {
         if (!j->pending || j->intent.step != UNLINKING || j->intent.index != i) return EINVAL;
         e->removal = REMOVAL_SYNCED;
         if (identical(e->copy, e->original)) ++e->copy.changes;
-        if (e->parent) ++e->parent->original.changes;
+        if (n->parent != UINT32_MAX) ++j->nodes[n->parent].e.original.changes;
         if (S_ISREG(e->st.st_mode) && e->st.st_nlink > 1)
             for (unsigned k = 0; k < j->count; ++k) {
                 Entry *alias = &j->nodes[k].e;
@@ -2000,6 +2038,8 @@ static int record_metadata(Entry *e, enum MetadataStep step) {
     enum MoveStep intent = step == SET_OWNER ? OWNER_INTENT : step == SET_MODE ? MODE_INTENT : TIMES_INTENT;
     return log_step(writing, writing->current, intent, e->copy);
 }
+
+static int read_redirect(Journal *j, uint64_t *size, uint64_t limit);
 
 static int load_plan(Journal *j) {
     struct stat st;
@@ -2076,8 +2116,10 @@ static int load_plan(Journal *j) {
         ev.checksum = 0;
         if (checksum != digest(j->checksum, &ev, sizeof(ev))) return EIO;
         j->checksum = checksum;
-        if ((error = apply_event(j, ev))) return error;
         size += sizeof(ev);
+        if (ev.step == REDIRECT) error = read_redirect(j, &size, st.st_size);
+        else error = apply_event(j, ev);
+        if (error) return error;
     }
     return verify(j->path, -1, j->manifest);
 }
@@ -2192,10 +2234,28 @@ static int recover_prefix(Entry *e, bool metadata, Version *version) {
     return finish(out, finish(in, error));
 }
 
+static int project_source(Journal *j, unsigned i) {
+    MoveNode *n = &j->nodes[i];
+    Entry *e = &n->e;
+    if (e->is_backup || e->skip) return 0;
+    if (!contains(opt.source_root, e->src) || !strcmp(opt.source_root, e->src)) return EINVAL;
+    if (e->removal == REMOVAL_SYNCED) return absent(e->src);
+    Path parent;
+    strcpy(parent, e->src);
+    parent_path(parent);
+    Version expected = n->parent == UINT32_MAX ? e->source_folder : j->nodes[n->parent].e.original;
+    int error = pinned_directory(parent, expected);
+    return error ? error : check_source(e);
+}
+
 static int check_move_entry(Journal *j, unsigned i, const char **problem) {
     MoveNode *n = &j->nodes[i];
     Entry *e = &n->e, *root = &j->nodes[n->root].e;
     Version now;
+    if (n->frozen) {
+        *problem = e->src;
+        return project_source(j, i);
+    }
     *problem = e->dst;
     int error = n->root == i ? check_route(e) : 0;
     if (error) return error;
@@ -2225,6 +2285,28 @@ static int check_move(Journal *j) {
     return error;
 }
 
+static int frozen_copy(Journal *j, unsigned i) {
+    MoveNode *n = &j->nodes[i];
+    Entry *e = &n->e, *root = &j->nodes[n->root].e;
+    if (S_ISDIR(e->st.st_mode)) {
+        bool children = false;
+        for (unsigned k = i + 1; k < j->count; ++k)
+            if (j->nodes[k].parent == i && !j->nodes[k].e.is_backup) {
+                children = true;
+                if (j->nodes[k].e.removal != REMOVAL_SYNCED) return EBUSY;
+            }
+        if (merging(e)) return children ? 0 : pinned_directory(e->dst, e->dest);
+    }
+    Path dir;
+    strcpy(dir, root->dst);
+    parent_path(dir);
+    int error = pinned_directory(dir, root->folder);
+    for (Entry *p = e->parent; !error && p && !merging(p); p = p->parent)
+        error = verify(p->dst, -1, p->copy);
+    if (!error) error = verify(e->dst, -1, e->owner->copy);
+    return error;
+}
+
 static int remove_node(Journal *j, unsigned i, bool source) {
     MoveNode *n = &j->nodes[i];
     Entry *e = &n->e;
@@ -2241,6 +2323,7 @@ static int remove_node(Journal *j, unsigned i, bool source) {
     if (error) return error;
     unsigned long epoch = szpont_tree_epoch();
     error = check_move(j);
+    if (!error && n->frozen) error = frozen_copy(j, i);
     if (error) return error;
     Version *v = source ? &e->original : &e->owner->copy;
     if (szpont_publish_tree(path, NULL, v, &parent, epoch)) return errno;
@@ -2398,7 +2481,7 @@ static int run_plan(Journal *j, bool abort_move) {
         return EBUSY;
     }
     for (unsigned i = 0; i < j->count; ++i) {
-        if ((error = move_partial(j, i))) return error;
+        if (!j->nodes[i].frozen && (error = move_partial(j, i))) return error;
     }
     error = check_move(j);
     if (error) return error;
@@ -2417,7 +2500,7 @@ static int run_plan(Journal *j, bool abort_move) {
      * durable. Existing directories retain their own metadata and contents. */
     for (unsigned i = 0; i < j->count; i = j->nodes[i].end) {
         Entry *e = &j->nodes[i].e;
-        if (e->skip || merging(e) || e->publication == PUBLISHED) continue;
+        if (j->nodes[i].frozen || e->skip || merging(e) || e->publication == PUBLISHED) continue;
         error = publish_node(j, i);
         if (error) return error;
     }
@@ -2425,18 +2508,31 @@ static int run_plan(Journal *j, bool abort_move) {
         if ((error = check_move(j))) return error;
         for (unsigned i = 0; i < j->count; ++i) {
             MoveNode *n = &j->nodes[i];
-            if (n->keep || n->e.is_backup || n->e.removal == REMOVAL_SYNCED) continue;
+            if (n->frozen || n->keep || n->e.is_backup || n->e.removal == REMOVAL_SYNCED) continue;
             Entry *root = &j->nodes[n->root].e;
             if (merging(root)) continue;
             if (root->publication != PUBLISHED || root->durability != DURABLE) return EIO;
             if ((error = verify_published(&n->e))) return error;
         }
     }
+    int deferred = 0;
     for (unsigned i = j->count; i-- > 0;) {
         MoveNode *n = &j->nodes[i];
         if (n->keep || n->e.is_backup || n->e.removal == REMOVAL_SYNCED) continue;
+        if (n->frozen) {
+            error = frozen_copy(j, i);
+            if (!error && !merging(&n->e)) error = verify_published(&n->e);
+            if (error) {
+                DisplayPath path;
+                fprintf(stderr, "mv: retained source; recheck '%s': %s\n", display(path, n->e.dst), reason(error));
+                deferred = error;
+                continue;
+            }
+        }
         if ((error = remove_node(j, i, true))) return error;
     }
+    if (j->old) fprintf(stderr, "mv: old destination pending; use mv --cleanup-old %s\n", j->id);
+    if (deferred || j->old) return deferred ? deferred : EBUSY;
     return finish_plan(j);
 }
 
@@ -2518,7 +2614,8 @@ static int list_plans(Journal *j) {
             DisplayPath src, dst;
             Entry *root = &item.nodes[item.nodes[0].e.is_backup].e;
             printf("%s\t%s\t%s -> %s\n", item.id, item.aborting ? "aborting" :
-                   item.pending ? "unconfirmed" : item.irreversible ? "published" : "staging",
+                   item.pending ? "unconfirmed" : item.old ? "old destination pending" :
+                   item.route ? "redirected" : item.irreversible ? "published" : "staging",
                    display(src, root->src), display(dst, root->dst));
         }
         rc = journal_close(&item, rc);
@@ -2541,6 +2638,8 @@ static int remaining_space(Volume *list, int error) {
     return error;
 }
 
+#include "mv_retarget.h"
+
 static int inspect_move(Journal *j) {
     unsigned long epoch = szpont_tree_epoch();
     printf("mv: %s (%s)\n", j->id, j->aborting ? "aborting" : "move");
@@ -2550,7 +2649,8 @@ static int inspect_move(Journal *j) {
     }
     /* settle and move_partial project transitions onto the in-memory
      * plan. No publication, source removal or journal append is attempted. */
-    int conflict = settle(j);
+    show_residues(j);
+    int conflict = opt.source_base.filesystem && j->pending && j->intent.step == PUBLISHING ? EAGAIN : settle(j);
     if (conflict) printf("namespace conflict: %s\n", reason(conflict));
     Volume *list = NULL;
     int space = 0;
@@ -2559,17 +2659,18 @@ static int inspect_move(Journal *j) {
         Entry *e = &n->e, *root = &j->nodes[n->root].e;
         bool published = root->publication == PUBLISHED;
         bool uncertain = j->pending && j->nodes[j->intent.index].root == n->root;
-        int error = uncertain ? EAGAIN : move_partial(j, i);
+        int error = uncertain ? EAGAIN : n->frozen ? 0 : move_partial(j, i);
         const char *problem = NULL;
         if (!error) error = check_move_entry(j, i, &problem);
         if (!error && opt.source_base.filesystem && published && !n->keep && !e->is_backup &&
             e->removal != REMOVAL_SYNCED) {
             problem = e->dst;
-            error = verify_published(e);
+            if (n->frozen && !S_ISDIR(e->st.st_mode)) error = frozen_copy(j, i);
+            if (!error) error = verify_published(e);
         }
         DisplayPath src, dst;
         const char *state = uncertain ? "unconfirmed" : e->skip ? "skipped" :
-            published ? "published" : merging(e) ? "merge" :
+            published ? "published" : merging(e) ? "merge" : n->frozen ? "superseded" :
             j->aborting ? (e->owner->copy.filesystem ? "cleanup pending" : "not staged") :
             n->ready ? "pending (staged)" :
             e->copy.filesystem ? "pending (partial)" : "pending";
@@ -2582,7 +2683,7 @@ static int inspect_move(Journal *j) {
                    uncertain ? "namespace intent" : "partial stage", reason(error));
             conflict = error;
         }
-        if (j->aborting || published || !e->tmp[0] || e->skip) continue;
+        if (n->frozen || j->aborting || published || !e->tmp[0] || e->skip) continue;
         if (e->anchor || local_link(e)) continue;
         if (n->ready || (e->copy.filesystem && S_ISDIR(e->st.st_mode))) continue;
         int rc = remaining_entry(&list, e, root);
@@ -2952,6 +3053,8 @@ done:
     return error ? 1 : 0;
 usage:
     fprintf(stderr, "usage: mv --list-pending | --inspect ID | --resume ID | --abort ID\n");
+    fprintf(stderr, "       mv --review-retarget ID DIR | --retarget ID DIR REVIEW | --cleanup-old ID\n"
+                    "       Review unresolved rooted moves, then supply the printed review token.\n");
     fprintf(stderr, "usage: %s [options] --files0-from=FILE [--files0-from-root=DIR] [--] existing-directory\n"
                               "  --files0-from-root=DIR anchors source paths there and preserves their relative hierarchy.\n"
                               "  Read up to %d NUL-terminated relative paths (%d bytes total); no '..' or symlink ancestors.\n"
@@ -2966,6 +3069,9 @@ usage:
 }
 
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--review-retarget")) return retarget(argv[2], argv[3], NULL);
+    if (argc == 5 && !strcmp(argv[1], "--retarget")) return retarget(argv[2], argv[3], argv[4]);
+    if (argc == 3 && !strcmp(argv[1], "--cleanup-old")) return retarget(argv[2], NULL, NULL);
     if (argc == 2 && !strcmp(argv[1], "--list-pending")) return move_recovery(MOVE_LIST, NULL);
     if (argc == 3 && !strcmp(argv[1], "--inspect")) return move_recovery(MOVE_INSPECT, argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--resume")) return move_recovery(MOVE_RESUME, argv[2]);
