@@ -10,7 +10,7 @@ namespace CalcDocument {
 
 struct Locations {
     std::vector<Target> matches;
-    std::string status;
+    Msg::Message status;
 };
 
 // Only inspect metadata in the original directory. Multiple hard links are
@@ -20,17 +20,17 @@ inline Locations locate(const Target &source) {
     auto path = folder(source.path);
     file_version_t parent{};
     if (!source.version || szpont_lversion(path.c_str(), &parent) || !same(parent, source.parent))
-        return {{}, Msg::original_folder_missing_or_replaced()};
+        return {{}, Msg::original_folder_missing_or_replaced};
     auto dir = opendir(path.c_str());
-    if (!dir) return {{}, Msg::cannot_search_original_folder()};
+    if (!dir) return {{}, Msg::cannot_search_original_folder};
     if (path != "/") path += '/';
-    result.status = Msg::search_limit_reached_use_locate();
+    result.status = Msg::search_limit_reached_use_locate;
     for (size_t i = 0; i < 512 && result.matches.size() < 16; ++i) {
         errno = 0;
         auto entry = readdir(dir);
         if (!entry) {
-            result.status = errno ? Msg::folder_search_incomplete() : result.matches.empty() ?
-                Msg::original_not_found_in_this() : Msg::select_the_new_name();
+            result.status = errno ? Msg::folder_search_incomplete : result.matches.empty() ?
+                Msg::original_not_found_in_this : Msg::select_the_new_name;
             break;
         }
         std::string name = entry->d_name;
@@ -62,7 +62,8 @@ struct ProjectMove {
     Target from{}, to{}, draft{};
     MoveState state = MoveState::Unavailable;
     bool selected{}, pinned{};
-    std::string detail;
+    size_t draft_rows{};
+    bool merging{}, history_lost{};
 
     bool eligible() const { return state == MoveState::Ready || state == MoveState::Changed; }
 
@@ -140,9 +141,9 @@ struct ProjectPlan {
             ProjectMove move;
             move.from = snapshot.target;
             move.draft = file;
-            move.detail = Msg::row_count(snapshot.records.size()) + " · " + file.path.substr(file.path.rfind('/') + 1);
-            if (snapshot.review) move.detail = Msg::merge_detail() + move.detail;
-            if (snapshot.history_lost) move.detail += Msg::damaged_undo_history_detail();
+            move.draft_rows = snapshot.records.size();
+            move.merging = snapshot.review.has_value();
+            move.history_lost = snapshot.history_lost;
             add(std::move(move));
         }
         file_version_t root{};

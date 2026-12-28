@@ -175,12 +175,13 @@ inline std::string encode_transfer(const std::string &text, TextEncoding encodin
 
 inline std::string encode_text(const std::vector<Record> &rows, bool tsv) {
     std::string bytes;
+    const char point = polish_numbers() ? ',' : '.';
     for (const auto &row : rows) {
         if (tsv) {
-            append_field(bytes, display(row.expression));
+            append_field(bytes, display(row.expression, point));
             bytes += '\t';
-            append_field(bytes, display(row.result));
-        } else bytes += display(row.expression) + " = " + display(row.result);
+            append_field(bytes, display(row.result, point));
+        } else bytes += display(row.expression, point) + " = " + display(row.result, point);
         bytes += '\n';
     }
     return bytes;

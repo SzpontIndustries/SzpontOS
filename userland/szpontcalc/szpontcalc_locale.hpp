@@ -13,8 +13,8 @@ inline bool is_polish(std::string_view locale) {
     return locale == "pl" || locale.substr(0, 3) == "pl_";
 }
 
-inline bool polish() {
-    return is_polish(SzpontUI::ThemeManager::instance().region()->messages);
+inline bool polish(const SzpontUI::ThemeManager::Region &region = SzpontUI::ThemeManager::instance().region()) {
+    return is_polish(region->messages);
 }
 
 namespace Msg {
@@ -22,7 +22,9 @@ struct Message {
     const char *english = "";
     const char *polish_text = "";
     bool empty() const { return !*english; }
-    const char *operator()() const { return polish() ? polish_text : english; }
+    const char *operator()(const SzpontUI::ThemeManager::Region &region = SzpontUI::ThemeManager::instance().region()) const {
+        return polish(region) ? polish_text : english;
+    }
 };
 
 inline constexpr Message preserve_expression{"Cannot preserve expression in worksheet.", "Nie można zachować wyrażenia w arkuszu."};
@@ -30,6 +32,13 @@ inline constexpr Message check_decimal{"Check decimal mark.", "Sprawdź separato
 inline constexpr Message decimal_mark{"Decimal mark", "Separator dziesiętny"};
 inline constexpr Message changed_import{"The source changed. Reload it to review the current version?", "Źródło zmieniło się. Wczytać ponownie, aby sprawdzić aktualną wersję?"};
 inline constexpr Message import_new{"Import to new sheet", "Importuj do nowego arkusza"};
+inline constexpr Message relative_paths{"Relative paths: use each manifest's folder or choose a shared base?",
+                                        "Ścieżki względne: użyć folderu każdego manifestu czy wybrać wspólną bazę?"};
+inline constexpr Message manifest_folder{"Manifest folder", "Folder manifestu"};
+inline constexpr Message choose_base{"Choose base…", "Wybierz bazę…"};
+inline constexpr Message repair_source{"Repair source", "Napraw źródło"};
+inline constexpr Message choose_file{"Choose file…", "Wybierz plik…"};
+inline constexpr Message one_sheet{"Choose one worksheet.", "Wybierz jeden arkusz."};
 
 struct Count {
     Message one, many;

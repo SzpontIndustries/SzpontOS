@@ -383,6 +383,35 @@ private:
     }
 };
 
+// Keep translated labels separate from the callbacks and their captured
+// targets. Relabeling a prompt must never re-run the operation that opened it.
+class CalcDialog final : public DialogPanel {
+public:
+    struct Text {
+        std::function<std::string()> render;
+        Text() = default;
+        Text(Msg::Message message) : render(message) {}
+        Text(std::string text) : render([text = std::move(text)] { return text; }) {}
+        Text(const char *text) : Text(std::string(text)) {}
+        template<class F> Text(F fn) : render(std::move(fn)) {}
+        std::string operator()() const { return render ? render() : std::string{}; }
+    };
+
+    CalcDialog() { on_dismissed.connect([this] { if (!is_visible()) labels_ = {}; }); }
+    void present(Text title, Text message, Text action, std::function<void()> callback,
+                 Text alternative = {}, std::function<void()> alternate = {}) {
+        labels_ = {std::move(title), std::move(message), std::move(action), std::move(alternative)};
+        DialogPanel::present(labels_.title(), labels_.message(), labels_.action(), std::move(callback),
+                             labels_.alternative(), std::move(alternate));
+        relabel();
+    }
+    void relabel() {
+        if (is_visible()) set_labels(labels_.title(), labels_.message(), labels_.action(), labels_.alternative(), Msg::cancel());
+    }
+private:
+    struct Labels { Text title, message, action, alternative; } labels_;
+};
+
 class Calculator final : public Widget {
     using Action = CalcDocument::Executor::Completion;
     using Recent = CalcDocument::Recent;
@@ -457,15 +486,15 @@ public:
         tools_[3]->on_click.connect([this] { save(true); });
         tools_[4]->on_click.connect([this] { drafts(false); });
         tools_[5]->on_click.connect([this] {
-            dialog_->present(Msg::import_label(), Msg::add_text_calculations_or_open(),
-                Msg::working_copy_prompt(), [this] { replace(true, true); }, Msg::text_prompt(), [this] { import_text(); });
+            dialog_->present(Msg::import_label, Msg::add_text_calculations_or_open,
+                Msg::working_copy_prompt, [this] { replace(true, true); }, Msg::text_prompt, [this] { import_text(); });
         });
         tools_[6]->on_click.connect([this] {
             if (pending_) return pending_export();
             if (review_->exporting_rows()) return export_worksheet();
             if (review_->is_visible()) return export_work();
-            dialog_->present(Msg::export_label(), Msg::export_rows_as_a_worksheet(),
-                Msg::working_copy_prompt(), [this] { export_work(); }, Msg::select_rows_prompt(), [this] { select_export(); });
+            dialog_->present(Msg::export_label, Msg::export_rows_as_a_worksheet,
+                Msg::working_copy_prompt, [this] { export_work(); }, Msg::select_rows_prompt, [this] { select_export(); });
         });
         tools_[7]->on_click.connect([this] { import_sheets(); });
         tools_[8]->on_click.connect([this] { recent(); });
@@ -511,10 +540,10 @@ public:
     }
 
     void start(CalcDocument::Target target) {
-        region_connection_ = ThemeManager::instance().region_changed.connect([this](auto) {
-            if (!closed_) refresh_region();
+        region_connection_ = ThemeManager::instance().region_changed.connect([this](ThemeManager::Region region) {
+            if (!closed_) refresh_region(region);
         });
-        refresh_region();
+        refresh_region(ThemeManager::instance().region());
         input_->set_focus();
         window()->set_close_guard([this] {
             if (closed_) return true;
@@ -526,11 +555,11 @@ public:
             }
             keeping_export_ = false;
             if (sheet_.conflict != CalcDocument::BindingConflict::None) {
-                dialog_->present(Msg::unresolved_worksheet(), Msg::keep_calculations_and_unfinished_input(),
-                    Msg::keep_draft(), [this] {
+                dialog_->present(Msg::unresolved_worksheet, Msg::keep_calculations_and_unfinished_input,
+                    Msg::keep_draft, [this] {
                         command([this, snapshot = sheet_](CalcDocument::Draft &draft) -> Action {
                             if (!draft.store(snapshot)) return [this] {
-                                dialog_->present(Msg::cannot_keep_draft(), Msg::save_a_copy_or_retry(), "OK", {});
+                                dialog_->present(Msg::cannot_keep_draft, Msg::save_a_copy_or_retry, "OK", {});
                             };
                             return [this] { closed_ = true; window()->close(); };
                         }, true);
@@ -799,8 +828,12 @@ private:
         stale_ = true;
         comparing_ = locating_ = false;
         preview_.reset();
+        present_review([this](bool relabel) { stale_view(relabel); });
+    }
+
+    void stale_view(bool relabel) {
         show_review({{Msg::disk_version_changed_or_unavailable(), Msg::local_rows_and_merge_choices(), {}}},
-                    Msg::review_out_of_date(), Msg::refresh(), Msg::save_copy_prompt(), "");
+                    Msg::review_out_of_date(), Msg::refresh(), Msg::save_copy_prompt(), "", relabel);
         actions_[2]->set_enabled(false);
         actions_[3]->set_text(Msg::cancel());
     }
@@ -894,23 +927,28 @@ private:
         if (window()->title() != title) window()->set_title(title);
     }
 
-    void refresh_region() {
-        if (!error_.empty() && !expression_error_.empty()) error_ = expression_error_();
-        for (size_t i = 0; i < tools_.size(); ++i) tools_[i]->set_text(tool_labels_[i]());
-        for (size_t i = 0; i < row_tools_.size(); ++i) row_tools_[i]->set_text(row_labels_[i]());
-        copy_->set_text(Msg::copy_result());
-        copy_rows_->set_text(Msg::copy_rows());
-        paste_rows_->set_text(Msg::paste_prompt());
-        keys_[17]->set_text(display("."));
-        input_->set_placeholder(Msg::enter_an_expression_e_g() + display("3.5 * 12 # Łódź"));
+    void refresh_region(const ThemeManager::Region &region) {
+        const char point = CalcDocument::polish_numbers(region) ? ',' : '.';
+        if (!error_.empty() && !expression_error_.empty()) error_ = expression_error_(region);
+        for (size_t i = 0; i < tools_.size(); ++i) tools_[i]->set_text(tool_labels_[i](region));
+        for (size_t i = 0; i < row_tools_.size(); ++i) row_tools_[i]->set_text(row_labels_[i](region));
+        copy_->set_text(Msg::copy_result(region));
+        copy_rows_->set_text(Msg::copy_rows(region));
+        paste_rows_->set_text(pasting_ ? Msg::cancel(region) : Msg::paste_prompt(region));
+        keys_[17]->set_text(std::string(1, point));
+        input_->set_placeholder(Msg::enter_an_expression_e_g(region) + display("3.5 * 12 # Łódź", point));
         // set_text resets the caret, selection and undo stack. An in-progress
         // expression is user text, including incomplete decimal tokens.
-        if (!sheet_.edited && input_->text() != display(sheet_.input)) input_->set_text(display(sheet_.input));
-        history_->relabel(history_entries());
+        if (!sheet_.edited) {
+            auto text = display(sheet_.input, point);
+            if (input_->text() != text) input_->set_text(text);
+        }
+        history_->relabel(history_entries(region));
         refresh_controls();
         refresh_title();
         if (review_->is_visible()) {
-            if (review_->transfer) {
+            if (review_view_) review_view_(true);
+            else if (review_->transfer) {
                 if (review_->transfer->rows.empty()) encoding_view(true);
                 else transfer_view(true);
             } else if (batch_) {
@@ -918,19 +956,21 @@ private:
                 else source_view(review_->selected(), true);
             }
         }
+        dialog_->relabel();
         arrange(bounds());
         update();
     }
 
-    std::vector<ListEntry> history_entries() const {
+    std::vector<ListEntry> history_entries(const ThemeManager::Region &region = ThemeManager::instance().region()) const {
+        const char point = CalcDocument::polish_numbers(region) ? ',' : '.';
         std::vector<ListEntry> rows;
         rows.reserve(sheet_.records.size());
         for (auto it = sheet_.records.rbegin(); it != sheet_.records.rend(); ++it) {
-            auto prefix = it->corrected_line ? std::string("! ") + Msg::line() + std::to_string(it->corrected_line) + " · " : "";
+            auto prefix = it->corrected_line ? std::string("! ") + Msg::line(region) + std::to_string(it->corrected_line) + " · " : "";
             auto detail = it->expression.size() > 256 ?
                 it->expression.substr(0, Utf8::previous(it->expression, 257)) + "…" : it->expression;
-            rows.push_back({std::to_string(sheet_.records.size() - rows.size()) + " · " + prefix + display(it->result),
-                            display(std::move(detail)), {}});
+            rows.push_back({std::to_string(sheet_.records.size() - rows.size()) + " · " + prefix + display(it->result, point),
+                            display(std::move(detail), point), {}});
         }
         return rows;
     }
@@ -980,8 +1020,8 @@ private:
 
     Action open_conflict(std::string path, bool work_only = false) {
         return [this, path = std::move(path), work_only] {
-            dialog_->present(Msg::worksheet_or_folder_changed(), Msg::inspect_the_current_file_before() + path,
-                             Msg::inspect(), [this, path, work_only] { open_sheet({path, {}, std::nullopt}, true, {}, work_only); });
+            dialog_->present(Msg::worksheet_or_folder_changed, [path] { return Msg::inspect_the_current_file_before() + path; },
+                             Msg::inspect, [this, path, work_only] { open_sheet({path, {}, std::nullopt}, true, {}, work_only); });
         };
     }
 
@@ -1042,8 +1082,8 @@ private:
                 return [this, generation, target, inspect, next = std::move(next), plan = std::move(plan)]() mutable {
                     if (generation != generation_) return report(Msg::local_edits_kept_open_again());
                     if (!inspect) return install_work(std::move(next), target, std::move(plan));
-                    auto message = Msg::import_this_version_as_an() + target.path;
-                    dialog_->present(Msg::current_working_copy(), message, Msg::import_label(),
+                    auto message = [target] { return Msg::import_this_version_as_an() + target.path; };
+                    dialog_->present(Msg::current_working_copy, message, Msg::import_label,
                         [this, generation, target, next = std::move(next), plan = std::move(plan)]() mutable {
                             if (generation != generation_) return report(Msg::local_edits_kept_open_again());
                             install_work(std::move(next), target, std::move(plan));
@@ -1060,25 +1100,37 @@ private:
                 if (conflict) return conflict();
                 if (!error.empty()) return report(error);
                 if (!line && !inspect) return install(std::move(next), false, from, manifest);
-                auto message = line ? Msg::first_difference_on_line() + std::to_string(line) +
+                auto message = [line, inspect, path = next.target.path, count = next.records.size()] {
+                    auto text = line ? Msg::first_difference_on_line() + std::to_string(line) +
                                       Msg::open_with_recalculated_results_marked()
-                                    : Msg::open_this_version() + Msg::row_count(next.records.size()) + ")?";
-                if (inspect) message += "\n" + next.target.path;
-                std::string title = line ? Msg::saved_results_differ() : Msg::current_worksheet();
+                                    : Msg::open_this_version() + Msg::row_count(count) + ")?";
+                    if (inspect) text += "\n" + path;
+                    return text;
+                };
+                auto title = line ? Msg::saved_results_differ : Msg::current_worksheet;
                 if (from.version && inspect) {
                     CalcDocument::Snapshot original;
                     original.target = from;
                     auto kind = CalcDocument::classify(original, next, line != 0);
-                    title = kind == CalcDocument::Relation::Unrelated ? Msg::different_file_replace_history_entry() :
-                            kind == CalcDocument::Relation::Modified ? Msg::worksheet_contents_changed() : Msg::confirm_new_location();
+                    title = kind == CalcDocument::Relation::Unrelated ? Msg::different_file_replace_history_entry :
+                            kind == CalcDocument::Relation::Modified ? Msg::worksheet_contents_changed : Msg::confirm_new_location;
                 }
                 dialog_->present(title, message,
-                                 line ? Msg::recalculate() : Msg::open(), [this, line, generation, from, manifest, next = std::move(next)]() mutable {
+                                 line ? Msg::recalculate : Msg::open, [this, line, generation, from, manifest, next = std::move(next)]() mutable {
                     if (generation != generation_) return report(Msg::local_edits_kept_open_again());
                     install(std::move(next), line != 0, from, manifest);
                 });
             };
         });
+    }
+
+    // A review owns its presentation inputs until the next view replaces it.
+    // Region changes only rebuild rows, never selection, focus or checkpoints.
+    using ReviewView = std::function<void(bool)>;
+    ReviewView review_view_;
+    void present_review(ReviewView view) {
+        view(false);
+        review_view_ = std::move(view);
     }
 
     void show_review(std::vector<ListEntry> entries, std::string title, const char *first,
@@ -1089,6 +1141,7 @@ private:
         actions_[2]->set_text(third);
         actions_[3]->set_text(Msg::back());
         if (relabel) return review_->relabel(std::move(entries));
+        review_view_ = {};
         cancel_paste();
         for (auto &button : actions_) button->set_enabled(true);
         review_->set_entries(std::move(entries));
@@ -1100,6 +1153,7 @@ private:
     }
 
     void end_review() {
+        review_view_ = {};
         tools_[6]->set_enabled(!working_);
         versions_.clear();
         restore_.reset();
@@ -1148,7 +1202,7 @@ private:
             auto error = CalcDocument::Versions{}.list(target, entries);
             if (!CalcDocument::observe(target.path).matches(target)) return [this] { compare(); };
             return [this, error, entries = std::move(entries)]() mutable {
-                if (!error.empty() || entries.empty()) return dialog_->present(Msg::saved_versions(),
+                if (!error.empty() || entries.empty()) return dialog_->present(Msg::saved_versions,
                     error.empty() ? Msg::no_earlier_saves_for_this() : error, "OK", {});
                 versions_ = std::move(entries);
                 version_list();
@@ -1159,6 +1213,13 @@ private:
     void version_list() {
         restore_.reset();
         review_->set_multiple(false);
+        present_review([this](bool relabel) { versions_view(relabel); });
+        review_->set_selected(static_cast<int>(version_index_.value_or(0)));
+        version_index_.reset();
+        preview_.reset();
+    }
+
+    void versions_view(bool relabel) {
         std::vector<ListEntry> rows;
         for (const auto &entry : versions_) {
             time_t when = entry.saved;
@@ -1167,12 +1228,9 @@ private:
             if (localtime_r(&when, &local)) std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local);
             rows.push_back({Msg::before_save() + std::string(date), std::to_string(entry.bytes.size()) + Msg::bytes(), {}});
         }
-        show_review(std::move(rows), Msg::saved_versions_newest_first(), Msg::compare(), "", "");
+        show_review(std::move(rows), Msg::saved_versions_newest_first(), Msg::compare(), "", "", relabel);
         actions_[1]->set_enabled(false);
         actions_[2]->set_enabled(false);
-        review_->set_selected(static_cast<int>(version_index_.value_or(0)));
-        version_index_.reset();
-        preview_.reset();
     }
 
     void restore_heading() {
@@ -1184,12 +1242,23 @@ private:
     }
 
     static std::string version_row(size_t index, const CalcDocument::Record &row) {
-        return std::to_string(index + 1) + ": " + display(row.expression + " = " + row.result);
+        return std::to_string(index + 1) + ": " + display(row.expression) + " = " + display(row.result);
     }
 
     void restore_choices() {
         auto &plan = *restore_;
         plan.result.reset();
+        review_->set_multiple(true);
+        present_review([this](bool relabel) { choices_view(relabel); });
+        if (!plan.selected.empty()) {
+            review_->set_selected(static_cast<int>(plan.selected.front()));
+            if (plan.selected.size() > 1) review_->restore_marks(plan.selected);
+        }
+        restore_heading();
+    }
+
+    void choices_view(bool relabel) {
+        const auto &plan = *restore_;
         std::vector<ListEntry> entries;
         for (const auto &change : plan.changes) {
             bool add = change.first == change.end;
@@ -1204,13 +1273,8 @@ private:
                                 Msg::local() + version_row(change.first, plan.local[change.first]);
             entries.push_back({label, detail, {}});
         }
-        review_->set_multiple(true);
-        show_review(std::move(entries), {}, Msg::preview(), Msg::save_version_prompt(), Msg::versions());
-        if (!plan.selected.empty()) {
-            review_->set_selected(static_cast<int>(plan.selected.front()));
-            if (plan.selected.size() > 1) review_->restore_marks(plan.selected);
-        }
-        restore_heading();
+        show_review(std::move(entries), {}, Msg::preview(), Msg::save_version_prompt(), Msg::versions(), relabel);
+        if (relabel) restore_heading();
     }
 
     void restore_action(int action) {
@@ -1218,11 +1282,11 @@ private:
         if (action == 2) return version_list();
         if (action == 1) return plan.result ? restore_choices() : save(true, {}, true);
         if (sheet_.edited || sheet_.row_input)
-            return dialog_->present(Msg::unfinished_input(), Msg::finish_or_cancel_input_before(), "OK", {});
+            return dialog_->present(Msg::unfinished_input, Msg::finish_or_cancel_input_before, "OK", {});
         if (changed_ || generation_ != plan.generation || sheet_.records != plan.local ||
             !CalcDocument::same_binding(sheet_.target, plan.target)) {
             end_review();
-            return dialog_->present(Msg::review_out_of_date(), Msg::worksheet_changed_compare_again(), "OK", {});
+            return dialog_->present(Msg::review_out_of_date, Msg::worksheet_changed_compare_again, "OK", {});
         }
         if (plan.result) {
             if (*plan.result != plan.local) apply_import(*plan.result, true);
@@ -1231,15 +1295,20 @@ private:
         const auto &marks = review_->selected_indices();
         if (marks.empty() || plan.changes.empty()) return;
         plan.selected.assign(marks.begin(), marks.end());
-        if (!plan.compose()) return dialog_->present(Msg::worksheet_limit(), Msg::select_fewer_rows_or_include(), "OK", {});
+        if (!plan.compose()) return dialog_->present(Msg::worksheet_limit, Msg::select_fewer_rows_or_include, "OK", {});
+        review_->set_multiple(false);
+        present_review([this](bool relabel) { restore_view(relabel); });
+    }
+
+    void restore_view(bool relabel) {
+        const auto &plan = *restore_;
         std::vector<ListEntry> rows;
         for (const auto &row : *plan.result)
             rows.push_back({version_row(rows.size(), row), row.corrected_line ? Msg::recalculated_detail() : "", {}});
         bool changed = *plan.result != plan.local;
         auto title = Msg::row_count(rows.size()) + " · " + (changed ? Msg::local_preview_one_undo() : Msg::no_change());
         if (rows.empty()) rows.push_back({Msg::empty_worksheet(), Msg::all_local_rows_will_be(), {}});
-        review_->set_multiple(false);
-        show_review(std::move(rows), title, Msg::restore_locally(), Msg::selection(), Msg::versions());
+        show_review(std::move(rows), title, Msg::restore_locally(), Msg::selection(), Msg::versions(), relabel);
         actions_[0]->set_enabled(changed);
     }
 
@@ -1253,7 +1322,7 @@ private:
             size_t corrected = 0;
             CalcDocument::Expressions saved;
             auto error = old.parse(bytes, corrected, &saved);
-            if (!error.empty()) return [this, error] { dialog_->present(Msg::invalid_version(), error, "OK", {}); };
+            if (!error.empty()) return [this, error] { dialog_->present(Msg::invalid_version, error, "OK", {}); };
             // parse() recalculates every saved result; retain original text only for alignment.
             VersionRestore plan{target, generation, std::move(local), std::move(old.records), {}, {}, {}};
             plan.align(saved);
@@ -1268,15 +1337,17 @@ private:
 
     void project_roots(std::string path) {
         if (!CalcDocument::plain_path(path) || CalcDocument::folder(path) == "/")
-            return dialog_->present(Msg::no_project_folder(), Msg::select_a_worksheet_inside_a(), "OK", {});
+            return dialog_->present(Msg::no_project_folder, Msg::select_a_worksheet_inside_a, "OK", {});
         project_.reset();
         project_roots_.clear();
-        std::vector<ListEntry> rows;
-        for (auto root = CalcDocument::folder(path); root != "/"; root = CalcDocument::folder(root)) {
+        for (auto root = CalcDocument::folder(path); root != "/"; root = CalcDocument::folder(root))
             project_roots_.push_back(root);
-            rows.push_back({root, Msg::keep_relative_path() + path.substr(root.size() + 1), {}});
-        }
-        show_review(std::move(rows), Msg::select_the_former_project_folder(), Msg::new_folder_prompt(), "", "");
+        present_review([this, path](bool relabel) {
+            std::vector<ListEntry> rows;
+            for (const auto &root : project_roots_)
+                rows.push_back({root, Msg::keep_relative_path() + path.substr(root.size() + 1), {}});
+            show_review(std::move(rows), Msg::select_the_former_project_folder(), Msg::new_folder_prompt(), "", "", relabel);
+        });
         actions_[1]->set_enabled(false);
         actions_[2]->set_enabled(false);
     }
@@ -1290,12 +1361,12 @@ private:
                 Recent list;
                 auto error = list.update();
                 if (list.pending.version) error = Msg::resume_the_pending_repair_in();
-                if (!error.empty()) return [this, error] { dialog_->present(Msg::project_repair(), error, "OK", {}); };
+                if (!error.empty()) return [this, error] { dialog_->present(Msg::project_repair, error, "OK", {}); };
                 CalcDocument::ProjectPlan plan;
                 plan.build(list, root, path, approved);
                 return [this, plan = std::move(plan)]() mutable {
-                    if (plan.moves.empty()) return dialog_->present(Msg::project_repair(),
-                        Msg::no_matching_entries_or_the(), "OK", {});
+                    if (plan.moves.empty()) return dialog_->present(Msg::project_repair,
+                        Msg::no_matching_entries_or_the, "OK", {});
                     project_ = std::move(plan);
                     project_preview(0);
                 };
@@ -1305,6 +1376,11 @@ private:
     }
 
     void project_preview(int row) {
+        present_review([this](bool relabel) { project_view(relabel); });
+        review_->set_selected(row);
+    }
+
+    void project_view(bool relabel) {
         using CalcDocument::MoveState;
         std::vector<ListEntry> rows;
         size_t selected = 0;
@@ -1320,14 +1396,18 @@ private:
             case MoveState::Occupied: label += Msg::already_in_recent(); break;
             case MoveState::Damaged: label += Msg::damaged_undo_history(); break;
             }
-            if (!move.detail.empty()) label += " · " + move.detail;
+            if (move.draft.version) {
+                label += " · ";
+                if (move.merging) label += Msg::merge_detail();
+                label += Msg::row_count(move.draft_rows) + " · " + move.draft.path.substr(move.draft.path.rfind('/') + 1);
+                if (move.history_lost) label += Msg::damaged_undo_history_detail();
+            }
             rows.push_back({label + " · " + move.from.path, "→ " + move.to.path, {}});
             selected += move.selected;
         }
         auto heading = Msg::repair_bindings() + std::to_string(selected) + Msg::selected();
         if (project_->skipped) heading += " · " + std::to_string(project_->skipped) + Msg::not_scanned();
-        show_review(std::move(rows), heading, Msg::apply(), Msg::toggle(), Msg::folders_prompt());
-        review_->set_selected(row);
+        show_review(std::move(rows), heading, Msg::apply(), Msg::toggle(), Msg::folders_prompt(), relabel);
         actions_[0]->set_enabled(selected != 0);
     }
 
@@ -1339,7 +1419,7 @@ private:
                 auto message = result.error.empty() ? std::to_string(result.repaired) + Msg::bindings_repaired() +
                     std::to_string(result.skipped) + Msg::stale_or_conflicting_entries_skipped() : result.error;
                 if (result.pending) message += Msg::use_recent_resume_project_repair();
-                dialog_->present(Msg::project_repair(), message, "OK", {});
+                dialog_->present(Msg::project_repair, message, "OK", {});
             };
         });
     }
@@ -1351,8 +1431,8 @@ private:
         if (index == 1) {
             if (row >= project_->moves.size()) return;
             auto &move = project_->moves[row];
-            if (!move.eligible()) return dialog_->present(Msg::cannot_repair_this_binding(),
-                Msg::choose_a_unique_readable_original(), "OK", {});
+            if (!move.eligible()) return dialog_->present(Msg::cannot_repair_this_binding,
+                Msg::choose_a_unique_readable_original, "OK", {});
             move.selected = !move.selected;
             return project_preview(row);
         }
@@ -1374,29 +1454,35 @@ private:
             Recent list;
             auto error = list.update(change, target);
             if (!error.empty()) return [this, error] {
-                dialog_->present(Msg::worksheet_history(), error, "OK", {});
+                dialog_->present(Msg::worksheet_history, error, "OK", {});
             };
-            std::vector<ListEntry> rows;
+            std::vector<Msg::Message> statuses;
             std::vector<CalcDocument::Target> files;
             for (const auto &entry : list.entries) {
                 const auto &source = entry.target;
                 auto state = CalcDocument::observe(source.path);
-                std::string detail = entry.pinned ? Msg::pinned_detail() : "";
-                detail += state.error ? Msg::unavailable_use_locate() : state.lost_binding(source) ? Msg::file_or_folder_replaced() :
-                          state.matches(source) ? Msg::ready() : Msg::contents_changed();
-                rows.push_back({source.path, detail, {}});
+                statuses.push_back(state.error ? Msg::unavailable_use_locate : state.lost_binding(source) ? Msg::file_or_folder_replaced :
+                                   state.matches(source) ? Msg::ready : Msg::contents_changed);
                 files.push_back({source.path, state.parent, state.error ? std::nullopt : std::optional(state.file)});
             }
-            rows.push_back({list.enabled ? Msg::disable_worksheet_history_prompt() : Msg::enable_worksheet_history(),
-                            list.enabled ? Msg::clear_all_recent_paths_including() : Msg::remember_opened_and_saved_worksheets(), {}});
-            if (list.pending.version) rows.push_back({Msg::resume_project_repair(), Msg::recheck_and_finish_selected_bindings(), {}});
-            return [this, list = std::move(list), files = std::move(files), rows = std::move(rows)]() mutable {
+            return [this, list = std::move(list), files = std::move(files), statuses = std::move(statuses)]() mutable {
                 recent_failed_ = false;
                 refresh_title();
                 recent_source_.reset();
                 recent_ = std::move(list);
                 locations_ = std::move(files);
-                show_review(std::move(rows), Msg::recent_worksheets(), Msg::open(), Msg::locate_prompt(), Msg::manage_prompt());
+                present_review([this, statuses = std::move(statuses)](bool relabel) {
+                    std::vector<ListEntry> rows;
+                    for (const auto &entry : recent_->entries) {
+                        std::string detail = entry.pinned ? Msg::pinned_detail() : "";
+                        rows.push_back({entry.target.path, detail + statuses[rows.size()](), {}});
+                    }
+                    rows.push_back({recent_->enabled ? Msg::disable_worksheet_history_prompt() : Msg::enable_worksheet_history(),
+                                    recent_->enabled ? Msg::clear_all_recent_paths_including() : Msg::remember_opened_and_saved_worksheets(), {}});
+                    if (recent_->pending.version) rows.push_back({Msg::resume_project_repair(), Msg::recheck_and_finish_selected_bindings(), {}});
+                    show_review(std::move(rows), Msg::recent_worksheets(), Msg::open(), Msg::locate_prompt(), Msg::manage_prompt(), relabel);
+                    if (relabel) recent_buttons(review_->selected());
+                });
                 int row = recent_->pending.version ? static_cast<int>(recent_->entries.size() + 1) : 0;
                 review_->set_selected(row);
                 recent_buttons(row);
@@ -1406,7 +1492,7 @@ private:
 
     void reopen(CalcDocument::Target file, CalcDocument::Target source) {
         if (!file.version || file.path.empty() || file.path.front() != '/' || file.path.size() > 4096 || !Utf8::valid(file.path))
-            return dialog_->present(Msg::worksheet_unavailable(), Msg::use_locate_to_choose_a(), "OK", {});
+            return dialog_->present(Msg::worksheet_unavailable, Msg::use_locate_to_choose_a, "OK", {});
         bool inspect = file.path != source.path || !CalcDocument::same(file.parent, source.parent) ||
                        !CalcDocument::same(*file.version, *source.version) || file.version->changes != source.version->changes;
         end_review();
@@ -1425,29 +1511,32 @@ private:
         if (row == recent_->entries.size()) {
             if (index) return;
             if (!recent_->enabled) return recent(Change::Enable);
-            return dialog_->present(Msg::disable_worksheet_history(), Msg::forget_all_paths_and_pins(),
-                                    Msg::disable(), [this] { recent(Change::Disable); });
+            return dialog_->present(Msg::disable_worksheet_history, Msg::forget_all_paths_and_pins,
+                                    Msg::disable, [this] { recent(Change::Disable); });
         }
         if (row >= recent_->entries.size()) return;
         auto entry = recent_->entries[row];
         auto source = entry.target;
         if (!index) return reopen(locations_[row], source);
         if (index == 2) {
-            return dialog_->present(Msg::recent_worksheet(), source.path, entry.pinned ? Msg::unpin() : Msg::pin(),
+            return dialog_->present(Msg::recent_worksheet, source.path, entry.pinned ? Msg::unpin : Msg::pin,
                 [this, entry] { recent(entry.pinned ? Change::Unpin : Change::Pin, entry.target); },
-                Msg::remove(), [this, source] { recent(Change::Remove, source); });
+                Msg::remove, [this, source] { recent(Change::Remove, source); });
         }
         command([this, source](CalcDocument::Draft &) {
             auto found = CalcDocument::locate(source);
             return [this, source, found = std::move(found)]() mutable {
                 recent_source_ = source;
                 locations_ = std::move(found.matches);
-                std::vector<ListEntry> rows;
-                for (const auto &match : locations_)
-                    rows.push_back({match.path, match.version->changes == source.version->changes ?
-                        Msg::same_file_detail() : Msg::same_file_contents_changed(), {}});
-                rows.push_back({found.status, Msg::previous_path() + source.path, {}});
-                show_review(std::move(rows), Msg::locate_recent_worksheet(), Msg::relink_prompt(), Msg::browse_prompt(), Msg::project_prompt());
+                present_review([this, source, status = found.status](bool relabel) {
+                    std::vector<ListEntry> rows;
+                    for (const auto &match : locations_)
+                        rows.push_back({match.path, match.version->changes == source.version->changes ?
+                            Msg::same_file_detail() : Msg::same_file_contents_changed(), {}});
+                    rows.push_back({status(), Msg::previous_path() + source.path, {}});
+                    show_review(std::move(rows), Msg::locate_recent_worksheet(), Msg::relink_prompt(),
+                                Msg::browse_prompt(), Msg::project_prompt(), relabel);
+                });
                 actions_[0]->set_enabled(!locations_.empty());
             };
         });
@@ -1478,61 +1567,89 @@ private:
         });
     }
 
+    // Retain only the summary, not the draft lease or its undo history.
+    struct DraftSummary {
+        std::string date, path, sample;
+        size_t count{};
+        std::vector<Msg::Message> flags;
+        std::optional<CalcDocument::RowInput> row;
+        bool edited{};
+
+        ListEntry entry() const {
+            auto label = path.empty() ? Msg::untitled() : path;
+            if (!date.empty()) label = Msg::deleted() + date + label;
+            auto detail = Msg::row_count(count);
+            for (auto flag : flags) detail += flag();
+            if (row) detail += (row->insert ? Msg::insert_before() : Msg::edit_row_detail()) + std::to_string(row->index + 1);
+            if (!sample.empty()) detail += " · " + (edited ? sample : display(sample));
+            if (detail.size() > 128) detail.resize(Utf8::previous(detail, 128));
+            return {std::move(label), std::move(detail), {}};
+        }
+    };
+
     Action scan_drafts(bool startup) {
         Recent registry;
         if (startup && registry.update().empty() && registry.pending.version)
-            return [this] { dialog_->present(Msg::interrupted_project_repair(), Msg::resume_the_selected_bindings_drafts(),
-                Msg::resume(), [this] { repair_project(); }, Msg::drafts(), [this] { drafts(false); }); };
+            return [this] { dialog_->present(Msg::interrupted_project_repair, Msg::resume_the_selected_bindings_drafts,
+                Msg::resume, [this] { repair_project(); }, Msg::drafts, [this] { drafts(false); }); };
         std::vector<CalcDocument::Target> files;
         if (!CalcDocument::Draft::scan(files)) return [this] { report(Msg::cannot_access_private_drafts_folder()); };
         std::vector<CalcDocument::Target> candidates;
         std::vector<std::string> paths;
-        std::vector<ListEntry> entries;
+        std::vector<DraftSummary> entries;
         std::vector<CalcDocument::DraftArchive::Entry> deleted;
         auto error = startup ? std::string{} : CalcDocument::DraftArchive{}.list(deleted);
         if (!error.empty()) deleted.clear();
-        auto append = [&](CalcDocument::Target file, std::string prefix) {
+        auto append = [&](CalcDocument::Target file, std::string date) {
             CalcDocument::Draft probe;
             Worksheet snapshot;
             if (!probe.acquire(file, snapshot)) return;
-            auto label = snapshot.target.path.empty() ? Msg::untitled() : snapshot.target.path;
-            auto detail = Msg::row_count(snapshot.records.size());
-            if (snapshot.conflict == CalcDocument::BindingConflict::Missing) detail += Msg::missing_file();
-            else if (snapshot.conflict == CalcDocument::BindingConflict::Replaced) detail += Msg::replaced_file();
-            else if (snapshot.conflict != CalcDocument::BindingConflict::None) detail += Msg::check_disk();
-            if (snapshot.history_lost) detail += Msg::damaged_history();
-            else if (!snapshot.unsaved()) detail += Msg::saved_rows();
-            if (snapshot.history.can_undo()) detail += Msg::undo_detail();
-            if (snapshot.history.can_redo()) detail += Msg::redo_detail();
-            if (snapshot.review) detail += Msg::merge_in_progress();
-            if (snapshot.pending_sync) detail += Msg::retry_save_detail();
-            if (snapshot.row_input) detail += (snapshot.row_input->insert ? Msg::insert_before() : Msg::edit_row_detail()) +
-                                             std::to_string(snapshot.row_input->index + 1);
-            if (!snapshot.input.empty()) detail += " · " + (snapshot.edited ? snapshot.input : display(snapshot.input));
-            else if (!snapshot.records.empty()) detail += " · " + display(snapshot.records.back().expression);
-            if (detail.size() > 128) detail.resize(Utf8::previous(detail, 128));
-            entries.push_back({prefix + label, detail, {}});
+            auto &summary = entries.emplace_back();
+            summary.path = snapshot.target.path;
+            summary.date = std::move(date);
+            summary.count = snapshot.records.size();
+            summary.row = snapshot.row_input;
+            summary.edited = snapshot.edited;
+            auto &flags = summary.flags;
+            if (snapshot.conflict == CalcDocument::BindingConflict::Missing) flags.push_back(Msg::missing_file);
+            else if (snapshot.conflict == CalcDocument::BindingConflict::Replaced) flags.push_back(Msg::replaced_file);
+            else if (snapshot.conflict != CalcDocument::BindingConflict::None) flags.push_back(Msg::check_disk);
+            if (snapshot.history_lost) flags.push_back(Msg::damaged_history);
+            else if (!snapshot.unsaved()) flags.push_back(Msg::saved_rows);
+            if (snapshot.history.can_undo()) flags.push_back(Msg::undo_detail);
+            if (snapshot.history.can_redo()) flags.push_back(Msg::redo_detail);
+            if (snapshot.review) flags.push_back(Msg::merge_in_progress);
+            if (snapshot.pending_sync) flags.push_back(Msg::retry_save_detail);
+            if (!snapshot.input.empty()) summary.sample = snapshot.input.substr(0, 128);
+            else if (!snapshot.records.empty()) {
+                summary.sample = snapshot.records.back().expression.substr(0, 128);
+                summary.edited = false;
+            }
             candidates.push_back(std::move(file));
-            if (prefix.empty()) paths.push_back(snapshot.target.path);
+            if (summary.date.empty()) paths.push_back(snapshot.target.path);
         };
         for (auto &file : files) append(std::move(file), {});
         for (auto &item : deleted) {
             struct tm local{};
             char date[32]{};
             if (localtime_r(&item.removed, &local)) std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local);
-            append(std::move(item.file), Msg::deleted() + std::string(date) + " · ");
+            append(std::move(item.file), std::string(date) + " · ");
         }
         return [this, startup, error, paths = std::move(paths), candidates = std::move(candidates), entries = std::move(entries)]() mutable {
-            if (!error.empty()) dialog_->present(Msg::deleted_drafts_unavailable(), error, "OK", {});
+            if (!error.empty()) dialog_->present(Msg::deleted_drafts_unavailable, error, "OK", {});
             if (entries.empty()) {
                 if (!startup && error.empty()) report(Msg::no_available_drafts());
                 return;
             }
             candidates_ = std::move(candidates);
             draft_paths_ = std::move(paths);
-            show_review(std::move(entries), startup ? Msg::recover_worksheets() : Msg::drafts_and_deleted_worksheets(),
-                        Msg::restore(), Msg::save_copy_prompt(), Msg::manage_prompt());
-            draft_buttons(0);
+            present_review([this, startup, entries = std::move(entries)](bool relabel) {
+                std::vector<ListEntry> rows;
+                for (const auto &entry : entries) rows.push_back(entry.entry());
+                show_review(std::move(rows), startup ? Msg::recover_worksheets() : Msg::drafts_and_deleted_worksheets(),
+                            Msg::restore(), Msg::save_copy_prompt(), Msg::manage_prompt(), relabel);
+                draft_buttons(review_->selected());
+            });
         };
     }
 
@@ -1541,18 +1658,20 @@ private:
             CalcDocument::Draft lease;
             Worksheet snapshot;
             if (!lease.acquire(file, snapshot)) return [this] {
-                dialog_->present(Msg::draft_unavailable(), Msg::draft_changed_or_in_use(), "OK", {});
+                dialog_->present(Msg::draft_unavailable, Msg::draft_changed_or_in_use, "OK", {});
             };
-            std::vector<ListEntry> rows;
-            rows.push_back({snapshot.target.path.empty() ? Msg::untitled() : snapshot.target.path,
-                            Msg::restore_to_drafts_or_create(), {}});
-            rows.push_back({snapshot.edited ? Msg::unfinished_expression() : Msg::display(),
-                            snapshot.edited ? snapshot.input : display(snapshot.input), {}});
-            for (auto it = snapshot.records.rbegin(); it != snapshot.records.rend(); ++it)
-                rows.push_back({display(it->result), display(it->expression), {}});
-            return [this, file, rows = std::move(rows)]() mutable {
+            return [this, file, path = snapshot.target.path, input = snapshot.input, edited = snapshot.edited,
+                    records = std::move(snapshot.records)]() mutable {
                 deleted_preview_ = file;
-                show_review(std::move(rows), Msg::deleted_draft_calculation_history(), Msg::restore(), Msg::new_draft(), Msg::delete_label_prompt());
+                present_review([this, path, input, edited, records = std::move(records)](bool relabel) {
+                    std::vector<ListEntry> rows;
+                    rows.push_back({path.empty() ? Msg::untitled() : path, Msg::restore_to_drafts_or_create(), {}});
+                    rows.push_back({edited ? Msg::unfinished_expression() : Msg::display(), edited ? input : display(input), {}});
+                    for (auto it = records.rbegin(); it != records.rend(); ++it)
+                        rows.push_back({display(it->result), display(it->expression), {}});
+                    show_review(std::move(rows), Msg::deleted_draft_calculation_history(), Msg::restore(),
+                                Msg::new_draft(), Msg::delete_label_prompt(), relabel);
+                });
             };
         }, true);
     }
@@ -1562,7 +1681,7 @@ private:
         command([this, file, op, active = sheet_.target](CalcDocument::Draft &) -> Action {
             auto error = CalcDocument::DraftArchive{}.change(file, op, active);
             if (!error.empty()) return [this, error] {
-                dialog_->present(Msg::draft_recovery(), error, Msg::refresh(), [this] { drafts(false); });
+                dialog_->present(Msg::draft_recovery, error, Msg::refresh, [this] { drafts(false); });
             };
             return [this] { drafts(false); };
         }, true);
@@ -1638,26 +1757,26 @@ private:
         external_ = {};
         preview_.reset();
         locations_.clear();
-        std::vector<ListEntry> rows;
         bool missing = state.conflict(sheet_.target) == CalcDocument::BindingConflict::Missing;
-        if (missing) {
-            locations_.push_back({sheet_.target.path, state.parent, std::nullopt});
-            rows.push_back({Msg::recreate_from_local_rows_original(), sheet_.target.path, {}});
-        } else if (!state.error) {
-            locations_.push_back({sheet_.target.path, state.parent, state.file});
-            rows.push_back({Msg::compare_replacement_with_local_calculations(), sheet_.target.path, {}});
-        }
-        for (auto &file : found.matches) {
-            auto detail = file.version->changes == sheet_.target.version->changes ?
-                Msg::same_file_inspect_new_location() : Msg::same_file_version_changed();
-            rows.push_back({file.path, detail, {}});
-            locations_.push_back(std::move(file));
-        }
-        rows.push_back({found.status, Msg::previous_path() + sheet_.target.path, {}});
-        if (sheet_.edited) rows.push_back({Msg::unfinished_input_kept(), sheet_.input, {}});
-        show_review(std::move(rows), missing ? Msg::worksheet_missing() : state.error ? Msg::worksheet_unavailable() :
-                    Msg::worksheet_replaced(), Msg::inspect_prompt(), Msg::locate_prompt(), Msg::save_copy_prompt());
-        location_button(0);
+        if (missing) locations_.push_back({sheet_.target.path, state.parent, std::nullopt});
+        else if (!state.error) locations_.push_back({sheet_.target.path, state.parent, state.file});
+        for (auto &file : found.matches) locations_.push_back(std::move(file));
+        present_review([this, missing, unavailable = state.error, status = found.status](bool relabel) {
+            std::vector<ListEntry> rows;
+            if (missing) rows.push_back({Msg::recreate_from_local_rows_original(), sheet_.target.path, {}});
+            else if (!unavailable) rows.push_back({Msg::compare_replacement_with_local_calculations(), sheet_.target.path, {}});
+            for (size_t i = rows.size(); i < locations_.size(); ++i) {
+                const auto &file = locations_[i];
+                auto detail = file.version->changes == sheet_.target.version->changes ?
+                    Msg::same_file_inspect_new_location() : Msg::same_file_version_changed();
+                rows.push_back({file.path, detail, {}});
+            }
+            rows.push_back({status(), Msg::previous_path() + sheet_.target.path, {}});
+            if (sheet_.edited) rows.push_back({Msg::unfinished_input_kept(), sheet_.input, {}});
+            show_review(std::move(rows), missing ? Msg::worksheet_missing() : unavailable ? Msg::worksheet_unavailable() :
+                        Msg::worksheet_replaced(), Msg::inspect_prompt(), Msg::locate_prompt(), Msg::save_copy_prompt(), relabel);
+            location_button(review_->selected());
+        });
     }
 
     void choose_location() {
@@ -1666,7 +1785,7 @@ private:
         picker_->set_multiple(true);
         picker_->on_paths.connect([this](const auto &files) {
             if ((!locating_ && !recent_source_) || files.size() != 1)
-                return dialog_->present(Msg::locate_worksheet(), Msg::choose_one_worksheet(), "OK", {});
+                return dialog_->present(Msg::locate_worksheet, Msg::choose_one_worksheet, "OK", {});
             const auto &file = files.front();
             if (recent_source_) return reopen({file.path, file.parent, file.version}, *recent_source_);
             inspect_location({file.path, file.parent, file.version});
@@ -1677,14 +1796,14 @@ private:
     void inspect_location(CalcDocument::Target file) {
         if (file.path == sheet_.target.path && file.version) return compare(file);
         if (!file.version || file.path.empty() || file.path.front() != '/' || file.path.size() > 4096 ||
-            !Utf8::valid(file.path)) return dialog_->present(Msg::invalid_location(), Msg::choose_another_file(), "OK", {});
+            !Utf8::valid(file.path)) return dialog_->present(Msg::invalid_location, Msg::choose_another_file, "OK", {});
         command([this, file, local = sheet_](CalcDocument::Draft &) -> Action {
             Worksheet disk;
             disk.target = file;
             size_t line = 0;
             auto error = disk.load(line);
             if (!error.empty()) return [this, error] {
-                dialog_->present(Msg::cannot_use_this_worksheet(), error, "OK", {});
+                dialog_->present(Msg::cannot_use_this_worksheet, error, "OK", {});
             };
             auto kind = CalcDocument::classify(local, disk, line != 0);
             return [this, kind, disk = std::move(disk)]() mutable {
@@ -1692,15 +1811,16 @@ private:
                 auto path = disk.target.path;
                 if (kind == Relation::Unrelated) {
                     if (path != sheet_.target.path && sheet_.review)
-                        return dialog_->present(Msg::unrelated_worksheet(), Msg::cancel_the_current_merge_before(), "OK", {});
-                    return dialog_->present(Msg::different_file_and_base_rows(), Msg::possibly_unrelated_compare_with_local() + path,
-                        Msg::compare(), [this, target = disk.target] { compare(target); });
+                        return dialog_->present(Msg::unrelated_worksheet, Msg::cancel_the_current_merge_before, "OK", {});
+                    return dialog_->present(Msg::different_file_and_base_rows, [path] { return Msg::possibly_unrelated_compare_with_local() + path; },
+                        Msg::compare, [this, target = disk.target] { compare(target); });
                 }
-                auto title = kind == Relation::Copy ? Msg::matching_rows_different_file() :
-                             kind == Relation::Modified ? Msg::moved_worksheet_changed() : Msg::same_worksheet_found();
-                std::string detail = kind == Relation::Modified ? Msg::keep_local_work_and_review() :
-                                     kind == Relation::Copy ? Msg::use_this_copy_for_future() : Msg::use_this_location_for_future();
-                dialog_->present(title, detail + "\n" + path, kind == Relation::Modified ? Msg::review() : Msg::relink(),
+                auto title = kind == Relation::Copy ? Msg::matching_rows_different_file :
+                             kind == Relation::Modified ? Msg::moved_worksheet_changed : Msg::same_worksheet_found;
+                auto detail = kind == Relation::Modified ? Msg::keep_local_work_and_review :
+                                     kind == Relation::Copy ? Msg::use_this_copy_for_future : Msg::use_this_location_for_future;
+                dialog_->present(title, [detail, path] { return std::string(detail()) + "\n" + path; },
+                    kind == Relation::Modified ? Msg::review : Msg::relink,
                     [this, kind, disk = std::move(disk)]() mutable { relink(std::move(disk), kind); });
             };
         });
@@ -1727,8 +1847,8 @@ private:
             return [this, next = std::move(next), modified, result, recorded, from]() mutable {
                 using CalcDocument::BindingResult;
                 if (result == BindingResult::Stale || result == BindingResult::Failed)
-                    return dialog_->present(Msg::location_not_changed(), result == BindingResult::Stale ?
-                        Msg::file_changed_locate_it_again() : Msg::cannot_update_the_recovery_draft(), "OK", {});
+                    return dialog_->present(Msg::location_not_changed, result == BindingResult::Stale ?
+                        Msg::file_changed_locate_it_again : Msg::cannot_update_the_recovery_draft, "OK", {});
                 recent_failed_ = !recorded;
                 pending_move_ = modified || next.pending_sync ? from : CalcDocument::Target{};
                 sheet_ = std::move(next);
@@ -1756,7 +1876,7 @@ private:
             external.target.path = path;
             auto state = CalcDocument::observe(path);
             if (replacement && !state.matches(*replacement)) return [this] {
-                dialog_->present(Msg::file_changed(), Msg::locate_the_worksheet_again(), "OK", {});
+                dialog_->present(Msg::file_changed, Msg::locate_the_worksheet_again, "OK", {});
             };
             if (!replacement && state.lost_binding(source)) {
                 auto found = CalcDocument::locate(source);
@@ -1799,19 +1919,23 @@ private:
                 plan_ = std::move(plan);
                 external_ = std::move(external);
                 external_change_ = line;
-                show_comparison(disk, error, state.links);
+                auto path = external_.target.path;
+                if (!error.empty()) external_ = {};
+                comparing_ = true;
+                present_review([this, disk = std::move(disk), error, path, links = state.links](bool relabel) {
+                    show_comparison(disk, error, path, links, relabel);
+                });
             };
         });
     }
 
-    void show_comparison(const std::vector<std::string> &disk, const std::string &error, unsigned links) {
-        comparing_ = true;
+    void show_comparison(const std::vector<std::string> &disk, const std::string &error,
+                         const std::string &path, unsigned links, bool relabel) {
         std::vector<ListEntry> entries;
-        if (external_.target.path != sheet_.target.path)
-            entries.push_back({Msg::different_file_reload_or_merge(), external_.target.path, {}});
+        if (path != sheet_.target.path)
+            entries.push_back({Msg::different_file_reload_or_merge(), path, {}});
         if (!error.empty()) {
             entries.push_back({Msg::cannot_load_external_worksheet(), error, {}});
-            external_ = {};
         } else {
             auto difference = [&](size_t i, size_t j) {
                 bool has_local = i < sheet_.records.size(), has_disk = j < disk.size();
@@ -1819,8 +1943,8 @@ private:
                                                 sheet_.records[i].result : Msg::absent();
                 std::string other = has_disk ? disk[j] : Msg::absent();
                 if (local == other) return;
-                local = display(std::move(local));
-                other = display(std::move(other));
+                local = CalcDocument::display_pair(local);
+                other = CalcDocument::display_pair(other);
                 // Keep the first changed token visible even for long expressions.
                 size_t prefix = 0;
                 while (prefix < std::min(local.size(), other.size()) && local[prefix] == other[prefix]) ++prefix;
@@ -1861,7 +1985,7 @@ private:
                      !unsaved() ? Msg::external_change_reload_from_disk() :
                      !sheet_.base ? Msg::external_change_no_base_save() :
                      Msg::external_change() + Msg::conflicts(conflicts);
-        show_review(std::move(entries), title, Msg::save_copy_prompt(), Msg::reload_prompt(), conflicts ? Msg::resolve_prompt() : Msg::preview_prompt());
+        show_review(std::move(entries), title, Msg::save_copy_prompt(), Msg::reload_prompt(), conflicts ? Msg::resolve_prompt() : Msg::preview_prompt(), relabel);
         actions_[1]->set_enabled(external_.target.version.has_value());
         actions_[2]->set_enabled(unsaved() && external_.target.version && sheet_.base && !sheet_.row_input);
     }
@@ -1893,7 +2017,11 @@ private:
                CalcDocument::decision_index(sheet_.review->decisions, plan_[part_].identity) <
                sheet_.review->decisions.size())) ++part_;
         if (part_ == plan_.size()) return preview_merge(export_copy);
-        const auto &part = plan_[part_];
+        present_review([this, index = part_](bool relabel) { conflict_view(plan_[index], relabel); });
+        if (export_copy) save(true, {}, true);
+    }
+
+    void conflict_view(const CalcDocument::Fragment &part, bool relabel) {
         std::vector<ListEntry> entries;
         for (size_t i = part.first; i < part.end; ++i)
             entries.push_back({Msg::base() + std::to_string(i + 1), display((*sheet_.base)[i]), {}});
@@ -1914,10 +2042,9 @@ private:
         add(sheet_.target.version ? Msg::disk_detail() : Msg::imported_disk_rows(), part.disk, part.local);
         bool gap = part.first == part.end;
         show_review(std::move(entries), std::string(gap ? Msg::insert_at_row() : Msg::conflict_at_row()) +
-                    std::to_string(part.first + 1), Msg::use_local(), sheet_.target.version ? Msg::use_disk() : Msg::use_imported(), Msg::keep_both());
+                    std::to_string(part.first + 1), Msg::use_local(), sheet_.target.version ? Msg::use_disk() : Msg::use_imported(), Msg::keep_both(), relabel);
         actions_[2]->set_enabled(!part.local.empty() && !part.disk.empty());
         actions_[3]->set_text(Msg::cancel());
-        if (export_copy) save(true, {}, true);
     }
 
     void preview_merge(bool export_copy) {
@@ -1937,24 +2064,28 @@ private:
                 result = format_result(value);
                 return true;
             });
-            std::vector<ListEntry> entries;
-            if (valid) {
-                for (const auto &row : next.records)
-                    entries.push_back({std::to_string(entries.size() + 1) + " · " + display(row.expression),
-                                       "= " + display(row.result), {}});
-                if (entries.empty()) entries.push_back({Msg::empty_worksheet(), Msg::all_calculations_removed(), {}});
-                if (next.edited) entries.push_back({Msg::unfinished_input_kept_detail(), next.input, {}});
-            } else entries.push_back({Msg::invalid_or_oversized_merge(), Msg::revise_choices_or_save_a(), {}});
-            return [this, valid, next = std::move(next), entries = std::move(entries), export_copy]() mutable {
+            return [this, valid, next = std::move(next), export_copy]() mutable {
                 preview_ = std::move(next);
-                show_review(std::move(entries), Msg::merge_preview() + Msg::row_count(preview_->records.size()),
-                            Msg::apply(), Msg::revise_prompt(), Msg::save_local_prompt());
-                actions_[0]->set_enabled(valid);
-                actions_[1]->set_enabled(!sheet_.review->decisions.empty());
-                actions_[3]->set_text(Msg::cancel());
+                present_review([this, valid](bool relabel) { merge_view(valid, relabel); });
                 if (export_copy) save(true, {}, true);
             };
         }, true);
+    }
+
+    void merge_view(bool valid, bool relabel) {
+        std::vector<ListEntry> entries;
+        if (valid) {
+            for (const auto &row : preview_->records)
+                entries.push_back({std::to_string(entries.size() + 1) + " · " + display(row.expression),
+                                   "= " + display(row.result), {}});
+            if (entries.empty()) entries.push_back({Msg::empty_worksheet(), Msg::all_calculations_removed(), {}});
+            if (preview_->edited) entries.push_back({Msg::unfinished_input_kept_detail(), preview_->input, {}});
+        } else entries.push_back({Msg::invalid_or_oversized_merge(), Msg::revise_choices_or_save_a(), {}});
+        show_review(std::move(entries), Msg::merge_preview() + Msg::row_count(preview_->records.size()),
+                    Msg::apply(), Msg::revise_prompt(), Msg::save_local_prompt(), relabel);
+        actions_[0]->set_enabled(valid);
+        actions_[1]->set_enabled(!sheet_.review->decisions.empty());
+        actions_[3]->set_text(Msg::cancel());
     }
 
     // Stage the same history boundary for a merge and a reload (including a
@@ -1982,13 +2113,13 @@ private:
             next.edited = local.edited && !next.input.empty();
             next.selection = local.selection;
             if (!local.history.exchange(local, next, clean)) return [this] {
-                dialog_->present(Msg::worksheet_limit(), Msg::cannot_apply_the_new_worksheet(), "OK", {});
+                dialog_->present(Msg::worksheet_limit, Msg::cannot_apply_the_new_worksheet, "OK", {});
             };
             auto result = next.target.version ? CalcDocument::commit_binding(draft, next, next.target) :
                                                CalcDocument::store_snapshot(draft, next);
             if (result == BindingResult::Stale) return [this] { invalidate_review(); };
             if (result == BindingResult::Failed) return [this] {
-                dialog_->present(Msg::worksheet_not_changed(), Msg::cannot_update_the_recovery_draft(), "OK", {});
+                dialog_->present(Msg::worksheet_not_changed, Msg::cannot_update_the_recovery_draft, "OK", {});
             };
             bool recorded = !next.target.version || result != BindingResult::Ready || Recent::remember(next.target, from);
             return [this, next = std::move(next), result, recorded]() mutable {
@@ -2016,7 +2147,7 @@ private:
                 using CalcDocument::BindingResult;
                 if (result == BindingResult::Stale) return invalidate_review();
                 if (result == BindingResult::Failed)
-                    return dialog_->present(Msg::location_not_changed(), Msg::cannot_update_the_recovery_draft(), "OK", {});
+                    return dialog_->present(Msg::location_not_changed, Msg::cannot_update_the_recovery_draft, "OK", {});
                 if (!pending_move_.version) pending_move_ = sheet_.target;
                 sheet_ = std::move(next);
                 bind_watch();
@@ -2159,17 +2290,15 @@ private:
             for (auto &file : files) inputs.push_back({std::move(file.path), file.parent, file.version});
             if (error.empty()) error = batch->prepare(inputs);
             if (!error.empty()) return [this, error] {
-                dialog_->present(Msg::import_cancelled(), error, "OK", {});
+                dialog_->present(Msg::import_cancelled, error, "OK", {});
             };
             return [this, batch, owner] {
                 if (owner && !X11Backend::instance().selection_current(owner))
                     return report(Msg::clipboard_changed_paste_again());
                 if (batch->suggested_base.empty()) return read_sources(batch, owner);
-                bool pl = CalcDocument::polish();
-                dialog_->present("files0", pl ? "Ścieżki względne: użyć folderu każdego manifestu czy wybrać wspólną bazę?" :
-                    "Relative paths: use each manifest's folder or choose a shared base?",
-                    pl ? "Folder manifestu" : "Manifest folder", [this, batch, owner] { read_sources(batch, owner); },
-                    pl ? "Wybierz bazę…" : "Choose base…", [this, batch, owner] {
+                dialog_->present("files0", Msg::relative_paths,
+                    Msg::manifest_folder, [this, batch, owner] { read_sources(batch, owner); },
+                    Msg::choose_base, [this, batch, owner] {
                         picker_ = std::make_shared<FilePicker>(CalcDocument::polish() ? "Folder bazowy files0" : "files0 base folder",
                                                                false, batch->suggested_base, window());
                         picker_->choose_directory().connect([this, batch, owner](const std::string &path, file_version_t approved) {
@@ -2186,7 +2315,7 @@ private:
         command([this, batch, owner, base](CalcDocument::Draft &) {
             auto error = batch->load<Worksheet>(base);
             return [this, batch, owner, error] {
-                if (!error.empty()) return dialog_->present(Msg::import_cancelled(), error, "OK", {});
+                if (!error.empty()) return dialog_->present(Msg::import_cancelled, error, "OK", {});
                 if (owner && !X11Backend::instance().selection_current(owner))
                     return report(Msg::clipboard_changed_paste_again());
                 batch_ = batch;
@@ -2248,7 +2377,7 @@ private:
         command([this, batch = batch_, local = sheet_](CalcDocument::Draft &) -> Action {
             if (!batch->current_project()) return [this] {
                 end_review();
-                dialog_->present(Msg::import_cancelled(), Msg::source_or_worksheet_changed_check(), "OK", {});
+                dialog_->present(Msg::import_cancelled, Msg::source_or_worksheet_changed_check, "OK", {});
             };
             std::vector<size_t> stale;
             for (size_t i = 0; i < batch->sources.size(); ++i) {
@@ -2290,7 +2419,7 @@ private:
         auto limit = batch_->check_limits();
         if (!limit.empty()) {
             std::swap(source, batch_->sources[row]);
-            return dialog_->present(Msg::import_limit(), limit, "OK", {});
+            return dialog_->present(Msg::import_limit, limit, "OK", {});
         }
         show_sources(row);
     }
@@ -2301,8 +2430,8 @@ private:
             false, !path.empty() && path.front() == '/' ? CalcDocument::folder(path) : "", window());
         picker_->set_multiple(true);
         picker_->on_paths.connect([this, row](const auto &files) {
-            if (files.size() != 1) return dialog_->present(Msg::cannot_preview(),
-                CalcDocument::polish() ? "Wybierz jeden arkusz." : "Choose one worksheet.", "OK", {});
+            if (files.size() != 1) return dialog_->present(Msg::cannot_preview,
+                Msg::one_sheet, "OK", {});
             const auto &file = files.front();
             command([this, batch = batch_, row, target = CalcDocument::Target{file.path, file.parent, file.version}]
                     (CalcDocument::Draft &) -> Action {
@@ -2310,7 +2439,7 @@ private:
                 candidate.target = target;
                 candidate.included = batch->sources[row].included;
                 auto error = batch->replacement<Worksheet>(row, candidate);
-                if (!error.empty()) return [this, error] { dialog_->present(Msg::cannot_preview(), error, "OK", {}); };
+                if (!error.empty()) return [this, error] { dialog_->present(Msg::cannot_preview, error, "OK", {}); };
                 return [this, row, candidate = std::move(candidate)]() mutable { update_source(row, std::move(candidate)); };
             }, true);
         });
@@ -2338,7 +2467,7 @@ private:
                 source.csv = csv;
                 auto error = source.read_text<Worksheet>(encoding);
                 return [this, row, error, source = std::move(source)]() mutable {
-                    if (!error.empty()) return dialog_->present(Msg::cannot_preview(), error, "OK", {});
+                    if (!error.empty()) return dialog_->present(Msg::cannot_preview, error, "OK", {});
                     update_source(row, std::move(source));
                 };
             }, true);
@@ -2361,9 +2490,9 @@ private:
         if (action == 1) sources[row].included = !sources[row].included;
         else if (sources[row].errors.count) {
             if (!sources[row].encoding) return replace_source(row);
-            return dialog_->present(CalcDocument::polish() ? "Napraw źródło" : "Repair source", sources[row].errors.first,
-                sources[row].csv ? "CSV…" : Msg::encoding_prompt(), [this, row] { source_format(row); },
-                CalcDocument::polish() ? "Wybierz plik…" : "Choose file…", [this, row] { replace_source(row); });
+            return dialog_->present(Msg::repair_source, sources[row].errors.first,
+                sources[row].csv ? Msg::Message{"CSV…", "CSV…"} : Msg::encoding_prompt, [this, row] { source_format(row); },
+                Msg::choose_file, [this, row] { replace_source(row); });
         } else if (sources[row].encoding) return source_format(row);
         else if (sources.size() == 1) {
             if (!sources.front().included || sources.front().errors.count || !batch_->directories.empty()) return;
@@ -2479,7 +2608,7 @@ private:
                 end_review();
                 open_sheet(source);
             };
-            if (!error.empty()) return [this, error] { dialog_->present(Msg::cannot_preview(), error, "OK", {}); };
+            if (!error.empty()) return [this, error] { dialog_->present(Msg::cannot_preview, error, "OK", {}); };
             return [this, data = std::move(data)]() mutable { show_transfer(std::move(data)); };
         }, true);
     }
@@ -2491,12 +2620,12 @@ private:
 
     void changed_import(Encoding encoding) {
         const auto &data = *review_->transfer;
-        dialog_->present(Msg::cannot_preview(), std::string(Msg::changed_import()) + "\n" + data.source.path,
-            Msg::reload(), [this, path = data.source.path, encoding, csv = data.csv, point = data.tsv_point] {
+        dialog_->present(Msg::cannot_preview, [path = data.source.path] { return std::string(Msg::changed_import()) + "\n" + path; },
+            Msg::reload, [this, path = data.source.path, encoding, csv = data.csv, point = data.tsv_point] {
                 command([this, path, encoding, csv, point](CalcDocument::Draft &) -> Action {
                     CalcDocument::Target source{path, {}, {}};
                     auto error = CalcDocument::SheetImport::pin(source);
-                    if (!error.empty()) return [this, error] { dialog_->present(Msg::cannot_preview(), error, "OK", {}); };
+                    if (!error.empty()) return [this, error] { dialog_->present(Msg::cannot_preview, error, "OK", {}); };
                     return [this, source, encoding, csv, point] {
                         choose_encoding(source, encoding, false, csv, point);
                         preview_encoding();
@@ -2523,7 +2652,7 @@ private:
             size_t count = next.records.size();
             size_t last = rows.empty() ? 0 : (replace ? 0 : count) + rows.size() - 1;
             if (!next.history.replace(next, replace ? 0 : count, replace ? count : 0, std::move(rows), next.selection, last))
-                return [this] { dialog_->present(Msg::worksheet_limit(), Msg::select_fewer_calculations(), "OK", {}); };
+                return [this] { dialog_->present(Msg::worksheet_limit, Msg::select_fewer_calculations, "OK", {}); };
             next.input = next.records.empty() ? "" : next.records.back().result;
             bool stale = (batch && !batch->current_inputs()) || (launched && !current_exchange(sources.front()));
             auto status = stale ? CalcDocument::BindingResult::Stale : CalcDocument::commit_import(draft, next, sources);
@@ -2537,8 +2666,8 @@ private:
                 }
                 if (batch_ && status == BindingResult::Stale) show_sources(0);
                 if (status == BindingResult::Stale || status == BindingResult::Failed)
-                    return dialog_->present(restoring ? Msg::restore_cancelled() : Msg::import_cancelled(), status == BindingResult::Stale ?
-                        Msg::source_or_worksheet_changed_check() : Msg::cannot_store_the_recovery_draft(), "OK", {});
+                    return dialog_->present(restoring ? Msg::restore_cancelled : Msg::import_cancelled, status == BindingResult::Stale ?
+                        Msg::source_or_worksheet_changed_check : Msg::cannot_store_the_recovery_draft, "OK", {});
                 end_review();
                 sheet_ = std::move(next);
                 ++generation_;
@@ -2629,12 +2758,15 @@ private:
 
     void pending_export(bool closing = false) {
         auto image = pending_;
-        auto detail = image->description() + "\n#" + std::to_string(image->id);
-        if (sync_export_.version) detail += "\n" + sync_export_.path;
-        if (!durable_export_) detail = Msg::volatile_export() + std::string("\n") + detail;
-        if (closing) detail = Msg::close_export() + std::string("\n") + detail;
-        dialog_->present(Msg::pending_export(), detail,
-            closing ? Msg::keep_export() : sync_export_.version ? Msg::retry_sync() : Msg::save_elsewhere_prompt(),
+        auto description = [this, image, closing] {
+            auto detail = image->description() + "\n#" + std::to_string(image->id);
+            if (sync_export_.version) detail += "\n" + sync_export_.path;
+            if (!durable_export_) detail = Msg::volatile_export() + std::string("\n") + detail;
+            if (closing) detail = Msg::close_export() + std::string("\n") + detail;
+            return detail;
+        };
+        dialog_->present(Msg::pending_export, description,
+            closing ? Msg::keep_export : sync_export_.version ? Msg::retry_sync : Msg::save_elsewhere_prompt,
             [this, image, closing] {
                 if (pending_ != image) return;
                 if (closing) {
@@ -2650,8 +2782,8 @@ private:
                 }
                 if (sync_export_.version) return write_export(sync_export_, image, true);
                 choose_output(image);
-            }, Msg::discard(), [this, closing, image] {
-                dialog_->present(Msg::pending_export(), Msg::forget_export(), Msg::discard(), [this, closing, image] {
+            }, Msg::discard, [this, closing, image] {
+                dialog_->present(Msg::pending_export, Msg::forget_export, Msg::discard, [this, closing, image] {
                     if (pending_ == image) remove_export(closing);
                 });
             });
@@ -2660,14 +2792,14 @@ private:
     bool valid_image(const Image &image) {
         if (image->independent()) return image == pending_;
         if (generation_ == image->generation) return true;
-        dialog_->present(Msg::worksheet_changed(), Msg::prepare_the_save_or_export(), "OK", {});
+        dialog_->present(Msg::worksheet_changed, Msg::prepare_the_save_or_export, "OK", {});
         return false;
     }
 
     void templates() {
         if (busy() || review_->is_visible()) return;
-        dialog_->present(Msg::worksheet_templates(), Msg::browse_account_templates_or_save(),
-            Msg::browse_prompt(), [this] { pick_template(); }, Msg::save_as_template_prompt(), [this] {
+        dialog_->present(Msg::worksheet_templates, Msg::browse_account_templates_or_save,
+            Msg::browse_prompt, [this] { pick_template(); }, Msg::save_as_template_prompt, [this] {
                 if (sheet_.records.empty()) return report(Msg::calculate_a_row_before_saving());
                 pick_template(prepare(Output::Template, sheet_.serialize()));
             });
@@ -2692,9 +2824,9 @@ private:
                     const auto &file = files.front();
                     CalcDocument::Target source{file.path, file.parent, file.version};
                     if (!location.contains(source)) return report(Msg::choose_a_file_in_the());
-                    dialog_->present(Msg::use_template(), Msg::new_creates_an_untitled_copy() + source.path,
-                        Msg::new_from_template(), [this, source] { use_template(source, false); },
-                        Msg::edit_original(), [this, source] { use_template(source, true); });
+                    dialog_->present(Msg::use_template, [source] { return Msg::new_creates_an_untitled_copy() + source.path; },
+                        Msg::new_from_template, [this, source] { use_template(source, false); },
+                        Msg::edit_original, [this, source] { use_template(source, true); });
                 });
                 picker_->show();
             };
@@ -2775,15 +2907,15 @@ private:
                 return write_sheet(dest, image, Approval::Picker);
             }
             if (dest.version && mode == Output::Rows)
-                return dialog_->present(Msg::replace_existing_file(), Msg::replace_all_contents_with_the() + dest.path,
-                    Msg::replace(), [this, dest, image] { write_export(dest, image); });
+                return dialog_->present(Msg::replace_existing_file, [dest] { return Msg::replace_all_contents_with_the() + dest.path; },
+                    Msg::replace, [this, dest, image] { write_export(dest, image); });
             write_export(dest, image);
         });
         picker_->show();
     }
 
     void retry_output(Image image, const std::string &error) {
-        dialog_->present(Msg::file_not_saved(), error, Msg::save_elsewhere_prompt(), [this, image] {
+        dialog_->present(Msg::file_not_saved, error, Msg::save_elsewhere_prompt, [this, image] {
             if (!valid_image(image)) return;
             if (image->mode == Output::Template) return pick_template(image);
             choose_output(image);
@@ -2794,7 +2926,7 @@ private:
         if (busy()) return;
         if (pending_) return pending_export();
         auto bytes = CalcDocument::Portable::encode(sheet_);
-        if (bytes.empty()) return dialog_->present(Msg::cannot_export(), Msg::working_copy_exceeds_the_format(), "OK", {});
+        if (bytes.empty()) return dialog_->present(Msg::cannot_export, Msg::working_copy_exceeds_the_format, "OK", {});
         begin_export(Output::Work, std::move(bytes));
     }
 
@@ -2840,18 +2972,20 @@ private:
     void show_publication(bool csv) {
         if (busy()) return;
         auto file = csv ? published_csv_ : published_sheet_;
-        auto title = csv ? Msg::saved_csv() : Msg::saved_sheet();
-        if (!file) return dialog_->present(title, csv ? Msg::no_saved_csv() : Msg::no_saved_sheet(), "OK", {});
-        auto detail = std::string(csv ? Msg::csv_only() : Msg::saved_only()) + "\n" + file->target.path;
-        dialog_->present(title, detail, csv ? Msg::edit_csv() : Msg::reveal_sheet(),
-            [this, file] { handoff(file, file->target); }, Msg::cancel(), {});
+        auto title = csv ? Msg::saved_csv : Msg::saved_sheet;
+        if (!file) return dialog_->present(title, csv ? Msg::no_saved_csv : Msg::no_saved_sheet, "OK", {});
+        auto detail = [csv, path = file->target.path] {
+            return std::string(csv ? Msg::csv_only() : Msg::saved_only()) + "\n" + path;
+        };
+        dialog_->present(title, detail, csv ? Msg::edit_csv : Msg::reveal_sheet,
+            [this, file] { handoff(file, file->target); }, Msg::cancel, {});
     }
 
     void changed_publication(Published file, std::string path) {
-        dialog_->present(file->csv ? Msg::edit_csv() : Msg::reveal_sheet(),
-            std::string(Msg::handoff_changed()) + "\n" + path,
-            Msg::verify_again(), [this, file, path] { handoff(file, {path, {}, std::nullopt}); },
-            Msg::locate_prompt(), [this, file, path] {
+        dialog_->present(file->csv ? Msg::edit_csv : Msg::reveal_sheet,
+            [path] { return std::string(Msg::handoff_changed()) + "\n" + path; },
+            Msg::verify_again, [this, file, path] { handoff(file, {path, {}, std::nullopt}); },
+            Msg::locate_prompt, [this, file, path] {
                 picker_ = std::make_shared<FilePicker>(Msg::locate_publication(), false, path, window());
                 picker_->set_multiple(true);
                 picker_->on_paths.connect([this, file](const auto &files) {
@@ -2864,9 +2998,9 @@ private:
     }
 
     void retry_handoff(Published file) {
-        dialog_->present(file->csv ? Msg::edit_csv() : Msg::reveal_sheet(),
-            std::string(Msg::handoff_failed()) + "\n" + file->target.path,
-            Msg::retry_launch(), [this, file] { handoff(file, file->target); }, Msg::cancel(), {});
+        dialog_->present(file->csv ? Msg::edit_csv : Msg::reveal_sheet,
+            [file] { return std::string(Msg::handoff_failed()) + "\n" + file->target.path; },
+            Msg::retry_launch, [this, file] { handoff(file, file->target); }, Msg::cancel, {});
     }
 
     void handoff(Published file, CalcDocument::Target candidate) {
@@ -2919,31 +3053,31 @@ private:
         if (!error.empty()) {
             if (!published) return retry_output(image, error);
             // The rename already happened. Never repeat it to retry a directory sync.
-            return dialog_->present(Msg::export_not_confirmed(), error + "\n" + Msg::file_published_but_durability_or() + dest.path,
-                Msg::retry_sync(), [this, dest, image] { write_export(dest, image, true); });
+            return dialog_->present(Msg::export_not_confirmed, [error, dest] { return error + "\n" + Msg::file_published_but_durability_or() + dest.path; },
+                Msg::retry_sync, [this, dest, image] { write_export(dest, image, true); });
         }
         if (image->mode == Output::Csv) {
             remember_publication(dest, image);
-            return dialog_->present(Msg::export_complete(), image->description() + "\n" + Msg::csv_only() + "\n" + dest.path,
-                Msg::edit_csv(), [this, file = published_csv_] { handoff(file, file->target); }, Msg::stay_here(), {});
+            return dialog_->present(Msg::export_complete, [image, dest] { return image->description() + "\n" + Msg::csv_only() + "\n" + dest.path; },
+                Msg::edit_csv, [this, file = published_csv_] { handoff(file, file->target); }, Msg::stay_here, {});
         }
         if (image->mode == Output::Rows || image->mode == Output::Review || image->mode == Output::Version)
             remember_publication(dest, image);
         if (image->mode == Output::Template)
-            return dialog_->present(Msg::template_saved(), Msg::use_templates_to_create_a() + dest.path, "OK", {});
+            return dialog_->present(Msg::template_saved, [dest] { return Msg::use_templates_to_create_a() + dest.path; }, "OK", {});
         if (image->mode == Output::Work)
-            return dialog_->present(Msg::working_copy_exported(), Msg::open_the_copy_as_an(), "OK", {});
+            return dialog_->present(Msg::working_copy_exported, Msg::open_the_copy_as_an, "OK", {});
         if (image->mode == Output::Review || image->mode == Output::Version) {
             recent_failed_ = !recorded;
             refresh_title();
-            return dialog_->present(Msg::copy_saved(), image->mode == Output::Version ?
-                Msg::saved_version_copied_current_worksheet() :
-                Msg::local_calculation_rows_exported_unfinished(), "OK", {});
+            return dialog_->present(Msg::copy_saved, image->mode == Output::Version ?
+                Msg::saved_version_copied_current_worksheet :
+                Msg::local_calculation_rows_exported_unfinished, "OK", {});
         }
         if (image->mode != Output::Rows)
-            return dialog_->present(Msg::export_complete(), Msg::exported_count() + Msg::calculations(image->marks.size()), "OK", {});
-        dialog_->present(Msg::worksheet_saved(), Msg::calculations(image->marks.size()) + Msg::open_new_window() + dest.path,
-                         Msg::open(), [this, dest] { open_export(dest); }, Msg::stay_here(), {});
+            return dialog_->present(Msg::export_complete, [image] { return Msg::exported_count() + Msg::calculations(image->marks.size()); }, "OK", {});
+        dialog_->present(Msg::worksheet_saved, [image, dest] { return Msg::calculations(image->marks.size()) + Msg::open_new_window() + dest.path; },
+                         Msg::open, [this, dest] { open_export(dest); }, Msg::stay_here, {});
     }
 
     void write_export(CalcDocument::Target dest, Image image, bool sync_only = false) {
@@ -2982,7 +3116,7 @@ private:
                 error = CalcDocument::save_sheet(dest, image->bytes, published, nullptr, nullptr, preserve);
                 if (failed) return [this, image] {
                     durable_export_ = false;
-                    dialog_->present(Msg::pending_export(), Msg::journal_full(), Msg::memory_only(), [this, image] {
+                    dialog_->present(Msg::pending_export, Msg::journal_full, Msg::memory_only, [this, image] {
                         if (image == pending_) remove_export(false, true);
                     });
                 };
@@ -3009,7 +3143,7 @@ private:
         for (int index : selected) {
             const auto &row = review_->transfer->rows[index];
             if (!copy.append(row.expression, row.result))
-                return dialog_->present(Msg::worksheet_limit(), Msg::select_fewer_calculations(), "OK", {});
+                return dialog_->present(Msg::worksheet_limit, Msg::select_fewer_calculations, "OK", {});
         }
         begin_export(Output::Rows, copy.serialize());
     }
@@ -3018,20 +3152,23 @@ private:
         const auto &format = *review_->transfer;
         std::string bytes;
         auto error = CalcDocument::prepare_text(rows, tsv, format.encoding, format.utf8_bom, bytes, format.csv);
-        if (!error.empty()) return dialog_->present(Msg::cannot_export(), error, "OK", {});
+        if (!error.empty()) return dialog_->present(Msg::cannot_export, error, "OK", {});
         begin_export(format.csv ? Output::Csv : tsv ? Output::Tsv : Output::Text, std::move(bytes));
     }
 
     void confirm_csv(std::vector<CalcDocument::Record> rows, bool replace, size_t changes, size_t invalid) {
         if (!changes && !invalid && !replace) return apply_import(std::move(rows), false);
-        std::string message;
-        if (changes) message += (CalcDocument::polish() ? "Użyć obliczonych wyników zamiast pól z pliku: " :
-                                "Use calculated results instead of file fields: ") + std::to_string(changes) + "?\n";
-        if (invalid) message += (CalcDocument::polish() ? "Pominąć niereprezentowalne wiersze: " :
-                                "Skip unrepresentable rows: ") + std::to_string(invalid) + "?\n";
-        if (replace) message += Msg::replace_all_worksheet_rows_with() + std::to_string(rows.size()) + Msg::selected_calculations();
-        dialog_->present(review_->launched_import && !review_->transfer->csv ? "TSV" : "CSV", message,
-            review_->launched_import ? Msg::import_new() : replace ? Msg::replace() : Msg::append(),
+        auto summary = [changes, invalid, replace, count = rows.size()] {
+            std::string message;
+            if (changes) message += (CalcDocument::polish() ? "Użyć obliczonych wyników zamiast pól z pliku: " :
+                                    "Use calculated results instead of file fields: ") + std::to_string(changes) + "?\n";
+            if (invalid) message += (CalcDocument::polish() ? "Pominąć niereprezentowalne wiersze: " :
+                                    "Skip unrepresentable rows: ") + std::to_string(invalid) + "?\n";
+            if (replace) message += Msg::replace_all_worksheet_rows_with() + std::to_string(count) + Msg::selected_calculations();
+            return message;
+        };
+        dialog_->present(review_->launched_import && !review_->transfer->csv ? "TSV" : "CSV", summary,
+            review_->launched_import ? Msg::import_new : replace ? Msg::replace : Msg::append,
             [this, rows = std::move(rows), replace]() mutable { apply_import(std::move(rows), replace); });
     }
 
@@ -3063,8 +3200,10 @@ private:
             return confirm_csv(std::move(rows), index == 1, changes, data.invalid);
         }
         if (!index) return apply_import(std::move(rows), false);
-        auto message = Msg::replace_all_worksheet_rows_with() + std::to_string(rows.size()) + Msg::selected_calculations();
-        dialog_->present(Msg::replace_calculations(), message, Msg::replace(), [this, rows = std::move(rows)]() mutable {
+        auto message = [count = rows.size()] {
+            return Msg::replace_all_worksheet_rows_with() + std::to_string(count) + Msg::selected_calculations();
+        };
+        dialog_->present(Msg::replace_calculations, message, Msg::replace, [this, rows = std::move(rows)]() mutable {
             apply_import(std::move(rows), true);
         });
     }
@@ -3103,12 +3242,13 @@ private:
             if (index == 2) return save(true, {}, true);
             auto row = review_->selected();
             if (row < 0 || static_cast<size_t>(row) >= locations_.size())
-                return dialog_->present(Msg::locate_worksheet(), Msg::select_a_file_or_use(), "OK", {});
+                return dialog_->present(Msg::locate_worksheet, Msg::select_a_file_or_use, "OK", {});
             if (!locations_[row].version) {
                 auto image = prepare(Output::Review, sheet_.serialize());
-                dialog_->present(Msg::recreate_missing_worksheet(), std::string(Msg::save_local_rows_only_if()) +
-                    Msg::keep_unfinished_input_and_undo() + sheet_.target.path,
-                    Msg::recreate(), [this, image] { recreate(image); });
+                dialog_->present(Msg::recreate_missing_worksheet, [path = sheet_.target.path] {
+                    return std::string(Msg::save_local_rows_only_if()) + Msg::keep_unfinished_input_and_undo() + path;
+                },
+                    Msg::recreate, [this, image] { recreate(image); });
                 return;
             }
             return inspect_location(locations_[row]);
@@ -3125,6 +3265,7 @@ private:
         if (preview_) {
             if (index == 0) return adopt_rows(*preview_, true);
             if (index == 2) return save(true, {}, true);
+            review_view_ = {};
             preview_.reset();
             sheet_.review->decisions.clear();
             part_ = 0;
@@ -3138,9 +3279,9 @@ private:
         if (!candidates_.empty()) {
             if (deleted_preview_) {
                 auto file = *deleted_preview_;
-                if (index == 2) return dialog_->present(Msg::permanently_delete_this_draft(),
-                    Msg::its_unfinished_expression_and_calculation(), Msg::cancel(), {},
-                    Msg::delete_forever(), [this, file] { change_draft(file, DraftOp::Erase); });
+                if (index == 2) return dialog_->present(Msg::permanently_delete_this_draft,
+                    Msg::its_unfinished_expression_and_calculation, Msg::cancel, {},
+                    Msg::delete_forever, [this, file] { change_draft(file, DraftOp::Erase); });
                 return change_draft(file, index ? DraftOp::Independent : DraftOp::Restore);
             }
             auto selected = review_->selected();
@@ -3151,9 +3292,9 @@ private:
                 return change_draft(file, index == 1 ? DraftOp::Restore : DraftOp::Independent);
             }
             if (index == 2) {
-                dialog_->present(Msg::manage_draft(), Msg::repair_project_bindings_or_move(),
-                                 Msg::project_prompt(), [this, selected] { project_roots(draft_paths_[selected]); },
-                                 Msg::archive(), [this, file] { change_draft(file, DraftOp::Archive); });
+                dialog_->present(Msg::manage_draft, Msg::repair_project_bindings_or_move,
+                                 Msg::project_prompt, [this, selected] { project_roots(draft_paths_[selected]); },
+                                 Msg::archive, [this, file] { change_draft(file, DraftOp::Archive); });
                 return;
             }
             end_review();
@@ -3162,15 +3303,15 @@ private:
         }
         if (!index) return save(true, {}, true);
         if (index == 1) {
-            dialog_->present(Msg::reload_from_disk(), external_change_ ?
-                Msg::load_the_recalculated_disk_rows() :
-                Msg::load_the_disk_version_undo(),
-                Msg::reload(), [this] { adopt_rows(external_, false); });
+            dialog_->present(Msg::reload_from_disk, external_change_ ?
+                Msg::load_the_recalculated_disk_rows :
+                Msg::load_the_disk_version_undo,
+                Msg::reload, [this] { adopt_rows(external_, false); });
         } else if (unsaved() && sheet_.base && external_.target.version && !sheet_.row_input) {
             if (sheet_.review) return resume_merge(std::move(external_), std::move(plan_));
             if (sheet_.target.path != external_.target.path)
-                return dialog_->present(Msg::merge_at_new_location(), Msg::use_this_path_for_the() + external_.target.path,
-                                        Msg::merge(), [this] { merge_at_location(); });
+                return dialog_->present(Msg::merge_at_new_location, [path = external_.target.path] { return Msg::use_this_path_for_the() + path; },
+                                        Msg::merge, [this] { merge_at_location(); });
             sheet_.review = CalcDocument::MergeReview{external_.target.parent, *external_.target.version,
                                                        std::move(*external_.base), {}, {}};
             part_ = 0;
@@ -3180,8 +3321,8 @@ private:
 
     void confirm(Action proceed) {
         if (!unsaved()) return proceed();
-        dialog_->present(Msg::unsaved_calculations(), Msg::save_the_worksheet_before_continuing(), Msg::save(),
-                         [this, proceed] { save(false, proceed); }, Msg::discard(), proceed);
+        dialog_->present(Msg::unsaved_calculations, Msg::save_the_worksheet_before_continuing, Msg::save,
+                         [this, proceed] { save(false, proceed); }, Msg::discard, proceed);
     }
 
     void replace(bool open, bool work_only = false) {
@@ -3216,11 +3357,11 @@ private:
             choose_output(image);
         };
         if (!sheet_.edited) return commit();
-        dialog_->present(Msg::unfinished_input(), Msg::calculate_before_saving_rows_only(),
-                         Msg::calculate(), [this, commit] {
+        dialog_->present(Msg::unfinished_input, Msg::calculate_before_saving_rows_only,
+                         Msg::calculate, [this, commit] {
             calculate();
             if (!sheet_.edited) commit();
-        }, Msg::rows_only(), commit);
+        }, Msg::rows_only, commit);
     }
 
     void recreate(Image image, std::optional<CalcDocument::Target> sync = {}) {
@@ -3234,7 +3375,7 @@ private:
                 CalcDocument::recreate_document(next.target, image->bytes, published);
             if (!error.empty()) {
                 if (published && CalcDocument::current(next.target)) return [this, target = next.target, image, error] {
-                    dialog_->present(Msg::worksheet_published(), error, Msg::retry_sync(), [this, target, image] { recreate(image, target); });
+                    dialog_->present(Msg::worksheet_published, error, Msg::retry_sync, [this, target, image] { recreate(image, target); });
                 };
                 if (CalcDocument::observe(original.path).conflict(original) != CalcDocument::BindingConflict::Missing)
                     return [this] { compare(); };
@@ -3264,13 +3405,13 @@ private:
 
     void confirm_split(CalcDocument::LinkReview links, Image image) {
         if (!valid_image(image)) return;
-        auto title = Msg::hard_links(links.metadata.st_nlink);
-        dialog_->present(title, Msg::split_replaces_only_the_open(),
-            Msg::split_save(), [this, links = std::move(links), image]() mutable {
+        auto title = [count = links.metadata.st_nlink] { return Msg::hard_links(count); };
+        dialog_->present(title, Msg::split_replaces_only_the_open,
+            Msg::split_save, [this, links = std::move(links), image]() mutable {
                 links.state = CalcDocument::LinkReview::State::Approved;
                 auto target = links.target;
                 write_sheet(std::move(target), image, Approval::Binding, std::move(links));
-            }, Msg::save_copy_prompt(), [this, image] { save(true, image->after, true); });
+            }, Msg::save_copy_prompt, [this, image] { save(true, image->after, true); });
     }
 
     void write_sheet(CalcDocument::Target target, Image image, Approval approval = Approval::Binding,
@@ -3307,9 +3448,9 @@ private:
                 if (conflict) return compare();
                 if (!error.empty()) {
                     if (!published) return retry_output(image, error);
-                    return dialog_->present(Msg::save_not_confirmed(), Msg::file_published_but_sync_could() + target.path,
-                        Msg::retry_sync(), [this, target, image] { write_sheet(target, image, Approval::SyncOnly); },
-                        Msg::save_elsewhere_prompt(), [this, image] { choose_output(image); });
+                    return dialog_->present(Msg::save_not_confirmed, [target] { return Msg::file_published_but_sync_could() + target.path; },
+                        Msg::retry_sync, [this, target, image] { write_sheet(target, image, Approval::SyncOnly); },
+                        Msg::save_elsewhere_prompt, [this, image] { choose_output(image); });
                 }
                 recent_failed_ = !recorded;
                 pending_move_ = {};
@@ -3480,7 +3621,7 @@ private:
     std::shared_ptr<Button> paste_rows_{std::make_shared<Button>(Msg::paste_prompt())};
     bool pasting_{};
     std::vector<std::shared_ptr<Button>> keys_, tools_, row_tools_;
-    std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
+    std::shared_ptr<CalcDialog> dialog_{std::make_shared<CalcDialog>()};
     std::shared_ptr<FilePicker> picker_;
     std::shared_ptr<ReviewList> review_{std::make_shared<ReviewList>()};
     std::shared_ptr<CalcDocument::SheetImport> batch_;

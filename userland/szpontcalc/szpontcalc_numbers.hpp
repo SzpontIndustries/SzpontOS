@@ -28,12 +28,12 @@ using uint128_t = unsigned __int128;
 } // namespace ryu
 } // namespace
 
-inline bool polish_numbers() {
+inline bool polish_numbers(const SzpontUI::ThemeManager::Region &region = SzpontUI::ThemeManager::instance().region()) {
     for (auto key : {"LC_ALL", "LC_NUMERIC"}) {
         const char *value = std::getenv(key);
         if (value && *value) return is_polish(value);
     }
-    return is_polish(SzpontUI::ThemeManager::instance().region()->language);
+    return is_polish(region->language);
 }
 
 // Only arithmetic is regional. Annotations (including punctuation and
@@ -49,13 +49,16 @@ inline bool canonicalize(std::string &text, bool legacy = false) {
 }
 
 inline std::string display(std::string text, char separator = polish_numbers() ? ',' : '.') {
-    if (separator == ',') {
+    if (separator == ',')
         std::replace(text.begin(), std::find(text.begin(), text.end(), '#'), '.', ',');
-        // Comparison views also pass serialized expression/result pairs.
-        auto split = text.rfind(" = ");
-        if (split != text.npos) std::replace(text.begin() + split + 3, text.end(), '.', ',');
-    }
     return text;
+}
+
+// Only comparison rows contain a serialized result after the annotation.
+inline std::string display_pair(const std::string &row) {
+    auto split = row.rfind(" = ");
+    if (split == row.npos) return display(row);
+    return display(row.substr(0, split)) + " = " + display(row.substr(split + 3));
 }
 
 // A file dialect is explicit. Do not accept grouping or a second notation
