@@ -277,6 +277,46 @@ static ssize_t tmpfs_file_read(vfs_node_t *node, off_t offset, size_t size, void
     return (ssize_t)size;
 }
 
+/* Search [page, limit) in absolute page numbers, returning limit on a miss.
+ * A missing slot covers an entire hole, even when we start inside it. */
+static size_t tmpfs_find_range(const tmpfs_index_t *table, unsigned shift,
+                               size_t page, size_t limit, bool data) {
+    if (!table) return data ? limit : page;
+    size_t first = (page >> shift) & (TMPFS_SLOTS - 1);
+    for (size_t i = first; i < TMPFS_SLOTS && page < limit; ++i) {
+        const void *slot = table->slots[i];
+        if (slot && shift) {
+            size_t found = tmpfs_find_range(slot, shift - TMPFS_INDEX_BITS, page, limit, data);
+            if (found < limit) return found;
+        } else if ((slot != NULL) == data) {
+            return page;
+        }
+        page = ((page >> shift) + 1) << shift;
+    }
+    return limit;
+}
+
+static off_t tmpfs_seek_range(vfs_node_t *node, off_t offset, bool data) {
+    tmpfs_node_t *file = (tmpfs_node_t *)node;
+    if (!file || offset < 0) return -22;
+    spinlock_acquire(&file->lock);
+    size_t length = node->length;
+    off_t result = -6; /* ENXIO at or beyond EOF, or no more data. */
+    if ((size_t)offset < length) {
+        size_t limit = tmpfs_pages(length);
+        size_t page = (size_t)offset / PAGE_SIZE;
+        if (file->resident_pages == limit) {
+            result = data ? offset : (off_t)length;
+        } else {
+            size_t found = tmpfs_find_range(file->index, file->volume->root_shift, page, limit, data);
+            if (found < limit) result = found == page ? offset : (off_t)(found * PAGE_SIZE);
+            else if (!data) result = (off_t)length; /* Implicit hole at exact EOF. */
+        }
+    }
+    spinlock_release(&file->lock);
+    return result;
+}
+
 /* Caller holds the inode lock. No allocation under the volume lock. */
 static int tmpfs_reserve(tmpfs_node_t *file, size_t length) {
     size_t pages = tmpfs_pages(length);
@@ -848,6 +888,7 @@ static vfs_ops_t g_tmpfs_file_ops = {.read = tmpfs_file_read,
                                      .get_metadata = tmpfs_get_metadata, .set_times = tmpfs_set_times,
                                      .version = tmpfs_version,
                                      .write = tmpfs_file_write,
+                                     .seek_range = tmpfs_seek_range,
                                      .open = NULL,
                                       .close = tmpfs_release,
                                       .retain = tmpfs_retain,
