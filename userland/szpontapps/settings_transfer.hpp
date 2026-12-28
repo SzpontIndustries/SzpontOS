@@ -259,6 +259,18 @@ inline const char *decode(const std::string &bytes, const Draft &local, Draft &o
     return nullptr;
 }
 
+// A present, empty library is an undo point for the first import. Never
+// accept a legacy (absent) section as an equivalent checkpoint.
+inline std::string regional_checkpoint(const Draft &prior, const Regions::Library &library) {
+    auto bytes = encode(prior, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, library);
+    Draft checked;
+    Regions::Section restored;
+    if (decode(bytes, prior, checked, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &restored) ||
+        !restored || *restored != library) return {};
+    return bytes;
+}
+
 inline void copy_desktop(SzpontUI::Appearance &to, const SzpontUI::Appearance &from) {
     to.taskbar_align = from.taskbar_align;
     to.panel_height = from.panel_height;

@@ -15,6 +15,7 @@ inline constexpr size_t capacity = 256, record_limit = 384;
 inline constexpr size_t limit = marker.size() + 16 + capacity * (80 + record_limit);
 inline constexpr auto changed = "Regional profiles changed or unavailable. Refresh the preview.";
 inline constexpr auto failed = "Cannot save profiles. Check disk space and restore history.";
+inline constexpr auto invalid_target = "Choose a unique profile name (1–64 bytes).";
 
 // Keep the native checksum on every record. The outer checksum also protects
 // names, record boundaries and the distinction between absent and empty.
@@ -33,7 +34,7 @@ inline bool append(std::string &bytes, const Library &profiles) {
         Values check;
         uint64_t size = record.size();
         if (!SettingsPresets::valid_name(name) || !codec.text(name, 64) || size > record_limit ||
-            !RegionalProfiles::decode(record, check) || check != fields || !codec.number(size)) return false;
+            !RegionalProfiles::parse_record(record, check) || check != fields || !codec.number(size)) return false;
         codec.bytes += record;
     }
     if (!checksum(codec)) return false;
@@ -51,7 +52,7 @@ inline bool consume(std::string_view &tail, Section &out) {
         Values fields;
         if (!codec.text(name, 64) || !SettingsPresets::valid_name(name) || !codec.number(size) ||
             size > record_limit || size > codec.bytes.size() - codec.pos ||
-            !RegionalProfiles::decode(codec.bytes.substr(codec.pos, size), fields) ||
+            !RegionalProfiles::parse_record(codec.bytes.substr(codec.pos, size), fields) ||
             !profiles.emplace(name, std::move(fields)).second) return false;
         codec.pos += size;
     }
@@ -126,8 +127,10 @@ struct Batch {
             }
             if (!temp.base.filesystem && settings_matches(path.c_str(), &e.staged)) continue;
             Values fields;
+            // Availability was checked before commit. Missing resources after
+            // a reboot must not strand a partially published library.
             if (!settings_matches(path.c_str(), &e.old) || (!e.remove &&
-                (!session_same_version(&temp.base, &e.staged) || !RegionalProfiles::decode(temp.data, fields)))) return false;
+                (!session_same_version(&temp.base, &e.staged) || !RegionalProfiles::parse_record(temp.data, fields)))) return false;
             pending.push_back(i);
         }
         for (auto i : pending) {
@@ -180,7 +183,7 @@ struct Snapshot {
         profiles.clear();
         files.clear();
         for (auto &name : names)
-            if (!store.read(name, files[name]) || !RegionalProfiles::decode(files[name].data, profiles[name])) return false;
+            if (!store.read(name, files[name]) || !RegionalProfiles::parse_record(files[name].data, profiles[name])) return false;
         return matches();
     }
 };
@@ -190,15 +193,23 @@ struct Plan {
     struct Row {
         std::string name, target;
         bool include{}, remove{};
+        unsigned missing{};
     };
     std::vector<Row> rows;
 
     bool preview(const Library &source, bool local) {
         if (!base.capture()) return false;
-        for (auto &[name, values] : source) rows.push_back({name, name});
+        rows.clear();
+        for (auto &[name, values] : source)
+            rows.push_back({name, name, false, false, RegionalProfiles::unavailable(values)});
         if (local) for (auto &[name, values] : base.profiles)
             if (!source.count(name)) rows.push_back({name, name, false, true});
         return true;
+    }
+    bool free_target(const Row &row, const std::string &name, const Library &source) const {
+        return SettingsPresets::valid_name(name) && !base.profiles.count(name) &&
+            (name == row.name || !source.count(name)) && std::none_of(rows.begin(), rows.end(),
+                [&](const Row &other) { return &other != &row && other.include && other.target == name; });
     }
     std::string alternate(const std::string &name, const Library &source) const {
         for (int i = 2;; ++i) {
@@ -219,6 +230,8 @@ struct Plan {
         size_t total = base.files.size();
         file_version_t absent{};
         for (auto &row : rows) if (row.include) {
+            if (row.missing) return changed;
+            if (row.target != row.name && (row.remove || !free_target(row, row.target, profiles))) return invalid_target;
             Batch::Edit edit{row.target};
             auto old = base.files.find(row.target);
             if (old != base.files.end()) edit.old = old->second.base;
@@ -251,7 +264,7 @@ struct Plan {
         if (!settings_sync(batch.log.c_str())) return failed;
         struct Guard {
             const Batch &batch;
-            const Store &store;
+            Store &store;
             const Snapshot &base;
             const FileSnapshot &source;
         } guard{batch, store, base, source};
@@ -266,7 +279,13 @@ struct Plan {
                 if (!Batch::read(g.batch.stage(i), file, record_limit) || !file.matches(e.staged) ||
                     settings_hash(file.data.data(), file.data.size()) != e.hash || !RegionalProfiles::decode(file.data, fields)) return 0;
             }
-            return g.base.matches(true) && g.source.matches(g.source.base);
+            // Staging advances the directory generation. Compare membership
+            // under that new generation as well as all prior file versions.
+            std::vector<std::string> names;
+            return !szpont_lversion(g.base.root.c_str(), &g.store.generation) &&
+                session_same_object(&g.base.directory, &g.store.generation) && g.store.list(names) &&
+                names.size() == g.base.files.size() && g.base.matches(true) &&
+                g.source.matches(g.source.base) && g.store.current(g.store.generation);
         };
         batch.ready = true;
         if (!batch.save(before, &guard)) return failed;

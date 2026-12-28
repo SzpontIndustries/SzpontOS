@@ -7031,62 +7031,73 @@ private:
 
     Regions::Snapshot region_export_;
     std::set<std::string> region_marks_;
+    std::set<std::string> region_unavailable_;
     Regions::Section backup_regions_;
     std::optional<Regions::Plan> region_import_;
     std::shared_ptr<Switch> export_regions_{std::make_shared<Switch>("", false)};
     std::shared_ptr<ListBox> export_region_list_{std::make_shared<ListBox>()};
     std::shared_ptr<ListBox> import_region_list_{std::make_shared<ListBox>()};
     std::shared_ptr<ListBox> import_region_details_{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> region_add_, region_overwrite_;
+    std::shared_ptr<Button> region_add_, region_overwrite_, region_revert_;
+    std::shared_ptr<TextBox> region_target_{std::make_shared<TextBox>()};
 
     void show_region_export(int index) {
         std::vector<ListEntry> rows;
         for (auto &[name, fields] : region_export_.profiles) {
             std::string text;
             for (auto &field : fields) text += (text.empty() ? "" : " · ") + field;
-            rows.push_back({tr(region_marks_.count(name) ? "Included" : "Excluded") + " · " + name, text, {}});
+            auto state = region_unavailable_.count(name) ? "Unavailable" : region_marks_.count(name) ? "Included" : "Excluded";
+            rows.push_back({tr(state) + " · " + name, text, {}});
         }
         export_region_list_->set_entries(std::move(rows));
         export_region_list_->set_selected(index, false);
     }
     void reset_region_export(bool enabled) {
         region_marks_.clear();
+        region_unavailable_.clear();
         if (enabled && (!region_export_.capture() || region_export_.profiles.empty())) {
             enabled = false;
             set_status(tr("No readable regional profiles."), true);
         }
         if (!enabled) region_export_ = {};
+        for (const auto &[name, fields] : region_export_.profiles)
+            if (RegionalProfiles::unavailable(fields)) region_unavailable_.insert(name);
         export_regions_->set_checked(enabled, false);
         show_region_export(enabled ? 0 : -1);
     }
     void select_region_import(size_t index) {
         std::vector<ListEntry> details;
         bool valid = region_import_ && index < region_import_->rows.size();
-        bool collision = false, remove = false;
+        bool collision = false, remove = false, available = false;
+        region_target_->clear();
         if (valid) {
             auto &row = region_import_->rows[index];
             auto &existing = region_import_->base.profiles;
             collision = existing.count(row.name);
             remove = row.remove;
+            available = !row.missing;
+            if (available && !remove && row.target != row.name) region_target_->set_text(row.target);
             auto labels = current_preset().fields();
             for (int i = 0; i < RegionalProfiles::count; ++i) {
                 auto before = collision ? existing.at(row.name)[i] : "—";
                 auto after = remove ? "—" : backup_regions_->at(row.name)[i];
-                details.push_back({tr(labels[i].label), before + " → " + after, {}});
+                auto label = tr(labels[i].label);
+                if (row.missing & (1u << i)) label += " · " + tr("Unavailable");
+                details.push_back({label, before + " → " + after, {}});
             }
         }
         import_region_details_->set_entries(std::move(details));
         region_add_->set_text(tr(collision ? "Keep both" : "Include"));
-        region_add_->set_enabled(valid && !remove);
+        region_add_->set_enabled(available && !remove);
         region_overwrite_->set_text(tr(remove ? "Delete" : "Replace"));
-        region_overwrite_->set_enabled(collision);
+        region_overwrite_->set_enabled(available && collision);
     }
     void show_region_import(int index) {
         std::vector<ListEntry> rows;
         if (region_import_) for (auto &row : region_import_->rows) {
             auto &existing = region_import_->base.profiles;
             bool collision = existing.count(row.name);
-            auto label = !row.include ? "Excluded" : row.remove ? "Delete" : row.name != row.target ? "Keep both" :
+            auto label = row.missing ? "Unavailable" : !row.include ? "Excluded" : row.remove ? "Delete" : row.name != row.target ? "Keep both" :
                          collision ? "Replace" : "Included";
             auto info = row.remove ? "Absent from restore point" : !collision ? "New profile" :
                 existing.at(row.name) == backup_regions_->at(row.name) ? "Identical profile" : "Same name";
@@ -7102,16 +7113,38 @@ private:
         region_import_.reset();
         if (backup_regions_ && preset_file_.matches(preset_file_.base) &&
             !region_import_.emplace().preview(*backup_regions_, history_local_.has_value())) region_import_.reset();
+        region_revert_->set_enabled(region_import_ && history_local_);
         show_region_import(0);
+    }
+    void select_region_checkpoint() {
+        if (!history_local_ || !region_import_ || !backup_regions_) return;
+        auto &existing = region_import_->base.profiles;
+        for (const auto &row : region_import_->rows)
+            if (row.missing && (!existing.count(row.name) || existing.at(row.name) != backup_regions_->at(row.name)))
+                return set_status(tr("Some profiles are unavailable. Select profiles individually."), true);
+        for (auto &row : region_import_->rows) {
+            row.target = row.name;
+            row.include = row.remove || !existing.count(row.name) || existing.at(row.name) != backup_regions_->at(row.name);
+        }
+        show_region_import(0);
+        set_status(tr("Review replacements and deletions before restoring the library."));
     }
     void mark_region(bool include, bool replace) {
         size_t i = import_region_list_->selected();
         if (!region_import_ || i >= region_import_->rows.size()) return;
         auto &row = region_import_->rows[i];
+        if (include && row.missing) return set_status(tr("Invalid or unavailable"), true);
+        auto target = row.name;
+        if (include && !replace) {
+            if (row.remove) return;
+            if (!region_target_->text().empty()) target = region_target_->text();
+            else if (region_import_->base.profiles.count(row.name))
+                target = region_import_->alternate(row.name, *backup_regions_);
+            if (!region_import_->free_target(row, target, *backup_regions_))
+                return set_status(tr(Regions::invalid_target), true);
+        }
         row.include = include;
-        row.target = row.name;
-        if (include && !replace && region_import_->base.profiles.count(row.name))
-            row.target = region_import_->alternate(row.name, *backup_regions_);
+        row.target = std::move(target);
         show_region_import(i);
     }
     void apply_region_import(bool confirmed) {
@@ -7127,23 +7160,29 @@ private:
                 tr("Apply"), [this] { apply_region_import(true); });
         }
         auto checkpoint = [&] {
-            SettingsPresets::Draft prior{saved_region_, displayed_app_, saved_terminal_}, checked;
+            SettingsPresets::Draft prior{saved_region_, displayed_app_, saved_terminal_};
             SettingsHistory::Local local;
             local.shell = prior.term.shell;
             if (!SettingsTransfer::artwork(prior.look.wallpaper)) local.wallpaper = prior.look.wallpaper;
             auto &base = region_import_->base;
-            auto bytes = SettingsTransfer::encode(prior, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, base.profiles);
+            auto bytes = SettingsTransfer::regional_checkpoint(prior, base.profiles);
             SettingsHistory::Store history;
-            bool ready = !SettingsTransfer::decode(bytes, prior, checked) &&
+            bool ready = !bytes.empty() &&
                 history.stage(local, bytes, nullptr, nullptr, nullptr, nullptr, nullptr, &base, &preset_file_) &&
                 history.ready() && preset_file_.matches(preset_file_.base) && base.matches();
             return history.finish(ready) && ready;
         };
         auto error = region_import_->apply(preset_file_, *backup_regions_, checkpoint);
-        if (!error) reset_region_export(false);
+        if (!error) {
+            reset_region_export(false);
+            for (const auto &row : region_import_->rows) if (row.include && !row.remove) {
+                region_name_ = row.target;
+                break;
+            }
+        }
         refresh_history();
         refresh_region_import();
-        set_status(tr(error ? error : "Regional profiles saved."), !!error);
+        set_status(tr(error ? error : "Profiles saved. Use Restore points to undo or Regional profiles to activate."), !!error);
     }
 
     Sets::Snapshot set_export_;
@@ -7331,6 +7370,7 @@ private:
             size_t i = export_region_list_->selected();
             if (i >= region_export_.profiles.size()) return;
             auto &name = std::next(region_export_.profiles.begin(), i)->first;
+            if (region_unavailable_.count(name)) return set_status(tr("Invalid or unavailable"), true);
             if (!region_marks_.erase(name)) region_marks_.insert(name);
             show_region_export(i);
         });
@@ -7419,6 +7459,7 @@ private:
         regional->add_full_widget(import_region_list_, 156);
         import_region_list_->on_selected.connect([this](int i) { select_region_import(i); });
         regional->add_full_widget(import_region_details_, 204);
+        regional->add_row("Import as", "Include or Keep both: leave blank for automatic naming", region_target_);
         region_add_ = button("Include");
         region_overwrite_ = button("Replace");
         auto skip_region = button("Skip"), save_regions = button("Restore regional profiles"), reload_regions = button("Refresh");
@@ -7428,7 +7469,13 @@ private:
         reload_regions->on_click.connect([this] { refresh_region_import(); });
         save_regions->on_click.connect([this] { apply_region_import(false); });
         regional->add_full_widget(dir_actions({region_add_, region_overwrite_, skip_region}), 38);
+        region_revert_ = button("Select all library changes from restore point");
+        region_revert_->on_click.connect([this] { select_region_checkpoint(); });
+        regional->add_full_widget(region_revert_, 38);
         regional->add_full_widget(dir_actions({reload_regions, save_regions}), 38);
+        auto review_region = button("Review saved profiles for activation");
+        review_region->on_click.connect([this] { select_tab(region_tab_); });
+        regional->add_full_widget(review_region, 38);
         page->add_card(regional);
         refresh_region_import();
         auto sets = std::make_shared<SectionCard>("FilePicker document sets", "Unavailable paths are kept for repair without approval. Apply sets separately.");

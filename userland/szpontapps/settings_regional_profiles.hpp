@@ -74,7 +74,9 @@ inline bool merge(const Values &fields, unsigned selected, session_settings_t &s
     return profile_parse(&proposed, &session);
 }
 
-inline bool decode(const std::string &bytes, Values &out) {
+// A portable record can outlive the installation that supplied its resources.
+// Check its canonical wire representation without probing the local catalogs.
+inline bool parse_record(const std::string &bytes, Values &out) {
     auto pos = bytes.find('\n');
     Values fields;
     for (auto &field : fields) {
@@ -84,13 +86,45 @@ inline bool decode(const std::string &bytes, Values &out) {
         field = bytes.substr(pos + 1, end - pos - 1);
         pos = end;
     }
-    auto session = session_settings(0);
-    if (!merge(fields, ~0u, session) || encode(values(session)) != bytes) return false;
-    // The session parser restricts the layout ID; the installed XKB data
-    // can still be missing on the receiving machine.
-    auto symbols = std::string("/usr/share/X11/xkb/symbols/") + session_layout(&session);
-    struct stat st{};
-    if (stat(symbols.c_str(), &st) || !S_ISREG(st.st_mode) || !st.st_size || access(symbols.c_str(), R_OK)) return false;
+    auto number = [&](int index, int low, int high) {
+        const auto &s = fields[index];
+        if (s.empty() || s.size() > 6 || (s.size() > 1 && s.front() == '0') ||
+            s.find_first_not_of("0123456789") != s.npos) return false;
+        int n = atoi(s.c_str());
+        return n >= low && n <= high;
+    };
+    const auto &zone = fields[PROFILE_ZONE];
+    constexpr auto letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+-";
+    auto token = [&](int index, size_t max, const std::string &extra) {
+        const auto &s = fields[index];
+        return !s.empty() && s.size() <= max && s.find_first_not_of(letters + extra) == s.npos;
+    };
+    if (!token(PROFILE_LANGUAGE, 26, ".@") || !token(PROFILE_LAYOUT, 12, "") ||
+        (zone != ":/etc/localtime" && (!token(PROFILE_ZONE, 47, "/") || zone.front() == '/' ||
+         zone.back() == '/' || zone.find("//") != zone.npos)) ||
+        !number(PROFILE_REPEAT, 0, 1) || !number(PROFILE_DELAY, SESSION_DELAY_MIN, SESSION_DELAY_MAX) ||
+        !number(PROFILE_RATE, SESSION_RATE_MIN, SESSION_RATE_MAX) || encode(fields) != bytes) return false;
+    out = std::move(fields);
+    return true;
+}
+
+inline unsigned unavailable(const Values &fields) {
+    session_settings_t session{};
+    unsigned missing = 0;
+    for (int i : {PROFILE_LANGUAGE, PROFILE_LAYOUT, PROFILE_ZONE})
+        if (!session_setting(&session, profile_keys[i], fields[i].c_str())) missing |= 1u << i;
+    if (!(missing & (1u << PROFILE_LAYOUT))) {
+        auto symbols = std::string("/usr/share/X11/xkb/symbols/") + session_layout(&session);
+        struct stat st{};
+        if (stat(symbols.c_str(), &st) || !S_ISREG(st.st_mode) || !st.st_size || access(symbols.c_str(), R_OK))
+            missing |= 1u << PROFILE_LAYOUT;
+    }
+    return missing;
+}
+
+inline bool decode(const std::string &bytes, Values &out) {
+    Values fields;
+    if (!parse_record(bytes, fields) || unavailable(fields)) return false;
     out = std::move(fields);
     return true;
 }
