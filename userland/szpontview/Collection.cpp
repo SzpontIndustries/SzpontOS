@@ -407,6 +407,12 @@ struct ImageViewerWindow::CollectionJournal {
             if (store(pending, candidate.bytes, prepared) != ProfileSave::Saved) return EIO;
         }
         candidate.token = prepared;
+        // Bind the pending decision to the prepared inode before an intent
+        // can make it visible, including a crash inside store(guard, ...).
+        if (task.original) {
+            task.recovery_error = task.persist(true);
+            if (task.recovery_error) return EIO;
+        }
         task.action = ProfileTask::Action::Verify;
         auto result = store(guard, encode(), record);
         if (result == ProfileSave::Conflict) return EEXIST;
@@ -499,6 +505,20 @@ int ImageViewerWindow::ProfileTask::scan() {
 // Only the executor touches the profile. Keep the staged inode as well as the
 // serialized nonce: even a byte-for-byte replacement is a different version.
 int ImageViewerWindow::ProfileTask::run() {
+    int result = execute();
+    if (action == Action::Read || clear || operation == Library::Rename) return result;
+    if (result == EEXIST && !original && !recovery) recovery_error = persist(false);
+    if (!result && recovery) {
+        action = Action::Sync;
+        if (recovery->remove()) {
+            message = "Published; retry recovery cleanup";
+            return EIO;
+        }
+    }
+    return result;
+}
+
+int ImageViewerWindow::ProfileTask::execute() {
     const bool writing = action == Action::Save || action == Action::Clear;
     const bool named = operation != Library::Legacy;
     auto &target = session->named;
@@ -656,9 +676,10 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
             return;
         }
         pending_profile_ = task;
-        if (error == EEXIST) {
+        if (error == EEXIST || task->recovery_error) {
             task->conflict = true;
-            profile_error_ = "Collection changed · Resume to review";
+            profile_error_ = task->recovery_error ? "Recovery write failed · free space and retry Resume" :
+                             "Collection changed · Resume to review";
             if (!closing_ && !refresh_blocked()) resolve_profile(false);
         } else if (task->action == Action::Sync) profile_error_ = "List published; Resume to retry folder sync";
         else if (task->action == Action::Verify) profile_error_ = "Publication uncertain; Resume to verify";
@@ -741,12 +762,31 @@ void ImageViewerWindow::resolve_profile(bool closing) {
             pending_profile_.reset();
             profile_error_.clear();
             closing_ = closing;
-        }, closing ? "Close anyway" : "Discard request", [this, closing] {
-            pending_profile_.reset();
-            profile_error_.clear();
-            if (closing) close();
-            else update();
+        }, closing && !pending_profile_->recovery ? "Close anyway" : "Discard request", [this, closing] {
+            discard_profile(closing);
         });
+}
+
+void ImageViewerWindow::discard_profile(bool closing) {
+    auto request = pending_profile_;
+    if (!request || profile_busy_) return;
+    auto finish = [this, request, closing](int error) {
+        profile_busy_ = false;
+        if (request != pending_profile_) return;
+        if (error) {
+            profile_error_ = "Cannot remove recovery record · Resume to retry";
+            update();
+            return;
+        }
+        pending_profile_.reset();
+        profile_error_.clear();
+        if (closing) close();
+        else update();
+    };
+    if (!request->recovery) return finish(0);
+    dispatch([request] { return request->recovery->remove(); }, finish);
+    profile_busy_ = true;
+    update();
 }
 
 struct ImageViewerWindow::ConflictWindow : Window {
@@ -773,7 +813,11 @@ struct ImageViewerWindow::ConflictWindow : Window {
         auto &review = *probe->review;
         const auto &disk = review.disk;
         auto title = review.legacy ? std::string("Resume list") : review.name;
-        place(std::make_shared<Label>((pending->review ? "Library changed again · " : "Save conflict · ") + title), 12, 4, 676);
+        bool stale = local->restored && (review.legacy ? !exact(local->base->token, review.legacy->token) :
+                     review.slot >= 0 && !exact(local->session->named.version, review.versions.at(review.slot)));
+        const char *heading = pending->review ? "Library changed again · " : stale ? "Original version changed · " :
+                              local->restored ? "Recovered save · " : "Save conflict · ";
+        place(std::make_shared<Label>(heading + title), 12, 4, 676);
         auto column = [&](int x, std::string title, const Session &session, const Files &files) {
             place(std::make_shared<Label>(title), x, 40, 332);
             auto zoom = session.view.fit ? "Fit" : std::to_string(int(session.view.zoom * 100)) + "%";
@@ -798,7 +842,9 @@ struct ImageViewerWindow::ConflictWindow : Window {
         name->set_text(title.size() + 5 <= name_limit ? title + " copy" : "");
         place(name, 124, 268, 564);
         place(hint, 12, 304, 676);
-        hint->set_text("Save & open disk saves your copy first. Later keeps this save pending.");
+        hint->set_text(pending->recovery_error ? "Recovery failed: check free space and permissions. Local copy kept in memory." :
+                       local->restored ? "Recovered local save. Review the current disk version before replacing." :
+                       "Save & open disk saves your copy first. Later keeps this save pending.");
         button(review.closing ? "Save copy & close" : "Save copy", 12, 346, 186, [this] { choose(false, false); });
         if (disk) {
             button("Save & open disk", 206, 346, 186, [this] { choose(false, true); });
@@ -810,11 +856,16 @@ struct ImageViewerWindow::ConflictWindow : Window {
             viewer.confirm_->present("Discard pending collection save?", "The local snapshot will be released. Images stay on disk.",
                 "Discard", [owner = &viewer, request = pending, closing = probe->review->closing] {
                     if (owner->pending_profile_ != request) return;
-                    owner->pending_profile_.reset();
-                    owner->profile_error_.clear();
-                    owner->update();
-                    if (closing) owner->close();
+                    owner->discard_profile(closing);
                 });
+        });
+        if (local->restored && !review.closing) button("Open local", 206, 402, 186, [this] {
+            if (viewer.pending_profile_ != pending || viewer.profile_busy_ || viewer.refresh_blocked()) return;
+            auto session = std::make_shared<Session>(*local->session);
+            session->named.slot = temporary_selection;
+            session->lease = 0;
+            close();
+            viewer.start_open(session->files[session->active].path, {}, 0, OpenMode::Inspect, 0, 0, {}, nullptr, false, session);
         });
         set_focused_widget(name.get());
     }
@@ -836,6 +887,7 @@ struct ImageViewerWindow::ConflictWindow : Window {
         // request survives repeated conflicts, including a racing Save copy.
         auto task = std::make_shared<ProfileTask>();
         task->original = local;
+        task->recovery = pending->recovery;
         task->review = review;
         task->open_disk = open;
         task->action = ProfileTask::Action::Save;
@@ -881,22 +933,32 @@ void ImageViewerWindow::review_profile(bool closing) try {
         review.slot = local->operation == Library::Create ? -1 : local->session->named.slot;
         review.name = local->session->named.name;
     }
-    dispatch([probe] { return probe->run(); }, [this, pending, probe](int error) {
+    dispatch([probe, pending] {
+        // A failed publication checkpoint still has its earlier decision
+        // record. Keep the error visible until the user retries the save.
+        if (pending->recovery_error) {
+            if (!pending->recovery || pending->recovery->newest == Recovery::none)
+                pending->recovery_error = pending->persist(false);
+            else if (!pending->original) pending->recovery_error = pending->recovery->settle();
+        }
+        return probe->run();
+    }, [this, pending, probe](int error) {
         profile_busy_ = false;
         probe->review->closing |= closing_;
         closing_ = false;
         update();
         if (pending_profile_ != pending || refresh_blocked()) return;
+        profile_error_ = pending->recovery_error ? "Recovery failed · check space and permissions; retry Resume" :
+                         "Collection pending · Resume to review";
         if (error) {
-            confirm_->present("Cannot review collection", "The local snapshot is still pending.", "Retry",
+            confirm_->present("Cannot review collection", pending->recovery_error ?
+                "Recovery failed. Check free space and permissions. Local snapshot kept in memory." :
+                "The local snapshot is still pending.", "Retry",
                 [this, pending, closing = probe->review->closing] {
                     if (pending_profile_ == pending) review_profile(closing);
                 }, "Discard request", [this, pending, closing = probe->review->closing] {
                     if (pending_profile_ != pending) return;
-                    pending_profile_.reset();
-                    profile_error_.clear();
-                    if (closing) close();
-                    else update();
+                    discard_profile(closing);
                 });
             return;
         }
@@ -1674,11 +1736,11 @@ ImageViewerWindow::Recovery::~Recovery() {
 }
 
 // The lease lives on a stable sibling, never on the inode replaced by rename.
-bool ImageViewerWindow::Recovery::acquire(unsigned slot, bool create, bool collection) {
+bool ImageViewerWindow::Recovery::acquire(unsigned slot, bool create, bool collection, bool conflict) {
     root = ProfileIO::profile_directory();
     if (root.empty()) return false;
     root += "/" + profile_name() + "-recovery";
-    leaf = (collection ? "collection-" : "image-") + std::to_string(slot);
+    leaf = (conflict ? "conflict-" : collection ? "collection-" : "image-") + std::to_string(slot);
     if (root.size() + leaf.size() + 8 >= 256 || (create && !ProfileIO::make_directory(root))) return false;
     directory = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat st{};
@@ -1982,6 +2044,12 @@ int ImageViewerWindow::Checkpoint::run() {
     std::string metadata;
     size_t pixel_length = 0;
     if (int error = collection ? encode_collection(metadata) : encode_image(metadata, pixel_length)) return error;
+    return r.store(metadata, generation, pixel_length ? document->original.rgba.get() : nullptr, pixel_length);
+}
+
+int ImageViewerWindow::Recovery::store(const std::string &metadata, uint64_t generation,
+                                       const unsigned char *pixels, size_t pixel_length) {
+    auto &r = *this;
 
     // The previous winner has passed both barriers. Only older verified
     // generations can now be reclaimed. Never overwrite an occupied name.
@@ -2002,7 +2070,7 @@ int ImageViewerWindow::Checkpoint::run() {
     int fd = openat(r.directory, r.name(stage).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return errno;
     int error = transfer(fd, metadata.c_str(), metadata.size());
-    if (!error && pixel_length) error = transfer(fd, static_cast<const unsigned char *>(document->original.rgba.get()), pixel_length);
+    if (!error && pixel_length) error = transfer(fd, pixels, pixel_length);
     const bool complete = !error;
     if (complete && fsync(fd)) error = errno;
     auto &staged = r.files[stage];
@@ -2011,7 +2079,7 @@ int ImageViewerWindow::Checkpoint::run() {
     if (!known || !complete) {
         // A short write can itself fill the volume. Release only our own
         // pinned stage; the previous winner is still the recovery baseline.
-        if (known && collection) {
+        if (known && !pixel_length) {
             staged.generation = generation;
             if (!r.commit(stage)) r.settle();
         }
@@ -2173,7 +2241,160 @@ bool ImageViewerWindow::Recovery::read(Document &doc, bool pixels) {
     return true;
 }
 
+// SVP1 always contains the original save, never authority to replace a slot.
+// A second generation can additionally identify an attempted publication.
+int ImageViewerWindow::ProfileTask::persist(bool publishing) {
+    if (!recovery) {
+        for (unsigned slot = 0; slot < slots; ++slot) {
+            auto record = std::make_shared<Recovery>();
+            if (!record->acquire(slot, true, false, true)) continue;
+            recovery = std::move(record);
+            break;
+        }
+        if (!recovery) return ENOSPC;
+    }
+    auto &r = *recovery;
+    if (int error = r.settle()) return error;
+    uint64_t next = r.newest == Recovery::none ? 1 : r.files[r.newest].generation + 1;
+    if (!next || next == UINT64_MAX) return EOVERFLOW;
+    const auto &local = original ? *original : *this;
+    const auto &source = *local.session;
+    Session snapshot;
+    snapshot.active = source.active;
+    snapshot.view = source.view;
+    snapshot.lease = r.lease;
+    snapshot.draft.record = recovery; // Keep full edit histories like a collection draft.
+    std::string payload;
+    const auto &files = local.selection ? *local.selection : source.files;
+    if (files.empty() || !snapshot.encode(payload, &files)) return EINVAL;
+    std::string bytes("SVP1");
+    auto put = [&](const auto &v) { bytes.append(reinterpret_cast<const char *>(&v), sizeof v); };
+    auto token = [&](const file_version_t &v) { put(v.filesystem); put(v.inode); put(v.generation); put(v.changes); };
+    bool legacy = local.operation == Library::Legacy;
+    put(next);
+    put(int32_t(legacy ? -1 : local.operation == Library::Create ? temporary_selection : source.named.slot));
+    token(legacy && local.base ? local.base->token : source.named.version);
+    put(uint8_t(local.repair));
+    put(int32_t(!publishing || operation == Library::Legacy ? -1 : session->named.slot));
+    token(publishing ? candidate->token : file_version_t{});
+    put(publishing ? checksum(candidate->bytes, candidate->bytes.size()) : uint32_t{});
+    put(uint8_t(legacy ? 0 : source.named.name.size()));
+    if (!legacy) bytes += source.named.name;
+    size_t bitmap = bytes.size();
+    bytes.resize(bitmap + max_files / 8);
+    for (auto index : source.skipped)
+        if (index < files.size()) bytes[bitmap + index / 8] |= 1u << (index % 8);
+    bytes += payload;
+    put(checksum(bytes, bytes.size()));
+    return r.store(bytes, next);
+}
+
+int ImageViewerWindow::ProfileTask::restore(const std::shared_ptr<Recovery> &record) {
+    auto &r = *record;
+    if (!r.lease || !r.attached()) return EINVAL;
+    int32_t destination = -1;
+    file_version_t prepared{};
+    uint32_t expected{};
+    bool ambiguous = false;
+    for (int i = 0; i < Recovery::none; ++i) {
+        auto &artifact = r.files[i];
+        if (!artifact.version.filesystem) continue;
+        Handle file{openat(r.directory, r.name(i).c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+        struct stat st{};
+        file_version_t actual{};
+        if (!private_file(file.fd) || fstat(file.fd, &st) || st.st_size < 8 || st.st_size > off_t(max_draft + 1024)) continue;
+        std::string bytes(st.st_size, 0);
+        if (transfer(file.fd, bytes.data(), bytes.size()) || fversion(file.fd, &actual) ||
+            !exact(actual, artifact.version) || bytes.compare(0, 4, "SVP1")) continue;
+        size_t pos = 4, end = bytes.size() - 4;
+        uint32_t crc;
+        memcpy(&crc, bytes.data() + end, 4);
+        if (crc != checksum(bytes, end)) continue;
+        auto get = [&](auto &v) {
+            if (sizeof v > end - pos) return false;
+            memcpy(&v, bytes.data() + pos, sizeof v);
+            pos += sizeof v;
+            return true;
+        };
+        auto token = [&](file_version_t &v) {
+            return get(v.filesystem) && get(v.inode) && get(v.generation) && get(v.changes);
+        };
+        uint64_t sequence;
+        int32_t slot, target;
+        uint8_t repairing, length;
+        file_version_t version{}, installed{};
+        uint32_t digest;
+        if (!get(sequence) || !sequence || sequence == UINT64_MAX || !get(slot) || slot < temporary_selection ||
+            slot >= library_slots || !token(version) || !get(repairing) || repairing > 1 || !get(target) ||
+            target < -1 || target >= library_slots || !token(installed) || !get(digest) || !get(length) ||
+            length > name_limit || length + max_files / 8 > end - pos) continue;
+        auto label = bytes.substr(pos, length);
+        if (slot == -1 ? !label.empty() : !valid_name(label)) continue;
+        pos += length;
+        auto bitmap = pos;
+        pos += max_files / 8;
+        Session decoded;
+        if (!decoded.decode(bytes.substr(pos, end - pos), true) || decoded.damaged_edits ||
+            decoded.files.empty() || decoded.lease != r.lease) continue;
+        for (size_t j = 0; j < decoded.files.size(); ++j)
+            if (bytes[bitmap + j / 8] & (1u << (j % 8))) decoded.skipped.insert(j);
+        artifact.generation = sequence;
+        if (r.newest != Recovery::none && sequence == r.files[r.newest].generation) ambiguous = true;
+        if (r.newest != Recovery::none && sequence <= r.files[r.newest].generation) continue;
+        r.newest = i;
+        ambiguous = false;
+        operation = slot == -1 ? Library::Legacy : slot == temporary_selection ? Library::Create : Library::Update;
+        if (slot == -1) base = std::make_shared<ProfileVersion>(ProfileVersion{{}, version});
+        decoded.named = {std::max(-1, slot), label, version};
+        decoded.lease = 0;
+        *session = std::move(decoded);
+        repair = repairing;
+        prepared = installed;
+        destination = target;
+        expected = digest;
+    }
+    if (r.newest == Recovery::none || ambiguous) return EINVAL;
+    r.dirty = r.sync_file = true;
+    if (int error = r.settle()) return error;
+    if (prepared.filesystem) {
+        // Settle the shared intent first. Never replay a copy or a replace
+        // from this record, even when the destination has changed again.
+        CollectionJournal journal;
+        if (int error = journal.recover(true)) return error;
+        ProfileIO::ProfileFile file(destination < 0 ? profile_name() : slot_name(destination));
+        auto state = file.open_locked(false);
+        bool published = false;
+        if (state == ProfileRead::Loaded) state = file.snapshot([&](int fd, const std::string &path) {
+            file_version_t now{};
+            if (fversion(fd, &now)) return false;
+            if (!exact(now, prepared)) return true;
+            std::string bytes;
+            published = load_bytes(fd, bytes, destination >= 0) && !bytes.empty() &&
+                        checksum(bytes, bytes.size()) == expected && sync_parent_directory(path);
+            return published;
+        });
+        if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return EIO;
+        if (published) return r.remove();
+    }
+    recovery = record;
+    conflict = restored = true;
+    action = Action::Save;
+    return 0;
+}
+
 int ImageViewerWindow::RecoverySearch::run() {
+    if (!slot) for (unsigned index = 0; index < slots; ++index) {
+        auto lease = std::make_shared<Recovery>();
+        if (!lease->acquire(index, false, false, true)) continue;
+        auto task = std::make_shared<ProfileTask>();
+        int error = task->restore(lease);
+        if (error == EINVAL) { unverified = true; continue; }
+        if (error) return error;
+        if (!task->conflict) continue;
+        conflict = std::move(task);
+        record = std::move(lease);
+        return 0;
+    }
     for (; slot < 2 * slots; ++slot) {
         auto candidate = std::make_shared<Recovery>();
         if (candidate->acquire(slot % slots, false, slot < slots)) {
@@ -2204,7 +2425,8 @@ void ImageViewerWindow::review_recovery(bool startup, unsigned first, RecoveryWi
             profile_busy_ = false;
             update();
             if (closing_) return;
-            if (error) { fail("recovery", "Cannot check recovery storage; retry Resume"); return; }
+            if (error) { fail("recovery", "Cannot verify or sync recovery storage; retry Resume"); return; }
+            if (search->unverified) profile_error_ = "Unverified conflict records kept for later";
             if (separate) {
                 if (!search->record) return;
                 auto viewer = separate();
@@ -2226,6 +2448,15 @@ void ImageViewerWindow::review_recovery(bool startup, unsigned first, RecoveryWi
 
 void ImageViewerWindow::inspect_recovery(const std::shared_ptr<RecoverySearch> &search, bool startup) {
     if (!worker_available()) { fail("recovery", "Image worker unavailable"); return; }
+    if (search->conflict) {
+        if (pending_profile_) return;
+        if (startup && !profile_base_) read_profile(false);
+        pending_profile_ = search->conflict;
+        pending_profile_->ticket = worker_ticket();
+        pending_profile_->revision = worker_revision();
+        profile_error_ = "Recovered collection conflict · Resume to review";
+        return review_profile(false);
+    }
     auto label = std::make_shared<std::string>();
     dispatch([search, label] {
         if (search->collection) return search->record->scan_collection(*search->collection);

@@ -187,6 +187,12 @@ private:
         bool conflict{}, folder_selection{}, saves_canvas{};
         std::shared_ptr<ProfileReview> review;
         std::shared_ptr<const ProfileTask> original;
+        std::shared_ptr<Recovery> recovery;
+        int recovery_error{};
+        bool restored{};
+        int persist(bool publishing);
+        int restore(const std::shared_ptr<Recovery> &record);
+        int execute();
         bool open_disk{};
         int scan();
         enum class Action { Read, Save, Clear, Verify, Sync } action{Action::Read};
@@ -207,6 +213,7 @@ private:
     void submit_profile(const std::shared_ptr<ProfileTask> &task);
     void finish_profile(const std::shared_ptr<ProfileTask> &task, int error);
     void resolve_profile(bool closing);
+    void discard_profile(bool closing);
     void review_profile(bool closing);
     void read_profile(bool resume, bool startup = false);
     void resume_collection(bool startup = false);
@@ -375,13 +382,17 @@ private:
         int settle();
         int scan(std::string &label);
         ~Recovery();
-        bool acquire(unsigned slot, bool create, bool collection = false);
+        bool acquire(unsigned slot, bool create, bool collection = false, bool conflict = false);
+        int store(const std::string &metadata, uint64_t generation, const unsigned char *pixels = nullptr,
+                  size_t pixel_length = 0);
         int scan_collection(Session &session);
         int remove();
         bool read(Document &doc, bool pixels);
     };
     struct RecoverySearch {
         unsigned slot{};
+        std::shared_ptr<ProfileTask> conflict;
+        bool unverified{};
         std::shared_ptr<Recovery> record;
         std::shared_ptr<Session> collection;
         int run();
