@@ -91,11 +91,13 @@ int Dispatch::relocate(Options &options, std::vector<Batch> &saved, const std::s
         if (journal.aliases(doc.version)) { puts("\tblocked: journal itself"); continue; }
         doc.parent = doc.path.substr(0, std::max<size_t>(1, doc.path.rfind('/')));
         if (!doc.probe(doc.mime) || !doc.current()) { puts("\tblocked: unreadable or stale"); continue; }
-        if (options.folder && doc.mime != "inode/directory") {
+        if (options.reveal_positions()) doc.reveal();
+        else if (options.folder && doc.mime != "inode/directory") {
             doc.folder = true;
             doc.mime = "inode/directory";
         }
         bool compatible = doc.mime == old.mime && doc.folder == old.folder;
+        if (options.reveal_positions()) compatible = doc.valid_position_type() && doc.source_mime == old.source_mime;
         if (!compatible) printf("\tblocked:type-changed=%s", Report::escaped(doc.mime).c_str());
         if (!eligible(group, saved[item.group - 1].documents.size(), old, options, terminal, candidates)) {
             printf("\tblocked:stale-application");

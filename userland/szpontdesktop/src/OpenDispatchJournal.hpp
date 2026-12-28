@@ -66,6 +66,9 @@ public:
     static constexpr unsigned long grouped_positions = 3;
     // Same grouped plan, with a checked encoding name after each column.
     static constexpr unsigned long encoded_positions = 5;
+    // Source positions stay in input order. Directory groups reference
+    // non-contiguous indices and store the source MIME, not inode/directory.
+    static constexpr unsigned long reveal_positions = 6, reveal_matches = 7;
 
     // Outside the v1 delivery result range. One frame commits the entire edit.
     static constexpr unsigned long correction = 4, correction_version = 1;

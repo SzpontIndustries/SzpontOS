@@ -118,7 +118,9 @@ struct OpenCollectionReport {
             literal = flags & 1;
             rooted = flags & 2;
             folder = flags & 4;
-            if ((rooted && !literal) || (positioned && (!literal || folder))) return false;
+            // The folder bit changes delivery only; V2 triples and V3 matches
+            // still describe the source documents, including repeated hits.
+            if ((rooted || positioned) && !literal) return false;
             // V3 stores the original bounded SZGREP1 stream instead of triples.
             // Reuse its parser so retry checks the same match, range and context.
             if (encoded) {
@@ -284,7 +286,7 @@ struct OpenCollectionReport {
             if (!expected_revision.empty() && revision() != expected_revision) return Conflict;
             created = true;
             options.positioned_list = positioned;
-            if (options.review && matches.empty()) return Usage;
+            if (options.review && matches.empty() && !(folder && positioned)) return Usage;
             if (!matches.empty() && (options.replacement || options.export_pending || accept)) {
                 fputs("xdg-open: encoded matches require their original source; use --retry-report or regenerate matches\n", stderr);
                 return Usage;

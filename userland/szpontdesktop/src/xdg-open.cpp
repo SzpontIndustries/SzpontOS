@@ -42,7 +42,7 @@ constexpr const char *usage =
     "       xdg-open [--review] [--print0 | --choose | --app ID] --match-report-from=FILE\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
     "       xdg-open --show-in-folder --files0-from=FILE\n"
-    "       xdg-open --show-in-folder [--preview | --review] (--positions0-from=FILE | --match-report-from=FILE)\n"
+    "       xdg-open --show-in-folder [--preview | [--review] [--state=FILE | --report=FILE]] (--positions0-from=FILE | --match-report-from=FILE)\n"
     "  --show-in-folder       Open each containing folder once; select matching documents in Szponter\n"
     "                         Validate every position; select each file once. Use --review to pick hits.\n"
     "  --preview              List verified folders and selections for positions or matches without launching.\n"
@@ -317,12 +317,7 @@ struct Options {
             if (base_directory || remember) return false;
             if (!folder && !filtering() && !failures.name && !non_interactive) review = true;
         }
-        if (preview && (!reveal_positions() || review || remaining0)) return false;
-        // Neither durable format can replay folders with per-record positions.
-        if (reveal_positions() && (state || failures.name)) {
-            fputs("xdg-open: revealing positions does not support --state or --report; use --remaining0\n", stderr);
-            return false;
-        }
+        if (preview && (!reveal_positions() || review || remaining0 || state || failures.name)) return false;
         if (positioned_list && (position.line || position.column ||
                                 mode == Mode::List || mode == Mode::Query || mode == Mode::Reset)) return false;
         if (export_pending && ((!review_state && !failures.inspect) || apply || replacement || failures.accept)) return false;
@@ -506,7 +501,14 @@ struct OpenDocument : Document {
     }
 
     bool valid_position_type() const {
-        return !position.line || mime == "text/plain" || XdgRegistry::document_parent(mime) == "text/plain";
+        const auto &type = folder ? source_mime : mime;
+        return !position.line || type == "text/plain" || XdgRegistry::document_parent(type) == "text/plain";
+    }
+
+    void reveal() {
+        source_mime = mime;
+        folder = true;
+        mime = "inode/directory";
     }
 
     bool probe(std::string &type) const {
@@ -539,6 +541,13 @@ struct OpenDocument : Document {
     bool recheck_type() const {
         if (grep && !grep->verify(grep_index, *this)) return fail("stale grep match");
         std::string type;
+        if (folder && position.line) {
+            // Document::probe treats folder requests as directories. Probe
+            // the guarded file itself, including any saved grep encoding.
+            auto source = *this;
+            source.folder = false;
+            return current() && source.probe(type) && (type == source_mime || fail("document type changed"));
+        }
         return (mapped_record ? current() : base_current()) && probe(type) && (type == mime || fail("document type changed"));
     }
 
@@ -868,6 +877,19 @@ struct Batch {
     }
 };
 
+// Group by parent identity in first-seen order. Keep every input index for
+// receipts; only Batch::selection collapses repeated names at hand-off.
+struct FolderGroups {
+    std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> indices;
+
+    void add(std::vector<Batch> &batches, const Handler *handler, OpenDocument &&doc) {
+        const auto &dir = doc.directory;
+        auto [entry, fresh] = indices.emplace(std::make_tuple(dir.filesystem, dir.inode, dir.generation), batches.size());
+        if (fresh) batches.push_back({handler, {}});
+        batches[entry->second].documents.push_back(std::move(doc));
+    }
+};
+
 // Both initial selection and journal relocation can expand relative names
 // beyond the byte budget. Start a new run before recording its intent.
 bool fit_position(OpenPositionBatch &budget, const OpenDocument &doc, bool &split) {
@@ -1057,7 +1079,7 @@ int main(int argc, char **argv) {
     }
     if (options.files0_from) {
         if (!options.load_paths()) return DocumentError;
-        if (options.grep && options.operands.empty()) return finish(options, {}, 0, 0);
+        if (options.grep && options.operands.empty() && !options.state) return finish(options, {}, 0, 0);
         if (!report.name && !options.root.current()) {
             fputs("xdg-open: collection base changed while reading manifest\n", stderr);
             return DocumentError;
@@ -1181,10 +1203,7 @@ int main(int argc, char **argv) {
             continue;
         }
         // Route only after checking the source MIME and any grep snapshot.
-        if (options.reveal_positions()) {
-            doc.folder = true;
-            doc.mime = "inode/directory";
-        }
+        if (options.reveal_positions()) doc.reveal();
     }
 
     if (options.grep && !options.folder && !options.review && !options.filtering()) {
@@ -1311,7 +1330,7 @@ int main(int argc, char **argv) {
     }
 
     // Preserve operand order when different MIME types share one %F/%U.
-    std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> folders;
+    FolderGroups folders;
     OpenPositionBatch positions;
     for (auto &doc : documents) {
         auto &handler = handlers.at(doc.mime);
@@ -1321,12 +1340,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (doc.folder) {
-            // Match DocumentLaunch::same_object, ignoring unrelated sibling changes.
-            // Keep first-seen order and all aliases, even for a single-path handler.
-            const auto &dir = doc.directory;
-            auto [entry, inserted] = folders.emplace(std::make_tuple(dir.filesystem, dir.inode, dir.generation), batches.size());
-            if (inserted) batches.push_back({&handler, {}});
-            batches[entry->second].documents.push_back(std::move(doc));
+            folders.add(batches, &handler, std::move(doc));
             continue;
         }
         if (options.remember) choices[doc.mime] = handler.app.id;
@@ -1381,7 +1395,7 @@ int main(int argc, char **argv) {
         return fflush(stdout) ? int(DocumentError) : review.failure;
     }
     const auto terminal = DesktopConfig::load().terminal;
-    if (options.state && options.review && options.positioned_list) {
+    if (options.state && options.review && options.positioned_list && !options.folder) {
         // Compact only after review, so skipped records cannot be resumed.
         std::vector<std::string> selected;
         for (auto &batch : batches) for (auto &doc : batch.documents) {
