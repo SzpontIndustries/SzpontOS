@@ -29,6 +29,12 @@ struct Message {
 
 inline constexpr Message preserve_expression{"Cannot preserve expression in worksheet.", "Nie można zachować wyrażenia w arkuszu."};
 inline constexpr Message check_decimal{"Check decimal mark.", "Sprawdź separator dziesiętny."};
+inline constexpr Message problems{"Problems…", "Problemy…"};
+inline constexpr Message recheck{"Recheck", "Sprawdź ponownie"};
+inline constexpr Message accept_preview{"Use preview", "Przyjmij podgląd"};
+inline constexpr Message replaced_source{"File replaced", "Plik podmieniony"};
+inline constexpr Message edit_failed{"Cannot open this version in SzpontEdit. Recheck the source.",
+                                     "Nie można otworzyć tej wersji w SzpontEdit. Sprawdź źródło ponownie."};
 inline constexpr Message decimal_mark{"Decimal mark", "Separator dziesiętny"};
 inline constexpr Message changed_import{"The source changed. Reload it to review the current version?", "Źródło zmieniło się. Wczytać ponownie, aby sprawdzić aktualną wersję?"};
 inline constexpr Message import_new{"Import to new sheet", "Importuj do nowego arkusza"};

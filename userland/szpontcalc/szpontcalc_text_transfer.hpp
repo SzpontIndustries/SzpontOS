@@ -22,6 +22,8 @@ struct TextTransfer {
     std::vector<Record> rows; // empty result denotes an unselectable diagnostic
     struct Note { size_t line; Msg::Message error; std::string saved; bool pasted; };
     std::vector<Note> notes;
+    std::vector<CsvIssue> issues;
+    size_t input_bytes{};
 
     const char *format_name() const { return utf8_bom ? "UTF-8 + BOM" : encoding_name(encoding); }
 
@@ -58,7 +60,14 @@ struct TextTransfer {
     std::vector<SzpontUI::ListEntry> entries() const {
         std::vector<SzpontUI::ListEntry> out;
         out.reserve(rows.size());
-        for (size_t i = 0; i < rows.size(); ++i) out.push_back(entry(i));
+        size_t problem = 0;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            out.push_back(entry(i));
+            if (rows[i].result.empty() && problem < issues.size()) {
+                const auto &issue = issues[problem++];
+                out.back().title = issue.location() + ": " + issue.reason();
+            }
+        }
         return out;
     }
 };
@@ -206,35 +215,58 @@ inline std::string prepare_text(const std::vector<Record> &rows, bool tsv, TextE
 
 template<class Calculate, class Number>
 std::string preview_csv(TextTransfer &transfer, std::string_view bytes, Calculate calculate, Number number) {
-    const auto format = *transfer.csv;
+    const bool tsv = !transfer.csv;
+    const auto format = transfer.csv.value_or(CsvFormat{'\t', transfer.tsv_point});
     CsvReader reader(format.column);
-    auto emit = [&](size_t line, Record row) {
-        auto reject = [&](Msg::Message message) {
+    auto emit = [&](CsvIssue issue, Record row, CsvPosition expression, CsvPosition result, bool paired) {
+        size_t line = issue.first;
+        auto reject = [&](Msg::Message message, CsvPosition at) {
             std::string detail;
-            append_csv(detail, row, format);
+            append_field(detail, row.expression, format.column);
+            if (paired) { detail += format.column; append_field(detail, row.result, format.column); }
             for (auto &c : detail) if (c == '\r' || c == '\n') c = ' ';
-            transfer.add(line, {std::move(detail), {}}, std::move(message));
+            if (transfer.issues.size() < 128) transfer.issues.push_back({at, line, issue.last, message});
+            transfer.add(at.line, {std::move(detail), {}}, message);
         };
+        if (!issue.reason.empty()) return reject(issue.reason, issue.at);
+        if (tsv) {
+            row.expression.erase(row.expression.find_last_not_of(" \t") + 1);
+            auto padding = row.result.find_first_not_of(' ');
+            result.column += std::min(padding, row.result.size());
+            row.result.erase(0, padding);
+            row.result.erase(row.result.find_last_not_of(' ') + 1);
+        }
         // Native serialization uses one line per row, '=' as delimiter and
         // strips trailing padding. Never silently flatten a quoted field.
-        if (row.expression.empty() || row.expression.find_first_of("\r\n=") != row.expression.npos ||
-            row.expression.back() == ' ' || row.expression.back() == '\t')
-            return reject(Msg::preserve_expression);
-        if (!canonicalize_field(row.expression, format.point) || !canonicalize_field(row.result, format.point))
-            return reject(Msg::check_decimal);
+        auto bad = row.expression.find_first_of("\r\n=");
+        if (row.expression.empty()) return reject(Msg::preserve_expression, expression);
+        if (bad != row.expression.npos) return reject(Msg::preserve_expression, expression.offset(row.expression, bad));
+        if (row.expression.back() == ' ' || row.expression.back() == '\t')
+            return reject(Msg::preserve_expression, expression.offset(row.expression, row.expression.size() - 1));
+        auto normalize = [&](std::string &field, CsvPosition start) {
+            if (format.point ? canonicalize_field(field, format.point) : canonicalize(field)) return true;
+            auto mark = format.point ? field.find(format.point == ',' ? '.' : ',') : field.find_first_of(",.");
+            while (!format.point && mark != field.npos && field[mark + 1] >= '0' && field[mark + 1] <= '9')
+                mark = field.find_first_of(",.", mark + 1);
+            reject(format.point ? Msg::check_decimal : Msg::expected_digits_after_decimal_separator, start.offset(field, mark));
+            return false;
+        };
+        if (!normalize(row.expression, expression) || !normalize(row.result, result)) return;
         auto saved = std::move(row.result);
         row.result.clear();
-        auto error = calculate(row.expression, row.result);
+        size_t offset = 0;
+        auto error = calculate(row.expression, row.result, &offset);
         if (!error.empty()) {
             row.result = std::move(saved);
-            return reject(std::move(error));
+            return reject(error, expression.offset(row.expression, offset));
         }
-        if (saved != row.result) {
-            if (!saved.empty() && number(saved).empty()) {
+        if (paired && saved != row.result) {
+            auto normalized = number(saved, &offset);
+            if ((tsv || !saved.empty()) && normalized.empty()) {
                 row.result = std::move(saved);
-                return reject(Msg::invalid_result_field);
+                return reject(Msg::invalid_result_field, result.offset(row.result, offset));
             }
-            row.corrected_line = line;
+            if (!tsv || normalized != row.result) row.corrected_line = line;
         }
         transfer.add(line, std::move(row), {}, std::move(saved));
     };
@@ -244,7 +276,7 @@ std::string preview_csv(TextTransfer &transfer, std::string_view bytes, Calculat
         auto error = reader.feed(chunk, bytes.empty(), emit);
         if (!error.empty()) return error;
     } while (!bytes.empty());
-    return {};
+    return transfer.rows.empty() ? Msg::no_nonblank_lines_to_preview() : "";
 }
 
 inline bool native_header(const std::string &bytes) {
@@ -263,12 +295,13 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
         return {};
     }
     if (bytes.size() > max_transfer_bytes) return Msg::worksheet_exceeds_size_limit();
+    transfer.input_bytes = bytes.size();
     transfer.utf8_bom = !bytes.compare(0, 3, "\xef\xbb\xbf");
     error = decode_transfer(bytes, transfer.encoding);
     if (!error.empty()) return error;
-    if (transfer.csv) return preview_csv(transfer, bytes, calculate, number);
     auto &path = transfer.source.path;
     bool tsv = path.size() >= 4 && !strcasecmp(path.c_str() + path.size() - 4, ".tsv");
+    if (transfer.csv || tsv) return preview_csv(transfer, bytes, calculate, number);
     size_t start = 0;
     for (size_t line = 1; start < bytes.size(); ++line) {
         auto end = bytes.find_first_of("\r\n", start);
@@ -279,39 +312,17 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
         if (transfer.rows.size() >= max_rows)
             return Msg::line() + std::to_string(line) + ": " + Msg::too_many_nonblank_lines_for();
 
-        auto split = text.find(tsv ? '\t' : '=');
-        std::string expression;
-        if (tsv && text.front() == '"') {
-            size_t i = 1;
-            while (i < text.size()) {
-                if (text[i] == '"') {
-                    if (i + 1 == text.size() || text[i + 1] != '"') break;
-                    ++i;
-                }
-                expression += text[i++];
-            }
-            if (i == text.size() || (i + 1 < text.size() && text[i + 1] != '\t')) {
-                transfer.add(line, {text, {}}, Msg::invalid_quoted_field);
-                continue;
-            }
-            split = i + 1 == text.size() ? text.npos : i + 1;
-        } else expression = text.substr(0, split);
+        auto split = text.find('=');
+        auto expression = text.substr(0, split);
         expression.erase(expression.find_last_not_of(" \t") + 1);
         std::string saved;
         if (split != std::string::npos) {
             saved = text.substr(split + 1);
-            const char *padding = tsv ? " " : " \t";
+            const char *padding = " \t";
             saved.erase(0, saved.find_first_not_of(padding));
             saved.erase(saved.find_last_not_of(padding) + 1);
-            if (tsv && saved.size() >= 2 && saved.front() == '"' && saved.back() == '"')
-                saved = saved.substr(1, saved.size() - 2);
         }
-        if (tsv && transfer.tsv_point) {
-            if (!canonicalize_field(expression, transfer.tsv_point) || !canonicalize_field(saved, transfer.tsv_point)) {
-                transfer.add(line, {std::move(text), {}}, Msg::check_decimal);
-                continue;
-            }
-        } else if (!canonicalize(expression) || !canonicalize(saved)) {
+        if (!canonicalize(expression) || !canonicalize(saved)) {
             transfer.add(line, {std::move(text), {}}, Msg::expected_digits_after_decimal_separator);
             continue;
         }

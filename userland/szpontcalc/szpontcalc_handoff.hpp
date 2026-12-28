@@ -33,7 +33,7 @@ struct Handoff {
                read_sheet(candidate, disk, bytes.size()).empty() && disk == bytes;
     }
 
-    pid_t launch(Action action) const {
+    pid_t launch(Action action, size_t line = 0, size_t column = 0) const {
         namespace Launch = SzpontDesktop::DocumentLaunch;
         if (!target.version) return -1;
         std::vector<Launch::File> files{{target.path, *target.version, target.parent}};
@@ -41,7 +41,10 @@ struct Handoff {
         if (action == Action::Edit) {
             if (kind == Kind::Sheet) return -1;
             // Use the editor even when the default file handler is Calc.
-            args = {"/usr/bin/szpontedit", Launch::document_separator, target.path};
+            args = {"/usr/bin/szpontedit"};
+            if (line) args.push_back("+" + std::to_string(line) + ":" + std::to_string(column));
+            args.push_back(Launch::document_separator);
+            args.push_back(target.path);
             if (!Launch::attach(args, files)) return -1;
         } else if (!Launch::opener_arguments(files, true, args)) return -1;
         std::vector<char *> argv;

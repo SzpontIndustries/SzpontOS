@@ -71,6 +71,7 @@ public:
     }
 
     Msg::Message error() const { return error_; }
+    size_t offset() const { return position_; }
 
 private:
     void spaces() {
@@ -143,16 +144,23 @@ private:
 
 struct Worksheet : CalcDocument::Snapshot {
     static std::string preview_file(CalcDocument::TextTransfer &data, bool *native = nullptr) {
-        return CalcDocument::preview_text(data, [](const auto &text, auto &result) -> Msg::Message {
+        return CalcDocument::preview_text(data, [](const auto &text, auto &result, size_t *offset = nullptr) -> Msg::Message {
             Expression parser(text);
             double value;
-            if (!parser.evaluate(value)) return parser.error();
+            if (!parser.evaluate(value)) {
+                if (offset) *offset = parser.offset();
+                return parser.error();
+            }
             result = format_result(value);
             return {};
-        }, [](const std::string &text) -> std::string {
+        }, [](const std::string &text, size_t *offset = nullptr) -> std::string {
             const char *end = nullptr;
             double value;
-            if (!decimal(text.c_str(), end, value) || *end) return {};
+            if (!decimal(text.c_str(), end, value)) return {};
+            if (*end) {
+                if (offset) *offset = end - text.c_str();
+                return {};
+            }
             return format_result(value);
         }, native);
     }
@@ -502,6 +510,9 @@ public:
         tools_[10]->on_click.connect([this] { show_publication(published_sheet_); });
         tools_[11]->on_click.connect([this] { show_exports(); });
         review_->on_selected.connect([this](int row) {
+            if (repair_) return;
+            if (batch_ && batch_->preview)
+                actions_[2]->set_text(batch_->preview_issue(row) ? Msg::problems() : Msg::sheets_prompt());
             if (batch_ && !batch_->preview && !batch_->choosing_encoding) source_button(row);
             if (locating_) location_button(row);
             if (!candidates_.empty() && project_roots_.empty() && !deleted_preview_) draft_buttons(row);
@@ -607,6 +618,14 @@ public:
         if (!startup_drafts_) drafts(true);
         auto monitor = Application::instance()->set_interval(200, [this] {
             if (!busy() && !review_->is_visible()) check_handoffs();
+            for (auto it = editors_.begin(); it != editors_.end();) {
+                int status{};
+                auto result = waitpid(*it, &status, WNOHANG);
+                if (!result || (result < 0 && errno == EINTR)) { ++it; continue; }
+                it = editors_.erase(it);
+                if (repair_ && !busy() && !dialog_->is_visible() && result > 0 && (!WIFEXITED(status) || WEXITSTATUS(status)))
+                    dialog_->present(Msg::cannot_preview, Msg::edit_failed, "OK", {});
+            }
             for (auto it = copies_.begin(); it != copies_.end();) {
                 int status = 0;
                 auto result = waitpid(*it, &status, WNOHANG);
@@ -722,7 +741,10 @@ protected:
             return;
         }
         if (review_->is_visible()) {
-            if (!busy() && event.keysym() == XK_Escape) { end_review(); event.accept(); }
+            if (!busy() && event.keysym() == XK_Escape) {
+                if (repair_) repair_action(3); else end_review();
+                event.accept();
+            }
             return;
         }
         if (busy()) return;
@@ -956,7 +978,8 @@ private:
         refresh_controls();
         refresh_title();
         if (review_->is_visible()) {
-            if (review_view_) review_view_(true);
+            if (repair_) repair_view(true);
+            else if (review_view_) review_view_(true);
             else if (review_->transfer) {
                 if (review_->transfer->rows.empty()) encoding_view(true);
                 else transfer_view(true);
@@ -1162,6 +1185,7 @@ private:
     }
 
     void end_review() {
+        repair_.reset();
         review_view_ = {};
         reviewing_exports_ = false;
         tools_[6]->set_enabled(!working_);
@@ -2253,6 +2277,7 @@ private:
         show_review(review_->transfer->entries(), {}, importing ? Msg::append() : csv ? "CSV…" : Msg::export_txt_prompt(),
                     importing ? Msg::replace_prompt() : csv ? "TXT/TSV" : Msg::export_tsv_prompt(),
                     importing || csv ? Msg::clear_selection() : "CSV…", relabel);
+        if (!review_->transfer->issues.empty()) actions_[2]->set_text(Msg::problems());
         if (review_->launched_import) {
             actions_[0]->set_text(Msg::import_new());
             actions_[1]->set_text(Msg::cancel());
@@ -2366,7 +2391,7 @@ private:
         if (row < 0 || static_cast<size_t>(row) >= batch_->sources.size()) return;
         const auto &source = batch_->sources[row];
         if (source.errors.count) {
-            actions_[2]->set_text(source.branch ? Msg::retry_project() : CalcDocument::polish() ? "Napraw…" : "Repair…");
+            actions_[2]->set_text(!source.issues.empty() ? Msg::problems() : source.branch ? Msg::retry_project() : CalcDocument::polish() ? "Napraw…" : "Repair…");
             actions_[2]->set_enabled(true);
             return;
         }
@@ -2409,16 +2434,22 @@ private:
 
     void preview_sheets() {
         command([this, batch = batch_, local = sheet_](CalcDocument::Draft &) -> Action {
+            std::vector<size_t> stale;
+            for (size_t i = 0; i < batch->sources.size(); ++i) {
+                const auto &source = batch->sources[i];
+                if (!source.included || (source.errors.count && source.issues.empty()) || batch->available(source)) continue;
+                if (source.encoding && CalcDocument::exchange_document(source.target.path)) return [this, i] {
+                    show_sources(i);
+                    dialog_->present(Msg::cannot_preview, Msg::changed_import, Msg::recheck,
+                        [this, i] { start_repair(i); recheck_source(); }, Msg::choose_file, [this, i] { replace_source(i); });
+                };
+                stale.push_back(i);
+            }
             if (!batch->current_project()) return [this] {
                 show_sources(0);
                 dialog_->present(Msg::import_cancelled, Msg::source_or_worksheet_changed_check,
                                  Msg::retry_project, [this] { load_sheets({}); });
             };
-            std::vector<size_t> stale;
-            for (size_t i = 0; i < batch->sources.size(); ++i) {
-                const auto &source = batch->sources[i];
-                if (source.included && !source.errors.count && !batch->available(source)) stale.push_back(i);
-            }
             if (!stale.empty()) return [this, stale] {
                 for (auto i : stale) {
                     auto &source = batch_->sources[i];
@@ -2447,6 +2478,7 @@ private:
         show_review(batch_->preview_entries(), title, Msg::append(), preview.unique ? Msg::keep_duplicates() : Msg::skip_duplicates(),
                     Msg::sheets_prompt(), relabel);
         actions_[0]->set_enabled(preview.ready());
+        if (batch_->preview_issue(review_->selected())) actions_[2]->set_text(Msg::problems());
     }
 
     void update_source(size_t row, CalcDocument::ImportSource source) {
@@ -2481,6 +2513,146 @@ private:
         picker_->show();
     }
 
+    std::optional<CalcDocument::ImportRepair> repair_;
+    std::vector<pid_t> editors_;
+
+    void start_repair(size_t index, size_t problem = 0) {
+        auto &state = repair_.emplace();
+        state.index = index;
+        const auto &marks = review_->selected_indices();
+        state.marks.assign(marks.begin(), marks.end());
+        review_->set_multiple(false);
+        repair_view(false);
+        review_->set_selected(problem);
+    }
+
+    void repair_view(bool relabel) {
+        const auto *source = batch_ ? &batch_->sources[repair_->index] : nullptr;
+        const auto &target = source ? source->target : review_->transfer->source;
+        const auto &issues = source ? source->issues : review_->transfer->issues;
+        auto invalid = source ? source->errors.count : review_->transfer->invalid;
+        auto name = target.path.substr(target.path.rfind('/') + 1);
+        if (repair_->revision) {
+            const auto &data = *repair_->revision;
+            const auto &rows = source ? source->rows : review_->transfer->rows;
+            auto valid = source ? rows.size() : rows.size() - invalid;
+            auto title = Msg::valid(valid) + " → " + Msg::valid(data.rows.size() - data.invalid) + " · " +
+                         Msg::invalid(invalid) + " → " + Msg::invalid(data.invalid) + " · " + name;
+            if (!CalcDocument::same(*target.version, *data.source.version))
+                title = std::string(Msg::replaced_source()) + " · " + title;
+            show_review(repair_->differences(rows, issues), title, Msg::accept_preview(), Msg::recheck(), "", relabel);
+            actions_[2]->set_enabled(false);
+            return;
+        }
+        std::vector<ListEntry> entries;
+        for (const auto &issue : issues) entries.push_back({issue.location(), issue.reason(), {}});
+        if (issues.empty()) entries.push_back({Msg::changed_import(), target.path, {}});
+        auto title = Msg::invalid(invalid) + " · " + std::to_string(issues.size()) + "/" + std::to_string(invalid) + " · " + name;
+        show_review(std::move(entries), title, "SzpontEdit", Msg::recheck(), source ? "Format…" : Msg::clear_selection(), relabel);
+        actions_[0]->set_enabled(!issues.empty());
+    }
+
+    void recheck_source() {
+        auto index = repair_->index;
+        CalcDocument::TextTransfer data;
+        if (batch_) {
+            const auto &old = batch_->sources[index];
+            data.source = old.target;
+            data.encoding = *old.encoding;
+            data.csv = old.csv;
+            data.tsv_point = old.tsv_point;
+        } else {
+            const auto &old = *review_->transfer;
+            data.source = old.source;
+            data.encoding = old.encoding;
+            data.csv = old.csv;
+            data.tsv_point = old.tsv_point;
+        }
+        command([this, index, batch = batch_, data = std::move(data)](CalcDocument::Draft &) mutable -> Action {
+            auto original = data.source;
+            data.source.version.reset();
+            auto error = CalcDocument::SheetImport::pin(data.source);
+            if (error.empty() && !CalcDocument::same(original.parent, data.source.parent)) error = CalcDocument::failure(EAGAIN);
+            if (error.empty() && batch) error = batch->check_revision(index, data.source);
+            bool native = false;
+            if (error.empty()) error = Worksheet::preview_file(data, &native);
+            if (error.empty() && (native || !current_exchange(data.source))) error = Msg::file_unavailable_or_changed_select();
+            return [this, error, data = std::move(data)]() mutable {
+                if (!error.empty()) return dialog_->present(Msg::cannot_preview, error, "OK", {});
+                repair_->revision = std::move(data);
+                repair_view(false);
+            };
+        }, true);
+    }
+
+    void accept_revision() {
+        const auto &target = repair_->revision->source;
+        if (!current_exchange(target)) return dialog_->present(Msg::cannot_preview, Msg::changed_import,
+                                                               Msg::recheck, [this] { recheck_source(); });
+        if (batch_) {
+            size_t row = repair_->index;
+            auto candidate = batch_->sources[row];
+            candidate.adopt(std::move(*repair_->revision));
+            repair_->revision.reset();
+            std::swap(candidate, batch_->sources[row]);
+            auto error = batch_->check_limits();
+            if (!error.empty()) {
+                std::swap(candidate, batch_->sources[row]);
+                repair_view(false);
+                return dialog_->present(Msg::import_limit, error, "OK", {});
+            }
+            const auto &parent = batch_->sources[row].target.parent;
+            for (auto &dir : batch_->directories)
+                if (dir.scanned && CalcDocument::same(dir.version, parent)) dir.version = parent;
+            repair_.reset();
+            return show_sources(row);
+        }
+        auto data = std::move(*repair_->revision);
+        repair_.reset();
+        show_transfer(std::move(data));
+    }
+
+    void repair_action(int action) {
+        if (action == 1) return recheck_source();
+        if (repair_->revision) {
+            if (!action) return accept_revision();
+            repair_->revision.reset();
+            return repair_view(false);
+        }
+        auto index = repair_->index;
+        if (!action) {
+            const auto *source = batch_ ? &batch_->sources[index] : nullptr;
+            const auto &issues = source ? source->issues : review_->transfer->issues;
+            auto row = static_cast<size_t>(review_->selected());
+            if (row >= issues.size()) return;
+            auto file = source ? source->target : review_->transfer->source;
+            // A sibling save can advance the parent token. Pin again with the
+            // original file version so positions never follow a replacement.
+            if (!CalcDocument::SheetImport::pin(file).empty()) return dialog_->present(Msg::cannot_preview, Msg::changed_import,
+                                                                  Msg::recheck, [this] { recheck_source(); });
+            using Handoff = CalcDocument::Handoff;
+            Handoff editor{file, {}, CalcDocument::import_suffix(file.path, ".csv") ? Handoff::Kind::Csv : Handoff::Kind::Tsv};
+            auto pos = issues[row].at;
+            auto pid = editor.launch(Handoff::Action::Edit, pos.line, pos.column);
+            if (pid < 0) return dialog_->present(Msg::cannot_preview, Msg::edit_failed, "OK", {});
+            editors_.push_back(pid);
+            return;
+        }
+        auto marks = std::move(repair_->marks);
+        repair_.reset();
+        if (batch_) {
+            show_sources(index);
+            if (action == 2) dialog_->present(Msg::repair_source, batch_->sources[index].target.path,
+                "Format…", [this, index] { source_format(index); }, Msg::choose_file, [this, index] { replace_source(index); });
+            return;
+        }
+        review_->set_multiple(true);
+        transfer_view(false);
+        review_->set_selected(-1);
+        if (action != 2) review_->restore_marks(marks);
+        transfer_heading();
+    }
+
     void source_format(size_t row) {
         const auto &source = batch_->sources[row];
         batch_->choosing_encoding = row;
@@ -2511,6 +2683,10 @@ private:
             return;
         }
         if (batch_->preview) {
+            if (action == 2) {
+                if (auto problem = batch_->preview_issue(review_->selected()))
+                    return start_repair(problem->first, problem->second);
+            }
             if (action == 2) return show_sources(0);
             if (action == 1) {
                 batch_->unique = !batch_->unique;
@@ -2526,6 +2702,7 @@ private:
         if (row < 0 || static_cast<size_t>(row) >= sources.size()) return;
         if (action == 1) sources[row].included = !sources[row].included;
         else if (sources[row].errors.count) {
+            if (!sources[row].issues.empty()) return start_repair(row);
             if (sources[row].branch) return load_sheets({});
             if (!sources[row].encoding) return replace_source(row);
             return dialog_->present(Msg::repair_source, sources[row].errors.first,
@@ -2696,6 +2873,10 @@ private:
             auto status = stale ? CalcDocument::BindingResult::Stale : CalcDocument::commit_import(draft, next, sources);
             return [this, status, restoring, next = std::move(next)]() mutable {
                 using CalcDocument::BindingResult;
+                if (!batch_ && status == BindingResult::Stale && review_->transfer &&
+                    CalcDocument::exchange_document(review_->transfer->source.path))
+                    return dialog_->present(Msg::cannot_preview, Msg::changed_import, Msg::recheck,
+                        [this] { start_repair(0); recheck_source(); });
                 if (review_->launched_import && status == BindingResult::Stale)
                     return changed_import(review_->transfer->encoding);
                 if (restoring && status == BindingResult::Stale) {
@@ -3247,6 +3428,7 @@ private:
             }
         }
         if (index == 2) {
+            if (!data.issues.empty()) return start_repair(0);
             review_->set_selected(-1);
             review_->set_focus();
             return transfer_heading();
@@ -3271,6 +3453,7 @@ private:
     void review_action(int index) {
         if (scanning_ && index == 3) return scanning_->store(true);
         if (busy()) return;
+        if (repair_) return repair_action(index);
         if (index == 2 && review_->transfer && review_->transfer->rows.empty() && review_->transfer->tsv_point) {
             auto &point = review_->transfer->tsv_point;
             point = point == ',' ? '.' : ',';

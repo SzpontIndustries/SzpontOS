@@ -27,6 +27,7 @@ struct ImportSource {
     bool branch{};
     std::vector<Record> rows;
     RowErrors errors;
+    std::vector<CsvIssue> issues;
     size_t input_bytes{};
     bool included = true;
     std::optional<TextEncoding> encoding;
@@ -41,6 +42,14 @@ struct ImportSource {
         data.tsv_point = tsv_point;
         auto error = Worksheet::preview_file(data);
         if (!error.empty()) return error;
+        adopt(std::move(data));
+        return {};
+    }
+
+    void adopt(TextTransfer data) {
+        target = std::move(data.source);
+        input_bytes = data.input_bytes;
+        issues = std::move(data.issues);
         encoding = data.encoding;
         rows.clear();
         errors = {};
@@ -48,7 +57,40 @@ struct ImportSource {
             if (!data.rows[i].result.empty()) rows.push_back(std::move(data.rows[i]));
             else if (!errors.count++) errors.first = data.entry(i).title;
         }
-        return {};
+        if (!issues.empty()) errors.first = issues.front().location() + ": " + issues.front().reason();
+    }
+};
+
+struct ImportRepair {
+    size_t index{};
+    std::vector<size_t> marks;
+    std::optional<TextTransfer> revision;
+
+    std::vector<SzpontUI::ListEntry> differences(const std::vector<Record> &before,
+                                                const std::vector<CsvIssue> &prior) const {
+        std::vector<SzpontUI::ListEntry> entries;
+        auto describe = [](const Record *row) -> std::string {
+            if (!row) return "—";
+            auto text = display(row->expression);
+            if (text.size() > 160) text = text.substr(0, SzpontUI::Utf8::previous(text, 160)) + "…";
+            return text + " = " + display(row->result) + (row->corrected_line ? Msg::corrected_l() + std::to_string(row->corrected_line) : "");
+        };
+        size_t a = 0, b = 0, index = 0;
+        auto next = [](const auto &rows, size_t &pos) -> const Record * {
+            while (pos < rows.size() && rows[pos].result.empty()) ++pos;
+            return pos < rows.size() ? &rows[pos++] : nullptr;
+        };
+        for (;;) {
+            auto old = next(before, a), now = next(revision->rows, b);
+            if (!old && !now) break;
+            ++index;
+            if (old && now && *old == *now) continue;
+            entries.push_back({std::to_string(index) + " · − " + describe(old), "+ " + describe(now), {}});
+        }
+        if (entries.empty()) entries.push_back({polish() ? "Wyniki bez zmian" : "Results unchanged", {}, {}});
+        for (const auto &issue : prior) entries.push_back({"− " + issue.location(), issue.reason(), {}});
+        for (const auto &issue : revision->issues) entries.push_back({"+ " + issue.location(), issue.reason(), {}});
+        return entries;
     }
 };
 
@@ -65,7 +107,12 @@ struct ImportPreview {
 struct SheetImport {
     std::vector<ImportSource> sources;
     std::vector<Target> manifests;
-    struct Directory { std::string path; file_version_t version; bool scanned = true; };
+    struct Directory {
+        std::string path;
+        file_version_t version;
+        bool scanned = true;
+        std::vector<std::string> names{};
+    };
     std::vector<Directory> directories;
     std::string suggested_base;
     std::vector<Target> roots;
@@ -106,6 +153,34 @@ struct SheetImport {
 
     static bool available(const ImportSource &source) {
         return local_import_path(source.target.path) && current(source.target);
+    }
+
+    // Atomic editor saves change the directory token. Only renew it if the
+    // visible membership of the scanned folder is still exactly the same.
+    std::string check_revision(size_t index, const Target &target) const {
+        if (!same(target.parent, sources[index].target.parent)) return failure(EAGAIN);
+        for (size_t i = 0; i < sources.size(); ++i)
+            if (i != index && sources[i].target.version && same(*sources[i].target.version, *target.version))
+                return Msg::overlap();
+        for (const auto &dir : directories) {
+            if (!dir.scanned || !same(dir.version, target.parent) || dir.version.changes == target.parent.changes) continue;
+            auto handle = opendir(dir.path.c_str());
+            if (!handle) return failure(errno);
+            std::vector<std::string> names;
+            bool ok = false;
+            while (names.size() <= dir.names.size()) {
+                errno = 0;
+                auto item = readdir(handle);
+                if (!item) { ok = !errno; break; }
+                if (item->d_name[0] != '.') names.emplace_back(item->d_name);
+            }
+            file_version_t now{};
+            ok = ok && !fversion(dirfd(handle), &now) && same(now, target.parent) && now.changes == target.parent.changes;
+            closedir(handle);
+            std::sort(names.begin(), names.end());
+            if (!ok || names != dir.names) return failure(EAGAIN);
+        }
+        return {};
     }
 
     bool current_inputs() const {
@@ -229,8 +304,8 @@ struct SheetImport {
         closedir(dir);
         if (stopped()) return;
         if (!error.empty()) return problem(path, error);
-        directories.push_back({path, version});
         std::sort(names.begin(), names.end());
+        directories.push_back({path, version, true, names});
         size_t before = sources.size(), skipped = overlaps;
         for (const auto &name : names) {
             if (stopped()) break;
@@ -399,7 +474,9 @@ struct SheetImport {
             if (!source.included) continue;
             auto name = std::to_string(++order) + " · " + source.target.path.substr(source.target.path.rfind('/') + 1);
             if (source.errors.count) {
-                entries.push_back({Msg::invalid_sheet() + name, source.errors.first, {}});
+                if (source.issues.empty()) entries.push_back({Msg::invalid_sheet() + name, source.errors.first, {}});
+                for (const auto &issue : source.issues)
+                    entries.push_back({issue.location() + " · " + name, issue.reason(), {}});
             }
             for (const auto &row : source.rows) {
                 bool duplicate = preview->duplicates[index++];
@@ -417,6 +494,18 @@ struct SheetImport {
             }
         }
         return entries;
+    }
+
+    std::optional<std::pair<size_t, size_t>> preview_issue(size_t row) const {
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const auto &source = sources[i];
+            if (!source.included) continue;
+            if (row < source.issues.size()) return std::make_pair(i, row);
+            size_t count = source.rows.size() + (source.errors.count && source.issues.empty() ? 1 : source.issues.size());
+            if (row < count) break;
+            row -= count;
+        }
+        return {};
     }
 };
 } // namespace CalcDocument
