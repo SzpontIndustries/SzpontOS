@@ -9,10 +9,11 @@ UI_RUNTIME := $(ROOTFS_DIR)/usr/lib/$(UI_FILE)
 UI_LINKS := $(foreach dir,$(SYSROOT_DIR) $(ROOTFS_DIR),$(addprefix $(dir)/usr/lib/,libszpontui.so $(UI_SONAME)))
 UI_LIBS := $(UI_SDK) $(UI_RUNTIME) $(UI_LINKS)
 
+$(UI_OBJ_DIR)/Widgets/Controls.o: private UI_QUOTE := -iquote $(ROOT_DIR)/userland/szpontdesktop/include
 $(UI_OBJ_DIR)/%.o: $(UI_DIR)/src/%.cpp $(UI_DIR)/ui.mk | $(UI_HEADERS) $(UI_DEPS)
 	@mkdir -p $(@D)
 	@echo "  [CXX-SZPONTUI] $<"
-	@$(CXX) $(filter-out -MMD,$(USER_CXXFLAGS)) -MD -isystem $(ROOT_DIR)/third_party/stb \
+	@$(CXX) $(filter-out -MMD,$(USER_CXXFLAGS)) $(UI_QUOTE) -MD -isystem $(ROOT_DIR)/third_party/stb \
 		-isystem $(SDK_INCLUDE)/freetype2 -isystem $(SDK_INCLUDE)/harfbuzz -isystem $(SDK_INCLUDE)/pixman-1 -c $< -o $@
 
 $(UI_SDK): $(UI_OBJS) $(UI_DEPS) $(LIBC_SO) $(LIBM_SO)

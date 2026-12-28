@@ -13,6 +13,8 @@
 #include "PickerTimeZone.hpp"
 #include "PickerBookmarkRepair.hpp"
 #include "../../../../szpontdesktop/include/LegacyText.hpp"
+#include "../../../../szponter/RevealSelection.hpp"
+#include <sys/wait.h>
 #include <X11/keysym.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -979,6 +981,7 @@ struct CollectionIssue {
 };
 
 #include "PickerCollections.hpp"
+#include "PickerReveal.hpp"
 #include "PickerClipboard.hpp"
 #include "PickerClipboardExport.hpp"
 #include "PickerDraftRecovery.hpp"
@@ -1304,6 +1307,15 @@ struct PickerIO {
     std::map<std::string, PickerPosition> positions;
     PickerSnapshot discarded;
     bool stopping{};
+    std::shared_ptr<PickerReveal::Batch> reveal_pending;
+    std::atomic<bool> stop_reveal{};
+
+    void queue_reveal(const std::shared_ptr<PickerReveal::Batch> &batch) {
+        pthread_mutex_lock(&mutex);
+        reveal_pending = batch;
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
     bool finish_pending{}, finish_ready{}, abandon{}, withdraw_open{};
 
     PickerIO(bool save, const std::string &app, const std::string &home_path, const std::string &purpose)
@@ -1371,6 +1383,7 @@ struct PickerIO {
     }
 
     void stop(bool resolved = false) {
+        stop_reveal = true;
         ++generation;
         pthread_mutex_lock(&mutex);
         stopping = true;
@@ -1586,7 +1599,7 @@ struct PickerIO {
         for (;;) {
             ProfileIO::Entries changes;
             pthread_mutex_lock(&mutex);
-            while (!pending && !zone_pending && !bookmark_pending && !sets_pending && !draft_pending && recent_pending.empty() && !retired && view_pending.empty() &&
+            while (!pending && !reveal_pending && !zone_pending && !bookmark_pending && !sets_pending && !draft_pending && recent_pending.empty() && !retired && view_pending.empty() &&
                    positions.empty() && !view_retry && !recent_retry && !finish_pending && !withdraw_open && !stopping)
                 pthread_cond_wait(&wake, &mutex);
             bool done = stopping;
@@ -1610,8 +1623,13 @@ struct PickerIO {
             incoming.splice(incoming.end(), recent_pending);
             auto job = std::move(pending);
             auto region = std::move(zone_pending);
+            auto reveal = std::move(reveal_pending);
             pthread_mutex_unlock(&mutex);
             if (resolved) return;
+            if (reveal && !done) {
+                reveal->run(stop_reveal);
+                while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+            }
             if (region && !done) {
                 try {
                     if (auto zone = PickerTimeZone::load(region->timezone)) {
@@ -2965,6 +2983,9 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<FileList> files{std::make_shared<FileList>()};
     std::shared_ptr<Button> paste{std::make_shared<Button>(picker_text("Paste files"))};
     std::shared_ptr<PickerClipboard> clipboard{std::make_shared<PickerClipboard>()};
+    std::shared_ptr<Button> show_files{std::make_shared<Button>(picker_text("Show in Szponter"))};
+    std::shared_ptr<PickerReveal> reveal{std::make_shared<PickerReveal>()};
+    PickerIdentity reveal_parent;
     std::shared_ptr<Button> copy_list{std::make_shared<Button>(picker_text("Copy list…"))};
     std::shared_ptr<Button> copy_marked{std::make_shared<Button>(picker_text("Copy selected…"))};
     std::shared_ptr<Button> back{std::make_shared<Button>(picker_text("Back"))};
@@ -3526,6 +3547,8 @@ struct FilePicker::Content : Widget {
             if (!collection.empty()) save_draft();
         });
         collected->on_activated.connect([this](int index) { toggle_move(index); });
+        add_child(show_files);
+        show_files->on_click.connect([this] { begin_reveal(); });
         add_child(cancel);
         add_child(preview_toggle);
         add_child(preview_encoding);
@@ -3600,6 +3623,7 @@ struct FilePicker::Content : Widget {
         });
         up->on_click.connect([this] { go_up(); });
         files->on_selected.connect([this](int index) {
+            reveal_parent = files->snapshot.folder;
             cancel_rename();
             cancel_replacement();
             clear_preview();
@@ -3725,6 +3749,8 @@ struct FilePicker::Content : Widget {
         add_child(rename_review);
         rename_review->on_dismissed.connect([this] { files->set_focus(); });
         add_child(clipboard);
+        reveal->back->on_click.connect([this] { back_from_reveal(); });
+        reveal->retry->on_click.connect([this] { retry_reveal(); });
         clipboard->cancel->on_click.connect([this] { dismiss_paste(); });
         clipboard->use->on_click.connect([this] {
             if (clipboard->copying) check_copy(true);
@@ -4664,6 +4690,63 @@ struct FilePicker::Content : Widget {
         return false;
     }
 
+    void begin_reveal() {
+        if (!io || closing->phase != Phase::Browsing || reveal->batch || relocation || history_review ||
+            !on_directory.is_empty() || (busy && active != Action::Refresh)) return;
+        auto batch = std::make_shared<PickerReveal::Batch>();
+        auto add_row = [&](const PickerSnapshot::Row &row) {
+            if (!row.changed && S_ISREG(row.identity.type))
+                batch->add({row.location ? row.location->path : join_path(directory, row.entry.title),
+                            {row.identity, row.location ? row.location->parent : reveal_parent}});
+        };
+        if (collected->is_visible()) {
+            const auto &marks = collected->selected_indices();
+            for (size_t i = 0; i < collection.size(); ++i)
+                if (marks.empty() ? int(i) == collected->selected() : marks.count(i)) batch->add(collection[i].document);
+        } else if (replacement) batch->add(*replacement);
+        else if (!conflict && !filter_pending) {
+            if (!choices.empty()) for (const auto &row : choices) add_row(*row);
+            else if (selection) add_row(*selection);
+            else if (focus && focus == files->choice(files->selected())) add_row(*focus);
+        }
+        if (batch->groups.empty()) {
+            status = picker_text(conflict ? "File or folder changed. Select again." : "Select an existing document.");
+            return update();
+        }
+        reveal->batch = batch;
+        reveal->set_visible(true);
+        // Isolate tab traversal and accelerators from the live Save/Open form.
+        picker.set_root_widget(reveal);
+        reveal->display();
+        reveal->back->set_focus();
+        io->queue_reveal(batch);
+    }
+
+    void back_from_reveal() {
+        if (!reveal->batch) return;
+        if (!reveal->batch->done) {
+            reveal->batch->cancel = true;
+            return;
+        }
+        reveal->dismiss();
+        picker.set_root_widget(picker.content_);
+        if (collected->is_visible()) collected->set_focus();
+        else if (replacement) keep_both->set_focus();
+        else files->set_focus();
+        update();
+    }
+
+    void retry_reveal() {
+        auto batch = reveal->batch;
+        if (!io || !batch || !batch->done || !reveal->retry->is_enabled()) return;
+        for (auto &[path, group] : batch->groups)
+            if (group.result && group.result != PickerReveal::Unknown) group.result = PickerReveal::Pending;
+        batch->cancel = batch->done = false;
+        reveal->display();
+        reveal->back->set_focus();
+        io->queue_reveal(batch);
+    }
+
     void begin_copy(bool marked) {
         if (!io || closing->phase != Phase::Browsing || !collected->is_visible() || clipboard->is_visible() ||
             sets_busy || relocation || filter_pending || (busy && active != Action::Refresh)) return;
@@ -4756,6 +4839,7 @@ struct FilePicker::Content : Widget {
     }
 
     bool begin_paste(const std::vector<std::string> *drop = nullptr) {
+        if (reveal->batch) return false;
         if (!io || closing->phase != Phase::Browsing || (locator && locator->is_visible()) ||
             exporter->is_visible() || draft_review->is_visible() || rename_review->is_visible() ||
             set_review->is_visible() || append_review->is_visible() || bookmark_review->is_visible()) return false;
@@ -5324,6 +5408,8 @@ struct FilePicker::Content : Widget {
         picker.set_title(locator_prefix ? picker_message(original_title.substr(0, locator_prefix)) +
                                          original_title.substr(locator_prefix) : picker_caption(original_title));
         translate_controls(*this);
+        translate_controls(*reveal);
+        reveal->display();
         translate_controls(*closing);
         order->set_options({picker_text("Name"), picker_text("Modified"), picker_text("Size"), picker_text("Type")});
         if (!filters.empty()) {
@@ -5482,6 +5568,7 @@ struct FilePicker::Content : Widget {
         }
 
         const auto &visit = history[cursor];
+        reveal_parent = job.snapshot.folder;
         clear_choices();
         bool replaced = !(visit.folder == job.snapshot.folder);
         selection.reset();
@@ -5792,6 +5879,10 @@ struct FilePicker::Content : Widget {
 
     void refresh() {
         if (!io || closing->phase != Phase::Browsing) return;
+        if (reveal->batch) {
+            if (!reveal->batch->done) reveal->display();
+            return;
+        }
         if (clipboard->is_visible()) { current_paste(); return; }
         if (draft_review->is_visible() || exporter->is_visible() || rename_review->is_visible() || append_review->is_visible()) return;
         if (bookmark_review->is_visible() || (locator && locator->is_visible() && locator->content_->locating_bookmark)) return;
@@ -5833,6 +5924,7 @@ struct FilePicker::Content : Widget {
     }
 
     bool request_close() {
+        reveal->dismiss();
         dismiss_paste();
         if (append_review->is_visible()) {
             dismiss_append();
@@ -5964,6 +6056,7 @@ struct FilePicker::Content : Widget {
     }
 
     void stop() {
+        reveal->dismiss();
         if (region_connection)
             ThemeManager::instance().region_changed.disconnect(std::exchange(region_connection, 0));
         dismiss_paste();
@@ -6452,6 +6545,7 @@ struct FilePicker::Content : Widget {
         std::unique_ptr<PickerDraft> snapshot;
         PickerIO::Presentation presentation;
         auto job = io->take(marks, sets, snapshot, view, finished, result, recent_save, presentation);
+        if (reveal->batch && reveal->batch->done) reveal->display();
         if (presentation.zone && presentation.revision == presentation_region->revision) {
             files->zone = std::move(presentation.zone);
             files->update();
@@ -7001,7 +7095,9 @@ struct FilePicker::Content : Widget {
         x += ui_px(134) + gap;
         remove->set_bounds({x, gap, width() - x - gap, row});
         int paste_width = !save && paste->is_visible() ? ui_px(116) + gap : 0;
-        path->set_bounds({gap, row + gap * 2, width() - gap * 2 - paste_width, row});
+        int reveal_width = show_files->is_visible() ? ui_px(180) : 0;
+        path->set_bounds({gap, row + gap * 2, width() - gap * 2 - paste_width - (reveal_width ? reveal_width + gap : 0), row});
+        show_files->set_bounds({path->bounds().right() + gap, row + gap * 2, reveal_width, row});
         paste->set_bounds({width() - paste_width, row + gap * 2, ui_px(116), row});
         int toolbar = row * 2 + gap * 3;
         int toggle = ui_px(162), action = ui_px(148);
@@ -7259,6 +7355,7 @@ Signal<const FilePicker::SaveTarget &> &FilePicker::on_save() { return content_-
 
 Signal<const std::string &, file_version_t> &FilePicker::choose_directory() {
     content_->dismiss_paste();
+    content_->show_files->set_visible(false);
     content_->paste->set_visible(false);
     content_->arrange(content_->bounds());
     set_multiple(false);
@@ -7363,6 +7460,12 @@ bool FilePicker::drop_files(const std::vector<std::string> &paths) {
 }
 
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (content_->reveal->batch) {
+        if (event.keysym() == XK_Escape) content_->back_from_reveal();
+        if (event.keysym() == XK_F5) content_->retry_reveal();
+        event.accept();
+        return;
+    }
     if (content_->append_review->is_visible()) {
         if (event.keysym() == XK_Escape) content_->dismiss_append();
         event.accept();
