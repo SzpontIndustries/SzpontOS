@@ -42,11 +42,22 @@ class CollectionPanel final : public SzpontUI::Widget {
             std::string title = !n ? "[ ] " : n == marks[i].size() ? "[x] " : "[-] ";
             rows.push_back({title + notes[i] + display_path(path.substr(path.rfind('/') + 1)), display_path(path), ":file"});
             if (preview.positions.empty()) continue;
+            auto context = [&](const Position &p, size_t begin, size_t end) {
+                for (size_t k = begin; k < end; ++k) {
+                    const auto &line = p.report->records[k];
+                    indices.emplace_back(i, SIZE_MAX);
+                    rows.push_back({"        · " + std::to_string(line.position.line), display_path(line.text), ":file"});
+                }
+            };
             for (size_t j = 0; j < marks[i].size(); ++j) {
                 auto &p = preview.positions[i][j];
+                const auto *hit = p.report ? &p.report->records[p.record] : nullptr;
+                if (hit && p.record == hit->first) context(p, hit->before, hit->first);
                 indices.emplace_back(i, j + 1);
                 rows.push_back({std::string(marks[i][j] ? "    [x] " : "    [ ] ") + std::to_string(p.line) + ":" +
-                                std::to_string(p.column), display_path(path), ":file"});
+                                std::to_string(p.column) + (hit ? " · " + std::string(hit->encoding) + " · " + display_path(hit->match) : ""),
+                                display_path(hit ? hit->text : std::string_view(path)), ":file"});
+                if (hit && p.record + 1 == hit->last) context(p, hit->last, hit->after);
             }
         }
         int index = list->selected();
@@ -88,6 +99,7 @@ class CollectionPanel final : public SzpontUI::Widget {
             row -= preview.folders.size();
             if (row >= indices.size()) return;
             auto [i, child] = indices[row];
+            if (child == SIZE_MAX) return;
             auto &group = marks[i];
             if (child) group[child - 1].flip();
             else std::fill(group.begin(), group.end(), std::find(group.begin(), group.end(), false) != group.end());
@@ -193,6 +205,7 @@ public:
     FileList selected() const {
         FileList result;
         result.project = preview.project;
+        result.matches = preview.matches;
         for (size_t i = 0; i < marks.size(); ++i) {
             if (std::find(marks[i].begin(), marks[i].end(), true) == marks[i].end()) continue;
             result.files.push_back(preview.files[i]);
@@ -226,8 +239,9 @@ public:
         reveal->set_visible(!source);
         reveal->set_enabled(!busy && !revealing && !plan.order.empty());
         if (source) {
-            for (auto button : {base, check}) button->set_enabled(!busy);
-            absolute->set_enabled(!busy && !plan.folder.empty());
+            base->set_enabled(!busy && !preview.matches);
+            check->set_enabled(!busy && (!preview.matches || source->version.filesystem));
+            absolute->set_enabled(!busy && !preview.matches && !plan.folder.empty());
             return refresh_import(std::move(note));
         }
         bool unsaved = false, invalid = plan.order.empty() || plan.order.size() > session_limit;
@@ -300,6 +314,7 @@ public:
         if (!source) painter.draw_text({gap, 2 * row, width() - 3 * gap - reveal->width(), row},
             render(reveal_message), theme.default_font(), theme.text_primary());
         else painter.draw_text({gap, 2 * row, width() - 2 * gap, row},
+            preview.matches ? ui_text("SZGREP1 · Context lines are for review only") :
             plan.folder.empty() ? ui_text("Relative paths use the working folder") :
                 ui_text("Project folder: ") + display_path(plan.folder), theme.default_font(), theme.text_primary());
     }

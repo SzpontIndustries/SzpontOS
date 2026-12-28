@@ -68,7 +68,8 @@ struct CollectionScan final : SearchTask {
 
     void run() override {
         constexpr auto changed = "List changed or unavailable. Import it again.";
-        if (replay.empty() && !ClipboardScan::current(source)) {
+        const bool pinned = replay.empty() && !(accepting && selection.matches && !source.version.filesystem);
+        if (pinned && !ClipboardScan::current(source)) {
             error = changed;
             return;
         }
@@ -79,7 +80,7 @@ struct CollectionScan final : SearchTask {
             if (auto issue = selection.read_from(source.path, positioned, &source.version, progress.get(), base, &directory,
                                                  replay.empty() ? nullptr : &replay))
                 error = issue;
-            else if (!positioned) ProjectScan(selection, *progress).run(folders, depth);
+            else if (!positioned && !selection.matches) ProjectScan(selection, *progress).run(folders, depth);
         } else {
             // A position can route straight to a live buffer without an Open job.
             FileList valid;
@@ -105,7 +106,7 @@ struct CollectionScan final : SearchTask {
             }
             selection = std::move(valid);
         }
-        if (replay.empty() && !ClipboardScan::current(source)) error = changed;
+        if (pinned && !ClipboardScan::current(source)) error = changed;
     }
 };
 
@@ -2478,7 +2479,7 @@ public:
                 tabs_.checkpoint();
                 if (target.document_->unresolved) target.pending_notice();
                 else target.status(detached ? msg_id("Recovered copy. Use Save as to choose a destination.") : msg_id("Recovered unsaved document — ") + target.buffer_.format());
-                if (item->verified_position) target.positions_.clear();
+                if (item->verified_position && (detached || positions_.empty() || !positions_.front().report)) target.positions_.clear();
                 else if (!detached && item->op == Operation::Open && item->start_line) {
                     if (separate) target.positions_ = positions_;
                     target.start_position(*item);
@@ -5461,9 +5462,69 @@ private:
         if (!jump({job.start_line, job.start_column})) status(position_error, true);
     }
 
+    void select_report_hit(const Position &target, size_t offset) {
+        const auto &hit = target.report->records[target.record];
+        std::string_view text = text_->text();
+        const size_t end = offset + hit.match.size();
+        if (offset > text.size() || text.substr(offset, hit.match.size()) != hit.match ||
+            !Utf8::grapheme_boundary(text, offset) || !Utf8::grapheme_boundary(text, end))
+            return status("Cannot select this match safely.", true);
+        // Reveal the start, then preserve that viewport when selecting the
+        // exact range. Keep the caret at the reported start, not at its end.
+        const size_t line = std::count(text.begin(), text.begin() + offset, '\n');
+        size_t column = 0;
+        for (size_t i = offset ? text.rfind('\n', offset - 1) + 1 : 0; i < offset; i = Utf8::next_grapheme(text, i))
+            column += text[i] == '\t' ? 4 - column % 4 : 1;
+        if (!text_->set_cursor(line, column)) return status(position_error, true);
+        auto view = text_->view_state();
+        view.anchor = end;
+        view.cursor = offset;
+        text_->restore_view(view);
+        status(dirty() ? "Position in local edits" : "Collection position");
+    }
+
+    void choose_report_hit(Position target, size_t from = 0) {
+        auto match = target.report->records[target.record].match;
+        std::string_view text = text_->text();
+        auto offset = match.empty() ? text.npos : text.find(match, from);
+        if (offset == text.npos) return status("Match no longer present. Selection kept.", true);
+        const auto generation = generation_, revision = revision_;
+        auto current = [this, generation, revision]() {
+            return generation_ == generation && revision_ == revision;
+        };
+        auto next = text.find(match, offset + 1);
+        auto line = std::count(text.begin(), text.begin() + offset, '\n') + 1;
+        auto start = offset ? text.rfind('\n', offset - 1) + 1 : 0;
+        size_t column = 0;
+        for (size_t i = start; i < offset; i = Utf8::next_grapheme(text, i))
+            column += text[i] == '\t' ? 4 - column % 4 : 1;
+        auto left = std::max(start, offset > 48 ? offset - 48 : 0UL);
+        while (left < offset && (text[left] & 0xc0) == 0x80) ++left;
+        auto right = std::min({text.size(), text.find('\n', offset), offset + 96});
+        while (right < text.size() && (text[right] & 0xc0) == 0x80) --right;
+        auto excerpt = display_path(text.substr(left, offset - left)) + "⟶" + display_path(text.substr(offset, right - offset));
+        std::function<void()> advance;
+        if (next != text.npos || from) advance = [this, current, target, next]() {
+            if (current()) choose_report_hit(target, next == std::string::npos ? 0 : next);
+            else status("Document changed. Try again.", true);
+        };
+        dialog_->present("Match context changed", msg_id("Choose occurrence: ") + std::to_string(line) + ":" +
+            std::to_string(column + 1) + "\n" + excerpt,
+            "Go to", [this, current, target, offset]() {
+                if (current()) select_report_hit(target, offset);
+                else status("Document changed. Try again.", true);
+            }, "Next", std::move(advance));
+    }
+
     void visit_position(size_t index) {
         position_index_ = index;
         const auto target = positions_[index];
+        if (target.report) {
+            if (document_->preview) return status("Cannot verify matches in a paged preview.", true);
+            auto offset = verified_match(target, text_->text());
+            if (offset == std::string::npos) return choose_report_hit(target);
+            return select_report_hit(target, offset);
+        }
         // Resolve against the current decoded buffer, including local edits.
         // TextArea leaves the cursor and selection untouched on failure.
         if (!jump(target))
@@ -7919,9 +7980,9 @@ void EditorTabs::save_collection() {
 void EditorTabs::pick_import() {
     auto &panel = *collection_;
     if (panel.plan.progress || (panel.picker && panel.picker->is_visible())) return;
-    panel.picker = std::make_shared<FilePicker>("Import one .files0 or .positions0 list", false,
+    panel.picker = std::make_shared<FilePicker>(ui_text("Import files0, positions0 or SZGREP1"), false,
         panel.source ? panel.source->path : "", &window_,
-        std::vector<FilePicker::Filter>{{"Document collections", {".files0", ".positions0"}}});
+        std::vector<FilePicker::Filter>{{"Document collections", {".files0", ".positions0", ".szgrep", ".szgrep1"}}});
     panel.picker->set_multiple(true);
     panel.picker->on_paths.connect([this](const auto &files) {
         if (!collecting() || collection_->plan.progress) return;
@@ -8012,7 +8073,7 @@ void EditorTabs::review_collection(FileList selection) {
         pending_collection_ = std::move(selection);
         return;
     }
-    if (!collecting() && !selection.manifest.empty()) {
+    if (!collecting() && (selection.matches || !selection.manifest.empty())) {
         add_child(collection_);
         collection_->set_visible(true);
         collection_->source = FileList::File{selection.origin, {}, {}};
@@ -8023,9 +8084,10 @@ void EditorTabs::review_collection(FileList selection) {
         }
         arrange(bounds());
         collection_->focus_list();
-        return scan_import(false);
+        if (!selection.matches) return scan_import(false);
     }
     if (collecting() && collection_->source) {
+        if (selection.matches) collection_->plan.folder.clear();
         collection_->set_preview(std::move(selection), true);
         const auto &files = collection_->preview.files;
         for (size_t i = 0; i < files.size(); ++i) {
@@ -9057,7 +9119,8 @@ void EditorTabs::advance_saves() {
 bool EditorTabs::route_positions(const FileJob &job) {
     if (!job.picked || reading_positions_.empty()) return false;
     // A live tab is not proof that the reviewed descriptor still exists.
-    if (job.verified_position && (job.document.path.empty() || !job.error.empty())) return false;
+    const bool report = bool(reading_positions_.front().report);
+    if (!report && job.verified_position && (job.document.path.empty() || !job.error.empty())) return false;
     const auto &file = *job.picked;
     for (size_t i = 0; i < tabs_.size(); ++i) {
         auto &tab = *tabs_[i];
@@ -9066,10 +9129,12 @@ bool EditorTabs::route_positions(const FileJob &job) {
             failed_opens_.push_back({msg_id("Document replaced. Local buffer kept."), display_path(file.path), ":file"});
             return true;
         }
-        if (tab.dirty() || tab.saving_ || file.version.changes != tab.document_->version.changes ||
+        // Reports carry the actual matched text. Resolve it in the live tab
+        // instead of replacing local edits with a newly decoded disk copy.
+        if (!report && (tab.dirty() || tab.saving_ || file.version.changes != tab.document_->version.changes ||
             !ClipboardScan::current(file) || tab.document_->inspect().change != DiskChange::Unchanged ||
             (job.verified_position && (tab.document_->baseline.encoding != job.document.baseline.encoding ||
-            job.document.inspect().change != DiskChange::Unchanged))) {
+            job.document.inspect().change != DiskChange::Unchanged)))) {
             failed_opens_.push_back({msg_id("Open buffer differs from reviewed matches. Review again."), display_path(file.path), ":file"});
             return true;
         }
@@ -9536,7 +9601,7 @@ private:
         });
         if (selection || path) tabs->restore(false, true);
         if (compare) tabs->open_comparison(selection->files[0], selection->files[1]);
-        else if (selection && (!selection->problems.empty() || !selection->folders.empty())) tabs->review_collection(std::move(*selection));
+        else if (selection && (selection->matches || !selection->problems.empty() || !selection->folders.empty())) tabs->review_collection(std::move(*selection));
         else if (selection) tabs->open_selected(selection->files, position, std::move(selection->positions), selection->project);
         else if (path) tabs->open(*path, position);
         else tabs->restore(true);
@@ -9567,25 +9632,26 @@ int main(int argc, char **argv) {
     if (!approved && argc > 1) {
         std::string_view arg(argv[1]);
         const auto option = arg.substr(0, arg.find('='));
-        if (option == "--files0-from" || option == "--positions0-from" || option == "--base-directory") {
+        if (option == "--files0-from" || option == "--positions0-from" || option == "--match-report-from" || option == "--base-directory") {
             std::string source, base;
-            bool positions = false;
+            bool positions = false, report = false;
             for (; file < argc; ++file) {
                 std::string_view argument(argv[file]);
                 auto split = argument.find('=');
                 if (split == argument.npos || split + 1 == argument.size()) break;
                 auto key = argument.substr(0, split);
                 if (key == "--base-directory" && base.empty()) base = argument.substr(split + 1);
-                else if ((key == "--files0-from" || key == "--positions0-from") && source.empty()) {
+                else if ((key == "--files0-from" || key == "--positions0-from" || key == "--match-report-from") && source.empty()) {
                     source = argument.substr(split + 1);
                     positions = key == "--positions0-from";
+                    report = key == "--match-report-from";
                 } else break;
             }
             if (file != argc || source.empty()) {
-                std::fprintf(stderr, "Usage: szpontedit [--base-directory=DIR] (--files0-from=FILE | --positions0-from=FILE) (- for stdin)\n");
+                std::fprintf(stderr, "Usage: szpontedit [--base-directory=DIR] (--files0-from=FILE | --positions0-from=FILE)\n       szpontedit --match-report-from=FILE (- for stdin)\n");
                 return 2;
             }
-            if (auto error = selection.read_from(source, positions, nullptr, nullptr, base)) {
+            if (auto error = selection.read_from(source, positions, nullptr, nullptr, base, nullptr, nullptr, report)) {
                 std::fprintf(stderr, "SzpontEdit: %s\n", error);
                 return 2;
             }

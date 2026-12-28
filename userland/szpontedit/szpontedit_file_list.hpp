@@ -4,6 +4,8 @@
 #include "szpontedit_locale.hpp"
 #include "../szpontdesktop/src/OpenCollectionRoot.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
+#include "../szpontdesktop/src/OpenCollectionReport.hpp"
+#include "../szponter/DocumentSearch.hpp"
 #include <cerrno>
 #include <charconv>
 #include <fcntl.h>
@@ -13,7 +15,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+namespace SzpontDesktop::Collection {
+#include "../szpontdesktop/src/GrepMatchReport.hpp"
+}
+
 namespace SzpontEdit {
+
+using MatchReport = SzpontDesktop::Collection::GrepMatchReport;
 
 inline std::string display_path(std::string_view path) {
     std::string label;
@@ -34,7 +42,52 @@ inline std::string display_path(std::string_view path) {
 struct Position {
     size_t line{}, column{1}; // One-based; zero line means no startup request.
     std::optional<Encoding> encoding{};
+    // Records contain views into report.bytes. Keep that object stationary
+    // through list filtering, asynchronous opens and subsequent F4 visits.
+    std::shared_ptr<const MatchReport> report{};
+    size_t record{};
 };
+
+// TextArea and Buffer use normalized UTF-8. SZGREP1 start/end count Unicode
+// scalars, while column counts graphemes and tab stops, not bytes.
+inline size_t verified_match(const Position &p, std::string_view text) {
+    const auto &rows = p.report->records;
+    const auto &hit = rows[p.record];
+    std::string before, after;
+    for (size_t i = hit.before; i < hit.first; ++i) {
+        before += rows[i].text;
+        before += '\n';
+    }
+    for (size_t i = hit.last; i < hit.after; ++i) {
+        after += '\n';
+        after += rows[i].text;
+    }
+    size_t unique = text.npos;
+    bool ambiguous = false;
+    for (size_t line = 1, start = 0;; ++line) {
+        auto end = text.find('\n', start);
+        auto current = text.substr(start, end - start);
+        const size_t tail = start + current.size() + after.size();
+        if ((p.report->with_lines ? current == hit.text : line == p.line && !hit.match.empty()) &&
+            start >= before.size() && (start == before.size() || text[start - before.size() - 1] == '\n') &&
+            text.substr(start - before.size(), before.size()) == before &&
+            (tail == text.size() || (tail < text.size() && text[tail] == '\n')) &&
+            text.substr(start + current.size(), after.size()) == after) {
+            auto check = hit;
+            check.text = current;
+            if (MatchReport::matches(check)) {
+                size_t byte = 0;
+                for (size_t i = 0; i < hit.start; ++i) SzpontUI::StringUtils::decode_utf8(current, byte);
+                if (line == p.line) return start + byte;
+                if (unique != text.npos) ambiguous = true;
+                unique = start + byte;
+            }
+        }
+        if (end == text.npos || (!p.report->with_lines && line >= p.line)) break;
+        start = end + 1;
+    }
+    return ambiguous ? text.npos : unique;
+}
 
 struct FileList {
     struct Tree : SzpontDesktop::OpenCollectionRoot {
@@ -46,6 +99,7 @@ struct FileList {
     std::vector<File> folders;
     std::vector<std::string> manifest;
     std::string origin;
+    bool matches{};
     size_t skipped{}, changed{}, unavailable{};
 
     std::string record_name(const std::string &path) const {
@@ -97,10 +151,11 @@ struct FileList {
     const char *read_from(const std::string &source, bool positioned = false,
                           const file_version_t *picked = nullptr, const ExportProgress *progress = nullptr,
                           const std::string &base = {}, const file_version_t *directory = nullptr,
-                          const std::vector<std::string> *replay = nullptr) {
+                          const std::vector<std::string> *replay = nullptr, bool report = false) {
         *this = {};
         // Pin before reading even a blocking stdin stream. Never fall back to cwd
         // when the directory selected in the picker has disappeared.
+        if (report && !base.empty()) return "Match reports use absolute paths.";
         if (!base.empty()) {
             auto root = std::make_shared<Tree>();
             if (!root->prepare(base.c_str(), true) || (directory &&
@@ -116,11 +171,21 @@ struct FileList {
             const bool input = source == "-";
             int fd = input ? STDIN_FILENO : open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
             if (fd < 0) return "Cannot open file list";
-            auto error = read_records(fd, input, positioned, records, picked, progress);
+            if (picked) {
+                char magic[8];
+                report = pread(fd, magic, sizeof(magic), 0) == sizeof(magic) &&
+                         std::string_view(magic, sizeof(magic)) == std::string_view("SZGREP1\0", 8);
+            }
+            auto error = report ? read_matches(fd, input, records, picked) :
+                                  read_records(fd, input, positioned, records, picked, progress);
             if (!input && close(fd) && !error) error = "Cannot close file list";
             if (error) return error;
         }
-        if (!positioned) origin = source;
+        if (report) {
+            matches = positioned = true;
+            project.reset(); // SZGREP1 paths are absolute, never rebased.
+        }
+        if (!positioned || report) origin = source;
 
         // Finish framing the entire stream before inspecting any document.
         char cwd[PATH_MAX];
@@ -131,7 +196,7 @@ struct FileList {
         }
         auto key = [](const file_version_t &v) { return std::make_tuple(v.filesystem, v.inode, v.generation); };
         std::map<decltype(key({})), std::optional<Encoding>> interpretations;
-        for (const auto &r : records) if (r.position.encoding) {
+        for (const auto &r : records) if (r.position.encoding && !report) {
             auto [it, fresh] = interpretations.emplace(key(r.expected), r.position.encoding);
             if (!fresh && it->second != r.position.encoding) it->second.reset();
         }
@@ -140,7 +205,7 @@ struct FileList {
             const auto &[name, location, expected] = records[i];
             if (!positioned) manifest.push_back(name);
             errno = 0;
-            if (auto reason = location.encoding && !interpretations.at(key(expected)) ?
+            if (auto reason = location.encoding && !report && !interpretations.at(key(expected)) ?
                     "Conflicting encodings. Select one interpretation." : verify(name, prefix, location, expected)) {
                 if (!positioned) issue(reason, project && project->valid_record(name) ? project->join(name) : name, errno);
                 else problems.push_back({"#" + std::to_string(i + 1) + " — " + msg_id(reason),
@@ -153,14 +218,37 @@ struct FileList {
     }
 
 private:
+    static Encoding encoding_for(std::string_view name) {
+        return name == "Windows-1250" ? Encoding::Windows1250 :
+            name == "ISO-8859-2" ? Encoding::Iso88592 : name == "UTF-16LE" ? Encoding::Utf16LE :
+            name == "UTF-16BE" ? Encoding::Utf16BE : Encoding::Utf8;
+    }
+
+    static const char *read_matches(int fd, bool input, std::vector<Record> &records, const file_version_t *picked) {
+        struct stat st{};
+        file_version_t before{}, after{};
+        if (!input && (fstat(fd, &st) || !S_ISREG(st.st_mode) || fversion(fd, &before)))
+            return "Expected a readable regular file list";
+        if (picked && (!SzpontDesktop::DocumentLaunch::same_object(*picked, before) || picked->changes != before.changes))
+            return "File list changed. Choose it again.";
+        auto report = std::make_shared<MatchReport>();
+        if (!report->read_report(fd, 512 * 1024, 4096)) return "Invalid, incomplete or oversized SZGREP1 report";
+        if (!input && (st.st_size != off_t(report->bytes.size()) || fversion(fd, &after) ||
+            !SzpontDesktop::DocumentLaunch::same_object(before, after) || before.changes != after.changes))
+            return "File list changed while reading";
+        for (auto index : report->hits) {
+            const auto &r = report->records[index];
+            records.push_back({std::string(r.path), {r.position.line, r.position.column, encoding_for(r.encoding), report, index}});
+        }
+        return records.empty() ? "No matches in report" : nullptr;
+    }
+
     static bool metadata(std::string_view field, Record &record) {
         auto split = field.find(':');
         if (split == field.npos || field.size() != split + 65) return false;
         auto name = field.substr(0, split);
         if (!SzpontDesktop::DocumentLaunch::position_encoding(name)) return false;
-        record.position.encoding = name == "Windows-1250" ? Encoding::Windows1250 :
-            name == "ISO-8859-2" ? Encoding::Iso88592 : name == "UTF-16LE" ? Encoding::Utf16LE :
-            name == "UTF-16BE" ? Encoding::Utf16BE : Encoding::Utf8;
+        record.position.encoding = encoding_for(name);
         field.remove_prefix(split + 1);
         auto &v = record.expected;
         for (auto word : {&v.filesystem, &v.inode, &v.generation, &v.changes}) {
@@ -258,7 +346,7 @@ private:
             if (doc.path.size() >= PATH_MAX) return "Absolute path too long";
             auto slash = doc.path.rfind('/');
             auto parent = doc.path.substr(0, slash ? slash : 1);
-            if (!location.line) {
+            if (!location.line || location.report) {
                 // lstat of the final component alone would follow directory
                 // links earlier in an absolute (non-portable) manifest path.
                 for (size_t at = 1; at <= slash; ++at) {
@@ -293,7 +381,7 @@ private:
         }
         if (!S_ISREG(doc.identity.st_mode)) { errno = EINVAL; return "Not a regular file"; }
         if (doc.inspect().change != DiskChange::Unchanged) return "Cannot verify file or folder";
-        if (location.encoding && (!SzpontDesktop::DocumentLaunch::same_object(expected, doc.version) ||
+        if (location.encoding && !location.report && (!SzpontDesktop::DocumentLaunch::same_object(expected, doc.version) ||
                                   expected.changes != doc.version.changes))
             return "Document changed or replaced. Review matches again.";
         for (size_t i = 0; i < files.size(); ++i) {
@@ -302,10 +390,12 @@ private:
             if (!same && file.path != doc.path) continue;
             if (!location.line) { errno = EINVAL; return "Duplicate document"; }
             if (!same || file.version.changes != doc.version.changes) return "Document changed while reading list";
+            if (location.report && positions[i].front().encoding != location.encoding)
+                return "Conflicting encodings. Select one interpretation.";
             positions[i].push_back(location);
             return nullptr;
         }
-        files.push_back({std::move(doc.path), location.encoding ? expected : doc.version, doc.parent});
+        files.push_back({std::move(doc.path), doc.version, doc.parent});
         if (location.line) positions.push_back({location});
         return nullptr;
     }
