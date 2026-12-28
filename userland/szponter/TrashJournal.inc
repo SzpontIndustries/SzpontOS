@@ -131,8 +131,8 @@ void record_trash(UndoJournal &journal, TrashStep &s) {
 Result trash_slot(const std::string &path, file_version_t expected, bool &present) {
     file_version_t actual{};
     present = !szpont_lversion(path.c_str(), &actual);
-    if (!present) return errno == ENOENT ? ok() : fail(errno, "inspect Trash operation");
-    return same(actual, expected) ? ok() : fail(EAGAIN, "occupied or replaced");
+    if (!present) return errno == ENOENT ? ok() : fail(errno, tr("inspect Trash operation", "kontrola operacji kosza"));
+    return same(actual, expected) ? ok() : fail(EAGAIN, tr("occupied or replaced", "zajęte lub podmienione"));
 }
 
 Result trash_step(Progress &p, TrashBatch &batch, bool resume, bool stop) {
@@ -141,7 +141,7 @@ Result trash_step(Progress &p, TrashBatch &batch, bool resume, bool stop) {
     const bool restoring = batch.journal.trash.restoring;
     const auto &src = i.source;
     if (restoring && (i.target.original.empty() || !i.target.metadata.filesystem || !i.target.ancestor.version.filesystem))
-        return fail(EINVAL, "unverified restore target; select again after repair");
+        return fail(EINVAL, tr("unverified restore target; select again after repair", "cel przywracania niezweryfikowany; wybierz ponownie po naprawie"));
     Source from;
     auto r = pin_parent(src.path, from, i.source_parent);
     if (!r.ok) return r;
@@ -156,10 +156,10 @@ Result trash_step(Progress &p, TrashBatch &batch, bool resume, bool stop) {
         // Compare every representative once per run, then compare each
         // remaining candidate to the first. relocate checks all pinned
         // versions again, so equality is transitive only for those versions.
-        if (i.keepers->empty()) return fail(EINVAL, "Brak zachowanej kopii");
+        if (i.keepers->empty()) return fail(EINVAL, tr("Missing retained copy", "Brak zachowanej kopii"));
         for (const auto &keeper : *i.keepers) {
             if (DuplicateSearch::compare(p, keeper, src) != DuplicateSearch::Match::Equal)
-                return p.stop ? cancelled() : fail(EAGAIN, "Nie można potwierdzić zachowanej kopii");
+                return p.stop ? cancelled() : fail(EAGAIN, tr("Cannot confirm retained copy", "Nie można potwierdzić zachowanej kopii"));
             if (batch.compared == i.keepers) break;
         }
         batch.compared = i.keepers;
@@ -169,7 +169,7 @@ Result trash_step(Progress &p, TrashBatch &batch, bool resume, bool stop) {
         r = trash.open(false, src.version.filesystem);
         if (!r.ok) return r;
         if (!same_object(i.files, trash.files.version) || !same_object(i.info, trash.info.version))
-            return fail(EAGAIN, "Trash directories replaced");
+            return fail(EAGAIN, tr("Trash directories replaced", "katalogi kosza podmienione"));
         Source to;
         r = pin_parent(s.destination, to, s.parent);
         if (!r.ok) return r;
@@ -179,18 +179,18 @@ Result trash_step(Progress &p, TrashBatch &batch, bool resume, bool stop) {
         if (!r.ok) return r;
         r = trash_slot(info.path, s.metadata, metadata);
         if (!r.ok) { r.detail += ": " + info.path; return r; }
-        if (source == destination) return fail(EEXIST, "ambiguous Trash publication");
+        if (source == destination) return fail(EEXIST, tr("ambiguous Trash publication", "niejednoznaczna publikacja w koszu"));
         if (s.phase == TrashPhase::Reserving) {
             // An unversioned sidecar is never claimed or removed.
-            if (!source || metadata) return fail(EAGAIN, "unconfirmed Trash reservation");
+            if (!source || metadata) return fail(EAGAIN, tr("unconfirmed Trash reservation", "niepotwierdzona rezerwacja w koszu"));
             struct stat st{};
             auto temp = pending_info(info.path);
             if (!lstat(temp.c_str(), &st)) {
-                auto conflict = fail(EEXIST, "unconfirmed metadata staging file");
+                auto conflict = fail(EEXIST, tr("unconfirmed metadata staging file", "niepotwierdzony plik tymczasowy metadanych"));
                 conflict.detail += ": " + temp;
                 return conflict;
             }
-            if (errno != ENOENT) return fail(errno, "inspect staged metadata");
+            if (errno != ENOENT) return fail(errno, tr("inspect staged metadata", "kontrola tymczasowych metadanych"));
             s.phase = TrashPhase::Planned;
         } else {
             const bool staged = !metadata && !restoring && source;
@@ -204,8 +204,8 @@ Result trash_step(Progress &p, TrashBatch &batch, bool resume, bool stop) {
                 r = read_info(info, original, trash.volume, src.version.filesystem);
                 if (!r.ok) return r;
                 if (!same(info.version, s.metadata) || original != (restoring ? i.target.original : src.path))
-                    return fail(EAGAIN, "Trash metadata changed");
-            } else if (!restoring || source) return fail(EAGAIN, "missing Trash metadata");
+                    return fail(EAGAIN, tr("Trash metadata changed", "metadane kosza zmienione"));
+            } else if (!restoring || source) return fail(EAGAIN, tr("missing Trash metadata", "brak metadanych kosza"));
             if (source) {
                 if (stop && !restoring) {
                     cleanup(info, r, s.destination);
@@ -232,7 +232,7 @@ Result trash_step(Progress &p, TrashBatch &batch, bool resume, bool stop) {
             return r;
         }
     }
-    if (!source) return fail(ENOENT, "missing source");
+    if (!source) return fail(ENOENT, tr("missing source", "brak źródła"));
     if (!resume) return ok();
     return trash_operation(p, one, &batch);
 }
@@ -244,7 +244,7 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
     const bool stop = op == Operation::StopTrash;
     const bool inspect = op == Operation::History || op == Operation::OpenTrash;
     if (fresh) {
-        if (req.items.empty()) return fail(EAGAIN, "Trash operation no longer pending");
+        if (req.items.empty()) return fail(EAGAIN, tr("Trash operation no longer pending", "operacja kosza już nie oczekuje"));
         if (op == Operation::Trash && !req.source.empty()) {
             // Usage selections may span many parents. Reject stale approvals
             // before writing an intent or publishing the first name.
@@ -254,7 +254,7 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
                 auto r = pin_parent(item.source.path, parent, item.source_parent);
                 if (r.ok) r = check(item.source.path, item.source.version);
                 if (!r.ok) {
-                    r.detail = "Ponów analizę: " + encode_path(item.source.path) + " · " + r.detail;
+                    r.detail = tr("Scan again: ", "Ponów analizę: ") + encode_path(item.source.path) + " · " + r.detail;
                     return r;
                 }
             }
@@ -265,7 +265,7 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
             for (const auto &item : req.items) {
                 if (!item.keepers || item.keepers->empty() || !item.source_parent.filesystem ||
                     !moving.insert(DuplicateSearch::identity(item.source.version)).second)
-                    return fail(EINVAL, "Nieprawidłowy wybór duplikatów");
+                    return fail(EINVAL, tr("Invalid duplicate selection", "Nieprawidłowy wybór duplikatów"));
             }
             DuplicateKeepers previous;
             for (const auto &item : req.items) {
@@ -273,17 +273,17 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
                 previous = item.keepers;
                 for (const auto &keeper : *previous)
                     if (moving.count(DuplicateSearch::identity(keeper.version)))
-                        return fail(EINVAL, "Zachowana kopia jest na liście do Kosza");
+                        return fail(EINVAL, tr("Retained copy is marked for Trash", "Zachowana kopia jest na liście do Kosza"));
             }
         }
         if (getentropy(&log.id, sizeof(log.id)) || !log.id || std::any_of(journal.groups.begin(), journal.groups.end(),
-            [&](const auto &g) { return g.id == log.id; })) return fail(EIO, "Trash identifier");
+            [&](const auto &g) { return g.id == log.id; })) return fail(EIO, tr("Trash identifier", "identyfikator kosza"));
         log.restoring = op != Operation::Trash;
         for (auto &item : req.items) {
             if (inside(journal.dir, item.source.path) || parent_of(item.source.path) == journal.dir ||
                 (log.restoring && !item.target.original.empty() &&
                  (inside(journal.dir, item.target.original) || parent_of(item.target.original) == journal.dir)))
-                return fail(EACCES, "cannot relocate active state directory");
+                return fail(EACCES, tr("cannot relocate active state directory", "nie można przenieść aktywnego katalogu stanu"));
             auto &s = log.steps.emplace_back();
             s.item = item;
             s.root = op == Operation::Undo ? parent_of(parent_of(item.source.path)) : req.destination;
@@ -292,12 +292,12 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
         }
     } else if (!inspect && ((op != Operation::ResumeTrash && !stop) || req.history_entry.id != log.id ||
                             req.history_entry.revision != log.revision)) {
-        return fail(EBUSY, "Open Undo history to review the pending Trash operation");
+        return fail(EBUSY, tr("Open Undo history to review the pending Trash operation", "Otwórz historię cofania, aby sprawdzić oczekującą operację kosza"));
     }
     auto summary = trash_session(log, fresh);
     if (fresh && summary.ok) summary = save_trash(journal);
     if (!summary.ok && fresh) {
-        for (auto &s : log.steps) summary.report.push_back("Pending: " + encode_path(s.item.source.path) + " — " + summary.detail);
+        for (auto &s : log.steps) summary.report.push_back(tr("Pending: ", "Oczekuje: ") + encode_path(s.item.source.path) + " — " + summary.detail);
         return summary;
     }
     TrashBatch batch{journal, {}, {}};
@@ -314,9 +314,9 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
             p.phase = Phase::Verifying;
             p.gate = Gate::Open;
             if (p.stop) r = cancelled();
-            else if (log.error) r = fail(log.error, "Trash journal stopped");
+            else if (log.error) r = fail(log.error, tr("Trash journal stopped", "dziennik kosza zatrzymany"));
             else if (!session.ok && volatile_step(s)) r = session;
-            else if (blocked && blocked == s.item.keepers) r = fail(EAGAIN, "Wstrzymano grupę duplikatów");
+            else if (blocked && blocked == s.item.keepers) r = fail(EAGAIN, tr("Duplicate group paused", "Wstrzymano grupę duplikatów"));
             else r = trash_step(p, batch, !inspect && !stop, stop);
             summary.published |= r.published;
             if (r.ok && r.published) {
@@ -334,11 +334,11 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
             if (!summary.error) summary.error = r.error;
             label += " — " + r.detail;
         }
-        summary.report.push_back((complete ? "Completed: " : r.published ? "Published; pending sync: " : "Pending: ") + label);
+        summary.report.push_back((complete ? tr("Completed: ", "Ukończono: ") : r.published ? tr("Published; pending sync: ", "Opublikowano, oczekuje na synchronizację: ") : tr("Pending: ", "Oczekuje: ")) + label);
     }
     auto pending = log.steps.size() - done;
-    summary.detail = std::string(log.restoring ? "Restored: " : "Trashed: ") + std::to_string(done) +
-                     ", pending: " + std::to_string(pending);
+    summary.detail = std::string(log.restoring ? tr("Restored: ", "Przywrócono: ") : tr("Trashed: ", "W koszu: ")) + std::to_string(done) +
+                     tr(", pending: ", ", oczekuje: ") + std::to_string(pending);
     summary.partial = done && pending;
     // Return untouched duplicate choices to the preview for editing. A
     // reservation or uncertain publication still belongs to recovery.
@@ -350,7 +350,7 @@ Result trash_journal(Progress &p, Request &req, UndoJournal &journal) {
         log.id = 0;
         auto saved = save_trash(journal);
         if (!saved.ok) { log.id = id; summary.error = saved.error; summary.report.push_back(saved.detail); }
-        else if (stop) { summary.error = 0; summary.detail += " — stopped"; }
+        else if (stop) { summary.error = 0; summary.detail += tr(" — stopped", " — zatrzymano"); }
     }
     summary.ok = !summary.error;
     if (log.id) {

@@ -92,12 +92,12 @@ Result select_branches(Progress &p, Request &request, TransferPlan &plan, Result
             report.report.push_back(indent + text);
         };
         row(false, c.selected && !c.held, std::string(!c.selected ? "[ ] " : c.held ? "[~] " : "[x] ") + label +
-            " · " + std::to_string(c.selected_count) + "/" + std::to_string(c.count) + " entries · " +
-            std::to_string(c.bytes) + " B logical" +
-            (S_ISREG(tree[i].st.st_mode) && tree[i].st.st_nlink > 1 ? " · hard link" : ""));
-        if (c.count > 1) row(true, c.open, c.open ? "  − Collapse" : "  + Expand");
+            " · " + std::to_string(c.selected_count) + "/" + std::to_string(c.count) + tr(" entries · ", " wpisów · ") +
+            std::to_string(c.bytes) + tr(" B logical", " B logicznie") +
+            (S_ISREG(tree[i].st.st_mode) && tree[i].st.st_nlink > 1 ? tr(" · hard link", " · dowiązanie twarde") : ""));
+        if (c.count > 1) row(true, c.open, c.open ? tr("  − Collapse", "  − Zwiń") : tr("  + Expand", "  + Rozwiń"));
     }
-    if (!costs.front().selected) return fail(EINVAL, "Select at least one branch");
+    if (!costs.front().selected) return fail(EINVAL, tr("Select at least one branch", "Wybierz przynajmniej jedną gałąź"));
     if (!costs.front().held) return ok();
     // Each projection gets local owner indices. On resume, index_copies
     // supplies the verified owner for aliases already published in part one.

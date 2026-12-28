@@ -3,15 +3,15 @@ Result clipboard_document(Progress &p, const Request &req) {
     const auto &path = req.destination;
     if (!req.clipboard_owner || bytes.empty() || bytes.size() > (8u << 20) || !req.directory.filesystem ||
         !fits(path) || path.front() != '/' || path.find('\0') != std::string::npos || reserved_trash_path(path))
-        return fail(EINVAL, "Invalid clipboard document or destination");
+        return fail(EINVAL, tr("Invalid clipboard document or destination", "Błędny dokument schowka lub cel"));
     p.phase = Phase::Verifying;
     p.total_entries = 1;
     p.total_bytes = bytes.size();
     if (req.clipboard_png) {
         if (!readable_clipboard_png(bytes, p.stop))
-            return p.stop ? cancelled() : fail(EINVAL, "Invalid or unsupported PNG");
+            return p.stop ? cancelled() : fail(EINVAL, tr("Invalid or unsupported PNG", "Błędny lub nieobsługiwany PNG"));
     } else if (!SzpontUI::Utf8::valid(bytes)) {
-        return fail(EINVAL, "Clipboard is not UTF-8 text");
+        return fail(EINVAL, tr("Clipboard is not UTF-8 text", "Schowek nie zawiera tekstu UTF-8"));
     }
     if (p.cancelled()) return cancelled();
     Source parent;
@@ -21,8 +21,8 @@ Result clipboard_document(Progress &p, const Request &req) {
     auto replace = req.target_version;
     if (replace.filesystem) {
         struct stat st{};
-        if (lstat(path.c_str(), &st)) return fail(errno, "inspect destination");
-        if (!S_ISREG(st.st_mode)) return fail(EINVAL, "Not a regular document");
+        if (lstat(path.c_str(), &st)) return fail(errno, tr("inspect destination", "sprawdzanie celu"));
+        if (!S_ISREG(st.st_mode)) return fail(EINVAL, tr("Not a regular document", "To nie jest zwykły dokument"));
         r = check(path, replace);
         if (!r.ok) return r;
         Conflict conflict{};
@@ -44,43 +44,43 @@ Result clipboard_document(Progress &p, const Request &req) {
     }
 
     unsigned long nonce{};
-    if (getentropy(&nonce, sizeof(nonce))) return fail(errno, "temporary document name");
+    if (getentropy(&nonce, sizeof(nonce))) return fail(errno, tr("temporary document name", "nazwa dokumentu tymczasowego"));
     auto leaf = ".szp-clip-" + std::to_string(nonce);
     auto tmp = target.prefix + leaf;
-    if (!fits(tmp) || tmp == target.path) return fail(ENAMETOOLONG, "temporary document");
+    if (!fits(tmp) || tmp == target.path) return fail(ENAMETOOLONG, tr("temporary document", "dokument tymczasowy"));
     int dir = retry([&] { return open(parent.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); });
-    if (dir < 0) return fail(errno, "open destination folder");
+    if (dir < 0) return fail(errno, tr("open destination folder", "otwieranie katalogu docelowego"));
     r = check(parent.path, parent.version, dir);
     if (r.ok && p.cancelled()) r = cancelled();
     int fd = -1;
     if (r.ok) {
         fd = retry([&] { return openat(dir, leaf.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600); });
-        if (fd < 0) r = fail(errno, "create temporary document");
+        if (fd < 0) r = fail(errno, tr("create temporary document", "tworzenie dokumentu tymczasowego"));
     }
     if (!r.ok) { finish(dir, r); return r; }
     ++parent.version.changes; // Our exclusive insertion is the only expected mutation.
     Entry entry{};
     auto &staged = entry.source;
-    if (retry([&] { return fversion(fd, &staged); })) r = fail(errno, "identify temporary document");
+    if (retry([&] { return fversion(fd, &staged); })) r = fail(errno, tr("identify temporary document", "rozpoznawanie dokumentu tymczasowego"));
     else if (staged.changes) {
         staged = {};
-        r = fail(EAGAIN, "temporary document changed");
+        r = fail(EAGAIN, tr("temporary document changed", "dokument tymczasowy zmieniony"));
     }
     p.phase = Phase::Copying;
     for (size_t pos = 0; r.ok && pos < bytes.size();) {
         if (p.cancelled()) { r = cancelled(); break; }
         auto count = std::min<size_t>(65536, bytes.size() - pos);
         auto n = retry([&] { return write(fd, bytes.data() + pos, count); });
-        if (n <= 0) { r = fail(n ? errno : EIO, "write clipboard document"); break; }
+        if (n <= 0) { r = fail(n ? errno : EIO, tr("write clipboard document", "zapis dokumentu schowka")); break; }
         ++staged.changes;
         pos += n;
         p.bytes = pos;
     }
     p.phase = Phase::Syncing;
     flush(fd, r);
-    if (r.ok && fstat(fd, &entry.st)) r = fail(errno, "inspect temporary document");
+    if (r.ok && fstat(fd, &entry.st)) r = fail(errno, tr("inspect temporary document", "sprawdzanie dokumentu tymczasowego"));
     if (r.ok && (entry.st.st_nlink != 1 || size_t(entry.st.st_size) != bytes.size()))
-        r = fail(EAGAIN, "temporary document changed");
+        r = fail(EAGAIN, tr("temporary document changed", "dokument tymczasowy zmieniony"));
     if (r.ok) r = check(tmp, staged, fd);
     finish(fd, r);
     flush(dir, r);
@@ -90,15 +90,15 @@ Result clipboard_document(Progress &p, const Request &req) {
         p.phase = Phase::Verifying;
         p.check_owner = req.clipboard_owner;
         while (p.check_owner && !p.stop) usleep(5000);
-        if (!p.owner_current) r = fail(EAGAIN, "Clipboard owner changed");
+        if (!p.owner_current) r = fail(EAGAIN, tr("Clipboard owner changed", "Właściciel schowka zmieniony"));
     }
     if (p.stop) r = cancelled();
     for (int attempt = 0; r.ok && attempt < 8; ++attempt) {
         auto epoch = szpont_tree_epoch();
-        if (!epoch) { r = fail(EAGAIN, "verify destination namespace"); break; }
+        if (!epoch) { r = fail(EAGAIN, tr("verify destination namespace", "sprawdzanie przestrzeni nazw celu")); break; }
         Source current;
         r = pin_parent(target.path, current, parent.version);
-        if (r.ok && !same(current.version, parent.version)) r = fail(EAGAIN, "destination folder changed");
+        if (r.ok && !same(current.version, parent.version)) r = fail(EAGAIN, tr("destination folder changed", "katalog docelowy zmieniony"));
         if (!r.ok) break;
         if (!p.commit()) { r = cancelled(); break; }
         p.phase = Phase::Publishing;
@@ -109,7 +109,7 @@ Result clipboard_document(Progress &p, const Request &req) {
         }
         int error = errno;
         if (error == EAGAIN && attempt < 7 && epoch != szpont_tree_epoch()) continue;
-        r = fail(error, "publish clipboard document");
+        r = fail(error, tr("publish clipboard document", "publikowanie dokumentu schowka"));
         // A filesystem may report a late flush error after the rename.
         published = !r.conflict && check(target.path, staged).ok && szpont_lversion(tmp.c_str(), &current.version) && errno == ENOENT;
     }
@@ -117,7 +117,7 @@ Result clipboard_document(Progress &p, const Request &req) {
         p.phase = Phase::Cleanup;
         if (!staged.filesystem || szpont_publish_file(tmp.c_str(), nullptr, 0, &staged, nullptr)) {
             r.cleanup_failed = true;
-            r.detail += "; check temporary document: " + tmp;
+            r.detail += tr("; check temporary document: ", "; sprawdź dokument tymczasowy: ") + tmp;
         }
         finish(dir, r);
         return r;

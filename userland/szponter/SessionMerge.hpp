@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Locale.hpp"
+
 #include "SessionJournal.hpp"
 #include <algorithm>
 #include <atomic>
@@ -198,7 +200,7 @@ inline bool merge_order(const Workspace &base, const Workspace &local, const Wor
     }
     if (indices.size() != n) {
         Choice choice{};
-        if (!review.decide({"Window order", local, disk, false, {}, {}}, choice)) return false;
+        if (!review.decide({tr("Window order", "Kolejność okien"), local, disk, false, {}, {}}, choice)) return false;
         indices.clear();
         auto &preferred = choice == Choice::Local ? local : disk;
         for (auto &window : preferred.windows) {
@@ -237,7 +239,7 @@ inline bool merge_workspace(const Workspace &base, const Workspace &local, const
         } else {
             Choice choice{};
             Conflict conflict{};
-            conflict.title = l && d ? "Window history or selection changed" : "Window closed and edited";
+            conflict.title = l && d ? tr("Window history or selection changed", "Zmieniono historię okna lub zaznaczenie") : tr("Window closed and edited", "Okno zamknięte i zmienione");
             if (l) conflict.local.windows.push_back(*l);
             if (d) conflict.disk.windows.push_back(*d);
             conflict.both = l && d && out.windows.size() + copies.size() + 2 <= max_windows;
@@ -256,7 +258,7 @@ inline bool merge_workspace(const Workspace &base, const Workspace &local, const
     }
     if (out.windows.size() + copies.size() > max_windows) {
         Choice choice{};
-        if (!review.decide({"Combined session exceeds the window limit", local, disk, false, {}, {}}, choice)) return false;
+        if (!review.decide({tr("Combined session exceeds the window limit", "Scalona sesja przekracza limit okien"), local, disk, false, {}, {}}, choice)) return false;
         out = choice == Choice::Disk ? disk : local;
         return true;
     }
@@ -270,7 +272,7 @@ inline bool merge_workspace(const Workspace &base, const Workspace &local, const
         Choice choice = Choice::Local;
         if (last_active && find_window(base, local_active) && find_window(base, remote_active) &&
             find_window(out, local_active) && find_window(out, remote_active) &&
-            !review.decide({"Choose the active window", local, disk, false, {}, {}}, choice)) return false;
+            !review.decide({tr("Choose the active window", "Wybierz aktywne okno"), local, disk, false, {}, {}}, choice)) return false;
         active = choice == Choice::Local ? active_id(local) : remote_active;
     }
     if (!find_window(out, active)) active = find_window(out, remote_active) ? remote_active : active_id(local);

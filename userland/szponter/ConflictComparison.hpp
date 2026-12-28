@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Locale.hpp"
+
 #include "FileOperations.hpp"
 #include "LegacyText.hpp"
 #include "XdgApp.hpp"
@@ -98,8 +100,8 @@ inline void preview(Conflict &conflict, std::string_view a, std::string_view b, 
             }
             return i < row.size() ? s + "…" : s;
         };
-        conflict.preview.push_back(show("Incoming ", left));
-        conflict.preview.push_back(show("Existing ", right));
+        conflict.preview.push_back(show(tr("Incoming ", "Przychodzący "), left));
+        conflict.preview.push_back(show(tr("Existing ", "Istniejący "), right));
         if (conflict.preview.size() == 6) break;
     }
 }

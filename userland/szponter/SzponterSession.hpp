@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Locale.hpp"
+
 #include "SessionMerge.hpp"
 #include <algorithm>
 #include <atomic>
@@ -269,9 +271,9 @@ inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
                 auto disk = lookup_view(published.views, key);
                 if (local.fields & Sort) {
                     if (!combine(original.by, edit.by, disk.by, local.by)) {
-                        const char *labels[] = {"Name", "Size", "Modified", "Type"};
+                        const char *labels[] = {tr("Name", "Nazwa"), tr("Size", "Rozmiar"), tr("Modified", "Zmiana"), tr("Type", "Typ")};
                         Choice choice{};
-                        if (!review.decide({"Sort order", {}, {}, false,
+                        if (!review.decide({tr("Sort order", "Kolejność sortowania"), {}, {}, false,
                                             std::string(labels[unsigned(edit.by)]) + " · " + key.path,
                                             std::string(labels[unsigned(disk.by)]) + " · " + key.path}, choice))
                             return ProfileSave::Conflict;
@@ -290,8 +292,8 @@ inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
             bool disabled = base.restore && !published.restore && !workspace.windows.empty() && !same_layout(previous, workspace);
             if (disabling || disabled) {
                 Choice choice{};
-                if (!review.decide({"Restore disabled while windows changed", workspace, published.workspace, false,
-                                    "Restore disabled", "Restore disabled"}, choice)) return ProfileSave::Conflict;
+                if (!review.decide({tr("Restore disabled while windows changed", "Wyłączono przywracanie podczas zmiany okien"), workspace, published.workspace, false,
+                                    tr("Restore disabled", "Przywracanie wyłączone"), tr("Restore disabled", "Przywracanie wyłączone")}, choice)) return ProfileSave::Conflict;
                 if (choice == Choice::Local) {
                     draft.restore = !disabling;
                     draft.workspace = workspace;

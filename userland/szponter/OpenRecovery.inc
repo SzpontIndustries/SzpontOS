@@ -4,7 +4,7 @@ void SzponterWindow::report_open(std::shared_ptr<OpenJob> job, std::string prefe
     using State = OpenJob::State;
     FileOperations::Result report;
     if (job->compare) {
-        report.detail = job->opened ? "Comparison requested" : "Cannot compare the selected files";
+        report.detail = job->opened ? tr("Comparison requested", "Zlecono porównanie") : tr("Cannot compare the selected files", "Nie można porównać wybranych plików");
     } else {
         size_t delivered = 0, rejected = 0, cancelled = 0;
         job->report_rows.clear();
@@ -13,7 +13,7 @@ void SzponterWindow::report_open(std::shared_ptr<OpenJob> job, std::string prefe
             if (row.state == State::Delivered) { ++delivered; continue; }
             if (row.state == State::Pending) {
                 if (job->cancelled) row.state = State::Cancelled;
-                else row.reject(job->stopped.empty() ? "Not launched" : job->stopped);
+                else row.reject(job->stopped.empty() ? tr("Not launched", "Nie uruchomiono") : job->stopped);
             }
             if (row.state == State::Cancelled) ++cancelled;
             else ++rejected;
@@ -25,14 +25,14 @@ void SzponterWindow::report_open(std::shared_ptr<OpenJob> job, std::string prefe
         std::stable_sort(rows.begin(), rows.end(), [&](size_t a, size_t b) {
             return job->outcomes[a].original < job->outcomes[b].original;
         });
-        report.detail = "Opened: " + std::to_string(delivered) + " · failed: " + std::to_string(rejected) +
-                        " · cancelled: " + std::to_string(cancelled);
-        if (job->step == OpenJob::Step::Save && preference.empty()) report.detail += " · defaults saved";
+        report.detail = tr("Opened: ", "Otwarto: ") + std::to_string(delivered) + tr(" · failed: ", " · błędy: ") + std::to_string(rejected) +
+                        tr(" · cancelled: ", " · anulowano: ") + std::to_string(cancelled);
+        if (job->step == OpenJob::Step::Save && preference.empty()) report.detail += tr(" · defaults saved", " · zapisano domyślne");
         if (rows.size() == 1) job->outcomes[rows.front()].marked = true;
         for (auto index : rows) report.report.push_back(job->outcomes[index].label());
     }
     report.report.insert(report.report.end(), job->failures.begin(), job->failures.end());
-    if (!preference.empty()) report.report.push_back("Preferences: " + preference);
+    if (!preference.empty()) report.report.push_back(tr("Preferences: ", "Preferencje: ") + preference);
     paste_status(report.detail + (preference.empty() ? "" : ". " + preference));
     if (report.report.empty() || editing_name() || dialog_->is_visible() || documents_->is_visible() ||
         report_->is_visible() || closing_) return;
@@ -41,7 +41,7 @@ void SzponterWindow::report_open(std::shared_ptr<OpenJob> job, std::string prefe
     open_report_ = job;
     if (job->step == OpenJob::Step::Save && job->result.status == OpenJob::Registry::UpdateStatus::Conflict &&
         job->result.current.valid()) {
-        report_->undo_confirmed->set_text("Replace default");
+        report_->undo_confirmed->set_text(tr("Replace default", "Zastąp domyślną"));
         report_->undo_confirmed->set_visible(true);
     }
     if (!job->report_rows.empty()) {
@@ -53,13 +53,13 @@ void SzponterWindow::report_open(std::shared_ptr<OpenJob> job, std::string prefe
             report_->arrange(report_->bounds());
             report_->update();
         };
-        report_->retry->set_text("Retry selected");
+        report_->retry->set_text(tr("Retry selected", "Ponów wybrane"));
         report_->retry->set_visible(true);
-        report_->discard->set_text("Open selected with…");
+        report_->discard->set_text(tr("Open selected with…", "Otwórz wybrane w…"));
         report_->discard->set_visible(true);
-        report_->redirect->set_text("Locate current file…");
+        report_->redirect->set_text(tr("Locate current file…", "Znajdź bieżący plik…"));
         report_->redirect->set_visible(true);
-        report_->summary += " · Enter to mark";
+        report_->summary += tr(" · Enter to mark", " · Enter zaznacza");
     }
     report_->arrange(report_->bounds());
     report_->rows->set_selected(0);
@@ -71,7 +71,7 @@ void SzponterWindow::retry_open(bool choose) {
     if (!previous || closing_ || opening_ || waiting_ || executor_.active() ||
         (manifest_picker_ && manifest_picker_->is_visible())) return;
     if (!valid_open(*previous)) {
-        report_->summary = "Folder changed. Refresh and select again.";
+        report_->summary = tr("Folder changed. Refresh and select again.", "Katalog zmieniony. Odśwież i wybierz ponownie.");
         return update();
     }
     auto job = std::make_shared<OpenJob>();
@@ -91,7 +91,7 @@ void SzponterWindow::retry_open(bool choose) {
         row.application.clear();
     }
     if (job->items.empty()) {
-        report_->summary = "Press Enter or double-click to mark records first.";
+        report_->summary = tr("Press Enter or double-click to mark records first.", "Najpierw zaznacz wpisy klawiszem Enter lub dwuklikiem.");
         return update();
     }
     job->outcomes = std::move(previous->outcomes);
@@ -113,14 +113,14 @@ void SzponterWindow::locate_open() {
         (manifest_picker_ && manifest_picker_->is_visible())) return;
     auto line = report_->line_numbers[selected];
     if (line >= open_report_->report_rows.size()) return;
-    manifest_picker_ = std::make_shared<FilePicker>("Locate moved document", false, "", this);
+    manifest_picker_ = std::make_shared<FilePicker>(tr("Locate moved document", "Znajdź przeniesiony dokument"), false, "", this);
     manifest_picker_->set_multiple(true); // on_paths includes both approved versions.
     std::weak_ptr<OpenJob> owner = open_report_;
     manifest_picker_->on_paths.connect([this, owner, line](const std::vector<FilePicker::OpenFile> &files) {
         auto job = owner.lock();
         if (!job || job != open_report_ || !valid_open(*job)) return;
         auto reject = [this] {
-            report_->summary = "Choose one readable, unlinked document outside Trash.";
+            report_->summary = tr("Choose one readable, unlinked document outside Trash.", "Wybierz jeden czytelny dokument bez dowiązań poza koszem.");
             update();
         };
         if (files.size() != 1) return reject();
@@ -144,9 +144,9 @@ void SzponterWindow::locate_open() {
         row.relocated = row.marked = true;
         row.nano = 0;
         row.application.clear();
-        row.reason = "Verify on retry";
+        row.reason = tr("Verify on retry", "Sprawdź przy ponowieniu");
         report_->lines[line] = row.label();
-        report_->summary = "Location selected. Retry to verify and open marked records.";
+        report_->summary = tr("Location selected. Retry to verify and open marked records.", "Wybrano lokalizację. Ponów, aby sprawdzić i otworzyć zaznaczone wpisy.");
         report_->arrange(report_->bounds());
         update();
     });

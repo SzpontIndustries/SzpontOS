@@ -12,7 +12,7 @@ bool tree_component(const std::string &name) {
 Result tree_parent(const Request &request, const std::vector<DirectoryLevel> &levels,
                    size_t count, int &fd, file_version_t &version) {
     fd = retry([] { return open("/", tree_flags); });
-    if (fd < 0) return fail(errno, "open root");
+    if (fd < 0) return fail(errno, tr("open root", "otwarcie katalogu głównego"));
     auto descend = [&](const std::string &name) {
         int next = retry([&] { return openat(fd, name.c_str(), tree_flags); });
         if (next < 0) return fail(errno, name.c_str());
@@ -22,14 +22,14 @@ Result tree_parent(const Request &request, const std::vector<DirectoryLevel> &le
         return r;
     };
     auto identify = [&](const file_version_t &expected) {
-        if (retry([&] { return fversion(fd, &version); })) return fail(errno, "identify folder");
-        return same_object(expected, version) ? ok() : fail(EAGAIN, "folder replaced");
+        if (retry([&] { return fversion(fd, &version); })) return fail(errno, tr("identify folder", "identyfikacja katalogu"));
+        return same_object(expected, version) ? ok() : fail(EAGAIN, tr("folder replaced", "katalog podmieniony"));
     };
     const auto &base = request.destination;
     for (size_t start = 1; start < base.size();) {
         auto end = base.find('/', start);
         auto name = base.substr(start, end - start);
-        if (!tree_component(name)) return fail(EINVAL, "base folder");
+        if (!tree_component(name)) return fail(EINVAL, tr("base folder", "katalog bazowy"));
         auto r = descend(name);
         if (!r.ok) return r;
         if (end == std::string::npos) break;
@@ -48,7 +48,7 @@ Result tree_level(Progress &progress, int parent, file_version_t before,
     const char *name = level.name.c_str();
     const bool publish = !preview && !level.identity.filesystem;
     if (publish) {
-        if (level.created) return fail(EAGAIN, "unknown folder identity");
+        if (level.created) return fail(EAGAIN, tr("unknown folder identity", "nieznana tożsamość katalogu"));
         progress.phase = Phase::Publishing;
         if (progress.stop || !progress.commit()) return cancelled();
         if (retry([&] { return mkdirat(parent, name, 0755); })) return fail(errno, name);
@@ -89,29 +89,29 @@ Result directory_tree(Progress &progress, const Request &request) {
     const auto &base = request.destination;
     const auto &name = request.name;
     if (base.empty() || base.front() != '/' || (base.size() > 1 && base.back() == '/') ||
-        name.empty() || name.front() == '/') return fail(EINVAL, "relative path required");
+        name.empty() || name.front() == '/') return fail(EINVAL, tr("relative path required", "wymagana ścieżka względna"));
     const auto target = (base == "/" ? "" : base) + "/" + name;
     if (target.size() > path_limit || std::count(target.begin(), target.end(), '/') > depth_limit)
-        return fail(ENAMETOOLONG, "destination");
+        return fail(ENAMETOOLONG, tr("destination", "cel"));
     if (reserved_trash_path(target) || (!request.trash_root.empty() && inside(target, request.trash_root)))
-        return fail(EACCES, "reserved Trash location");
+        return fail(EACCES, tr("reserved Trash location", "lokalizacja zastrzeżona dla kosza"));
 
     const bool preview = request.levels.empty();
     std::vector<DirectoryLevel> levels;
     for (size_t start = 0;;) {
         auto end = name.find('/', start);
         auto part = name.substr(start, end - start);
-        if (!tree_component(part)) return fail(part.size() > component_limit ? ENAMETOOLONG : EINVAL, "folder name");
+        if (!tree_component(part)) return fail(part.size() > component_limit ? ENAMETOOLONG : EINVAL, tr("folder name", "nazwa katalogu"));
         if (preview) levels.push_back({part});
         else {
             size_t i = levels.size();
-            if (i >= request.levels.size() || request.levels[i].name != part) return fail(EINVAL, "folder plan");
+            if (i >= request.levels.size() || request.levels[i].name != part) return fail(EINVAL, tr("folder plan", "plan katalogów"));
             levels.push_back(request.levels[i]);
         }
         if (end == std::string::npos) break;
         start = end + 1;
     }
-    if (!preview && levels.size() != request.levels.size()) return fail(EINVAL, "folder plan");
+    if (!preview && levels.size() != request.levels.size()) return fail(EINVAL, tr("folder plan", "plan katalogów"));
 
     progress.count = levels.size();
     Result r = ok();
@@ -139,12 +139,12 @@ Result directory_tree(Progress &progress, const Request &request) {
         if (r.ok) r.created = leaf;
     }
 
-    if (r.ok) r.detail = preview ? "Plan hierarchii katalogów" : "Katalog docelowy: " + target;
+    if (r.ok) r.detail = preview ? tr("Folder hierarchy plan", "Plan hierarchii katalogów") : tr("Destination folder: ", "Katalog docelowy: ") + target;
     else {
         r.report.push_back(r.detail);
-        r.report.push_back("Zatrzymano przy: " + levels[std::min(i, levels.size() - 1)].name);
+        r.report.push_back(tr("Stopped at: ", "Zatrzymano przy: ") + levels[std::min(i, levels.size() - 1)].name);
     }
-    r.report.push_back("Katalog bazowy: " + base);
+    r.report.push_back(tr("Base folder: ", "Katalog bazowy: ") + base);
     bool resumable = !preview, missing = false;
     for (const auto &level : levels) {
         if (level.created) {
@@ -153,11 +153,11 @@ Result directory_tree(Progress &progress, const Request &request) {
             if (!level.identity.filesystem) resumable = false;
         } else if (!level.identity.filesystem && !missing && !preview) {
             missing = true;
-            if (!r.ok) r.report.push_back("Pierwszy nieutworzony: " + level.name);
+            if (!r.ok) r.report.push_back(tr("First not created: ", "Pierwszy nieutworzony: ") + level.name);
         }
-        const char *label = level.created ? (!level.identity.filesystem ? "Utworzono, niepewna tożsamość: " :
-            level.needs_sync ? "Utworzono, zapis niepotwierdzony: " : "Utworzono: ") :
-            level.identity.filesystem ? "Istnieje: " : preview && !r.ok ? "Niezweryfikowany: " : "Do utworzenia: ";
+        const char *label = level.created ? (!level.identity.filesystem ? tr("Created, uncertain identity: ", "Utworzono, niepewna tożsamość: ") :
+            level.needs_sync ? tr("Created, save unconfirmed: ", "Utworzono, zapis niepotwierdzony: ") : tr("Created: ", "Utworzono: ")) :
+            level.identity.filesystem ? tr("Exists: ", "Istnieje: ") : preview && !r.ok ? tr("Unverified: ", "Niezweryfikowany: ") : tr("To create: ", "Do utworzenia: ");
         r.report.push_back(label + level.name);
     }
     r.partial = r.published && !r.ok;

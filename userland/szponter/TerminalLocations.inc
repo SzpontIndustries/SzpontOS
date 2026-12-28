@@ -24,25 +24,25 @@ struct SzponterWindow::TerminalPlan {
     std::string check(const SzponterWindow &window, Location &location) const {
         const char *path = location.path.c_str();
         char resolved[PATH_MAX];
-        if (!realpath(path, resolved)) return strerror(errno);
-        if (window.protected_path(resolved)) return "Lokalizacja w Koszu";
+        if (!realpath(path, resolved)) return error_text(errno);
+        if (window.protected_path(resolved)) return tr("Location in Trash", "Lokalizacja w Koszu");
         // Szponterm stores the resolved cwd in a 256-byte buffer.
-        if (native && std::strlen(resolved) > 255) return "Zbyt długa ścieżka dla Szponterm";
-        if (access(path, X_OK)) return strerror(errno);
+        if (native && std::strlen(resolved) > 255) return tr("Path too long for Szponterm", "Zbyt długa ścieżka dla Szponterm");
+        if (access(path, X_OK)) return error_text(errno);
         file_version_t now{};
-        if (!directory_version(location.path, now)) return strerror(errno);
-        if (!now.filesystem || !now.generation) return "Nie można potwierdzić tożsamości katalogu";
+        if (!directory_version(location.path, now)) return error_text(errno);
+        if (!now.filesystem || !now.generation) return tr("Cannot confirm folder identity", "Nie można potwierdzić tożsamości katalogu");
         file_version_t entry{};
-        if (szpont_lversion(path, &entry)) return strerror(errno);
+        if (szpont_lversion(path, &entry)) return error_text(errno);
         if (location.link.filesystem) {
             struct stat target{};
-            if (stat(path, &target)) return strerror(errno);
+            if (stat(path, &target)) return error_text(errno);
             if (!same_object(entry, location.link) || target.st_dev != location.device ||
-                target.st_ino != location.inode) return "Zmienione dowiązanie lub cel";
+                target.st_ino != location.inode) return tr("Link or target changed", "Zmienione dowiązanie lub cel");
             // The scan records the link itself. Pin the followed directory at preview time.
             if (!location.identity.filesystem) location.identity = now;
-        } else if (!same_object(entry, now)) return "Katalog zastąpiono dowiązaniem";
-        if (!same_object(location.identity, now)) return "Podmieniony katalog";
+        } else if (!same_object(entry, now)) return tr("Folder replaced by link", "Katalog zastąpiono dowiązaniem");
+        if (!same_object(location.identity, now)) return tr("Folder replaced", "Podmieniony katalog");
         return {};
     }
 };
@@ -56,8 +56,8 @@ void SzponterWindow::open_terminal(bool selection) {
         return launch_terminal(std::move(plan));
     }
     if (closing_ || request_ || editing_name() || executor_.active() || waiting_ || report_->is_visible()) return;
-    if (in_trash()) return paste_status("Najpierw przywróć elementy z Kosza.");
-    if (selected_.empty()) return paste_status("Zaznacz katalogi lub dokumenty.");
+    if (in_trash()) return paste_status(tr("Restore items from Trash first.", "Najpierw przywróć elementy z Kosza."));
+    if (selected_.empty()) return paste_status(tr("Select folders or documents.", "Zaznacz katalogi lub dokumenty."));
 
     FileOperations::Result preview;
     std::map<std::string, file_version_t> parents;
@@ -75,7 +75,7 @@ void SzponterWindow::open_terminal(bool selection) {
         ++found;
         if (!same_object(it->second, item.version) || !still_present(item) || item.broken_symlink ||
             (item.type != FileType::Directory && !S_ISREG(item.mode))) {
-            fail(item.full_path, "Niedostępny, podmieniony lub nieobsługiwany element");
+            fail(item.full_path, tr("Unavailable, replaced or unsupported item", "Niedostępny, podmieniony lub nieobsługiwany element"));
             continue;
         }
         TerminalPlan::Location location;
@@ -91,7 +91,7 @@ void SzponterWindow::open_terminal(bool selection) {
             location.identity = item.parent;
             auto [parent, inserted] = parents.emplace(location.path, item.parent);
             if (!inserted) {
-                if (!same_object(parent->second, item.parent)) fail(location.path, "Podmieniony katalog");
+                if (!same_object(parent->second, item.parent)) fail(location.path, tr("Folder replaced", "Podmieniony katalog"));
                 continue;
             }
         }
@@ -103,24 +103,24 @@ void SzponterWindow::open_terminal(bool selection) {
         const auto &id = location.identity;
         if (identities.emplace(id.filesystem, id.inode, id.generation).second) {
             if (plan->tabs.size() == TerminalPlan::max_tabs)
-                return paste_status("Za dużo lokalizacji — wybierz maksymalnie " + std::to_string(TerminalPlan::max_tabs));
+                return paste_status(tr("Too many locations — select up to ", "Za dużo lokalizacji — wybierz maksymalnie ") + std::to_string(TerminalPlan::max_tabs));
             plan->tabs.push_back(location.path);
             preview.report.push_back(std::to_string(plan->tabs.size()) + ". " + TerminalPlan::display(location.path));
         }
         plan->locations.push_back(std::move(location));
     }
-    if (found != selected_.size()) return paste_status("Zaznaczenie uległo zmianie. Zaznacz elementy ponownie.");
+    if (found != selected_.size()) return paste_status(tr("Selection changed. Select items again.", "Zaznaczenie uległo zmianie. Zaznacz elementy ponownie."));
     const bool unsupported = !plan->native && plan->tabs.size() > 1;
-    if (failed) preview.detail = "Nie można otworzyć zestawu — sprawdź lokalizacje";
+    if (failed) preview.detail = tr("Cannot open set — check locations", "Nie można otworzyć zestawu — sprawdź lokalizacje");
     else if (unsupported)
-        preview.detail = "Wiele kart wymaga Szponterm. Wybierz jedną lokalizację.";
-    else preview.detail = plan->native ? "Szponterm — liczba kart: " + std::to_string(plan->tabs.size())
+        preview.detail = tr("Multiple tabs require Szponterm. Select one location.", "Wiele kart wymaga Szponterm. Wybierz jedną lokalizację.");
+    else preview.detail = plan->native ? tr("Szponterm — tabs: ", "Szponterm — liczba kart: ") + std::to_string(plan->tabs.size())
                                        : "Terminal: " + TerminalPlan::display(plan->program);
     show_report(std::move(preview), {});
     if (failed || unsupported) return;
     terminal_plan_ = std::move(plan);
-    report_->done->set_text("Anuluj");
-    report_->retry->set_text("Otwórz");
+    report_->done->set_text(tr("Cancel", "Anuluj"));
+    report_->retry->set_text(tr("Open", "Otwórz"));
     report_->retry->set_visible(true);
 }
 
@@ -132,7 +132,7 @@ void SzponterWindow::launch_terminal(std::shared_ptr<TerminalPlan> plan) {
         if (!problem.empty()) failures.report.push_back(problem + ": " + TerminalPlan::display(location.path));
     }
     if (!failures.report.empty()) {
-        failures.detail = "Nie uruchomiono terminala — lokalizacje zmieniły się po podglądzie";
+        failures.detail = tr("Terminal not launched — locations changed after preview", "Nie uruchomiono terminala — lokalizacje zmieniły się po podglądzie");
         return show_report(std::move(failures), {});
     }
     std::vector<std::string> args{plan->program};
@@ -141,7 +141,7 @@ void SzponterWindow::launch_terminal(std::shared_ptr<TerminalPlan> plan) {
         for (const auto &path : plan->tabs) args.push_back("--working-directory=" + path);
     }
     if (SzpontDesktop::XdgApp::launch_command(std::move(args), plan->tabs.front()) < 0) {
-        error_ = std::string("Could not launch terminal: ") + strerror(errno);
+        error_ = std::string(tr("Could not launch terminal: ", "Nie można uruchomić terminala: ")) + error_text(errno);
         update();
     }
 }

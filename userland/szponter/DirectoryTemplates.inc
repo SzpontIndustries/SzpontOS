@@ -32,13 +32,13 @@ bool scan_project(Progress &p, DocumentTemplate &doc) {
 }
 
 Result project_target(const std::string &src, const std::string &dst, const TransferPlan &plan) {
-    if (inside(dst, src) || descendant(src, dst)) return fail(EINVAL, "destination inside template");
+    if (inside(dst, src) || descendant(src, dst)) return fail(EINVAL, tr("destination inside template", "cel wewnątrz szablonu"));
     struct stat st{};
-    if (!retry([&] { return lstat(dst.c_str(), &st); })) return fail(EEXIST, "project name");
-    if (errno != ENOENT) return fail(errno, "inspect project destination");
+    if (!retry([&] { return lstat(dst.c_str(), &st); })) return fail(EEXIST, tr("project name", "nazwa projektu"));
+    if (errno != ENOENT) return fail(errno, tr("inspect project destination", "kontrola celu projektu"));
     for (const auto &e : plan.tree)
         if (S_ISDIR(e.st.st_mode) && same_object(e.source, plan.destination_parent.version))
-            return fail(EINVAL, "destination inside template");
+            return fail(EINVAL, tr("destination inside template", "cel wewnątrz szablonu"));
     return ok();
 }
 
@@ -49,7 +49,7 @@ Result plan_project(Progress &p, const Request &req, TransferPlan &plan) {
     if (!doc.project || req.source != doc.file.path || !same(req.version, doc.file.version) ||
         !req.directory.filesystem || !fits(dst) || !decode_path(encode_path(dst), checked) || checked != dst ||
         reserved_trash_path(dst) || (!req.trash_root.empty() && inside(dst, req.trash_root)))
-        return fail(EINVAL, "invalid project destination");
+        return fail(EINVAL, tr("invalid project destination", "błędny cel projektu"));
     plan = *doc.project;
     auto r = pin_parent(req.source, plan.source_parent, doc.directory);
     if (r.ok) r = check(plan.source_parent.path, doc.directory);
@@ -65,13 +65,13 @@ Result preview_project(Progress &p, const Request &req) {
     TransferPlan plan;
     auto r = plan_project(p, req, plan);
     if (p.cancelled()) return cancelled();
-    r.report.push_back("Cel: " + req.destination);
-    r.report.push_back("Szablon: " + req.source);
+    r.report.push_back(tr("Target: ", "Cel: ") + req.destination);
+    r.report.push_back(tr("Template: ", "Szablon: ") + req.source);
     if (!r.ok && r.error != ENOSPC) return r;
     const auto &doc = req.document_template;
-    auto summary = std::to_string(doc.files) + " plików · " + std::to_string(plan.tree.size() - doc.files) +
-                   " katalogów · " + std::to_string(doc.size) + " B";
-    if (r.ok) r.detail = "Nowy projekt · " + summary;
+    auto summary = std::to_string(doc.files) + tr(" files · ", " plików · ") + std::to_string(plan.tree.size() - doc.files) +
+                   tr(" folders · ", " katalogów · ") + std::to_string(doc.size) + " B";
+    if (r.ok) r.detail = tr("New project · ", "Nowy projekt · ") + summary;
     r.report.push_back(summary);
     for (const auto &e : plan.tree) {
         if (p.cancelled()) return cancelled();

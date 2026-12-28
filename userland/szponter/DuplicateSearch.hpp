@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Locale.hpp"
+
 #include "FileOperations.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -249,11 +251,11 @@ public:
         }
         auto &groups = result.duplicates;
         groups.erase(std::remove_if(groups.begin(), groups.end(), [](auto &g) { return g.size() < 2; }), groups.end());
-        if (progress.stop) return {false, ECANCELED, "Anulowano wyszukiwanie duplikatów."};
+        if (progress.stop) return {false, ECANCELED, tr("Duplicate search cancelled.", "Anulowano wyszukiwanie duplikatów.")};
         result.ok = true;
-        result.detail = "Grupy: " + std::to_string(result.duplicates.size());
-        if (limited || count >= result_limit) result.detail += " · limit wyników";
-        if (incomplete) result.detail += " · pominięto zmiany lub błędy";
+        result.detail = tr("Groups: ", "Grupy: ") + std::to_string(result.duplicates.size());
+        if (limited || count >= result_limit) result.detail += tr(" · result limit", " · limit wyników");
+        if (incomplete) result.detail += tr(" · changes or errors skipped", " · pominięto zmiany lub błędy");
         return result;
     }
 };

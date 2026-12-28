@@ -1,7 +1,7 @@
 // Only a missing suffix is relocatable. Never collapse '..' across an alias
 // or a missing directory, or guess a replacement from a matching basename.
 Result missing_link_path(const std::string &link, const std::string &text, std::string &path) {
-    if (text.empty() || text.size() > path_limit) return fail(EINVAL, "Invalid link text");
+    if (text.empty() || text.size() > path_limit) return fail(EINVAL, tr("Invalid link text", "Błędna treść dowiązania"));
     path = text.front() == '/' ? "/" : parent_of(link);
     bool missing = false;
     for (size_t pos = 0; pos < text.size();) {
@@ -10,21 +10,21 @@ Result missing_link_path(const std::string &link, const std::string &text, std::
         pos = end == text.npos ? text.size() : end + 1;
         if (part.empty() || part == ".") continue;
         if (part == "..") {
-            if (missing) return fail(EINVAL, "Ambiguous parent traversal");
+            if (missing) return fail(EINVAL, tr("Ambiguous parent traversal", "Niejednoznaczne przejście do rodzica"));
             path = parent_of(path);
             continue;
         }
         path += (path == "/" ? "" : "/") + part;
-        if (!fits(path)) return fail(ENAMETOOLONG, "Old target");
+        if (!fits(path)) return fail(ENAMETOOLONG, tr("Old target", "Stary cel"));
         if (missing) continue;
         struct stat st{};
         if (lstat(path.c_str(), &st)) {
-            if (errno != ENOENT) return fail(errno, "Inspect old target");
+            if (errno != ENOENT) return fail(errno, tr("Inspect old target", "Kontrola starego celu"));
             missing = true;
-        } else if (S_ISLNK(st.st_mode)) return fail(ELOOP, "Ambiguous or cyclic target");
-        else if (end != text.npos && !S_ISDIR(st.st_mode)) return fail(ENOTDIR, "Old target");
+        } else if (S_ISLNK(st.st_mode)) return fail(ELOOP, tr("Ambiguous or cyclic target", "Cel niejednoznaczny lub cykliczny"));
+        else if (end != text.npos && !S_ISDIR(st.st_mode)) return fail(ENOTDIR, tr("Old target", "Stary cel"));
     }
-    return missing ? ok() : fail(EAGAIN, "Target already exists");
+    return missing ? ok() : fail(EAGAIN, tr("Target already exists", "Cel już istnieje"));
 }
 
 Result verify_repair_target(const Request &, const std::string &);
@@ -63,7 +63,7 @@ struct LinkScan {
     }
 
     void skip(const std::string &path, const std::string &reason) {
-        if (++skipped <= 512) result.report.push_back("Skipped: " + repair_label(path) + " · " + repair_label(reason));
+        if (++skipped <= 512) result.report.push_back(tr("Skipped: ", "Pominięto: ") + repair_label(path) + " · " + repair_label(reason));
     }
 
     void inspect_link(Source link, file_version_t parent) {
@@ -71,39 +71,39 @@ struct LinkScan {
         const auto &path = link.path;
         Source folder;
         auto r = pin_parent(path, folder, parent);
-        if (!r.ok || !parent.filesystem || !check(path, link.version).ok) return skip(path, "Link or parent changed");
+        if (!r.ok || !parent.filesystem || !check(path, link.version).ok) return skip(path, tr("Link or parent changed", "Dowiązanie lub katalog nadrzędny zmieniony"));
         struct stat st{};
         if (!stat(path.c_str(), &st)) {
-            if (!req.sources.empty()) skip(path, "Target already exists");
+            if (!req.sources.empty()) skip(path, tr("Target already exists", "Cel już istnieje"));
             return;
         }
-        if (errno != ENOENT) return skip(path, errno == ELOOP ? "Cyclic link" : strerror(errno));
+        if (errno != ENOENT) return skip(path, errno == ELOOP ? tr("Cyclic link", "Cykliczne dowiązanie") : error_text(errno));
         char bytes[path_limit + 1];
         auto n = retry([&] { return readlink(path.c_str(), bytes, sizeof(bytes)); });
-        if (n <= 0 || size_t(n) > path_limit) return skip(path, "Unreadable or oversized link");
+        if (n <= 0 || size_t(n) > path_limit) return skip(path, tr("Unreadable or oversized link", "Dowiązanie nieczytelne lub zbyt duże"));
         LinkProposal item{link, {}, folder.version, {}, std::string(bytes, n), {}};
         std::string old;
         r = missing_link_path(path, item.before, old);
         if (!r.ok) return skip(path, r.detail);
-        if (!inside(old, req.old_prefix) || excluded(old)) return skip(path, "Outside old folder: " + old);
+        if (!inside(old, req.old_prefix) || excluded(old)) return skip(path, tr("Outside old folder: ", "Poza starym katalogiem: ") + old);
         auto suffix = old.substr(req.old_prefix.size());
         auto &target = item.target.path;
         target = req.destination == "/" && !suffix.empty() ? suffix : req.destination + suffix;
-        if (target != "/" && !fits(target)) return skip(path, "Target too long");
+        if (target != "/" && !fits(target)) return skip(path, tr("Target too long", "Cel za długi"));
         Source owner;
         r = pin_parent(target, owner);
         if (!r.ok) return skip(path, target + " · " + r.detail);
         item.target_parent = owner.version;
         if (lstat(target.c_str(), &st) || szpont_lversion(target.c_str(), &item.target.version))
-            return skip(path, target + " · " + strerror(errno));
-        if (S_ISLNK(st.st_mode)) return skip(path, "Ambiguous or cyclic destination: " + target);
+            return skip(path, target + " · " + error_text(errno));
+        if (S_ISLNK(st.st_mode)) return skip(path, tr("Ambiguous or cyclic destination: ", "Cel niejednoznaczny lub cykliczny: ") + target);
         if ((suffix.empty() || item.before.back() == '/' || (n >= 2 && item.before.substr(n - 2) == "/.")) && !S_ISDIR(st.st_mode))
-            return skip(path, "Expected a folder: " + target);
+            return skip(path, tr("Expected a folder: ", "Wymagany katalog: ") + target);
         item.after = item.before.front() == '/' ? target : relative_link(path, target);
         r = verify_repair_target(link_request(item, req.trash_root), {});
         if (!r.ok) return skip(path, target + " · " + r.detail);
         if (!check(path, link.version).ok || !check(folder.path, folder.version).ok)
-            return skip(path, "Link or folder changed");
+            return skip(path, tr("Link or folder changed", "Dowiązanie lub katalog zmieniony"));
         result.report.push_back(repair_label(path) + " · " + repair_label(item.before) + " → " +
                                 repair_label(item.after) + " [" + repair_label(target) + "]");
         result.repairs.push_back(std::move(item));
@@ -114,16 +114,16 @@ struct LinkScan {
         file_version_t parent{};
         if (fstat(fd, &st) || fversion(fd, &parent) || !visited.emplace(st.st_dev, st.st_ino).second) {
             close(fd);
-            return skip(path, "Unavailable or repeated folder");
+            return skip(path, tr("Unavailable or repeated folder", "Katalog niedostępny lub powtórzony"));
         }
         DIR *dir = fdopendir(fd);
-        if (!dir) { close(fd); return skip(path, "Cannot read folder"); }
+        if (!dir) { close(fd); return skip(path, tr("Cannot read folder", "Nie można odczytać katalogu")); }
         while (!p.stop && !limited) {
             errno = 0;
             auto *entry = readdir(dir);
             if (!entry) {
                 if (errno == EINTR) continue;
-                if (errno) skip(path, strerror(errno));
+                if (errno) skip(path, error_text(errno));
                 break;
             }
             auto name = entry->d_name;
@@ -131,51 +131,51 @@ struct LinkScan {
             if (++p.total_entries > 32768) { limited = true; break; }
             Source child{(path == "/" ? path : path + "/") + name};
             if (excluded(child.path)) continue;
-            if (!fits(child.path)) { skip(child.path, "Path limit"); continue; }
-            if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW)) { skip(child.path, strerror(errno)); continue; }
+            if (!fits(child.path)) { skip(child.path, tr("Path limit", "Limit ścieżki")); continue; }
+            if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW)) { skip(child.path, error_text(errno)); continue; }
             if (S_ISDIR(st.st_mode)) {
                 int sub = openat(fd, name, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-                if (sub < 0) skip(child.path, strerror(errno));
+                if (sub < 0) skip(child.path, error_text(errno));
                 else walk(sub, child.path);
             } else if (S_ISLNK(st.st_mode)) {
-                if (szpont_lversion(child.path.c_str(), &child.version)) skip(child.path, strerror(errno));
+                if (szpont_lversion(child.path.c_str(), &child.version)) skip(child.path, error_text(errno));
                 else inspect_link(child, parent);
             }
         }
-        if (closedir(dir)) skip(path, "Folder close failed");
+        if (closedir(dir)) skip(path, tr("Folder close failed", "Błąd zamykania katalogu"));
     }
 
     Result run() {
         std::string checked;
         if (!decode_path(encode_path(req.old_prefix), checked) || excluded(checked) || excluded(req.destination))
-            return fail(EINVAL, "Invalid folder mapping");
+            return fail(EINVAL, tr("Invalid folder mapping", "Błędne mapowanie katalogów"));
         Source root;
         auto r = directories(req.destination, root);
-        if (!r.ok || !same_object(root.version, req.target_version)) return fail(EAGAIN, "New folder changed");
+        if (!r.ok || !same_object(root.version, req.target_version)) return fail(EAGAIN, tr("New folder changed", "Nowy katalog zmieniony"));
         auto destination_version = root.version;
         result.report.push_back(repair_label(req.old_prefix) + " → " + repair_label(req.destination));
         if (req.sources.empty()) {
             r = directories(req.source, root);
-            if (!r.ok || excluded(req.source) || !same_object(root.version, req.version)) return fail(EAGAIN, "Scan root changed");
+            if (!r.ok || excluded(req.source) || !same_object(root.version, req.version)) return fail(EAGAIN, tr("Scan root changed", "Katalog skanowania zmieniony"));
             int fd = open(root.path.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-            if (fd < 0) return fail(errno, "Open scan root");
-            if (!check(root.path, root.version, fd).ok) { close(fd); return fail(EAGAIN, "Scan root changed"); }
+            if (fd < 0) return fail(errno, tr("Open scan root", "Otwarcie katalogu skanowania"));
+            if (!check(root.path, root.version, fd).ok) { close(fd); return fail(EAGAIN, tr("Scan root changed", "Katalog skanowania zmieniony")); }
             walk(fd, root.path);
         } else {
-            if (req.sources.size() != req.source_parents.size()) return fail(EINVAL, "Missing link parents");
+            if (req.sources.size() != req.source_parents.size()) return fail(EINVAL, tr("Missing link parents", "Brak katalogów dowiązań"));
             for (size_t i = 0; i < req.sources.size() && !p.stop && !limited; ++i) {
                 p.item = i + 1;
                 auto &link = req.sources[i];
-                if (excluded(link.path)) skip(link.path, "Protected location");
+                if (excluded(link.path)) skip(link.path, tr("Protected location", "Lokalizacja chroniona"));
                 else inspect_link(link, req.source_parents[i]);
             }
         }
         if (p.stop) return cancelled();
-        if (!check(req.destination, destination_version).ok) return fail(EAGAIN, "New folder changed during scan");
-        if (limited) result.report.push_back("Incomplete scan: limit of 256 links or 32768 entries reached.");
-        if (skipped > 512) result.report.push_back("Only the first 512 skipped paths are listed.");
-        result.detail = std::string(limited ? "Partial preview" : "Preview") + " · ready: " +
-            std::to_string(result.repairs.size()) + " · skipped: " + std::to_string(skipped);
+        if (!check(req.destination, destination_version).ok) return fail(EAGAIN, tr("New folder changed during scan", "Nowy katalog zmieniony podczas skanowania"));
+        if (limited) result.report.push_back(tr("Incomplete scan: limit of 256 links or 32768 entries reached.", "Niepełny skan: limit 256 dowiązań lub 32768 wpisów."));
+        if (skipped > 512) result.report.push_back(tr("Only the first 512 skipped paths are listed.", "Pokazano tylko 512 pierwszych pominiętych ścieżek."));
+        result.detail = std::string(limited ? tr("Partial preview", "Częściowy podgląd") : tr("Preview", "Podgląd")) + tr(" · ready: ", " · gotowe: ") +
+            std::to_string(result.repairs.size()) + tr(" · skipped: ", " · pominięto: ") + std::to_string(skipped);
         return std::move(result);
     }
 };
@@ -184,7 +184,7 @@ struct LinkScan {
 // Undo consumes only confirmed publications, retaining conflicts for retry.
 Result repair_group(Progress &p, UndoJournal &journal, const Request &req, unsigned long id, Receipts *undo) {
     const size_t count = undo ? undo->size() : req.repairs.size();
-    if (!count || count > repair_limit) return fail(EINVAL, "Invalid repair count");
+    if (!count || count > repair_limit) return fail(EINVAL, tr("Invalid repair count", "Błędna liczba napraw"));
     Result result = ok();
     size_t changed = 0;
     std::vector<file_version_t> published_parents;
@@ -204,7 +204,7 @@ Result repair_group(Progress &p, UndoJournal &journal, const Request &req, unsig
             // Earlier siblings mutate the same directory. Refresh its counter
             // only after verifying the identity frozen by the preview.
             Source parent;
-            step = one.directory.filesystem ? pin_parent(path, parent, one.directory) : fail(EINVAL, "Missing link parent");
+            step = one.directory.filesystem ? pin_parent(path, parent, one.directory) : fail(EINVAL, tr("Missing link parent", "Brak katalogu dowiązania"));
             if (step.ok) {
                 one.directory = parent.version;
                 // A moved folder can itself contain links in this batch. Only
@@ -231,7 +231,7 @@ Result repair_group(Progress &p, UndoJournal &journal, const Request &req, unsig
     result.published = changed != 0;
     result.ok = changed == count && !result.error;
     result.partial = !result.ok && result.published;
-    result.detail = std::string(result.error == ECANCELED ? "Cancelled · " : "") +
-        (undo ? "Restored: " : "Repaired: ") + std::to_string(changed) + " / " + std::to_string(count);
+    result.detail = std::string(result.error == ECANCELED ? tr("Cancelled · ", "Anulowano · ") : "") +
+        (undo ? tr("Restored: ", "Przywrócono: ") : tr("Repaired: ", "Naprawiono: ")) + std::to_string(changed) + " / " + std::to_string(count);
     return result;
 }

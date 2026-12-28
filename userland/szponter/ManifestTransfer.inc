@@ -10,7 +10,7 @@ Result manifest_roots(const ManifestTransfer &m, bool reviewing) {
         auto r = directories(root->path, now);
         if (!r.ok) return r;
         if (!same_object(now.version, root->version) || (reviewing && root == &m.base && !same(now.version, root->version)))
-            return fail(EAGAIN, "collection base changed");
+            return fail(EAGAIN, tr("collection base changed", "baza kolekcji zmieniona"));
     }
     if (reviewing) return check(m.list.path, m.list.version);
     return ok();
@@ -25,7 +25,7 @@ Result manifest_fence(const TransferLog &log) {
         auto branch = m.folders.find(path);
         file_version_t id{};
         if (branch == m.folders.end() || szpont_lversion(path.c_str(), &id) || !same_object(branch->second, id))
-            return fail(EAGAIN, "collection branch replaced");
+            return fail(EAGAIN, tr("collection branch replaced", "gałąź kolekcji podmieniona"));
     }
     return ok();
 }
@@ -41,7 +41,7 @@ Result map_manifest(Progress &p, Request &request, const std::set<std::string> &
     for (const auto &src : request.sources) {
         p.item = m.targets.size() + 1;
         if (!below_base(src.path, m.base.path) || inside(m.list.path, src.path))
-            return fail(EINVAL, "source outside base or contains collection list");
+            return fail(EINVAL, tr("source outside base or contains collection list", "źródło poza bazą lub zawiera listę kolekcji"));
         auto start = m.flatten ? src.path.rfind('/') + 1 : offset;
         std::string parent = m.destination.path;
         bool skip = false;
@@ -51,9 +51,9 @@ Result map_manifest(Progress &p, Request &request, const std::set<std::string> &
             const bool folder = slash != std::string::npos;
             auto key = src.path.substr(0, slash);
             auto path = parent + (parent == "/" ? "" : "/") + src.path.substr(start, slash - start);
-            if (!fits(path)) return fail(ENAMETOOLONG, "collection path");
+            if (!fits(path)) return fail(ENAMETOOLONG, tr("collection path", "ścieżka kolekcji"));
             if (reserved_trash_path(path) || (!request.trash_root.empty() && inside(path, request.trash_root)))
-                return fail(EACCES, "protected collection destination");
+                return fail(EACCES, tr("protected collection destination", "chroniony cel kolekcji"));
             auto known = branches.find(key);
             if (known != branches.end()) {
                 if (known->second.empty()) skip = true;
@@ -61,7 +61,7 @@ Result map_manifest(Progress &p, Request &request, const std::set<std::string> &
             } else if (!skip) {
                 struct stat st{};
                 bool exists = !retry([&] { return lstat(path.c_str(), &st); });
-                if (!exists && errno != ENOENT) return fail(errno, "inspect collection path");
+                if (!exists && errno != ENOENT) return fail(errno, tr("inspect collection path", "kontrola ścieżki kolekcji"));
                 file_version_t id{};
                 if (reserved.count(path) || (exists && !(folder && S_ISDIR(st.st_mode)))) {
                     Conflict conflict{};
@@ -87,7 +87,7 @@ Result map_manifest(Progress &p, Request &request, const std::set<std::string> &
                 }
                 if (!skip) {
                     for (auto ancestor = path; ancestor != "/"; ancestor = parent_of(ancestor))
-                        if (sources.count(ancestor)) return fail(EINVAL, "target overlaps collection source");
+                        if (sources.count(ancestor)) return fail(EINVAL, tr("target overlaps collection source", "cel pokrywa się ze źródłem kolekcji"));
                     reserved.insert(path);
                     if (folder) m.folders.emplace(path, id);
                 }
@@ -127,10 +127,10 @@ Result publish_manifest_folder(Progress &p, TransferLog &log, const std::string 
     auto &temp = m.staging;
     if (m.publishing.empty()) {
         unsigned long nonce{};
-        if (getentropy(&nonce, sizeof(nonce))) return fail(errno, "collection staging name");
+        if (getentropy(&nonce, sizeof(nonce))) return fail(errno, tr("collection staging name", "tymczasowa nazwa kolekcji"));
         DirectoryLevel level{".sz-dir-" + std::to_string(nonce)};
         temp.path = parent.path + (parent.path == "/" ? "" : "/") + level.name;
-        if (!fits(temp.path) || temp.path == path) return fail(ENAMETOOLONG, "collection staging name");
+        if (!fits(temp.path) || temp.path == path) return fail(ENAMETOOLONG, tr("collection staging name", "tymczasowa nazwa kolekcji"));
         Request root{Operation::DirectoryTree, {}, parent.path, {}, parent.version};
         int fd = -1;
         file_version_t before{};
@@ -144,7 +144,7 @@ Result publish_manifest_folder(Progress &p, TransferLog &log, const std::string 
         r = checkpoint(log);
         if (!r.ok) return r;
     }
-    if (m.publishing != path || parent_of(temp.path) != parent.path) return fail(EAGAIN, "collection intent changed");
+    if (m.publishing != path || parent_of(temp.path) != parent.path) return fail(EAGAIN, tr("collection intent changed", "plan kolekcji zmieniony"));
     for (int pass = 0;; ++pass) {
         auto epoch = szpont_tree_epoch();
         auto r = manifest_roots(m, false);
@@ -154,14 +154,14 @@ Result publish_manifest_folder(Progress &p, TransferLog &log, const std::string 
         file_version_t id{};
         if (szpont_lversion(temp.path.c_str(), &id)) {
             if (errno == ENOENT && check(path, temp.version).ok) break;
-            return fail(EAGAIN, "collection staging folder changed");
+            return fail(EAGAIN, tr("collection staging folder changed", "tymczasowy katalog kolekcji zmieniony"));
         }
-        if (!same(id, temp.version)) return fail(EAGAIN, "collection staging folder replaced");
-        if (!epoch) return fail(EAGAIN, "collection publication fence");
+        if (!same(id, temp.version)) return fail(EAGAIN, tr("collection staging folder replaced", "tymczasowy katalog kolekcji podmieniony"));
+        if (!epoch) return fail(EAGAIN, tr("collection publication fence", "bariera publikacji kolekcji"));
         if (p.stop || !p.commit()) return cancelled();
         if (!szpont_publish_tree(temp.path.c_str(), path.c_str(), &id, &current.version, epoch)) break;
         int error = errno;
-        if (error != EAGAIN || pass == 7 || epoch == szpont_tree_epoch()) return fail(error, "publish collection folder");
+        if (error != EAGAIN || pass == 7 || epoch == szpont_tree_epoch()) return fail(error, tr("publish collection folder", "publikacja katalogu kolekcji"));
     }
     auto r = sync_folder(parent.path, parent.version);
     if (r.ok) r = check(path, temp.version);
@@ -183,10 +183,10 @@ Result abandon_manifest_folder(TransferLog &log) {
     if (!r.ok) return r;
     file_version_t id{};
     if (szpont_lversion(temp.path.c_str(), &id)) {
-        if (errno != ENOENT) return fail(errno, "inspect staged collection folder");
+        if (errno != ENOENT) return fail(errno, tr("inspect staged collection folder", "kontrola tymczasowego katalogu kolekcji"));
     } else if (!epoch || !same(id, temp.version) ||
                szpont_publish_tree(temp.path.c_str(), nullptr, &id, &current.version, epoch)) {
-        return fail(EAGAIN, "cannot retire staged collection folder");
+        return fail(EAGAIN, tr("cannot retire staged collection folder", "nie można usunąć tymczasowego katalogu kolekcji"));
     }
     return sync_folder(parent.path, parent.version);
 }
@@ -203,16 +203,16 @@ Result manifest_folders(Progress &p, TransferLog &log, bool create, Result *prev
             Source current;
             r = directories(path, current);
             if (!r.ok) return r;
-            if (!same_object(current.version, v)) return fail(EAGAIN, "collection branch replaced");
+            if (!same_object(current.version, v)) return fail(EAGAIN, tr("collection branch replaced", "gałąź kolekcji podmieniona"));
         } else if (!create) {
             if (!fits(path.substr(0, path.rfind('/') + 1) + ".sz-dir-18446744073709551615"))
-                return fail(ENAMETOOLONG, "collection staging name");
+                return fail(ENAMETOOLONG, tr("collection staging name", "tymczasowa nazwa kolekcji"));
             struct stat st{};
-            if (!lstat(path.c_str(), &st) || errno != ENOENT) return fail(EAGAIN, "collection branch appeared");
-            if (preview) preview->report.push_back("Create folder: " + encode_path(path));
+            if (!lstat(path.c_str(), &st) || errno != ENOENT) return fail(EAGAIN, tr("collection branch appeared", "pojawiła się gałąź kolekcji"));
+            if (preview) preview->report.push_back(tr("Create folder: ", "Utwórz katalog: ") + encode_path(path));
         } else {
             auto parent = manifest_parent(m, path);
-            if (parent.path != parent_of(path)) return fail(EINVAL, "missing collection parent");
+            if (parent.path != parent_of(path)) return fail(EINVAL, tr("missing collection parent", "brak katalogu nadrzędnego kolekcji"));
             r = publish_manifest_folder(p, log, path, parent, v);
             if (!r.ok) return r;
         }
@@ -220,7 +220,7 @@ Result manifest_folders(Progress &p, TransferLog &log, bool create, Result *prev
     if (create) for (auto &item : log.items) {
         if (item.skipped) continue;
         auto parent = manifest_parent(m, item.target);
-        if (parent.path != parent_of(item.target)) return fail(EINVAL, "invalid collection parent");
+        if (parent.path != parent_of(item.target)) return fail(EINVAL, tr("invalid collection parent", "błędny katalog nadrzędny kolekcji"));
         item.plan->destination_parent = parent;
     }
     return ok();

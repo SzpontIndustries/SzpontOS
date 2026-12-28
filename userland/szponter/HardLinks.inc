@@ -59,12 +59,12 @@ struct HardLinkScan {
         auto r = pin_parent(req.source, parent, req.compared_parent);
         if (r.ok) r = check(req.source, req.version);
         if (!r.ok) return r;
-        if (lstat(req.source.c_str(), &document)) return fail(errno, "Dokument");
-        if (!S_ISREG(document.st_mode) || document.st_nlink < 2) return fail(EAGAIN, "Brak innych nazw");
+        if (lstat(req.source.c_str(), &document)) return fail(errno, tr("Document", "Dokument"));
+        if (!S_ISREG(document.st_mode) || document.st_nlink < 2) return fail(EAGAIN, tr("No other names", "Brak innych nazw"));
         result.selection.push_back({req.source, req.version});
         result.selection_parents.push_back(parent.version);
         r = directories(req.destination, root);
-        if (r.ok && !same_object(root.version, req.directory)) return fail(EAGAIN, "Podmieniono katalog wyszukiwania");
+        if (r.ok && !same_object(root.version, req.directory)) return fail(EAGAIN, tr("Search folder replaced", "Podmieniono katalog wyszukiwania"));
         int fd = r.ok ? open(root.path.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
         if (fd >= 0 && check(root.path, root.version, fd).ok) walk(fd, root.path);
         else { if (fd >= 0) close(fd); ++skipped; }
@@ -73,12 +73,12 @@ struct HardLinkScan {
             const auto &path = result.selection[i].path;
             if (p.cancelled()) return cancelled();
             if (!pin_parent(path, parent, result.selection_parents[i]).ok || !check(path, req.version).ok)
-                return fail(EAGAIN, "Zmieniono dowiązania podczas wyszukiwania");
+                return fail(EAGAIN, tr("Links changed during search", "Zmieniono dowiązania podczas wyszukiwania"));
         }
         const size_t missing = document.st_nlink - result.selection.size();
         result.partial = missing || skipped;
-        result.detail = "Nazwy: " + std::to_string(result.selection.size()) + " · niewykryte: " + std::to_string(missing) +
-                        " · pominięto: " + std::to_string(skipped);
+        result.detail = tr("Names: ", "Nazwy: ") + std::to_string(result.selection.size()) + tr(" · undetected: ", " · niewykryte: ") + std::to_string(missing) +
+                        tr(" · skipped: ", " · pominięto: ") + std::to_string(skipped);
         return std::move(result);
     }
 };
@@ -91,11 +91,11 @@ Result change_hard_link(Progress &p, UndoJournal &journal, Receipt &item, unsign
     const auto &other = item.original;
     const auto destination = split ? item.shared : item.independent;
     if (path == other || !item.parent.filesystem || !item.original_parent.filesystem)
-        return fail(EINVAL, "Nieprawidłowe dowiązania");
+        return fail(EINVAL, tr("Invalid links", "Nieprawidłowe dowiązania"));
     for (const auto *name : {&path, &other}) {
         std::string decoded;
         if (!fits(*name) || !decode_path(encode_path(*name), decoded) || reserved_trash_path(*name) || inside(*name, journal.dir))
-            return fail(EINVAL, "Chroniona lub nieprawidłowa nazwa");
+            return fail(EINVAL, tr("Protected or invalid name", "Chroniona lub nieprawidłowa nazwa"));
     }
     Source parent, keeper;
     auto r = pin_parent(path, parent, item.parent);
@@ -106,15 +106,15 @@ Result change_hard_link(Progress &p, UndoJournal &journal, Receipt &item, unsign
     Entry file{};
     file.source = destination;
     struct stat survivor{};
-    if (lstat(path.c_str(), &file.st) || lstat(other.c_str(), &survivor)) return fail(errno, "Sprawdzenie nazw");
+    if (lstat(path.c_str(), &file.st) || lstat(other.c_str(), &survivor)) return fail(errno, tr("Checking names", "Sprawdzenie nazw"));
     if (!S_ISREG(file.st.st_mode) || !S_ISREG(survivor.st_mode) || file.st.st_size < 0 ||
-        (split ? file.st.st_nlink < 2 : file.st.st_nlink != 1)) return fail(EAGAIN, "Zmieniono dowiązania");
+        (split ? file.st.st_nlink < 2 : file.st.st_nlink != 1)) return fail(EAGAIN, tr("Links changed", "Zmieniono dowiązania"));
     if (p.stop) return cancelled();
     unsigned long nonce;
-    if (getentropy(&nonce, sizeof(nonce))) return fail(errno, "Nazwa tymczasowa");
+    if (getentropy(&nonce, sizeof(nonce))) return fail(errno, tr("Temporary name", "Nazwa tymczasowa"));
     Source stage{path.substr(0, path.rfind('/') + 1)};
     stage.path += ("." + std::to_string(nonce) + ".split").substr(0, path_limit - stage.path.size());
-    if (!fits(stage.path)) return fail(ENAMETOOLONG, "Nazwa tymczasowa");
+    if (!fits(stage.path)) return fail(ENAMETOOLONG, tr("Temporary name", "Nazwa tymczasowa"));
     std::vector<UndoGroup> previous;
     bool recorded = false;
     auto shared = item.shared;
@@ -123,7 +123,7 @@ Result change_hard_link(Progress &p, UndoJournal &journal, Receipt &item, unsign
         p.total_entries = 1;
         p.total_bytes = payload(file);
         int dir = open(parent.path.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (dir < 0) return fail(errno, "Katalog kopii");
+        if (dir < 0) return fail(errno, tr("Copy folder", "Katalog kopii"));
         r = check(parent.path, parent.version, dir);
         if (r.ok) {
             struct statfs fs{};
@@ -154,7 +154,7 @@ Result change_hard_link(Progress &p, UndoJournal &journal, Receipt &item, unsign
             r = journal.save();
         }
     } else {
-        if (link(other.c_str(), stage.path.c_str())) return fail(errno, "Przygotowanie dowiązania");
+        if (link(other.c_str(), stage.path.c_str())) return fail(errno, tr("Preparing link", "Przygotowanie dowiązania"));
         ++shared.changes;
         stage.version = shared;
     }
@@ -163,7 +163,7 @@ Result change_hard_link(Progress &p, UndoJournal &journal, Receipt &item, unsign
         auto epoch = szpont_tree_epoch();
         Source current;
         r = pin_parent(path, current, parent.version);
-        if (r.ok && !same(current.version, parent.version)) r = fail(EAGAIN, "Zmieniono katalog kopii");
+        if (r.ok && !same(current.version, parent.version)) r = fail(EAGAIN, tr("Copy folder changed", "Zmieniono katalog kopii"));
         if (r.ok) r = pin_parent(other, current, keeper.version);
         if (r.ok) r = check(other, shared);
         if (!r.ok) break;
@@ -174,15 +174,15 @@ Result change_hard_link(Progress &p, UndoJournal &journal, Receipt &item, unsign
         if (!rc || (error != EAGAIN && check(path, stage.version).ok)) {
             p.phase = Phase::Syncing;
             r = sync_folder(parent.path, parent.version);
-            if (rc && r.ok) r = fail(error, "Publikacja");
+            if (rc && r.ok) r = fail(error, tr("Publication", "Publikacja"));
             r.published = true;
             r.created = stage.version;
             r.sync_failed = !r.ok;
-            r.detail = std::string(split ? "Utworzono niezależną kopię." : "Przywrócono dowiązanie.") +
-                       (r.ok ? "" : " Nie potwierdzono zapisu: " + r.detail);
+            r.detail = std::string(split ? tr("Independent copy created.", "Utworzono niezależną kopię.") : tr("Link restored.", "Przywrócono dowiązanie.")) +
+                       (r.ok ? "" : tr(" Save unconfirmed: ", " Nie potwierdzono zapisu: ") + r.detail);
             return r;
         }
-        if (error != EAGAIN || pass == 7 || epoch == szpont_tree_epoch()) r = fail(error, "Publikacja dowiązania");
+        if (error != EAGAIN || pass == 7 || epoch == szpont_tree_epoch()) r = fail(error, tr("Link publication", "Publikacja dowiązania"));
         else p.gate = Gate::Open;
     }
     if (stage.version.filesystem) cleanup(stage, r);
@@ -196,7 +196,7 @@ Result change_hard_link(Progress &p, UndoJournal &journal, Receipt &item, unsign
         auto restored = journal.save();
         if (!restored.ok) {
             r.cleanup_failed = true;
-            r.detail += "; sprawdź historię: " + restored.detail;
+            r.detail += tr("; check history: ", "; sprawdź historię: ") + restored.detail;
         }
     }
     return r;

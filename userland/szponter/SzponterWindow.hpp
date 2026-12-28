@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Locale.hpp"
+
 #include "FileOperations.hpp"
 #include "SzponterSession.hpp"
 #include <functional>
@@ -122,7 +124,7 @@ private:
     std::vector<FileOperations::DocumentTemplate> templates_;
     void begin_document();
     void show_templates(FileOperations::Result result, bool activate = true);
-    SzpontUI::Button save_template_{"Zapisz jako szablon…"};
+    SzpontUI::Button save_template_{tr("Save as template…", "Zapisz jako szablon…")};
     void run_template_save(FileOperations::Request request);
     void run_project(FileOperations::Request request);
     std::vector<std::pair<std::string, std::string>> user_places_;
@@ -130,7 +132,7 @@ private:
     struct BookmarkEdit;
     struct Repair;
     std::shared_ptr<Repair> repair_;
-    SzpontUI::Button repair_action_{"Repair places and session…"};
+    SzpontUI::Button repair_action_{tr("Repair places and session…", "Napraw miejsca i sesję…")};
     void review_places(const std::string &preferred = {});
     void render_repair(size_t index);
     void repair_action(int action);
@@ -156,7 +158,7 @@ private:
     void repair_location(bool replace);
     void forget_location();
     std::shared_ptr<UnavailableLocations> locations_panel_;
-    SzpontUI::Button locations_action_{"Unavailable locations…"};
+    SzpontUI::Button locations_action_{tr("Unavailable locations…", "Niedostępne lokalizacje…")};
     std::optional<Session::Location> detached_;
     void cancel_scan();
     void restore_location();
@@ -181,7 +183,7 @@ private:
     std::string replace_entries(std::vector<FileItem> &entries, bool preserve);
     struct Search;
     std::shared_ptr<OccurrencePanel> occurrences_;
-    SzpontUI::Button occurrences_action_{"Show matches…  F6"};
+    SzpontUI::Button occurrences_action_{tr("Show matches…  F6", "Pokaż trafienia…  F6")};
     std::unique_ptr<Search> page_job_;
     SzpontUI::TimerId page_timer_{};
     void show_occurrences();
@@ -189,7 +191,7 @@ private:
     void change_page(bool back);
     void open_occurrence(bool choose, bool save = false);
     std::shared_ptr<SavedSearchPanel> searches_;
-    SzpontUI::Button searches_action_{"Saved searches…"};
+    SzpontUI::Button searches_action_{tr("Saved searches…", "Zapisane wyszukiwania…")};
     void show_searches();
     void run_saved_search();
     bool restore_search_hidden_{};
@@ -200,13 +202,13 @@ private:
     bool collection_{};
     std::optional<SzpontUI::FilePicker::OpenFile> position_source_;
     std::optional<SzpontUI::FilePicker::OpenFile> collection_source_;
-    SzpontUI::Button import_list_{"Import .files0 or .positions0…"};
-    SzpontUI::Button transfer_list_{"Copy or move .files0…"};
-    SzpontUI::Button collect_files_{"Collect documents from folders…"};
-    SzpontUI::Button export_selection_{"Export selection (NUL)…"};
-    SzpontUI::Button export_results_{"Export all results (NUL)…"};
-    SzpontUI::Button export_positions_{"Export selected matches (.positions0)…"};
-    SzpontUI::Button export_all_positions_{"Export all matches (.positions0)…"};
+    SzpontUI::Button import_list_{tr("Import .files0 or .positions0…", "Importuj .files0 lub .positions0…")};
+    SzpontUI::Button transfer_list_{tr("Copy or move .files0…", "Kopiuj lub przenieś .files0…")};
+    SzpontUI::Button collect_files_{tr("Collect documents from folders…", "Zbierz dokumenty z katalogów…")};
+    SzpontUI::Button export_selection_{tr("Export selection (NUL)…", "Eksportuj zaznaczenie (NUL)…")};
+    SzpontUI::Button export_results_{tr("Export all results (NUL)…", "Eksportuj wszystkie wyniki (NUL)…")};
+    SzpontUI::Button export_positions_{tr("Export selected matches (.positions0)…", "Eksportuj zaznaczone trafienia (.positions0)…")};
+    SzpontUI::Button export_all_positions_{tr("Export all matches (.positions0)…", "Eksportuj wszystkie trafienia (.positions0)…")};
     void pick_manifest(bool save, bool all, bool positions = false, const OccurrencePanel *panel = nullptr, bool transfer = false);
     void pick_manifest_root(std::shared_ptr<Search> job, bool destination);
     void show_manifest_picker(std::shared_ptr<Search> job, bool save, bool all, bool positions);
@@ -293,7 +295,7 @@ private:
     void recover_operation(FileOperations::Operation action);
     void history_action(bool forget);
     void apply_history(FileOperations::HistoryEntry entry, bool forget);
-    SzpontUI::Button history_action_{"Undo history"};
+    SzpontUI::Button history_action_{tr("Undo history", "Historia cofania")};
     std::vector<FileOperations::HistoryEntry> undo_history_;
     FileOperations::Operation active_operation_{};
     void refresh_trashes(bool initial = false);
@@ -302,18 +304,18 @@ private:
     bool protected_path(const std::string &path) const;
     void copy_selected(bool cut);
     void duplicate_selected();
-    SzpontUI::Button find_copies_{"Znajdź duplikaty w katalogu"};
-    SzpontUI::Button find_selected_{"Duplikaty w zaznaczeniu"};
+    SzpontUI::Button find_copies_{tr("Find duplicates in folder", "Znajdź duplikaty w katalogu")};
+    SzpontUI::Button find_selected_{tr("Duplicates in selection", "Duplikaty w zaznaczeniu")};
     void find_duplicates(bool selection);
-    SzpontUI::Button usage_folder_{"Zajętość katalogu…"}, usage_selection_{"Zajętość zaznaczenia…"};
-    SzpontUI::Button purge_selected_{"Usuń zaznaczone trwale…"};
+    SzpontUI::Button usage_folder_{tr("Folder usage…", "Zajętość katalogu…")}, usage_selection_{tr("Selection usage…", "Zajętość zaznaczenia…")};
+    SzpontUI::Button purge_selected_{tr("Permanently delete selected…", "Usuń zaznaczone trwale…")};
     void scan_usage(bool selection);
     enum class UsageAction { Locate, Trash, Move };
     void usage_action(UsageAction action);
     void check_usage_files(std::vector<FileOperations::DiskUsage::Branch> files, FileOperations::Source root,
                            unsigned long navigation, FileOperations::Source destination = {});
     void prepare_purge();
-    SzpontUI::Button compare_{"Porównaj katalogi…"};
+    SzpontUI::Button compare_{tr("Compare folders…", "Porównaj katalogi…")};
     void choose_directory();
     void run_comparison(FileOperations::Request request);
     void confirm_duplicates();
@@ -324,7 +326,7 @@ private:
     void redirect_transfer();
     void finish_transfer(FileOperations::Result result, bool current);
     void show_report(FileOperations::Result result, FileOperations::Request retry = {});
-    SzpontUI::Button clipboard_document_{"Dokument ze schowka…  Ctrl+Shift+V"};
+    SzpontUI::Button clipboard_document_{tr("Document from clipboard…  Ctrl+Shift+V", "Dokument ze schowka…  Ctrl+Shift+V")};
     void paste_clipboard(const std::string &name = {}, bool document_only = false);
     void begin_name_edit(NameEdit mode, const std::string &initial = {});
     void finish_name_edit();
@@ -373,32 +375,32 @@ private:
     std::vector<SzpontUI::Button *> overflow_;
     std::vector<SzpontUI::Rect> dividers_;
     SzpontUI::Rect places_title_;
-    SzpontUI::Button open_action_{"Open  Enter"}, inspect_{"Properties  Alt+Enter"};
-    SzpontUI::Button create_link_{"Create symbolic link…"}, locate_target_{"Show link target in folder"};
-    SzpontUI::Button repair_selected_{"Repair selected links…"}, repair_tree_{"Repair links in folder…"};
-    std::shared_ptr<SzpontUI::Button> link_mode_{std::make_shared<SzpontUI::Button>("Relative")};
-    std::shared_ptr<SzpontUI::Button> folder_mode_{std::make_shared<SzpontUI::Button>("Hierarchia")};
+    SzpontUI::Button open_action_{tr("Open  Enter", "Otwórz  Enter")}, inspect_{tr("Properties  Alt+Enter", "Właściwości  Alt+Enter")};
+    SzpontUI::Button create_link_{tr("Create symbolic link…", "Utwórz dowiązanie symboliczne…")}, locate_target_{tr("Show link target in folder", "Pokaż cel w katalogu")};
+    SzpontUI::Button repair_selected_{tr("Repair selected links…", "Napraw zaznaczone dowiązania…")}, repair_tree_{tr("Repair links in folder…", "Napraw dowiązania w katalogu…")};
+    std::shared_ptr<SzpontUI::Button> link_mode_{std::make_shared<SzpontUI::Button>(tr("Relative", "Względne"))};
+    std::shared_ptr<SzpontUI::Button> folder_mode_{std::make_shared<SzpontUI::Button>(tr("Hierarchy", "Hierarchia"))};
     std::shared_ptr<SzpontUI::ListBox> link_preview_{std::make_shared<SzpontUI::ListBox>()};
     std::shared_ptr<SzpontUI::ListBox> template_list_{std::make_shared<SzpontUI::ListBox>()};
     bool absolute_link_{};
     std::string link_text_;
-    std::shared_ptr<SzpontUI::Button> home_btn_{std::make_shared<SzpontUI::Button>("Home  Alt+Home")};
-    std::shared_ptr<SzpontUI::Button> new_window_{std::make_shared<SzpontUI::Button>("New window  Ctrl+T")};
-    std::shared_ptr<SzpontUI::Button> open_folders_{std::make_shared<SzpontUI::Button>("Open folders in windows  Ctrl+Shift+T")};
+    std::shared_ptr<SzpontUI::Button> home_btn_{std::make_shared<SzpontUI::Button>(tr("Home  Alt+Home", "Katalog domowy  Alt+Home"))};
+    std::shared_ptr<SzpontUI::Button> new_window_{std::make_shared<SzpontUI::Button>(tr("New window  Ctrl+T", "Nowe okno  Ctrl+T"))};
+    std::shared_ptr<SzpontUI::Button> open_folders_{std::make_shared<SzpontUI::Button>(tr("Open folders in windows  Ctrl+Shift+T", "Otwórz katalogi w oknach  Ctrl+Shift+T"))};
     std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal  F4")};
-    SzpontUI::Button terminal_tabs_{"Otwórz w kartach terminala…  Shift+F4"};
-    std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>("Hidden files  Ctrl+H")};
-    SzpontUI::Button restore_windows_{"Restore windows on startup"};
-    SzpontUI::Button retry_review_{"Resume session merge…"};
-    std::shared_ptr<SzpontUI::Button> duplicate_btn_{std::make_shared<SzpontUI::Button>("Duplicate  Ctrl+D")};
-    std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};
-    SzpontUI::Button compare_action_{"Compare text or images  F7"};
+    SzpontUI::Button terminal_tabs_{tr("Open in terminal tabs…  Shift+F4", "Otwórz w kartach terminala…  Shift+F4")};
+    std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>(tr("Hidden files  Ctrl+H", "Ukryte pliki  Ctrl+H"))};
+    SzpontUI::Button restore_windows_{tr("Restore windows on startup", "Przywracaj okna przy starcie")};
+    SzpontUI::Button retry_review_{tr("Resume session merge…", "Wznów scalanie sesji…")};
+    std::shared_ptr<SzpontUI::Button> duplicate_btn_{std::make_shared<SzpontUI::Button>(tr("Duplicate  Ctrl+D", "Powiel  Ctrl+D"))};
+    std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>(tr("Open with…  F3", "Otwórz za pomocą…  F3"))};
+    SzpontUI::Button compare_action_{tr("Compare text or images  F7", "Porównaj tekst lub obrazy  F7")};
     std::shared_ptr<AppChooser> chooser_;
     std::shared_ptr<DocumentConflict> documents_;
     std::shared_ptr<TrashReport> report_;
     std::shared_ptr<PropertyPanel> properties_;
-    std::shared_ptr<SzpontUI::Button> create_folder_btn_{std::make_shared<SzpontUI::Button>("Create")};
-    std::shared_ptr<SzpontUI::Button> cancel_folder_btn_{std::make_shared<SzpontUI::Button>("Cancel")};
+    std::shared_ptr<SzpontUI::Button> create_folder_btn_{std::make_shared<SzpontUI::Button>(tr("Create", "Utwórz"))};
+    std::shared_ptr<SzpontUI::Button> cancel_folder_btn_{std::make_shared<SzpontUI::Button>(tr("Cancel", "Anuluj"))};
     std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};
     SzpontUI::Rect status_;
     bool grid_{true};
@@ -438,7 +440,7 @@ private:
     bool closing_{};
     bool approved_{};
     std::shared_ptr<SessionPanel> session_panel_;
-    std::shared_ptr<SzpontUI::Button> cancel_operation_{std::make_shared<SzpontUI::Button>("Cancel")};
+    std::shared_ptr<SzpontUI::Button> cancel_operation_{std::make_shared<SzpontUI::Button>(tr("Cancel", "Anuluj"))};
     unsigned long navigation_{};
     bool waiting_{};
 };

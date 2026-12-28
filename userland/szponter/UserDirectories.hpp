@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Locale.hpp"
+
 #include <SzpontSession/settings_recovery.h>
 #include <array>
 #include <poll.h>
@@ -13,11 +15,12 @@
 namespace Szponter::UserDirectories {
 
 using Places = std::vector<std::pair<std::string, std::string>>;
-struct Spec { const char *key, *label; };
+struct Spec { const char *key, *label, *pl; };
 inline constexpr Spec specs[] = {
-    {"DESKTOP", "Desktop"}, {"DOCUMENTS", "Documents"}, {"DOWNLOAD", "Downloads"},
-    {"MUSIC", "Music"}, {"PICTURES", "Pictures"}, {"VIDEOS", "Videos"},
-    {"TEMPLATES", "Templates"}, {"PUBLICSHARE", "Public"}
+    {"DESKTOP", "Desktop", "Pulpit"}, {"DOCUMENTS", "Documents", "Dokumenty"},
+    {"DOWNLOAD", "Downloads", "Pobrane"}, {"MUSIC", "Music", "Muzyka"},
+    {"PICTURES", "Pictures", "Obrazy"}, {"VIDEOS", "Videos", "Filmy"},
+    {"TEMPLATES", "Templates", "Szablony"}, {"PUBLICSHARE", "Public", "Publiczne"}
 };
 using Paths = std::array<std::string, std::size(specs)>;
 
@@ -207,7 +210,8 @@ class Monitor {
                 !S_ISDIR(st.st_mode) || access(target.c_str(), R_OK | X_OK)) continue;
             // Multiple XDG roles may share a single sidebar shortcut.
             if (!strcmp(specs[i].key, "TEMPLATES")) templates = target;
-            if (seen.insert(target).second) out.emplace_back(specs[i].label, std::move(target));
+            if (seen.insert(target).second)
+                out.emplace_back(polish() ? specs[i].pl : specs[i].label, std::move(target));
         }
         return settings_matches(path_.c_str(), &expected) && attached(parent);
     }

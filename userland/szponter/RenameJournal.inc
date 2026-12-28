@@ -57,17 +57,17 @@ struct RenameJournal {
 
     Result load() {
         int fd = openat(state.fd, "rename", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) return errno == ENOENT ? ok() : fail(errno, "Odczyt dziennika zmiany nazw");
+        if (fd < 0) return errno == ENOENT ? ok() : fail(errno, tr("Reading rename journal", "Odczyt dziennika zmiany nazw"));
         struct stat st{};
         auto r = ok();
-        if (fstat(fd, &st) || fversion(fd, &manifest)) r = fail(errno, "Kontrola dziennika");
+        if (fstat(fd, &st) || fversion(fd, &manifest)) r = fail(errno, tr("Checking journal", "Kontrola dziennika"));
         else if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0077) ||
-                 st.st_size < 12 || size_t(st.st_size) > journal_limit) r = fail(EINVAL, "Niebezpieczny dziennik zmiany nazw");
+                 st.st_size < 12 || size_t(st.st_size) > journal_limit) r = fail(EINVAL, tr("Unsafe rename journal", "Niebezpieczny dziennik zmiany nazw"));
         std::string bytes;
         if (r.ok) bytes.resize(st.st_size);
         for (size_t pos = 0; pos < bytes.size();) {
             auto n = retry([&] { return read(fd, bytes.data() + pos, bytes.size() - pos); });
-            if (n <= 0) { r = fail(n ? errno : EIO, "Odczyt dziennika"); break; }
+            if (n <= 0) { r = fail(n ? errno : EIO, tr("Reading journal", "Odczyt dziennika")); break; }
             pos += n;
         }
         if (r.ok) r = check(path(), manifest, fd);
@@ -78,19 +78,19 @@ struct RenameJournal {
         bytes.resize(bytes.size() - sizeof(sum));
         Archive in{bytes, true};
         if (bytes.compare(0, 4, "SZR1") || checksum(bytes) != sum || !archive(in) || in.pos != bytes.size())
-            return fail(EINVAL, "Uszkodzony dziennik zmiany nazw — zachowano plik");
+            return fail(EINVAL, tr("Corrupt rename journal — file preserved", "Uszkodzony dziennik zmiany nazw — zachowano plik"));
         return check(path(), manifest);
     }
 
     Result publish(Progress &p) {
-        if (getentropy(&id, sizeof(id)) || !id) return fail(EIO, "Identyfikator zmiany nazw");
+        if (getentropy(&id, sizeof(id)) || !id) return fail(EIO, tr("Rename identifier", "Identyfikator zmiany nazw"));
         auto r = boot(true);
         if (!r.ok) return r;
         std::string bytes = "SZR1";
         Archive out{bytes, false};
-        if (!archive(out)) return fail(EINVAL, "Nie można zapisać planu zmiany nazw");
+        if (!archive(out)) return fail(EINVAL, tr("Cannot save rename plan", "Nie można zapisać planu zmiany nazw"));
         auto sum = checksum(bytes);
-        if (!out.number(sum)) return fail(EFBIG, "Za duży plan zmiany nazw");
+        if (!out.number(sum)) return fail(EFBIG, tr("Rename plan too large", "Za duży plan zmiany nazw"));
         // Reject ambiguous hard-link permutations and stale previews before
         // installing a record that would itself be impossible to recover.
         r = reconcile(p, true);
@@ -98,24 +98,24 @@ struct RenameJournal {
         auto name = ".rename-" + std::to_string(id);
         auto tmp = state.dir + "/" + name;
         int fd = openat(state.fd, name.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd < 0) return fail(errno, "Tworzenie dziennika");
+        if (fd < 0) return fail(errno, tr("Creating journal", "Tworzenie dziennika"));
         for (size_t pos = 0; pos < bytes.size();) {
             auto n = retry([&] { return write(fd, bytes.data() + pos, bytes.size() - pos); });
-            if (n <= 0) { r = fail(n ? errno : EIO, "Zapis dziennika"); break; }
+            if (n <= 0) { r = fail(n ? errno : EIO, tr("Writing journal", "Zapis dziennika")); break; }
             pos += n;
         }
         flush(fd, r);
         file_version_t staged{};
-        if (fversion(fd, &staged) && r.ok) r = fail(errno, "Kontrola zapisu dziennika");
+        if (fversion(fd, &staged) && r.ok) r = fail(errno, tr("Checking journal write", "Kontrola zapisu dziennika"));
         finish(fd, r);
         for (int pass = 0; r.ok && pass < 8; ++pass) {
             auto epoch = szpont_tree_epoch();
             Source dir;
             r = directories(state.dir, dir, state.dir);
-            if (r.ok && !same_object(state.directory, dir.version)) r = fail(EAGAIN, "Podmieniono katalog dziennika");
+            if (r.ok && !same_object(state.directory, dir.version)) r = fail(EAGAIN, tr("Journal folder replaced", "Podmieniono katalog dziennika"));
             if (!r.ok || !szpont_publish_sibling(tmp.c_str(), path().c_str(), &staged, nullptr, &dir.version, epoch)) break;
             int error = errno;
-            if (pass == 7 || error != EAGAIN || epoch == szpont_tree_epoch()) r = fail(error, "Publikacja dziennika");
+            if (pass == 7 || error != EAGAIN || epoch == szpont_tree_epoch()) r = fail(error, tr("Publishing journal", "Publikacja dziennika"));
         }
         if (!r.ok) {
             // Publication can return a late I/O error after installing the
@@ -135,7 +135,7 @@ struct RenameJournal {
         auto r = directories(plan.destination, dir);
         if (!r.ok) return r;
         if (!(fresh ? same(plan.directory, dir.version) : same_object(plan.directory, dir.version)))
-            return fail(EAGAIN, "Zmieniono lub podmieniono katalog");
+            return fail(EAGAIN, tr("Folder changed or replaced", "Zmieniono lub podmieniono katalog"));
         parent = dir.version;
         std::map<std::string, file_version_t> slots;
         for (size_t i = 0; i < plan.sources.size(); ++i) {
@@ -173,7 +173,7 @@ struct RenameJournal {
         r = matches(cursor);
         if (!staged) {
             auto end = matches(2 * moves.size());
-            if (end.ok && r.ok) return fail(EINVAL, "Nierozróżnialny cykl dowiązań twardych");
+            if (end.ok && r.ok) return fail(EINVAL, tr("Indistinguishable hard link cycle", "Nierozróżnialny cykl dowiązań twardych"));
             if (end.ok && !fresh) { cursor = 2 * moves.size(); r = ok(); }
             else if (!r.ok) r.detail += " / " + end.detail;
         }
@@ -216,24 +216,24 @@ struct RenameJournal {
         Progress cleanup;
         r = reconcile(fresh ? cleanup : p, false);
         if (!r.ok) return r;
-        if (!same(parent, expected) || cursor != (back ? 0 : 2 * n)) return fail(EAGAIN, "Niepotwierdzony układ nazw");
+        if (!same(parent, expected) || cursor != (back ? 0 : 2 * n)) return fail(EAGAIN, tr("Unconfirmed name layout", "Niepotwierdzony układ nazw"));
         if (!cancelling && !p.commit()) {
             // Cancellation won during the final sync or verification. The
             // original request still owns the lock; reverse the verified plan.
             if (fresh && !back) return batch_rename(p, true, true);
             return cancelled();
         }
-        if (szpont_publish_file(path().c_str(), nullptr, 0, &manifest, nullptr)) return fail(errno, "Usuwanie dziennika");
+        if (szpont_publish_file(path().c_str(), nullptr, 0, &manifest, nullptr)) return fail(errno, tr("Removing journal", "Usuwanie dziennika"));
         manifest = {};
         flush(state.fd, r);
         if (!r.ok) {
             r.sync_failed = true;
             r.published = true;
-            r.report.push_back("Nazwy potwierdzone. Nie potwierdzono usunięcia dziennika: " + path());
+            r.report.push_back(tr("Names confirmed. Journal removal unconfirmed: ", "Nazwy potwierdzone. Nie potwierdzono usunięcia dziennika: ") + path());
             return r;
         }
         if (cancelling) r = cancelled();
-        r.detail = (cancelling ? "Anulowano i cofnięto: " : back ? "Przywrócono nazwy: " : "Zmieniono nazw: ") + std::to_string(n);
+        r.detail = (cancelling ? tr("Cancelled and undone: ", "Anulowano i cofnięto: ") : back ? tr("Names restored: ", "Przywrócono nazwy: ") : tr("Renamed: ", "Zmieniono nazw: ")) + std::to_string(n);
         r.selection = plan.sources;
         if (!back) for (auto i : moves) r.selection[i].path = plan.rename_targets[i];
         r.published = !cancelling;
@@ -243,14 +243,14 @@ struct RenameJournal {
     Result report(Result r) const {
         r.rename_recovery = true;
         r.recovery = {id, cursor + 1, moves.size(), plan.destination};
-        if (r.ok) r.detail = "Niedokończona zmiana nazw: " + plan.destination;
+        if (r.ok) r.detail = tr("Unfinished rename: ", "Niedokończona zmiana nazw: ") + plan.destination;
         else r.report.push_back(r.detail);
-        r.report.push_back("Dziennik: " + path());
-        if (r.ok) r.report.push_back("Potwierdzone kroki: " + std::to_string(cursor) + "/" + std::to_string(2 * moves.size()));
+        r.report.push_back(tr("Journal: ", "Dziennik: ") + path());
+        if (r.ok) r.report.push_back(tr("Confirmed steps: ", "Potwierdzone kroki: ") + std::to_string(cursor) + "/" + std::to_string(2 * moves.size()));
         for (size_t rank = 0; rank < moves.size(); ++rank) {
             auto i = moves[rank];
             std::string status;
-            if (r.ok) status = cursor <= rank ? "Źródło: " : cursor <= moves.size() + rank ? "Tymczasowa: " : "Cel: ";
+            if (r.ok) status = cursor <= rank ? "Źródło: " : cursor <= moves.size() + rank ? tr("Temporary: ", "Tymczasowa: ") : tr("Target: ", "Cel: ");
             r.report.push_back(status + plan.sources[i].path + " → " + temporary[i] + " → " + plan.rename_targets[i]);
         }
         return r;
@@ -281,26 +281,26 @@ Result dispatch_journal(Progress &p, Request &req) {
     }
     p.phase = Phase::Verifying;
     if (fresh) {
-        if (log.id) return log.report(fail(EBUSY, "Najpierw odzyskaj zmianę nazw"));
-        if (state.active.id) return fail(EBUSY, "Najpierw odzyskaj transfer");
+        if (log.id) return log.report(fail(EBUSY, tr("Recover rename first", "Najpierw odzyskaj zmianę nazw")));
+        if (state.active.id) return fail(EBUSY, tr("Recover transfer first", "Najpierw odzyskaj transfer"));
         r = prepare_rename(p, req, log.temporary);
         if (!r.ok) return r;
         if (std::all_of(log.temporary.begin(), log.temporary.end(), [](auto &s) { return s.empty(); })) {
-            r.detail = "Bez zmian";
+            r.detail = tr("No changes", "Bez zmian");
             r.selection = req.sources;
             return r;
         }
         log.plan = req;
         r = log.publish(p);
     } else {
-        if (!log.id) return fail(ENOENT, "Brak dziennika zmiany nazw");
+        if (!log.id) return fail(ENOENT, tr("Missing rename journal", "Brak dziennika zmiany nazw"));
         r = log.boot(false);
     }
     p.count = log.plan.sources.size();
     if (r.ok && !fresh) r = log.reconcile(p, false);
     if (r.ok && history) return log.report(std::move(r));
     if (r.ok && !fresh && (req.history_entry.id != log.id || req.history_entry.revision != log.cursor + 1))
-        r = fail(EAGAIN, "Zmieniono stan operacji — sprawdź ponownie");
+        r = fail(EAGAIN, tr("Operation state changed — check again", "Zmieniono stan operacji — sprawdź ponownie"));
     if (r.ok) r = log.batch_rename(p, back, fresh);
     if (!r.ok && log.manifest.filesystem) {
         r.partial = true;

@@ -8,13 +8,13 @@ struct UndoGroup {
 
     HistoryEntry describe() const {
         std::string label;
-        if (!trash.empty()) label = "Trash: " + trash.front().target.original;
+        if (!trash.empty()) label = tr("Trash: ", "Kosz: ") + trash.front().target.original;
         else {
             auto &r = *transfers.front();
-            label = transfers.back()->published.empty() ? "Merge: " + transfers.back()->original :
-                    r.independent.filesystem ? "Rozdzielenie: " + r.published + " ← " + r.original :
-                    r.repair.version.filesystem ? (transfers.size() > 1 ? "Repair links: " : "Repair link: ") + r.published :
-                    r.original.empty() ? "Copy: " + r.published : "Move: " + r.original + " → " + r.published;
+            label = transfers.back()->published.empty() ? tr("Merge: ", "Scalanie: ") + transfers.back()->original :
+                    r.independent.filesystem ? tr("Split: ", "Rozdzielenie: ") + r.published + " ← " + r.original :
+                    r.repair.version.filesystem ? (transfers.size() > 1 ? tr("Repair links: ", "Naprawa dowiązań: ") : tr("Repair link: ", "Naprawa dowiązania: ")) + r.published :
+                    r.original.empty() ? tr("Copy: ", "Kopiowanie: ") + r.published : tr("Move: ", "Przenoszenie: ") + r.original + " → " + r.published;
         }
         return {id, revision, trash.size() + transfers.size(), std::move(label)};
     }
@@ -222,7 +222,7 @@ struct UndoJournal {
             dir = home;
             while (!dir.empty() && dir.back() == '/') dir.pop_back();
             dir += "/.local/state";
-        } else return fail(EINVAL, "missing state directory");
+        } else return fail(EINVAL, tr("missing state directory", "brak katalogu stanu"));
         while (!dir.empty() && dir.back() == '/') dir.pop_back();
         dir += "/szponter";
         path = dir + "/undo";
@@ -231,31 +231,31 @@ struct UndoJournal {
         if (!r.ok) return r;
         directory = folder.version;
         fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) return fail(errno, "open state directory");
+        if (fd < 0) return fail(errno, tr("open state directory", "otwarcie katalogu stanu"));
         // The directory survives atomic file replacement. Never wait behind a
         // second window that may itself be waiting for a conflict decision.
-        if (flock(fd, LOCK_EX | LOCK_NB)) return fail(errno, "undo history busy; retry");
+        if (flock(fd, LOCK_EX | LOCK_NB)) return fail(errno, tr("undo history busy; retry", "historia cofania zajęta; ponów"));
         r = check(dir, directory, fd);
         if (!r.ok) return r;
         int input = openat(fd, "undo", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (input < 0) return errno == ENOENT ? ok() : fail(errno, "open undo history");
+        if (input < 0) return errno == ENOENT ? ok() : fail(errno, tr("open undo history", "otwarcie historii cofania"));
         struct stat st{};
-        if (fstat(input, &st) || fversion(input, &base)) r = fail(errno, "inspect undo history");
+        if (fstat(input, &st) || fversion(input, &base)) r = fail(errno, tr("inspect undo history", "kontrola historii cofania"));
         else if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0077) ||
-                 st.st_size < 0 || size_t(st.st_size) > 3 * journal_limit) r = fail(EINVAL, "unsafe or oversized undo history");
+                 st.st_size < 0 || size_t(st.st_size) > 3 * journal_limit) r = fail(EINVAL, tr("unsafe or oversized undo history", "niebezpieczna lub zbyt duża historia cofania"));
         std::string bytes;
         if (r.ok) bytes.resize(st.st_size);
         for (size_t pos = 0; pos < bytes.size();) {
             auto n = retry([&] { return read(input, bytes.data() + pos, bytes.size() - pos); });
-            if (n <= 0) { r = fail(n ? errno : EIO, "read undo history"); break; }
+            if (n <= 0) { r = fail(n ? errno : EIO, tr("read undo history", "odczyt historii cofania")); break; }
             pos += n;
         }
         if (r.ok) r = check(path, base, input);
         finish(input, r);
         if (r.ok) r = check(path, base);
-        if (r.ok && !decode(bytes)) r = fail(EINVAL, "corrupt undo history; file preserved");
-        if (r.ok && trash.id && !allow_trash) return fail(EBUSY, "Review pending Trash operation first");
-        if (r.ok && comparison && !allow_trash) return fail(EBUSY, "Sprawdź synchronizację w historii");
+        if (r.ok && !decode(bytes)) r = fail(EINVAL, tr("corrupt undo history; file preserved", "historia cofania uszkodzona; zachowano plik"));
+        if (r.ok && trash.id && !allow_trash) return fail(EBUSY, tr("Review pending Trash operation first", "Najpierw sprawdź oczekującą operację kosza"));
+        if (r.ok && comparison && !allow_trash) return fail(EBUSY, tr("Check sync in history", "Sprawdź synchronizację w historii"));
         return r;
     }
 
@@ -266,9 +266,9 @@ struct UndoJournal {
         for (auto it = groups.rbegin(); it != groups.rend(); ++it) {
             std::string record;
             Archive writer{record, false};
-            if (!writer.group(*it)) return fail(EFBIG, "cannot encode undo history");
+            if (!writer.group(*it)) return fail(EFBIG, tr("cannot encode undo history", "nie można zakodować historii cofania"));
             if (size + record.size() > journal_limit) {
-                if (records.empty()) return fail(EFBIG, "operation too large for undo history");
+                if (records.empty()) return fail(EFBIG, tr("operation too large for undo history", "operacja zbyt duża dla historii cofania"));
                 break;
             }
             size += record.size();
@@ -285,43 +285,43 @@ struct UndoJournal {
             unsigned copying = active.id != 0;
             out.limit = 2 * journal_limit;
             if (trash.id || !out.number(copying) || (copying && !archive_transfer(out, active)))
-                return fail(EFBIG, "Transfer synchronizacji");
+                return fail(EFBIG, tr("Sync transfer", "Transfer synchronizacji"));
             out.limit = 3 * journal_limit;
-            if (!archive_comparison(out, *comparison, active, dir)) return fail(EINVAL, "Plan synchronizacji");
+            if (!archive_comparison(out, *comparison, active, dir)) return fail(EINVAL, tr("Sync plan", "Plan synchronizacji"));
         } else if (trash.id) {
             out.limit = bytes.size() + journal_limit;
-            if (active.id || !trash.archive(out)) return fail(EFBIG, "cannot encode Trash operation");
+            if (active.id || !trash.archive(out)) return fail(EFBIG, tr("cannot encode Trash operation", "nie można zakodować operacji kosza"));
         } else if (active.id) {
             out.limit = bytes.size() + journal_limit;
-            if (!archive_transfer(out, active)) return fail(EFBIG, "cannot encode active transfer");
+            if (!archive_transfer(out, active)) return fail(EFBIG, tr("cannot encode active transfer", "nie można zakodować aktywnego transferu"));
         }
         auto sum = checksum(bytes);
-        if (!out.number(sum)) return fail(EFBIG, "undo history too large");
+        if (!out.number(sum)) return fail(EFBIG, tr("undo history too large", "historia cofania zbyt duża"));
         unsigned long nonce;
-        if (getentropy(&nonce, sizeof(nonce))) return fail(errno, "undo staging name");
+        if (getentropy(&nonce, sizeof(nonce))) return fail(errno, tr("undo staging name", "nazwa tymczasowa cofania"));
         auto name = ".undo-" + std::to_string(nonce);
         auto temp = dir + "/" + name;
         int output = openat(fd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (output < 0) return fail(errno, "stage undo history");
+        if (output < 0) return fail(errno, tr("stage undo history", "przygotowanie historii cofania"));
         auto r = ok();
         for (size_t pos = 0; pos < bytes.size();) {
             auto n = retry([&] { return write(output, bytes.data() + pos, bytes.size() - pos); });
-            if (n <= 0) { r = fail(n ? errno : EIO, "write undo history"); break; }
+            if (n <= 0) { r = fail(n ? errno : EIO, tr("write undo history", "zapis historii cofania")); break; }
             pos += n;
         }
         flush(output, r);
         file_version_t staged{};
-        if (fversion(output, &staged) && r.ok) r = fail(errno, "identify undo history");
+        if (fversion(output, &staged) && r.ok) r = fail(errno, tr("identify undo history", "identyfikacja historii cofania"));
         finish(output, r);
         for (int pass = 0; r.ok && pass < 8; ++pass) {
             auto epoch = szpont_tree_epoch();
             Source current;
             r = directories(dir, current, dir);
-            if (r.ok && !same_object(directory, current.version)) r = fail(EAGAIN, "state directory replaced");
+            if (r.ok && !same_object(directory, current.version)) r = fail(EAGAIN, tr("state directory replaced", "katalog stanu podmieniony"));
             if (!r.ok || !szpont_publish_sibling(temp.c_str(), path.c_str(), &staged, base.filesystem ? &base : nullptr,
                                                  &current.version, epoch)) break;
             int error = errno;
-            if (pass == 7 || error != EAGAIN || epoch == szpont_tree_epoch()) r = fail(error, "publish undo history");
+            if (pass == 7 || error != EAGAIN || epoch == szpont_tree_epoch()) r = fail(error, tr("publish undo history", "publikacja historii cofania"));
         }
         if (!r.ok) {
             if (staged.filesystem) szpont_publish_file(temp.c_str(), nullptr, 0, &staged, nullptr);
@@ -356,7 +356,7 @@ Result journaled(Progress &p, Request &request) {
     UndoJournal journal;
     auto result = journal.load(true);
     if (!result.ok) {
-        result.detail = "Undo history: " + result.detail;
+        result.detail = tr("Undo history: ", "Historia cofania: ") + result.detail;
         return result;
     }
     auto &groups = journal.groups;
@@ -367,7 +367,7 @@ Result journaled(Progress &p, Request &request) {
     };
     if (journal.comparison) {
         if (op == Operation::OpenTrash) return execute(p, request);
-        if (op != Operation::History) return fail(EBUSY, "Najpierw sprawdź synchronizację w historii");
+        if (op != Operation::History) return fail(EBUSY, tr("Check sync in history first", "Najpierw sprawdź synchronizację w historii"));
         result = review_comparison(journal);
         describe();
         return result;
@@ -418,7 +418,7 @@ Result journaled(Progress &p, Request &request) {
     });
     bool undo = op == Operation::Undo, forget = op == Operation::Forget;
     if ((undo || forget) && selected == groups.end()) {
-        result = fail(EAGAIN, "Undo history changed; reopen history");
+        result = fail(EAGAIN, tr("Undo history changed; reopen history", "Historia cofania zmieniona; otwórz ponownie"));
         describe();
         return result;
     }
@@ -431,7 +431,7 @@ Result journaled(Progress &p, Request &request) {
     if (forget) {
         if (!p.commit()) return cancelled();
         groups.erase(selected);
-        result.detail = "Undo entry removed.";
+        result.detail = tr("Undo entry removed.", "Usunięto wpis historii cofania.");
     } else if (undo && selected->transfers.front()->independent.filesystem) {
         auto &receipt = *selected->transfers.front();
         auto before = receipt.shared;
@@ -452,7 +452,7 @@ Result journaled(Progress &p, Request &request) {
     } else {
         if (getentropy(&key.id, sizeof(key.id)) || !key.id ||
             std::any_of(groups.begin(), groups.end(), [&](const auto &g) { return g.id == key.id; }))
-            return fail(EIO, "undo identifier");
+            return fail(EIO, tr("undo identifier", "identyfikator cofania"));
         if (op == Operation::SplitLink) {
             Receipt receipt;
             receipt.published = request.source;
@@ -460,7 +460,7 @@ Result journaled(Progress &p, Request &request) {
             receipt.original = request.keeper.path;
             receipt.original_parent = request.target_parent;
             receipt.shared = request.version;
-            if (!same(request.version, request.keeper.version)) return fail(EAGAIN, "Niezgodne wersje pliku");
+            if (!same(request.version, request.keeper.version)) return fail(EAGAIN, tr("File versions differ", "Niezgodne wersje pliku"));
             result = change_hard_link(p, journal, receipt, key.id);
             describe();
             return result;
@@ -510,7 +510,7 @@ Result journaled(Progress &p, Request &request) {
     if (!saved.ok) {
         result.ok = false;
         result.error = saved.error;
-        result.detail = "Undo history not confirmed: " + saved.detail + ". " + result.detail;
+        result.detail = tr("Undo history not confirmed: ", "Historia cofania niepotwierdzona: ") + saved.detail + ". " + result.detail;
         result.report.push_back(result.detail);
     } else describe();
     return result;

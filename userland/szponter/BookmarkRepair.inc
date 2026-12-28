@@ -6,13 +6,13 @@ void SzponterWindow::Repair::survey(const DirectoryBookmarks::Bookmarks &marks) 
         row.bookmark = bookmark;
         row.window = window;
         row.index = index;
-        row.label = bookmark ? "Bookmark" : "Window " + std::to_string(window + 1) +
-            " · history " + std::to_string(index + 1) +
-            (profile.workspace.windows[window].index == index ? " (current)" : "");
+        row.label = bookmark ? tr("Bookmark", "Zakładka") : tr("Window ", "Okno ") + std::to_string(window + 1) +
+            tr(" · history ", " · historia ") + std::to_string(index + 1) +
+            (profile.workspace.windows[window].index == index ? tr(" (current)", " (bieżący)") : "");
         file_version_t now{};
-        if (!Session::inspect(row.old.path, now, true)) row.status = "Unavailable";
-        else if (!Session::usable(row.old.identity)) row.status = "Unverified";
-        else row.status = row.old.matches(now) ? "Available" : "Replaced";
+        if (!Session::inspect(row.old.path, now, true)) row.status = tr("Unavailable", "Niedostępne");
+        else if (!Session::usable(row.old.identity)) row.status = tr("Unverified", "Niezweryfikowane");
+        else row.status = (row.available = row.old.matches(now)) ? tr("Available", "Dostępne") : tr("Replaced", "Podmienione");
         rows.push_back(std::move(row));
     };
     for (size_t i = 0; i < marks.size(); ++i) add({marks[i].path, marks[i].identity}, true, 0, i);
@@ -20,7 +20,7 @@ void SzponterWindow::Repair::survey(const DirectoryBookmarks::Bookmarks &marks) 
         auto &history = profile.workspace.windows[i].history;
         for (size_t j = 0; j < history.size(); ++j) add(history[j], false, i, j);
     }
-    std::stable_partition(rows.begin(), rows.end(), [](const Row &r) { return r.status != "Available"; });
+    std::stable_partition(rows.begin(), rows.end(), [](const Row &r) { return !r.available; });
 }
 
 void SzponterWindow::Repair::map() {
@@ -39,25 +39,25 @@ void SzponterWindow::Repair::map() {
         if (!Session::valid(target.path) || (row.bookmark && !valid_bookmark(target.path)) ||
             !Session::inspect(target.path, target.identity, true) ||
             (row.bookmark && !target.identity.filesystem)) {
-            row.status = "Cannot verify target";
+            row.status = tr("Cannot verify target", "Nie można sprawdzić celu");
             continue;
         }
         bool same = row.old.matches(target.identity);
         if (same && target.path == row.old.path) {
-            row.status = "Unchanged";
+            row.status = tr("Unchanged", "Bez zmian");
             continue;
         }
         row.enabled = true;
         row.checked = same && target.identity.filesystem;
-        row.status = row.checked ? "Moved · same object" : "Rebind · new or unverified identity";
+        row.status = row.checked ? tr("Moved · same object", "Przeniesiono · ten sam obiekt") : tr("Rebind · new or unverified identity", "Powiąż · nowa lub niezweryfikowana tożsamość");
     }
 }
 
 void SzponterWindow::Repair::execute(DirectoryBookmarks::Job &job) {
     auto &error = job.error;
-    if (job.account != geteuid()) { error = "Account changed."; return; }
+    if (job.account != geteuid()) { error = tr("Account changed.", "Konto zmienione."); return; }
     if (stage == Map) {
-        if (!Session::confirm(destination, true)) { error = "Destination changed or unavailable."; return; }
+        if (!Session::confirm(destination, true)) { error = tr("Destination changed or unavailable.", "Cel zmieniony lub niedostępny."); return; }
         return map();
     }
     transfer(job);
@@ -78,7 +78,7 @@ void SzponterWindow::Repair::transfer(DirectoryBookmarks::Job &job) {
         struct stat info{};
         return journal.check_parent() == ProfileSave::Saved && lstat(pending.c_str(), &info) && errno == ENOENT;
     };
-    error = "Cannot lock or verify saved places and session. Retry after saving.";
+    error = tr("Cannot lock or verify saved places and session. Retry after saving.", "Nie można zablokować lub sprawdzić miejsc i sesji. Ponów po zapisie.");
     if (session.open_locked(true) != ProfileRead::Loaded || !journal.pin() || !clear() ||
         marks.open_locked(true) != ProfileRead::Loaded) return;
     file_version_t current{}, pins{};
@@ -98,7 +98,7 @@ void SzponterWindow::Repair::transfer(DirectoryBookmarks::Job &job) {
         job.entries = std::move(original);
         error.clear();
     } else {
-        error = "Bookmarks or session changed. Review again.";
+        error = tr("Bookmarks or session changed. Review again.", "Zakładki lub sesja zmienione. Przejrzyj ponownie.");
         if (!Session::same(current, revision.seen) || !Session::same(pins, marks_version) ||
             Session::encode(profile) != Session::encode(disk)) return;
         job.entries = original;
@@ -117,7 +117,7 @@ void SzponterWindow::Repair::transfer(DirectoryBookmarks::Job &job) {
         }
         std::set<std::string> paths;
         for (auto &mark : job.entries) if (!paths.insert(mark.path).second) {
-            error = "Destination already bookmarked. No changes saved.";
+            error = tr("Destination already bookmarked. No changes saved.", "Cel już w zakładkach. Nie zapisano zmian.");
             return;
         }
         auto valid = [&] {
@@ -125,7 +125,7 @@ void SzponterWindow::Repair::transfer(DirectoryBookmarks::Job &job) {
             for (auto &row : rows) if (row.checked && !Session::confirm(row.target, true)) return false;
             return true;
         };
-        if (!valid()) { error = "A selected directory changed or became unavailable."; return; }
+        if (!valid()) { error = tr("A selected directory changed or became unavailable.", "Wybrany katalog zmieniony lub niedostępny."); return; }
         file_version_t installed{}, staged{};
         bool published_marks = false;
         std::string mark_error;
@@ -158,7 +158,7 @@ void SzponterWindow::Repair::transfer(DirectoryBookmarks::Job &job) {
                     std::string rollback;
                     if (state != ProfileRead::Loaded || marks.publish([&](FILE *out) {
                             return DirectoryBookmarks::write_profile(out, original);
-                        }, {}, rollback) != ProfileSave::Saved) error += " Check bookmark changes.";
+                        }, {}, rollback) != ProfileSave::Saved) error += tr(" Check bookmark changes.", " Sprawdź zmiany zakładek.");
                 }
                 return;
             }
@@ -179,7 +179,7 @@ void SzponterWindow::Repair::transfer(DirectoryBookmarks::Job &job) {
 
 void SzponterWindow::review_places(const std::string &preferred) {
     if (bookmark_edit_ || !repair_ready() || waiting_ || locations_panel_->is_visible())
-        return paste_status("Finish the current operation and retry with Ctrl+Shift+B.");
+        return paste_status(tr("Finish the current operation and retry with Ctrl+Shift+B.", "Zakończ bieżącą operację i ponów przez Ctrl+Shift+B."));
     auto edit = std::make_unique<BookmarkEdit>();
     edit->repair = std::make_shared<Repair>();
     edit->repair->preferred = preferred;
@@ -190,7 +190,7 @@ void SzponterWindow::render_repair(size_t index) {
     auto &panel = *locations_panel_;
     if (repair_->rows.empty()) {
         repair_.reset();
-        return paste_status("No bookmarks or saved session locations.");
+        return paste_status(tr("No bookmarks or saved session locations.", "Brak zakładek lub zapisanych lokalizacji sesji."));
     }
     bool preview = repair_->stage == Repair::Map;
     std::vector<ListEntry> entries;
@@ -204,11 +204,11 @@ void SzponterWindow::render_repair(size_t index) {
         }
         entries.push_back({title, row.label + " · " + row.status, ":folder"});
     }
-    panel.title = preview ? "Review changes · " + std::to_string(count) + " selected" :
-        "Repair places · select a folder or its parent tree";
-    panel.retry->set_text(preview ? "Toggle" : "Parent tree ↑");
-    panel.replace->set_text(preview ? "Apply…" : "Choose folder…");
-    panel.forget->set_text(preview ? "Back" : "Reload");
+    panel.title = preview ? tr("Review changes · ", "Przejrzyj zmiany · ") + std::to_string(count) + tr(" selected", " zazn.") :
+        tr("Repair places · select a folder or its parent tree", "Napraw miejsca · wybierz katalog lub drzewo nadrzędne");
+    panel.retry->set_text(preview ? tr("Toggle", "Przełącz") : tr("Parent tree ↑", "Drzewo wyżej ↑"));
+    panel.replace->set_text(preview ? tr("Apply…", "Zastosuj…") : tr("Choose folder…", "Wybierz katalog…"));
+    panel.forget->set_text(preview ? tr("Back", "Wstecz") : tr("Reload", "Wczytaj ponownie"));
     panel.rows->set_entries(std::move(entries));
     panel.rows->set_selected(static_cast<int>(index), false);
     panel.set_visible(true);
@@ -235,8 +235,8 @@ void SzponterWindow::repair_action(int action) {
             Repair::Row tree;
             tree.tree = true;
             tree.old.path = parent;
-            tree.label = "Tree";
-            tree.status = "Map all saved descendants";
+            tree.label = tr("Tree", "Drzewo");
+            tree.status = tr("Map all saved descendants", "Mapuj wszystkie zapisane podkatalogi");
             if (plan->rows.front().tree) plan->rows.front() = std::move(tree);
             else plan->rows.insert(plan->rows.begin(), std::move(tree));
             return render_repair(0);
@@ -244,11 +244,11 @@ void SzponterWindow::repair_action(int action) {
         plan->root = plan->preferred = row.old.path;
         if (plan->rows.front().tree) plan->rows.erase(plan->rows.begin());
         panel.done->on_click();
-        manifest_picker_ = std::make_shared<FilePicker>("New root for " + FileOperations::encode_path(plan->root),
+        manifest_picker_ = std::make_shared<FilePicker>(tr("New root for ", "Nowa baza dla ") + FileOperations::encode_path(plan->root),
                                                        false, unavailable_ ? home_dir_ : current_path_, this);
         manifest_picker_->choose_directory().connect([this, plan](const std::string &path, file_version_t id) {
             if (closing_ || bookmark_edit_ || plan->stage != Repair::Survey || !Session::valid(path) || !Session::usable(id))
-                return paste_status("Cannot review this directory. Retry with Ctrl+Shift+B.");
+                return paste_status(tr("Cannot review this directory. Retry with Ctrl+Shift+B.", "Nie można sprawdzić katalogu. Ponów przez Ctrl+Shift+B."));
             plan->destination = {path, id};
             plan->stage = Repair::Map;
             auto edit = std::make_unique<BookmarkEdit>();
@@ -267,14 +267,14 @@ void SzponterWindow::repair_action(int action) {
         ++count;
         if (!item.old.matches(item.target.identity) || !item.target.identity.filesystem) ++replacements;
     }
-    if (!count) { panel.title = "Toggle at least one available target"; panel.update(); return; }
+    if (!count) { panel.title = tr("Toggle at least one available target", "Zaznacz przynajmniej jeden dostępny cel"); panel.update(); return; }
     panel.done->on_click();
-    auto message = std::to_string(count) + " selected. " + std::to_string(replacements) +
-        " new or unverified identities will lose saved child selections.";
-    dialog_->present(replacements ? "Accept different directory identities?" : "Update moved directories?",
-                     message, replacements ? "Accept and apply" : "Apply", [this, plan] {
+    auto message = std::to_string(count) + tr(" selected. ", " zazn. ") + std::to_string(replacements) +
+        tr(" new or unverified identities will lose saved child selections.", " nowych lub niezweryfikowanych lokalizacji utraci zapisane zaznaczenia.");
+    dialog_->present(replacements ? tr("Accept different directory identities?", "Zaakceptować inne tożsamości katalogów?") : tr("Update moved directories?", "Zaktualizować przeniesione katalogi?"),
+                     message, replacements ? tr("Accept and apply", "Akceptuj i zastosuj") : tr("Apply", "Zastosuj"), [this, plan] {
         if (closing_ || bookmark_edit_ || !reserve_repair(plan->revision))
-            return paste_status("Session busy or changed. Review again with Ctrl+Shift+B.");
+            return paste_status(tr("Session busy or changed. Review again with Ctrl+Shift+B.", "Sesja zajęta lub zmieniona. Ponów przez Ctrl+Shift+B."));
         plan->stage = Repair::Apply;
         auto edit = std::make_unique<BookmarkEdit>();
         edit->repair = plan;

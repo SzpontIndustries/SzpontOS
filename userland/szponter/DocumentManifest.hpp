@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Locale.hpp"
+
 #include "../szpontdesktop/src/OpenCollectionRoot.hpp"
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <atomic>
@@ -96,24 +98,24 @@ inline int load(const File &source, std::vector<Record> &files, std::string &iss
         Record record{};
         record.ordinal = files.size() + 1;
         auto invalid = [&](const char *reason) {
-            issue = "Record " + std::to_string(record.ordinal) + ": " + reason;
+            issue = tr("Record ", "Wpis ") + std::to_string(record.ordinal) + ": " + reason;
             return EINVAL;
         };
         std::string_view path, line, column;
-        if (!field(path)) return invalid("Missing final NUL.");
-        if (path.empty() || path.size() >= PATH_MAX) return invalid("Invalid path.");
+        if (!field(path)) return invalid(tr("Missing final NUL.", "Brak końcowego NUL."));
+        if (path.empty() || path.size() >= PATH_MAX) return invalid(tr("Invalid path.", "Błędna ścieżka."));
         record.file.path = path;
         if ((!positions && !relocating) || path.front() == '/') {
-            if (!valid(record.file.path)) return invalid("Expected a canonical absolute path.");
+            if (!valid(record.file.path)) return invalid(tr("Expected a canonical absolute path.", "Wymagana kanoniczna ścieżka bezwzględna."));
         }
         if (positions || relocating) {
             if (!files.empty() && (files.front().file.path.front() == '/') != (path.front() == '/'))
-                return invalid("Cannot mix absolute and base-relative paths.");
+                return invalid(tr("Cannot mix absolute and base-relative paths.", "Nie można mieszać ścieżek bezwzględnych i względnych."));
         }
         if (positions) {
-            if (!field(line) || !field(column)) return invalid("Incomplete position record.");
-            if (!number(line, record.line)) return invalid("Invalid or out-of-range line.");
-            if (!number(column, record.column)) return invalid("Invalid or out-of-range column.");
+            if (!field(line) || !field(column)) return invalid(tr("Incomplete position record.", "Niepełny wpis pozycji."));
+            if (!number(line, record.line)) return invalid(tr("Invalid or out-of-range line.", "Błędny wiersz lub poza zakresem."));
+            if (!number(column, record.column)) return invalid(tr("Invalid or out-of-range column.", "Błędna kolumna lub poza zakresem."));
         }
         files.push_back(std::move(record));
     }

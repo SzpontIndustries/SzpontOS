@@ -4,10 +4,10 @@
 Result comparison_names(Progress &p, int fd, const file_version_t &version,
                         std::set<std::string> &names, size_t room) {
     int copy = dup(fd);
-    if (copy < 0) return fail(errno, "directory handle");
+    if (copy < 0) return fail(errno, tr("directory handle", "uchwyt katalogu"));
     DIR *stream = fdopendir(copy);
     if (!stream) {
-        auto r = fail(errno, "open directory");
+        auto r = fail(errno, tr("open directory", "otwarcie katalogu"));
         finish(copy, r);
         return r;
     }
@@ -17,40 +17,40 @@ Result comparison_names(Progress &p, int fd, const file_version_t &version,
         auto entry = readdir(stream);
         if (!entry) {
             if (errno == EINTR) continue;
-            if (errno) r = fail(errno, "read directory");
+            if (errno) r = fail(errno, tr("read directory", "odczyt katalogu"));
             break;
         }
         std::string name(entry->d_name);
         if (name == "." || name == "..") continue;
-        if (name.empty() || name.find('/') != name.npos) { r = fail(EIO, "invalid entry"); break; }
+        if (name.empty() || name.find('/') != name.npos) { r = fail(EIO, tr("invalid entry", "błędny wpis")); break; }
         names.insert(std::move(name));
-        if (names.size() > room) { r = fail(E2BIG, "comparison limit: 8192 entries"); break; }
+        if (names.size() > room) { r = fail(E2BIG, tr("comparison limit: 8192 entries", "limit porównania: 8192 wpisy")); break; }
     }
-    if (closedir(stream) && r.ok) r = fail(errno, "close directory");
+    if (closedir(stream) && r.ok) r = fail(errno, tr("close directory", "zamknięcie katalogu"));
     if (p.stop) return cancelled();
     return r.ok ? check({}, version, fd) : r;
 }
 
 Result comparison_side(const Request &req, int fd, const std::string &path,
                        const std::string &name, Comparison::Side &side) {
-    if (!fits(path) || !tree_component(name)) return fail(EINVAL, "unsupported path");
+    if (!fits(path) || !tree_component(name)) return fail(EINVAL, tr("unsupported path", "nieobsługiwana ścieżka"));
     if (reserved_trash_path(path) || (!req.trash_root.empty() && inside(path, req.trash_root)))
-        return fail(EACCES, "Trash");
+        return fail(EACCES, tr("Trash", "Kosz"));
     if (fd < 0) return ok();
     struct stat st{};
     if (retry([&] { return fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW); })) {
         if (errno == ENOENT) return ok();
-        return fail(errno, "inspect entry");
+        return fail(errno, tr("inspect entry", "kontrola wpisu"));
     }
     side.mode = st.st_mode;
     if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return ok();
     int flags = S_ISDIR(st.st_mode) ? tree_flags : O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW;
     int child = retry([&] { return openat(fd, name.c_str(), flags); });
-    if (child < 0) return fail(errno, S_ISDIR(st.st_mode) ? "open directory" : "open document");
+    if (child < 0) return fail(errno, S_ISDIR(st.st_mode) ? tr("open directory", "otwarcie katalogu") : tr("open document", "otwarcie dokumentu"));
     auto r = ok();
-    if (fversion(child, &side.version) || fstat(child, &st)) r = fail(errno, "identify entry");
+    if (fversion(child, &side.version) || fstat(child, &st)) r = fail(errno, tr("identify entry", "identyfikacja wpisu"));
     else if (!side.version.filesystem || (side.mode & S_IFMT) != (st.st_mode & S_IFMT) || st.st_size < 0)
-        r = fail(EAGAIN, "entry changed");
+        r = fail(EAGAIN, tr("entry changed", "wpis zmieniony"));
     else {
         side.size = st.st_size;
         r = check({}, side.version, child);
@@ -77,7 +77,7 @@ bool unchanged_comparison_path(const Comparison &old, const Comparison &now, con
 Result compare_directories(Progress &p, const Request &req) {
     if (req.source == "/" || req.destination == "/" || inside(req.source, req.destination) ||
         inside(req.destination, req.source) || same_object(req.version, req.directory))
-        return fail(EINVAL, "Wybierz dwa rozłączne katalogi");
+        return fail(EINVAL, tr("Choose two disjoint folders", "Wybierz dwa rozłączne katalogi"));
     auto data = std::make_shared<Comparison>();
     data->roots[0] = {req.source, req.version};
     data->roots[1] = {req.destination, req.directory};
@@ -98,7 +98,7 @@ Result compare_directories(Progress &p, const Request &req) {
             if (!expected.filesystem) continue;
             Request sub{Operation::Compare, {}, root.path + (folder.empty() ? "" : "/" + folder), {}, expected};
             r = tree_parent(sub, {}, 0, fd[side], versions[side]);
-            if (r.ok && !folder.empty() && !same(expected, versions[side])) r = fail(EAGAIN, "directory changed");
+            if (r.ok && !folder.empty() && !same(expected, versions[side])) r = fail(EAGAIN, tr("directory changed", "katalog zmieniony"));
             if (r.ok) r = comparison_names(p, fd[side], versions[side], names, comparison_limit - data->rows.size());
         }
         if (r.ok) for (auto &name : names) {
@@ -111,23 +111,23 @@ Result compare_directories(Progress &p, const Request &req) {
                 auto &root = data->roots[i];
                 auto result = comparison_side(req, fd[i], root.path + "/" + relative, name, entry);
                 if (result.ok && entry.version.filesystem && entry.version.filesystem != root.version.filesystem)
-                    result = fail(EXDEV, "nested mount");
+                    result = fail(EXDEV, tr("nested mount", "zagnieżdżone montowanie"));
                 if (!result.ok) { row.status = (i ? "B: " : "A: ") + result.detail; break; }
             }
             if (!row.status.empty()) continue;
             const auto &a = row.sides[0], &b = row.sides[1];
             bool missing = !a.mode || !b.mode;
             auto mode = a.mode ? a.mode : b.mode;
-            std::string only = !a.mode ? "Tylko B" : !b.mode ? "Tylko A" : "";
+            std::string only = !a.mode ? tr("B only", "Tylko B") : !b.mode ? tr("A only", "Tylko A") : "";
             if (S_ISLNK(a.mode) || S_ISLNK(b.mode)) {
-                row.status = (missing ? only + ": " : "") + (S_ISLNK(a.mode) && S_ISLNK(b.mode) ? "Dowiązania" :
-                    S_ISLNK(a.mode) ? "Dowiązanie A" : "Dowiązanie B");
-            } else if (!mode) row.status = "Wpis zniknął";
-            else if (!missing && (a.mode & S_IFMT) != (b.mode & S_IFMT)) row.status = "Konflikt typów";
+                row.status = (missing ? only + ": " : "") + (S_ISLNK(a.mode) && S_ISLNK(b.mode) ? tr("Links", "Dowiązania") :
+                    S_ISLNK(a.mode) ? tr("Link A", "Dowiązanie A") : tr("Link B", "Dowiązanie B"));
+            } else if (!mode) row.status = tr("Entry disappeared", "Wpis zniknął");
+            else if (!missing && (a.mode & S_IFMT) != (b.mode & S_IFMT)) row.status = tr("Type conflict", "Konflikt typów");
             else if (S_ISDIR(mode)) {
-                if (missing) row.status = only + " (katalog)";
+                if (missing) row.status = only + tr(" (folder)", " (katalog)");
                 pending.push_back(relative);
-            } else if (!S_ISREG(mode)) row.status = "Plik specjalny";
+            } else if (!S_ISREG(mode)) row.status = tr("Special file", "Plik specjalny");
             else if (missing) { row.status = only; row.selectable = true; }
             else {
                 bool different = a.size != b.size;
@@ -141,7 +141,7 @@ Result compare_directories(Progress &p, const Request &req) {
                     if (!result.ok) { row.status = result.detail; continue; }
                 }
                 row.selectable = different;
-                row.status = different ? "Różna treść" : "Identyczne";
+                row.status = different ? tr("Different content", "Różna treść") : tr("Identical", "Identyczne");
                 if (!different) ++identical;
             }
             if (row.selectable) {
@@ -174,7 +174,7 @@ Result compare_directories(Progress &p, const Request &req) {
     }
     auto result = ok();
     result.comparison = std::move(data);
-    result.detail = "Do kopiowania: " + std::to_string(changes) + " · Identyczne: " + std::to_string(identical);
+    result.detail = tr("To copy: ", "Do kopiowania: ") + std::to_string(changes) + tr(" · Identical: ", " · Identyczne: ") + std::to_string(identical);
     return result;
 }
 
@@ -199,7 +199,7 @@ Result check_comparison_fence(TransferLog &log, const std::string &destination) 
     unsigned from = inside(source, data.roots[1].path);
     auto path = source.substr(data.roots[from].path.size() + 1);
     if (data.rows.at(path).from != from || (destination != log.current->target && comparison_reserved(log, destination)))
-        return fail(EEXIST, "Nazwa zarezerwowana w planie synchronizacji");
+        return fail(EEXIST, tr("Name reserved in sync plan", "Nazwa zarezerwowana w planie synchronizacji"));
     for (unsigned side = 0; side < 2; ++side) {
         auto &root = data.roots[side];
         std::vector<DirectoryLevel> levels;
@@ -237,7 +237,7 @@ Result comparison_parent(Progress &p, UndoJournal &journal, unsigned side, const
             auto &identity = row.sides[side].version;
             DirectoryLevel level{relative.substr(start, end - start), identity};
             level.needs_sync = create && side != row.from && row.state == SyncState::NeedsSync;
-            if (!identity.filesystem && !create) r = fail(EAGAIN, "missing source parent");
+            if (!identity.filesystem && !create) r = fail(EAGAIN, tr("missing source parent", "brak katalogu źródła"));
             if (r.ok && !identity.filesystem) {
                 // An interrupted mkdir without a captured identity is never
                 // adopted by name. mkdirat must still prove vacancy on retry.
@@ -246,7 +246,7 @@ Result comparison_parent(Progress &p, UndoJournal &journal, unsigned side, const
             }
             if (r.ok) r = tree_level(p, fd, parent, level, false);
             if (level.created) {
-                report.push_back("Utworzono katalog: " + root.path + "/" + path);
+                report.push_back(tr("Created folder: ", "Utworzono katalog: ") + root.path + "/" + path);
                 p.gate = Gate::Open;
             }
             if (level.needs_sync && level.identity.filesystem && (level.created || r.ok)) {
@@ -269,26 +269,26 @@ Result review_comparison(UndoJournal &journal) {
     for (auto &[path, row] : data.rows) {
         row.selected = row.selectable = false;
         switch (row.state) {
-        case SyncState::Pending: row.status = "Oczekuje"; row.selected = row.selectable = true; break;
-        case SyncState::Skipped: row.status = "Pominięto"; break;
-        case SyncState::Done: row.status = "Potwierdzono → " + encode_path(row.publication.path); break;
+        case SyncState::Pending: row.status = tr("Pending", "Oczekuje"); row.selected = row.selectable = true; break;
+        case SyncState::Skipped: row.status = tr("Skipped", "Pominięto"); break;
+        case SyncState::Done: row.status = tr("Confirmed → ", "Potwierdzono → ") + encode_path(row.publication.path); break;
         case SyncState::Existing: row.status.clear(); break;
-        case SyncState::Missing: row.status = "Katalog do utworzenia"; break;
-        case SyncState::Creating: row.status = "Niepotwierdzone utworzenie katalogu"; break;
-        case SyncState::NeedsSync: row.status = "Utworzono katalog · trwałość niepewna"; break;
-        case SyncState::Created: row.status = "Utworzono katalog"; break;
+        case SyncState::Missing: row.status = tr("Folder to create", "Katalog do utworzenia"); break;
+        case SyncState::Creating: row.status = tr("Folder creation unconfirmed", "Niepotwierdzone utworzenie katalogu"); break;
+        case SyncState::NeedsSync: row.status = tr("Folder created · durability uncertain", "Utworzono katalog · trwałość niepewna"); break;
+        case SyncState::Created: row.status = tr("Folder created", "Utworzono katalog"); break;
         case SyncState::Active: {
             auto &item = journal.active.items.front();
             auto &steps = item.plan->steps;
             row.selected = true;
             row.selectable = !item.skipped && (steps.empty() || !steps.front().done);
-            row.status = "Przerwany transfer · najpierw wznów";
-            if (item.skipped) row.status = "Potwierdź pominięcie";
+            row.status = tr("Interrupted transfer · resume first", "Przerwany transfer · najpierw wznów");
+            if (item.skipped) row.status = tr("Confirm skip", "Potwierdź pominięcie");
             else if (!steps.empty()) {
                 auto &step = steps.front();
-                if (step.done) row.status = "Kopia potwierdzona · zakończ zapis";
-                else if (step.sync_failed) row.status = "Opublikowano · trwałość niepewna";
-                else if (!step.published_name.empty()) row.status = "Niepewna publikacja";
+                if (step.done) row.status = tr("Copy confirmed · finish saving", "Kopia potwierdzona · zakończ zapis");
+                else if (step.sync_failed) row.status = tr("Published · durability uncertain", "Opublikowano · trwałość niepewna");
+                else if (!step.published_name.empty()) row.status = tr("Publication uncertain", "Niepewna publikacja");
                 if (!step.published_name.empty()) row.status += " → " + encode_path(step.published_name);
             }
             break;
@@ -296,7 +296,7 @@ Result review_comparison(UndoJournal &journal) {
         }
     }
     auto r = ok();
-    r.detail = "Synchronizacja · wznów zapisany plan";
+    r.detail = tr("Sync · resume saved plan", "Synchronizacja · wznów zapisany plan");
     r.comparison = journal.comparison;
     return r;
 }
@@ -312,13 +312,13 @@ Result recompare(Progress &p, Request &req, UndoJournal &journal) {
         if (row.state != SyncState::Pending && row.state != SyncState::Active) continue;
         auto found = scan.comparison->rows.find(path);
         if (row.state == SyncState::Active) {
-            row.status += " · " + (found == scan.comparison->rows.end() ? "Brak wpisu" : found->second.status);
+            row.status += " · " + (found == scan.comparison->rows.end() ? tr("Missing entry", "Brak wpisu") : found->second.status);
             continue;
         }
         row.selected = row.selectable = false;
-        if (found == scan.comparison->rows.end()) { row.status = "Brak wpisu"; continue; }
+        if (found == scan.comparison->rows.end()) { row.status = tr("Missing entry", "Brak wpisu"); continue; }
         auto &now = found->second;
-        row.status = "Ponowne porównanie: " + now.status;
+        row.status = tr("Compare again: ", "Ponowne porównanie: ") + now.status;
         if (!now.selectable) continue;
         bool valid = true;
         for (size_t pos = path.find('/'); pos != path.npos; pos = path.find('/', pos + 1)) {
@@ -331,7 +331,7 @@ Result recompare(Progress &p, Request &req, UndoJournal &journal) {
                 if ((v.filesystem || w.filesystem) && !same_object(v, w)) valid = false;
             }
         }
-        if (!valid) { row.status = "Zmieniono katalog nadrzędny"; continue; }
+        if (!valid) { row.status = tr("Parent folder changed", "Zmieniono katalog nadrzędny"); continue; }
         row.selectable = row.reconsidered = true;
         if (unchanged_comparison_path(*req.comparison, *scan.comparison, path)) {
             auto &previous = req.comparison->rows.at(path);
@@ -368,8 +368,8 @@ Result sync_document(Progress &p, UndoJournal &journal, const std::string &path,
         if (r.ok && copy.target_version.filesystem) r = check(copy.destination, copy.target_version);
         else if (r.ok) {
             struct stat st{};
-            if (!lstat(copy.destination.c_str(), &st)) r = fail(EAGAIN, "destination appeared");
-            else if (errno != ENOENT) r = fail(errno, "inspect destination");
+            if (!lstat(copy.destination.c_str(), &st)) r = fail(EAGAIN, tr("destination appeared", "pojawił się cel"));
+            else if (errno != ENOENT) r = fail(errno, tr("inspect destination", "sprawdzanie celu"));
         }
         if (!r.ok || p.stop) return r.ok ? cancelled() : r;
         if (!log.id) {
@@ -386,11 +386,11 @@ Result sync_document(Progress &p, UndoJournal &journal, const std::string &path,
     auto &item = log.items.front();
     if (item.skipped) {
         row.state = SyncState::Skipped;
-        report.push_back("Pominięto: " + path);
+        report.push_back(tr("Skipped: ", "Pominięto: ") + path);
     } else {
         auto &plan = *item.plan;
         if (plan.steps.empty() || !plan.steps.front().done || plan.steps.front().sync_failed)
-            return fail(EAGAIN, "Niepotwierdzona kopia");
+            return fail(EAGAIN, tr("Unconfirmed copy", "Niepotwierdzona kopia"));
         row.state = SyncState::Done;
         row.publication = {plan.steps.front().published_name, plan.tree.front().staged};
         report.push_back(copy.source + " → " + branch_path(item, plan.steps.front()));
@@ -410,20 +410,20 @@ Result comparison_dependencies(const Comparison &data) {
     auto key = [](file_version_t v) -> Key { return {v.filesystem, v.inode}; };
     std::set<Key> parents, sources, targets;
     for (auto &root : data.roots)
-        if (!parents.insert(key(root.version)).second) return fail(EINVAL, "Powtórzony katalog");
+        if (!parents.insert(key(root.version)).second) return fail(EINVAL, tr("Repeated folder", "Powtórzony katalog"));
     for (auto &[path, row] : data.rows) {
         if (row.state >= SyncState::Existing) {
             for (auto &side : row.sides)
                 if (side.version.filesystem && !parents.insert(key(side.version)).second)
-                    return fail(EINVAL, "Powtórzony katalog w planie");
+                    return fail(EINVAL, tr("Repeated folder in plan", "Powtórzony katalog w planie"));
         } else if (row.state == SyncState::Pending || row.state == SyncState::Active) {
             auto source = row.sides[row.from].version, target = row.sides[1 - row.from].version;
             sources.insert(key(source));
             if (target.filesystem && !targets.insert(key(target)).second)
-                return fail(EINVAL, "Wspólny plik docelowy");
+                return fail(EINVAL, tr("Shared destination file", "Wspólny plik docelowy"));
         }
     }
-    for (auto &id : targets) if (sources.count(id)) return fail(EINVAL, "Cel jest źródłem innej kopii");
+    for (auto &id : targets) if (sources.count(id)) return fail(EINVAL, tr("Destination is another copy source", "Cel jest źródłem innej kopii"));
     return ok();
 }
 
@@ -472,7 +472,7 @@ Result comparison_capacity(Progress &p, UndoJournal &journal, const std::vector<
                 auto identity = data.rows.at(prefix).sides[side].version;
                 if (identity.filesystem) levels.push_back({path.substr(start, end - start), identity});
                 else {
-                    if (side == from) return fail(EAGAIN, "missing source parent");
+                    if (side == from) return fail(EAGAIN, tr("missing source parent", "brak katalogu źródła"));
                     if (absent.empty()) absent = path.substr(start, end - start);
                     if (missing[side].insert(prefix).second) {
                         Entry folder{};
@@ -486,16 +486,16 @@ Result comparison_capacity(Progress &p, UndoJournal &journal, const std::vector<
             file_version_t parent{};
             auto r = tree_parent(base, levels, levels.size(), fd, parent);
             auto expected = row.sides[side].version;
-            if (r.ok && parent.filesystem != root.version.filesystem) r = fail(EXDEV, "nested mount");
+            if (r.ok && parent.filesystem != root.version.filesystem) r = fail(EXDEV, tr("nested mount", "zagnieżdżone montowanie"));
             if (r.ok && !expected.filesystem) {
                 struct stat st{};
                 if (absent.empty()) absent = path.substr(start);
                 if (!retry([&] { return fstatat(fd, absent.c_str(), &st, AT_SYMLINK_NOFOLLOW); }))
-                    r = fail(EAGAIN, "destination appeared");
-                else if (errno != ENOENT) r = fail(errno, "inspect destination");
+                    r = fail(EAGAIN, tr("destination appeared", "pojawił się cel"));
+                else if (errno != ENOENT) r = fail(errno, tr("inspect destination", "sprawdzanie celu"));
             } else if (r.ok) {
                 const auto full = root.path + "/" + path;
-                if (side == from && retry([&] { return lstat(full.c_str(), &file.st); })) r = fail(errno, "inspect source");
+                if (side == from && retry([&] { return lstat(full.c_str(), &file.st); })) r = fail(errno, tr("inspect source", "kontrola źródła"));
                 if (r.ok) r = check(full, expected);
             }
             if (fd >= 0) finish(fd, r);
@@ -534,7 +534,7 @@ Result comparison_capacity(Progress &p, UndoJournal &journal, const std::vector<
 }
 
 Result synchronize(Progress &p, Request &req) {
-    if (!req.comparison) return fail(EINVAL, "comparison");
+    if (!req.comparison) return fail(EINVAL, tr("comparison", "porównanie"));
     UndoJournal journal;
     auto &preview = *req.comparison;
     const bool fresh = !preview.checkpoint.filesystem;
@@ -549,34 +549,34 @@ Result synchronize(Progress &p, Request &req) {
     }
     if (fresh) {
         if ((!estimate && req.operation != Operation::Synchronize) || journal.comparison || journal.active.id || journal.trash.id)
-            return fail(EBUSY, "Sprawdź niedokończoną operację w historii");
+            return fail(EBUSY, tr("Check unfinished operation in history", "Sprawdź niedokończoną operację w historii"));
         struct stat st{};
         if (!estimate && (!fstatat(journal.fd, "rename", &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT))
-            return fail(EBUSY, "Sprawdź dziennik zmiany nazw");
+            return fail(EBUSY, tr("Check rename journal", "Sprawdź dziennik zmiany nazw"));
         journal.comparison = std::make_shared<Comparison>();
         auto &plan = *journal.comparison;
         for (unsigned i = 0; i < 2; ++i) plan.roots[i] = preview.roots[i];
         for (auto &[path, row] : preview.rows) {
             if (!row.selected && !row.skip) continue;
             if (!row.selectable || row.from > 1 || !S_ISREG(row.sides[row.from].mode))
-                return fail(EINVAL, "Nieprawidłowe źródło");
+                return fail(EINVAL, tr("Invalid source", "Nieprawidłowe źródło"));
             auto &file = plan.rows.emplace(path, row).first->second;
             file.state = row.skip ? SyncState::Skipped : SyncState::Pending;
             for (size_t pos = path.find('/'); pos != path.npos; pos = path.find('/', pos + 1)) {
                 auto prefix = path.substr(0, pos);
                 auto &parent = plan.rows.try_emplace(prefix, preview.rows.at(prefix)).first->second;
-                if (!S_ISDIR(parent.sides[row.from].mode)) return fail(EINVAL, "Brak katalogu źródłowego");
+                if (!S_ISDIR(parent.sides[row.from].mode)) return fail(EINVAL, tr("Missing source folder", "Brak katalogu źródłowego"));
                 parent.from = row.from;
                 parent.state = parent.sides[1 - row.from].mode ? SyncState::Existing : SyncState::Missing;
             }
         }
     } else if (!journal.comparison || !same(preview.checkpoint, journal.base))
-        return fail(EAGAIN, "Zmieniono plan — otwórz historię ponownie");
+        return fail(EAGAIN, tr("Plan changed — reopen history", "Zmieniono plan — otwórz historię ponownie"));
     if (req.operation == Operation::DiscardComparison) {
         if (!p.commit()) return cancelled();
         journal.comparison.reset();
         r = journal.active.id ? promote(journal.active, false) : journal.save();
-        if (r.ok) r.detail = "Porzucono plan. Zachowano pliki i katalogi.";
+        if (r.ok) r.detail = tr("Plan discarded. Files and folders retained.", "Porzucono plan. Zachowano pliki i katalogi.");
         return r;
     }
     auto &data = *journal.comparison;
@@ -595,18 +595,18 @@ Result synchronize(Progress &p, Request &req) {
                 skipped = path;
                 row.state = SyncState::Skipped;
             } else if (it != preview.rows.end() && it->second.selected) queue.insert(queue.begin(), path);
-            else return fail(EBUSY, "Najpierw zaznacz przerwany transfer");
+            else return fail(EBUSY, tr("Select interrupted transfer first", "Najpierw zaznacz przerwany transfer"));
         } else if (row.state == SyncState::Pending && it != preview.rows.end() && it->second.skip) {
             row.state = SyncState::Skipped;
             ++omitted;
         } else if (row.state == SyncState::Pending && selected) {
             row.from = it->second.from;
             if (it->second.reconsidered) for (unsigned side = 0; side < 2; ++side) row.sides[side] = it->second.sides[side];
-            if (row.from > 1 || !S_ISREG(row.sides[row.from].mode)) return fail(EINVAL, "Nieprawidłowe źródło");
+            if (row.from > 1 || !S_ISREG(row.sides[row.from].mode)) return fail(EINVAL, tr("Invalid source", "Nieprawidłowe źródło"));
             queue.push_back(path);
         }
     }
-    if (queue.empty() && skipped.empty() && !omitted) return fail(EINVAL, "Brak zaznaczonych dokumentów");
+    if (queue.empty() && skipped.empty() && !omitted) return fail(EINVAL, tr("No documents selected", "Brak zaznaczonych dokumentów"));
     p.count = queue.size();
     r = comparison_capacity(p, journal, queue);
     if (estimate || !r.ok) {
@@ -626,7 +626,7 @@ Result synchronize(Progress &p, Request &req) {
     } else r = journal.save();
     if (!r.ok) return r;
     auto summary = ok();
-    if (!skipped.empty()) summary.report.push_back("Pominięto przerwany transfer: " + skipped);
+    if (!skipped.empty()) summary.report.push_back(tr("Skipped interrupted transfer: ", "Pominięto przerwany transfer: ") + skipped);
     size_t done = 0;
     for (auto &path : queue) {
         p.gate = Gate::Open;
@@ -655,9 +655,9 @@ Result synchronize(Progress &p, Request &req) {
     summary.capacity = r.capacity;
     summary.sync_failed = r.sync_failed;
     summary.cleanup_failed = r.cleanup_failed;
-    summary.detail = "Skopiowano: " + std::to_string(done) + "/" + std::to_string(queue.size());
+    summary.detail = tr("Copied: ", "Skopiowano: ") + std::to_string(done) + "/" + std::to_string(queue.size());
     if (!r.ok) summary.report.push_back(r.detail);
-    if (waiting || !r.ok) summary.report.push_back("Otwórz historię, aby sprawdzić i wznowić synchronizację.");
+    if (waiting || !r.ok) summary.report.push_back(tr("Open history to review and resume sync.", "Otwórz historię, aby sprawdzić i wznowić synchronizację."));
     if (r.ok) {
         summary.history_loaded = true;
         for (auto &group : journal.groups) summary.history.push_back(group.describe());

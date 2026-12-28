@@ -50,7 +50,7 @@ struct UsageScan {
     std::vector<DiskUsage::Branch> logical_files{}, logical_branches{};
 
     void issue(const std::string &path, int code) {
-        if (++data.errors <= 16) result.report.push_back(encode_path(path) + ": " + strerror(code));
+        if (++data.errors <= 16) result.report.push_back(encode_path(path) + ": " + error_text(code));
     }
 
     static void rank(DiskUsage::Ranking &ranking, std::vector<DiskUsage::Branch> &by_size,
@@ -144,25 +144,25 @@ struct UsageScan {
     }
 
     Result run() {
-        if (req.sources.size() > DiskUsage::selection_limit) return fail(E2BIG, "selection");
+        if (req.sources.size() > DiskUsage::selection_limit) return fail(E2BIG, tr("selection", "zaznaczenie"));
         Source root;
         auto r = directories(req.source, root);
         if (!r.ok) return r;
         VolumeSample volume;
         volume.pin(req.source, req.directory);
-        if (volume.fd < 0) return fail(EAGAIN, "open scan root");
+        if (volume.fd < 0) return fail(EAGAIN, tr("open scan root", "otwarcie katalogu skanowania"));
         struct stat st{};
-        if (fstat(volume.fd, &st)) return fail(errno, "inspect scan root");
+        if (fstat(volume.fd, &st)) return fail(errno, tr("inspect scan root", "kontrola katalogu skanowania"));
         device = st.st_dev;
         if (req.sources.empty()) {
             int fd = dup(volume.fd);
-            if (fd < 0) return fail(errno, "scan directory");
+            if (fd < 0) return fail(errno, tr("scan directory", "skan katalogu"));
             walk(fd, req.source, req.directory, true);
         } else {
             for (auto &source : req.sources) {
                 if (p.cancelled()) return cancelled();
                 ++p.item;
-                if (parent_of(source.path) != req.source) return fail(EINVAL, "selection outside scan root");
+                if (parent_of(source.path) != req.source) return fail(EINVAL, tr("selection outside scan root", "zaznaczenie poza katalogiem skanowania"));
                 visit(volume.fd, source.path.c_str() + source.path.rfind('/') + 1, source.path, req.directory, &source.version, true);
             }
             if (!check(req.source, req.directory, volume.fd).ok) issue(req.source, EAGAIN);

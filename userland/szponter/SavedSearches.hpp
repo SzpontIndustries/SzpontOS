@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Locale.hpp"
+
 #include "SzponterSession.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
 
@@ -120,7 +122,7 @@ struct Job {
             ProfileRead state;
             entries = ProfileIO::read_profile<Catalog>(profile, {}, load, &state);
             loaded = state == ProfileRead::Loaded || state == ProfileRead::Missing;
-            if (!loaded) message = "Cannot read saved searches. Close and retry.";
+            if (!loaded) message = tr("Cannot read saved searches. Close and retry.", "Nie można odczytać wyszukiwań. Zamknij i ponów.");
             return;
         }
         Catalog next;
@@ -132,10 +134,10 @@ struct Job {
                 current.erase(it);
             }
             if (action != Remove) {
-                if (current.count(name)) { message = "Name already in use."; return ProfileSave::Conflict; }
-                if (current.size() >= max_entries) { message = "Saved search limit reached."; return ProfileSave::Failed; }
+                if (current.count(name)) { message = tr("Name already in use.", "Nazwa zajęta."); return ProfileSave::Conflict; }
+                if (current.size() >= max_entries) { message = tr("Saved search limit reached.", "Limit zapisanych wyszukiwań."); return ProfileSave::Failed; }
                 if ((original.empty() || action == Rebind) && !Session::confirm(proposed.base, true)) {
-                    message = "Folder changed or unavailable. Reopen it first.";
+                    message = tr("Folder changed or unavailable. Reopen it first.", "Katalog zmieniony lub niedostępny. Otwórz go ponownie.");
                     return ProfileSave::Failed;
                 }
                 current.emplace(name, proposed);
@@ -144,9 +146,9 @@ struct Job {
             return ProfileSave::Saved;
         }, [&](FILE *f) { return write_catalog(f, next); }, message);
         loaded = result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced;
-        if (result == ProfileSave::PublishedUnsynced) message = "Published, but disk sync failed. Durability unconfirmed.";
-        else if (result == ProfileSave::Indeterminate) message = "Save uncertain. Reopen to check. " + message;
-        else if (!loaded && message.empty()) message = "Search changed elsewhere. Reopen the panel.";
+        if (result == ProfileSave::PublishedUnsynced) message = tr("Published, but disk sync failed. Durability unconfirmed.", "Opublikowano, ale synchronizacja nie powiodła się. Trwałość niepotwierdzona.");
+        else if (result == ProfileSave::Indeterminate) message = tr("Save uncertain. Reopen to check. ", "Zapis niepewny. Otwórz ponownie, aby sprawdzić. ") + message;
+        else if (!loaded && message.empty()) message = tr("Search changed elsewhere. Reopen the panel.", "Wyszukiwanie zmienione gdzie indziej. Otwórz panel ponownie.");
     }
 
     static void *run(void *arg) {

@@ -50,7 +50,7 @@ public:
             last_ = job_->result;
             bool readable = last_ == ProfileSave::Saved || last_ == ProfileSave::PublishedUnsynced;
             if (last_ == ProfileSave::Conflict) report_conflict();
-            else if (!readable) fprintf(stderr, "szponter: could not recover session; preserving saved workspace\n");
+            else if (!readable) fprintf(stderr, tr("szponter: could not recover session; preserving saved workspace\n", "szponter: nie odzyskano sesji; zachowano zapisany obszar roboczy\n"));
             base_ = std::move(job_->original);
             profile_ = std::move(job_->loaded);
             job_.reset();
@@ -63,13 +63,13 @@ public:
                 const auto &path = request->open_parent ? request->parent_path : hit.path;
                 const auto &expected = request->open_parent ? hit.parent : hit.version;
                 if (int error = open(path, &expected, request)) {
-                    fprintf(stderr, "szponter: cannot open approved directory '%s': %s\n", path.c_str(), strerror(error));
+                    fprintf(stderr, tr("szponter: cannot open approved directory '%s': %s\n", "szponter: nie można otworzyć zatwierdzonego katalogu '%s': %s\n"), path.c_str(), error_text(error));
                     return app_.quit(Launch::stale_result);
                 }
             } else if (argc > 1) {
                 for (int i = 1; i < argc; ++i) {
                     if (int error = open(argv[i]))
-                        fprintf(stderr, "szponter: cannot open directory '%s': %s\n", argv[i], strerror(error));
+                        fprintf(stderr, tr("szponter: cannot open directory '%s': %s\n", "szponter: nie można otworzyć katalogu '%s': %s\n"), argv[i], error_text(error));
                 }
                 if (windows_.empty()) return app_.quit(1);
             } else if (profile_.restore && !space.windows.empty()) {
@@ -271,7 +271,7 @@ private:
     }
 
     void report_conflict() {
-        fprintf(stderr, "szponter: session recovery conflict: invalid journal, changed profile or replaced directory; will retry\n");
+        fprintf(stderr, tr("szponter: session recovery conflict: invalid journal, changed profile or replaced directory; will retry\n", "szponter: konflikt odzyskiwania sesji: błędny dziennik, zmieniony profil lub podmieniony katalog; próba zostanie ponowiona\n"));
     }
 
     void committed(Session::Job &job) {
@@ -422,7 +422,7 @@ int main(int argc, char *argv[]) {
     bool approved = Launch::DirectoryRequest::requested(argc, argv);
     if (approved && (!request.parse(argc, argv) ||
         (!request.selection_fd.empty() && !RevealSelection::receive(request, selection)))) {
-        fprintf(stderr, "szponter: invalid directory request\n");
+        fprintf(stderr, tr("szponter: invalid directory request\n", "szponter: błędne żądanie otwarcia katalogu\n"));
         return Launch::stale_result;
     }
     Application app(argc, argv);
