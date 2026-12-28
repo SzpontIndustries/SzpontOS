@@ -186,13 +186,21 @@ public:
                const SettingsTransfer::Bookmarks::Snapshot *bookmarks = nullptr,
                const SettingsTransfer::Launcher::Snapshot *searches = nullptr,
                const SettingsTransfer::Bindings::Snapshot *keys = nullptr,
-               const SettingsTransfer::Picker::Snapshot *sets = nullptr) {
+               const SettingsTransfer::Picker::Snapshot *sets = nullptr,
+               const SettingsTransfer::Regions::Snapshot *regions = nullptr,
+               const FileSnapshot *source = nullptr) {
+        if (regions && !regions->matches()) return false;
         if (sets && !sets->matches()) return false;
         if (keys && !keys->matches()) return false;
         if (searches && !searches->matches()) return false;
         if (bookmarks && !bookmarks->file.matches(bookmarks->file.base)) return false;
         if (workspaces && !workspaces->matches()) return false;
         if (!local.valid() || transfer.empty() || !open_history()) return false;
+        // Creating the undo point must not rotate out the point being restored.
+        if (source && target_.path == source->path) {
+            if (entries.size() < 2) return false;
+            target_ = entries[entries.size() - 2];
+        }
         std::string bytes = "SZPOINT1";
         auto put = [&](uint64_t n) { bytes.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         put(geteuid());

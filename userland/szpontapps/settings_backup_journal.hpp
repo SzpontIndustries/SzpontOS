@@ -178,6 +178,18 @@ public:
         return saved.capture() && saved.export_to(map, section);
     }
 
+    static bool capture_regions(const SettingsTransfer::Regions::Snapshot &reviewed, const std::set<std::string> &selected,
+                                SettingsTransfer::Regions::Section &section) {
+        if (selected.empty() || !reviewed.matches()) return false;
+        section.emplace();
+        for (auto &name : selected) {
+            auto it = reviewed.profiles.find(name);
+            if (it == reviewed.profiles.end()) return false;
+            section->insert(*it);
+        }
+        return true;
+    }
+
     static bool capture_sets(const SettingsTransfer::Picker::Snapshot &reviewed, const std::set<std::string> &selected,
                              SettingsTransfer::Picker::Section &section) {
         if (selected.empty() || !reviewed.matches()) return false;

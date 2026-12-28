@@ -68,6 +68,7 @@
 namespace Keys = SzpontDesktop::Shortcuts;
 namespace Bindings = SettingsTransfer::Bindings;
 namespace Sets = SettingsTransfer::Picker;
+namespace Regions = SettingsTransfer::Regions;
 namespace Trial = SettingsMimeTrial;
 
 using namespace SzpontUI;
@@ -5742,8 +5743,8 @@ private:
                               EditorTransfer::Section *editor = nullptr, Places::Section *bookmarks = nullptr,
                               RuleSection *rules = nullptr, Clips::Section *snippets = nullptr,
                               Launcher::Section *queries = nullptr, Searches::Sections *catalogs = nullptr,
-                              Bindings::Section *keys = nullptr, Sets::Section *sets = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets) : draft.decode(bytes))
+                              Bindings::Section *keys = nullptr, Sets::Section *sets = nullptr, Regions::Section *regions = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -5883,7 +5884,8 @@ private:
         Searches::Sections catalogs;
         Bindings::Section keys;
         Sets::Section sets;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys, &sets))
+        Regions::Section regions;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys, &sets, &regions))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -5898,7 +5900,7 @@ private:
             source.choose_destination(source.embedded->bytes.front());
             check.look.wallpaper = "/-";
         }
-        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1] || keys || sets) {
+        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1] || keys || sets || regions) {
             // Keep only the portable fields for repeated comparisons. Optional
             // sections have their own immutable snapshots and file.base still
             // guards the complete original backup through Apply.
@@ -5986,6 +5988,8 @@ private:
         cancel_import_->set_enabled(true);
         preset_file_ = std::move(file);
         reset_sets(std::move(sets));
+        backup_regions_ = std::move(regions);
+        refresh_region_import();
         if (active_tab_ != presets_tab_ || browse_index_ >= 0) select_tab(presets_tab_);
         else preview_preset();
         set_status(tr("Review the backup below. No changes staged."));
@@ -6036,6 +6040,10 @@ private:
                 validation_error = decode_preset(bytes, check, true);
                 if (validation_error) return BackupState::Invalid;
                 if (!target) return journal.finish();
+                if (!point && export_regions_->is_checked() && !region_export_.matches()) {
+                    validation_error = Regions::changed;
+                    return BackupState::Failed;
+                }
                 if (!point && export_sets_->is_checked() && !set_export_.matches()) {
                     validation_error = Sets::changed;
                     return BackupState::Failed;
@@ -6173,13 +6181,19 @@ private:
                 validation_error = set_marks_.empty() ? "Select document sets first." : Sets::changed;
                 return BackupState::Failed;
             }
+            Regions::Section regions;
+            if (export_regions_->is_checked() && !SettingsBackup::Journal::capture_regions(region_export_, region_marks_, regions)) {
+                validation_error = region_marks_.empty() ? "Select regional profiles first." : Regions::changed;
+                return BackupState::Failed;
+            }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets);
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions);
             std::string().swap(image);
             auto result = publish(bytes);
             if (result == BackupState::Complete || journal.version.filesystem) {
                 reset_file_export(false);
                 reset_set_export(false);
+                reset_region_export(false);
                 catalogs_[Searches::Terminal].include->set_checked(false, false);
             }
             if (queries.catalog && (result == BackupState::Complete || journal.version.filesystem)) reset_query_export(false);
@@ -6685,6 +6699,8 @@ private:
         clear_import_review();
         backup_keys_.reset();
         reset_sets({});
+        backup_regions_.reset();
+        refresh_region_import();
         reset_key_preview();
         backup_catalogs_ = {};
         for (auto app : Searches::apps) read_catalog(app);
@@ -7013,6 +7029,123 @@ private:
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
     }
 
+    Regions::Snapshot region_export_;
+    std::set<std::string> region_marks_;
+    Regions::Section backup_regions_;
+    std::optional<Regions::Plan> region_import_;
+    std::shared_ptr<Switch> export_regions_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<ListBox> export_region_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<ListBox> import_region_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<ListBox> import_region_details_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> region_add_, region_overwrite_;
+
+    void show_region_export(int index) {
+        std::vector<ListEntry> rows;
+        for (auto &[name, fields] : region_export_.profiles) {
+            std::string text;
+            for (auto &field : fields) text += (text.empty() ? "" : " · ") + field;
+            rows.push_back({tr(region_marks_.count(name) ? "Included" : "Excluded") + " · " + name, text, {}});
+        }
+        export_region_list_->set_entries(std::move(rows));
+        export_region_list_->set_selected(index, false);
+    }
+    void reset_region_export(bool enabled) {
+        region_marks_.clear();
+        if (enabled && (!region_export_.capture() || region_export_.profiles.empty())) {
+            enabled = false;
+            set_status(tr("No readable regional profiles."), true);
+        }
+        if (!enabled) region_export_ = {};
+        export_regions_->set_checked(enabled, false);
+        show_region_export(enabled ? 0 : -1);
+    }
+    void select_region_import(size_t index) {
+        std::vector<ListEntry> details;
+        bool valid = region_import_ && index < region_import_->rows.size();
+        bool collision = false, remove = false;
+        if (valid) {
+            auto &row = region_import_->rows[index];
+            auto &existing = region_import_->base.profiles;
+            collision = existing.count(row.name);
+            remove = row.remove;
+            auto labels = current_preset().fields();
+            for (int i = 0; i < RegionalProfiles::count; ++i) {
+                auto before = collision ? existing.at(row.name)[i] : "—";
+                auto after = remove ? "—" : backup_regions_->at(row.name)[i];
+                details.push_back({tr(labels[i].label), before + " → " + after, {}});
+            }
+        }
+        import_region_details_->set_entries(std::move(details));
+        region_add_->set_text(tr(collision ? "Keep both" : "Include"));
+        region_add_->set_enabled(valid && !remove);
+        region_overwrite_->set_text(tr(remove ? "Delete" : "Replace"));
+        region_overwrite_->set_enabled(collision);
+    }
+    void show_region_import(int index) {
+        std::vector<ListEntry> rows;
+        if (region_import_) for (auto &row : region_import_->rows) {
+            auto &existing = region_import_->base.profiles;
+            bool collision = existing.count(row.name);
+            auto label = !row.include ? "Excluded" : row.remove ? "Delete" : row.name != row.target ? "Keep both" :
+                         collision ? "Replace" : "Included";
+            auto info = row.remove ? "Absent from restore point" : !collision ? "New profile" :
+                existing.at(row.name) == backup_regions_->at(row.name) ? "Identical profile" : "Same name";
+            rows.push_back({tr(label) + " · " + row.name, row.name == row.target ? tr(info) : "→ " + row.target, {}});
+        }
+        if (rows.empty()) rows.push_back({tr(!backup_regions_ ? "No regional profiles in backup." :
+            region_import_ ? "No regional profiles." : Regions::changed), {}, {}});
+        import_region_list_->set_entries(std::move(rows));
+        import_region_list_->set_selected(index, false);
+        select_region_import(index);
+    }
+    void refresh_region_import() {
+        region_import_.reset();
+        if (backup_regions_ && preset_file_.matches(preset_file_.base) &&
+            !region_import_.emplace().preview(*backup_regions_, history_local_.has_value())) region_import_.reset();
+        show_region_import(0);
+    }
+    void mark_region(bool include, bool replace) {
+        size_t i = import_region_list_->selected();
+        if (!region_import_ || i >= region_import_->rows.size()) return;
+        auto &row = region_import_->rows[i];
+        row.include = include;
+        row.target = row.name;
+        if (include && !replace && region_import_->base.profiles.count(row.name))
+            row.target = region_import_->alternate(row.name, *backup_regions_);
+        show_region_import(i);
+    }
+    void apply_region_import(bool confirmed) {
+        if (saving_ || recovering() || pending_mode_ || !portable_ || !region_import_ || !backup_regions_ ||
+            !preset_file_.matches(preset_file_.base) || !region_import_->base.matches())
+            return set_status(tr(Regions::changed), true);
+        if (!confirmed) {
+            size_t save = 0, remove = 0;
+            for (auto &row : region_import_->rows) if (row.include) row.remove ? ++remove : ++save;
+            if (!save && !remove) return set_status(tr("Select regional profiles first."), true);
+            return mode_dialog_->present(tr("Restore regional profiles"), tr("Save") + ": " + std::to_string(save) +
+                " · " + tr("Delete") + ": " + std::to_string(remove) + "\n" + tr("Active settings stay unchanged."),
+                tr("Apply"), [this] { apply_region_import(true); });
+        }
+        auto checkpoint = [&] {
+            SettingsPresets::Draft prior{saved_region_, displayed_app_, saved_terminal_}, checked;
+            SettingsHistory::Local local;
+            local.shell = prior.term.shell;
+            if (!SettingsTransfer::artwork(prior.look.wallpaper)) local.wallpaper = prior.look.wallpaper;
+            auto &base = region_import_->base;
+            auto bytes = SettingsTransfer::encode(prior, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, base.profiles);
+            SettingsHistory::Store history;
+            bool ready = !SettingsTransfer::decode(bytes, prior, checked) &&
+                history.stage(local, bytes, nullptr, nullptr, nullptr, nullptr, nullptr, &base, &preset_file_) &&
+                history.ready() && preset_file_.matches(preset_file_.base) && base.matches();
+            return history.finish(ready) && ready;
+        };
+        auto error = region_import_->apply(preset_file_, *backup_regions_, checkpoint);
+        if (!error) reset_region_export(false);
+        refresh_history();
+        refresh_region_import();
+        set_status(tr(error ? error : "Regional profiles saved."), !!error);
+    }
+
     Sets::Snapshot set_export_;
     std::set<std::string> set_marks_;
     Sets::Section backup_sets_;
@@ -7190,6 +7323,18 @@ private:
         backup->add_row("Export SzpontView defaults", "Zoom and slideshow only; no image history", export_viewer_);
         backup->add_row("Export workspaces", "Names and startup workspace", export_workspaces_);
         backup->add_row("Export keyboard shortcuts", "Key combinations and desktop IDs only", export_keys_);
+        backup->add_row("Export regional profiles", "Selected names and all six regional settings", export_regions_);
+        export_regions_->on_toggled.connect([this](bool enabled) { reset_region_export(enabled); });
+        backup->add_full_widget(export_region_list_, 132);
+        auto mark_profile = button("Include / exclude profile");
+        mark_profile->on_click.connect([this] {
+            size_t i = export_region_list_->selected();
+            if (i >= region_export_.profiles.size()) return;
+            auto &name = std::next(region_export_.profiles.begin(), i)->first;
+            if (!region_marks_.erase(name)) region_marks_.insert(name);
+            show_region_export(i);
+        });
+        backup->add_full_widget(mark_profile, 38);
         backup->add_row("Export document sets", "Selected names and paths are saved unencrypted.", export_sets_);
         export_sets_->on_toggled.connect([this](bool enabled) { reset_set_export(enabled); });
         backup->add_full_widget(export_set_list_, 132);
@@ -7270,6 +7415,22 @@ private:
         refresh->on_click.connect([this] { refresh_backup(); set_status({}); });
         backup->add_full_widget(dir_actions({finish_backup_, discard_backup_, refresh}), 38);
         page->add_card(backup);
+        auto regional = std::make_shared<SectionCard>("Restore regional profiles", "Account → backup. Active settings stay unchanged.");
+        regional->add_full_widget(import_region_list_, 156);
+        import_region_list_->on_selected.connect([this](int i) { select_region_import(i); });
+        regional->add_full_widget(import_region_details_, 204);
+        region_add_ = button("Include");
+        region_overwrite_ = button("Replace");
+        auto skip_region = button("Skip"), save_regions = button("Restore regional profiles"), reload_regions = button("Refresh");
+        region_add_->on_click.connect([this] { mark_region(true, false); });
+        region_overwrite_->on_click.connect([this] { mark_region(true, true); });
+        skip_region->on_click.connect([this] { mark_region(false, false); });
+        reload_regions->on_click.connect([this] { refresh_region_import(); });
+        save_regions->on_click.connect([this] { apply_region_import(false); });
+        regional->add_full_widget(dir_actions({region_add_, region_overwrite_, skip_region}), 38);
+        regional->add_full_widget(dir_actions({reload_regions, save_regions}), 38);
+        page->add_card(regional);
+        refresh_region_import();
         auto sets = std::make_shared<SectionCard>("FilePicker document sets", "Unavailable paths are kept for repair without approval. Apply sets separately.");
         sets->add_row("Original folder", "Optional absolute prefix", set_from_);
         sets->add_row("New folder", "Refresh after changing folders", set_to_);
@@ -7440,8 +7601,8 @@ private:
         });
         files->add_full_widget(dir_actions({create, rename_preset_, delete_preset_}), 38);
         auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → selection. Apply saves all pending changes.");
-        auto regional = button("Select only regional settings");
-        regional->on_click.connect([this] {
+        auto regional_only = button("Select only regional settings");
+        regional_only->on_click.connect([this] {
             std::fill(clips_.targets.begin(), clips_.targets.end(), Clips::Plan::skip);
             show_clips(clip_list_->selected());
             for (size_t i = 0; i < sections_.size(); ++i)
@@ -7456,7 +7617,7 @@ private:
             for (auto &row : mime_preview_.rows) row.selected = false;
             preview_preset();
         });
-        compare->add_full_widget(regional, 38);
+        compare->add_full_widget(regional_only, 38);
         for (size_t i = 0; i < sections_.size(); ++i) {
             sections_[i] = std::make_shared<Switch>("", true);
             sections_[i]->on_toggled.connect([this](bool) { preview_preset(); });
@@ -7702,7 +7863,7 @@ private:
         if (index >= 0 && size_t(index) < region_names_.size()) {
             region_name_ = region_names_[index];
             SettingsPresets::Store store;
-            if (!store.open(false, SettingsPresets::Store::Collection::Regional) ||
+            if (!Regions::open_store(store, false) ||
                 !store.current(regions_generation_) || !store.read(region_name_, region_file_)) {
                 region_file_ = {};
                 set_status(tr(SettingsPresets::io_error), true);
@@ -7719,7 +7880,7 @@ private:
         bool ok;
         {
             SettingsPresets::Store store;
-            ok = store.open(true, SettingsPresets::Store::Collection::Regional) && store.list(region_names_);
+            ok = Regions::open_store(store, true) && store.list(region_names_);
             regions_generation_ = ok ? store.generation : file_version_t{};
         }
         if (!ok) region_names_.clear();
@@ -7765,7 +7926,7 @@ private:
                         return set_status(tr("Settings changed. Refresh and try again."), true);
                 }
                 SettingsPresets::Store store;
-                if (store.open(true, SettingsPresets::Store::Collection::Regional)) {
+                if (Regions::open_store(store, true)) {
                     if (edit == RegionEdit::Create) result = store.create(name, bytes, generation);
                     else if (edit == RegionEdit::Replace) result = store.update(name, source, bytes, generation);
                     else result = store.move(source, {}, true, generation);
@@ -7869,7 +8030,7 @@ private:
         region_stage_ = action("Copy selected fields to draft", [this] {
             SettingsPresets::Store store;
             FileSnapshot fresh;
-            if (!store.open(false, SettingsPresets::Store::Collection::Regional) || !store.current(regions_generation_) ||
+            if (!Regions::open_store(store, false) || !store.current(regions_generation_) ||
                 !store.read(region_name_, fresh) || !fresh.matches(region_file_.base) || fresh.data != region_file_.data)
                 return set_status(tr(SettingsPresets::io_error), true);
             unsigned mask = 0;
@@ -9358,12 +9519,19 @@ private:
                 sets = set_snapshot.profile;
                 history_versions[set_snapshot.owner.path()] = set_snapshot.profile.version;
             }
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets);
+            Regions::Snapshot regional;
+            Regions::Section library;
+            if (regional.capture() && !regional.profiles.empty()) {
+                library = regional.profiles;
+                history_versions[regional.root] = regional.directory;
+                for (auto &[name, file] : regional.files) history_versions[file.path] = file.base;
+            }
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, library);
             std::string().swap(image);
             SettingsPresets::Draft checked;
             if (cancelled || SettingsTransfer::decode(data, prior, checked) ||
                 !history.stage(local, data, snapshot, places, draft.searches ? &draft.searches->base : nullptr,
-                               keys ? &key_snapshot : nullptr, sets ? &set_snapshot : nullptr) ||
+                               keys ? &key_snapshot : nullptr, sets ? &set_snapshot : nullptr, library ? &regional : nullptr) ||
                 !stable_history()) return false;
             save_error_.clear();
             return true;

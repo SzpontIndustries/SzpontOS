@@ -86,6 +86,11 @@ inline bool decode(const std::string &bytes, Values &out) {
     }
     auto session = session_settings(0);
     if (!merge(fields, ~0u, session) || encode(values(session)) != bytes) return false;
+    // The session parser restricts the layout ID; the installed XKB data
+    // can still be missing on the receiving machine.
+    auto symbols = std::string("/usr/share/X11/xkb/symbols/") + session_layout(&session);
+    struct stat st{};
+    if (stat(symbols.c_str(), &st) || !S_ISREG(st.st_mode) || !st.st_size || access(symbols.c_str(), R_OK)) return false;
     out = std::move(fields);
     return true;
 }
