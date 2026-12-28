@@ -446,7 +446,7 @@ class ReviewPanel final : public Widget {
 public:
     std::function<void(std::shared_ptr<const ConflictReview>)> checkpoint;
     ReviewPanel() : Widget("ReviewPanel") {
-        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group}) add_child(button);
+        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group, patch}) add_child(button);
         mark_->on_click.connect([this]() {
             auto &item = job_->fragments[index_];
             item.selected = !item.selected;
@@ -463,6 +463,9 @@ public:
 
     void present(std::unique_ptr<FileJob> job) {
         job_ = std::move(job);
+        patch_status_.clear();
+        patch->set_visible(job_->op == Operation::Compare);
+        patch->set_enabled(true);
         draft_status_ = job_->review ? "Saving draft…" : "";
         bool pair = job_->op == Operation::CompareDocument;
         for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!pair);
@@ -488,6 +491,31 @@ public:
 
     bool uses_source(unsigned long id) const { return job_ && job_->source_tab == id; }
 
+    const FileJob *review() const { return job_.get(); }
+    const FileJob *preview() const { return preview_.get(); }
+    bool publishing() const { return preview_ && !keep->is_enabled(); }
+    void patch_status(std::string message, bool busy = false) {
+        patch_status_ = std::move(message);
+        patch->set_enabled(!busy && reload->is_enabled());
+        keep->set_enabled(!busy || !preview_);
+        update();
+    }
+    void show_patch(std::unique_ptr<FileJob> preview) {
+        if (preview) saved_index_ = index_;
+        preview_ = std::move(preview);
+        index_ = preview_ ? 0 : saved_index_;
+        first_ = offset_ = 0;
+        for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!preview_);
+        keep->set_text(preview_ ? (polish() ? "Wróć" : "Back") : std::string(tr("Keep local")));
+        patch->set_text(preview_ ? (polish() ? "Zapisz łatę…" : "Save patch…") : (polish() ? "Eksportuj łatę…" : "Export patch…"));
+        previous_->set_enabled(parts().size() > 1);
+        next_->set_enabled(parts().size() > 1);
+        patch_status(preview_ ? (polish() ? "Baza → lokalne · wszystkie fragmenty" : "Base → local · all hunks") : "");
+        arrange(bounds());
+        refresh();
+        keep->set_focus();
+    }
+
     void draft_result(const FileJob &result) {
         if (!job_ || !result.review || result.review != job_->review) return;
         draft_status_ = result.error.empty() ? "Draft saved" : "Draft not confirmed — retrying";
@@ -498,6 +526,8 @@ public:
         if (!job_ || job_->op == Operation::CompareDocument || job_->inspection == disk || !reload->is_enabled()) return;
         job_->overwrite_blocked = "Disk changed again. Esc, then F7 to refresh.";
         overwrite->set_enabled(false);
+        patch->set_enabled(false);
+        patch_status_.clear();
         reload->set_enabled(false);
         refresh();
         keep->set_focus();
@@ -505,6 +535,7 @@ public:
     }
 
     std::unique_ptr<FileJob> dismiss(bool single = false) {
+        if (preview_) show_patch(nullptr);
         if (single) {
             for (auto &item : job_->fragments) item.selected = false;
             job_->fragments[index_].selected = true;
@@ -518,9 +549,9 @@ public:
         Widget::arrange(bounds);
         int gap = ui_px(8), row = ThemeManager::instance().control_height();
         int x = gap, y = gap;
-        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group}) {
+        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group, patch}) {
             if (!button->is_visible()) continue;
-            int w = ui_px(button == group ? 146 : 100);
+            int w = ui_px(button == group || button == patch ? 146 : 100);
             if (x > gap && x + w + gap > width()) { x = gap; y += row + gap; }
             button->set_bounds({x, y, w, row});
             x += w + gap;
@@ -535,6 +566,7 @@ public:
     std::shared_ptr<Button> merge{std::make_shared<Button>("Merge")};
     std::shared_ptr<Button> apply{std::make_shared<Button>("Apply this")};
     std::shared_ptr<Button> group{std::make_shared<Button>("Apply marked")};
+    std::shared_ptr<Button> patch{std::make_shared<Button>(polish() ? "Eksportuj łatę…" : "Export patch…")};
 
 protected:
     void on_key_down(KeyEvent &event) override {
@@ -559,11 +591,11 @@ protected:
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         const int pad = ui_px(10), line = theme.mono_font().size() + ui_px(8);
         const int w = width() - 2 * pad;
-        const auto &items = job_->fragments;
+        const auto &items = parts();
         std::string heading = "No text differences — check file identity and permissions.";
         if (!items.empty()) heading = "Change " + std::to_string(index_ + 1) + " / " +
             std::to_string(items.size()) + " — " + items[index_].title;
-        if (pending_) heading += " — unresolved: " + std::to_string(pending_);
+        if (pending_ && !preview_) heading += " — unresolved: " + std::to_string(pending_);
         if (!draft_status_.empty() && job_->overwrite_blocked.empty()) heading += " — " + draft_status_;
         if (job_->op == Operation::CompareDocument) {
             if (items.empty()) heading = "No text differences";
@@ -572,7 +604,7 @@ protected:
         painter.draw_text({pad, top_, w, line}, heading, theme.default_font(), theme.text_primary());
         auto &blocked = job_->overwrite_blocked;
         painter.draw_text({pad, height() - line - pad, w, line},
-            blocked.empty() ? "F3 / Shift+F3: change    Arrows / PgUp / PgDn: scroll    Esc: keep local" : blocked,
+            !patch_status_.empty() ? patch_status_ : blocked.empty() ? "F3 / Shift+F3: change    Arrows / PgUp / PgDn: scroll    Esc: keep local" : blocked,
             theme.caption_font(), blocked.empty() ? theme.text_secondary() : theme.danger());
         if (items.empty()) return;
         const auto &rows = items[index_].rows;
@@ -590,7 +622,12 @@ protected:
     }
 
 private:
+    std::unique_ptr<FileJob> preview_;
+    std::string patch_status_;
+    int saved_index_{};
+    const std::vector<ChangeFragment> &parts() const { return (preview_ ? preview_ : job_)->fragments; }
     void refresh() {
+        if (preview_) { update(); return; }
         const auto &items = job_->fragments;
         if (job_->op == Operation::CompareDocument) {
             pending_ = 0;
@@ -634,10 +671,10 @@ private:
         refresh();
     }
     void step(int delta) {
-        int count = int(job_->fragments.size());
+        int count = int(parts().size());
         if (!count) return;
         index_ = (index_ + count + delta) % count;
-        remember();
+        if (!preview_) remember();
         first_ = offset_ = 0;
         refresh();
     }
@@ -1706,7 +1743,12 @@ public:
         };
         review_->apply->on_click.connect([this]() { apply_changes(true); });
         review_->group->on_click.connect([this]() { apply_changes(false); });
-        review_->keep->on_click.connect([this]() { end_review(); });
+        review_->keep->on_click.connect([this]() {
+            if (review_->publishing()) return;
+            if (review_->preview()) return review_->show_patch(nullptr);
+            end_review();
+        });
+        review_->patch->on_click.connect([this]() { export_patch(); });
         review_->copy->on_click.connect([this]() {
             auto item = end_review();
             if (item->version_preview) return read_version(*item, item->selected_version, Operation::ReadVersion);
@@ -1928,6 +1970,11 @@ public:
         replace_all_->on_click.connect([this]() { replace(true); });
         replacement_->on_return_pressed.connect([this](const std::string &) { replace(false); });
         dialog_->on_dismissed.connect([this]() {
+            if (review_->is_visible()) {
+                window_.set_focus_scope(review_.get());
+                review_->keep->set_focus();
+                return;
+            }
             if (awaiting_replace_) {
                 awaiting_replace_ = false;
                 schedule_autosave();
@@ -2981,6 +3028,20 @@ private:
             adopt_disk(std::move(job->document), std::move(job->buffer));
             status(dirty() ? "Merged. Save to publish changes." : "Merged. Buffer matches disk.");
             break;
+        case Operation::PreviewPatch:
+        case Operation::ExportPatch: {
+            auto *review = review_->review();
+            if (!review || review->generation != job->generation || review->op != Operation::Compare) break;
+            if (job->op == Operation::ExportPatch && job->result == StoreResult::Saved) {
+                review_->show_patch(nullptr);
+                review_->patch_status((polish() ? "Wyeksportowano łatę. Dokument nadal niezapisany: " :
+                    "Patch exported. Document still unsaved: ") + display_path(job->selection->path));
+            } else if (!job->error.empty()) review_->patch_status(job->error);
+            else if (!current(*job) || !review_->reload->is_enabled()) review_->patch_status("Review expired. Compare again (F7).");
+            else if (job->op == Operation::PreviewPatch) review_->show_patch(std::move(job));
+            else review_->patch_status("Export not confirmed. Check the destination.");
+            break;
+        }
         case Operation::CompareDocument:
         case Operation::ApplyDocument:
             if (job->generation != generation_ || modal() || closing_ || saving_) break;
@@ -3769,12 +3830,44 @@ private:
         return other && other != this && other->revision_ == job.source_revision && other->document_ == job.source_base;
     }
 
-    void compare_document(unsigned long id, const FilePicker::OpenFile *file = nullptr, bool patch = false) {
+    void export_patch() {
+        const auto *review = review_->review();
+        if (!review || review->op != Operation::Compare || !current(*review) || saving_ || closing_ ||
+            !review_->reload->is_enabled()) return review_->patch_status("Review expired. Compare again (F7).");
+        if (!review_->preview()) {
+            auto job = request(Operation::PreviewPatch);
+            job->inspection = review->inspection;
+            job->buffer = buffer_;
+            review_->patch_status(polish() ? "Sprawdzanie łaty…" : "Checking both patch directions…", true);
+            return io_.submit(std::move(job));
+        }
+        picker_ = std::make_shared<FilePicker>(polish() ? "Zapisz łatę" : "Save unified diff", true,
+                                               document_->path + ".patch", &window_);
+        picker_->on_save().connect([this, bytes = review_->preview()->patch_bytes](const FilePicker::SaveTarget &target) {
+            auto save = [this, bytes, target]() {
+                const auto *preview = review_->preview();
+                if (!preview || preview->patch_bytes != bytes || !current(*preview) || saving_ || closing_ ||
+                    !review_->reload->is_enabled()) return review_->patch_status("Review expired. Compare again (F7).");
+                auto job = request(Operation::ExportPatch);
+                job->selection = target;
+                job->inspection = preview->inspection;
+                job->patch_bytes = bytes;
+                review_->patch_status(polish() ? "Zapisywanie łaty…" : "Publishing patch…", true);
+                io_.submit(std::move(job));
+            };
+            if (target.version) dialog_->present(polish() ? "Zastąpić plik łatą?" : "Replace file with patch?",
+                display_path(target.path), polish() ? "Zastąp" : "Replace", save);
+            else save();
+        });
+        picker_->show();
+    }
+
+    void compare_document(unsigned long id, const FilePicker::OpenFile *file = nullptr, bool patch = false, bool reverse = false) {
         if (saving_ || closing_ || modal() || window_.editor != this) return;
         ++generation_;
         go_error_.clear();
         auto job = request(Operation::CompareDocument);
-        if (patch) job->patch.emplace();
+        if (patch) job->patch.emplace().reverse = reverse;
         if (file) job->picked = *file;
         else {
             auto *other = tabs_.source(id);
@@ -4026,7 +4119,17 @@ private:
                     status("Checking moved document…");
                     return io_.submit(std::move(job));
                 }
-                compare_document(0, &files.front(), mode == PickerMode::Patch);
+                if (mode == PickerMode::Patch) {
+                    auto open = [this, file = files.front(), generation, revision](bool reverse) {
+                        if (generation != generation_ || revision != revision_) return status("Document changed. Choose again.", true);
+                        compare_document(0, &file, true, reverse);
+                    };
+                    return dialog_->present(polish() ? "Kierunek łaty" : "Patch direction",
+                        polish() ? "W przód: baza → lokalne. Odwrotnie: lokalne → baza." : "Forward: base → local. Reverse: local → base.",
+                        polish() ? "W przód" : "Forward", [open]() { open(false); },
+                        polish() ? "Odwrotnie" : "Reverse", [open]() { open(true); });
+                }
+                compare_document(0, &files.front());
             });
         } else {
             picker_->on_save().connect([this, mode, after, copy, range, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
@@ -5300,6 +5403,7 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
     }
     window_.set_close_guard([this]() {
         if (tabs_.empty()) return true;
+        if (window_.editor->review_->publishing()) return false;
         if (window_.editor->conflict_ && window_.editor->review_->is_visible()) window_.editor->end_review();
         if (!committing_ && !window_.editor->modal() && !window_.editor->closing_) {
             stop_saves(true);
@@ -5677,7 +5781,7 @@ bool EditorTabs::shortcut(XKeyEvent key) {
         return true;
     }
     auto *editor = window_.editor;
-    if (editor && editor->conflict_ && editor->review_->is_visible() && (key.state & ControlMask) &&
+    if (editor && editor->conflict_ && editor->review_->is_visible() && !editor->review_->publishing() && (key.state & ControlMask) &&
         XLookupKeysym(&key, 0) == XK_w) editor->end_review();
     if (!editor || editor->modal()) return false;
     if (editor->exporting_ && XLookupKeysym(&key, 0) == XK_Escape) {

@@ -349,7 +349,7 @@ struct UnifiedPatch {
         size_t begin{}, end{}, line{}, ending_end{};
         std::string replacement, endings;
     };
-    bool logical_lines{};
+    bool logical_lines{}, reverse{};
     std::string target;
     std::vector<Hunk> hunks;
 
@@ -502,7 +502,7 @@ struct MoveRequest {
 enum class Operation { CheckSpace, RetryManifest, StageNano, ReadNano, CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, CheckRescue, PublishRescue,
                        Page, EditRange, Export, Collection, Reveal, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
-                       CompareDocument, ApplyDocument, InsertDocument,
+                       CompareDocument, ApplyDocument, InsertDocument, PreviewPatch, ExportPatch,
                        LoadSession, PreviewRelocation, CommitRelocation, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, RefreshRecent, SetHistory, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition,
                        RememberClosed, ConsumeClosed, RepairClosed };
@@ -557,6 +557,7 @@ struct FileJob {
     std::shared_ptr<const ConflictReview> review;
     bool closing_review{};
     std::optional<UnifiedPatch> patch;
+    std::shared_ptr<const std::string> patch_bytes;
     std::string overwrite_blocked;
     bool offer_split{}, split_link{};
     Inspection inspection;

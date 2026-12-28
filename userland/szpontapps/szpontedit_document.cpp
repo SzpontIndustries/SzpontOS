@@ -4616,6 +4616,41 @@ std::string collection_problem(CollectionEntry &entry, const CollectionExport &p
     return {};
 }
 
+template<class Check>
+StoreResult export_bytes(FileJob &job, ExportProgress &progress, const std::string &bytes, Check check) {
+    const auto &picked = *job.selection;
+    Directory dir(folder(picked.path));
+    if (!dir.valid() || !same_generation(dir.id, picked.parent) || picked.conflict()) {
+        job.error = "Destination changed or unavailable.";
+        return StoreResult::Conflict;
+    }
+    Destination target;
+    target.path = picked.path;
+    target.parent = picked.parent;
+    target.state = FileResult::Missing;
+    if (picked.version) {
+        target.version = *picked.version;
+        target.state = FileResult::Ok;
+        if (lstat(target.path.c_str(), &target.expected) || !S_ISREG(target.expected.st_mode) ||
+            replacement_conflict(target.expected) != Conflict::None || access(target.path.c_str(), W_OK) || picked.conflict()) {
+            job.error = "Destination changed or protected.";
+            return StoreResult::Conflict;
+        }
+    }
+    Publication stage;
+    auto result = prepare_file(dir, target, bytes, {}, stage, job.error);
+    if (result != StoreResult::NotPublished) return result;
+    // Bind the final inspection pass and conditional rename to one tree epoch.
+    auto epoch = szpont_tree_epoch();
+    file_version_t parent{};
+    if (fversion(dir.fd, &parent) || !dir.valid() || picked.conflict() || !check()) {
+        dir.publish(stage.temporary, nullptr, stage.staged);
+        if (job.error.empty()) job.error = "Base or destination changed. Review again.";
+        return StoreResult::Conflict;
+    }
+    return publish_export(job, progress, dir, stage.temporary, stage.staged, parent, epoch);
+}
+
 StoreResult export_collection(FileJob &job) {
     auto &plan = *job.collection;
     auto &progress = *plan.progress;
@@ -4642,20 +4677,6 @@ StoreResult export_collection(FileJob &job) {
             (doc.unresolved && doc.unresolved->target.path == picked.path))
             return reject("Destination is an open document. Choose another file.");
     }
-    Directory dir(folder(picked.path));
-    if (!dir.valid() || !same_generation(dir.id, picked.parent) || picked.conflict())
-        return reject("Destination changed or unavailable.");
-    Destination target;
-    target.path = picked.path;
-    target.parent = picked.parent;
-    target.state = FileResult::Missing;
-    if (picked.version) {
-        target.version = *picked.version;
-        target.state = FileResult::Ok;
-        if (lstat(target.path.c_str(), &target.expected) || !S_ISREG(target.expected.st_mode) ||
-            replacement_conflict(target.expected) != Conflict::None || access(target.path.c_str(), W_OK) || picked.conflict())
-            return reject("Destination changed or protected.");
-    }
     std::vector<CollectionEntry *> selected;
     std::string bytes;
     for (auto owner : plan.order) {
@@ -4669,25 +4690,19 @@ StoreResult export_collection(FileJob &job) {
         selected.push_back(&*it);
     }
     if (progress.state == ExportProgress::Cancelled) return reject("Export cancelled.");
-    Publication stage;
-    auto result = prepare_file(dir, target, bytes, {}, stage, job.error);
-    if (result != StoreResult::NotPublished) return result;
-    auto discard = [&](const char *message) {
-        dir.publish(stage.temporary, nullptr, stage.staged);
-        return reject(message);
-    };
-    // Bind the final inspection pass and conditional rename to one tree epoch.
-    auto epoch = szpont_tree_epoch();
-    file_version_t parent{};
-    if (fversion(dir.fd, &parent) || !dir.valid() || !base_valid() || picked.conflict())
-        return discard("Base or destination changed. Review again.");
-    for (auto *entry : selected) {
-        if (progress.state == ExportProgress::Cancelled) return discard("Export cancelled.");
-        auto previous = entry->record;
-        entry->problem = collection_problem(*entry, plan);
-        if (!entry->problem.empty() || previous != entry->record) return discard("Document changed. Refresh the preview.");
-    }
-    return publish_export(job, progress, dir, stage.temporary, stage.staged, parent, epoch);
+    return export_bytes(job, progress, bytes, [&]() {
+        if (!base_valid()) return false;
+        for (auto *entry : selected) {
+            if (progress.state == ExportProgress::Cancelled) { job.error = "Export cancelled."; return false; }
+            auto previous = entry->record;
+            entry->problem = collection_problem(*entry, plan);
+            if (!entry->problem.empty() || previous != entry->record) {
+                job.error = "Document changed. Refresh the preview.";
+                return false;
+            }
+        }
+        return true;
+    });
 }
 
 void page_job(FileJob &job) {
@@ -4814,6 +4829,19 @@ bool patch_range(std::string_view &header, size_t &start, size_t &count) {
     return count <= 65536 - start;
 }
 
+bool patch_text(const Buffer &buffer, std::string &out, std::string &error, bool keep_bom = true) {
+    if (buffer.encoding == Encoding::Utf8 || (keep_bom && buffer.encoding == Encoding::Utf8Bom))
+        return buffer.serialize(out, error);
+    Buffer unicode = buffer;
+    unicode.encoding = Encoding::Utf8;
+    return unicode.serialize(out, error);
+}
+
+constexpr std::string_view patch_stamp = "\tSzpontEdit snapshot ";
+std::string patch_identity(const Buffer &buffer, const std::string &expanded) {
+    return std::string(patch_stamp) + encoding_name(buffer.encoding) + ":" + std::to_string(fingerprint(expanded));
+}
+
 bool patch_row(ChangeFragment &fragment, char op, std::string_view data, size_t &rows) {
     const bool newline = data.back() == '\n';
     if (newline) data.remove_suffix(1);
@@ -4840,15 +4868,8 @@ bool patch_row(ChangeFragment &fragment, char op, std::string_view data, size_t 
 bool UnifiedPatch::parse(FileJob &job) {
     // Re-expand separators after decoding. The native diff emits the UTF-8
     // BOM as part of the first record, and always uses LF for its own syntax.
-    auto expand = [&](const Buffer &buffer, std::string &out, bool keep_bom) {
-        if (buffer.encoding == Encoding::Utf8 || (keep_bom && buffer.encoding == Encoding::Utf8Bom))
-            return buffer.serialize(out, job.error);
-        Buffer unicode = buffer;
-        unicode.encoding = Encoding::Utf8;
-        return unicode.serialize(out, job.error);
-    };
     std::string bytes;
-    if (!expand(job.document.baseline, bytes, false)) return false;
+    if (!patch_text(job.document.baseline, bytes, job.error, false)) return false;
     std::string_view input(bytes);
     auto record = [&](std::string_view &line) {
         auto end = input.find('\n');
@@ -4858,21 +4879,29 @@ bool UnifiedPatch::parse(FileJob &job) {
         return true;
     };
     // Names are opaque labels. Only the picker snapshot is ever opened.
-    std::string_view header;
+    std::string_view header, stamps[2];
     constexpr std::string_view marker = "\tSzpontEdit UTF-8 logical lines";
     for (auto prefix : {"--- ", "+++ "}) {
         if (!record(header) || !consume(header, prefix) || header.empty()) return false;
+        auto stamp = header.find(patch_stamp);
+        if (stamp != header.npos) stamps[*prefix == '+'] = header.substr(stamp);
         bool marked = header.size() > marker.size() && header.substr(header.size() - marker.size()) == marker;
         if (*prefix == '-') logical_lines = marked;
         else if (marked != logical_lines) return false;
     }
     if (logical_lines) {
+        if (reverse) { job.error = "Logical patches preserve target separators and cannot be reversed exactly."; return false; }
         if (job.document.baseline.encoding != Encoding::Utf8 || bytes.find('\r') != bytes.npos) {
             job.error = "Expected a UTF-8 patch with LF records.";
             return false;
         }
         target = job.buffer.text;
-    } else if (!expand(job.buffer, target, true)) return false;
+    } else if (!patch_text(job.buffer, target, job.error)) return false;
+    if ((!stamps[0].empty() || !stamps[1].empty()) &&
+        (stamps[!reverse].empty() || stamps[reverse] != patch_identity(job.buffer, target))) {
+        job.error = "Patch snapshot mismatch. Check the direction, encoding and document version.";
+        return false;
+    }
 
     const auto format = logical_lines ? " · keep " + job.buffer.format() : std::string{};
     size_t old = 0, updated = 0, offset = 0, logical = 1, rows = 0;
@@ -4891,7 +4920,9 @@ bool UnifiedPatch::parse(FileJob &job) {
         size_t a, b, removed, added;
         if (new_eof || hunks.size() >= 2048 || !record(header) || !consume(header, "@@ -") ||
             !patch_range(header, a, removed) || !consume(header, " +") ||
-            !patch_range(header, b, added) || header != " @@" || a < old || b < updated ||
+            !patch_range(header, b, added) || header != " @@") return false;
+        if (reverse) { std::swap(a, b); std::swap(removed, added); }
+        if (a < old || b < updated ||
             a - old != b - updated || (!hunks.empty() && a == old)) return false;
         for (; old < a; ++old) {
             auto end = target.find('\n', offset);
@@ -4903,7 +4934,9 @@ bool UnifiedPatch::parse(FileJob &job) {
         hunk.begin = offset;
         hunk.line = logical;
         auto &fragment = job.fragments.emplace_back();
-        fragment.title = "Patch at line " + std::to_string(logical) + format;
+        fragment.selected = !stamps[0].empty();
+        fragment.title = std::string(reverse ? "Reverse" : "Forward") + "  -" + std::to_string(a + (removed != 0)) +
+            "," + std::to_string(removed) + " +" + std::to_string(b + (added != 0)) + "," + std::to_string(added) + format;
         size_t reuse = logical - 1;
         bool changed = false, inserting = false;
         while (old < a + removed || updated < b + added) {
@@ -4913,6 +4946,7 @@ bool UnifiedPatch::parse(FileJob &job) {
             if (op != ' ' && op != '-' && op != '+') return false;
             if (op == '-' && inserting) return false;
             inserting = op == '+';
+            if (reverse && op != ' ') op = op == '+' ? '-' : '+';
             changed |= op != ' ';
             // Include the physical LF after the payload unless diff added it
             // solely to separate an unterminated record from its marker.
@@ -4941,6 +4975,22 @@ bool UnifiedPatch::parse(FileJob &job) {
         hunk.ending_end = logical - 1;
         if (new_eof && offset != target.size()) return mismatch();
         if (!changed || !target.compare(hunk.begin, offset - hunk.begin, hunk.replacement)) return false;
+    }
+    if (!stamps[0].empty()) {
+        // Verify the complete result before offering individual hunks. A
+        // truncated patch may still end at a syntactically valid boundary.
+        std::string complete;
+        size_t cursor = 0;
+        for (const auto &h : hunks) {
+            complete.append(target, cursor, h.begin - cursor);
+            complete += h.replacement;
+            cursor = h.end;
+        }
+        complete.append(target, cursor);
+        if (stamps[!reverse] != patch_identity(job.buffer, complete)) {
+            job.error = "Incomplete or modified patch. Buffer kept.";
+            return false;
+        }
     }
     return !hunks.empty() && apply(job, true);
 }
@@ -5013,6 +5063,121 @@ bool UnifiedPatch::apply(FileJob &job, bool preview) const {
     }
     return true;
 }
+
+namespace {
+// Raw unified diff counts physical LF records. Keep CR (including a bare
+// CR), BOM and unterminated payloads inside the records compared by changes().
+bool patch_records(std::string_view bytes, Lines &lines) {
+    while (!bytes.empty()) {
+        if (lines.size() == 65536) return false;
+        auto end = bytes.find('\n');
+        lines.push_back({bytes.substr(0, end), end == bytes.npos ? char(0) : Buffer::lf});
+        if (end == bytes.npos) break;
+        bytes.remove_prefix(end + 1);
+    }
+    return true;
+}
+
+bool build_patch(const std::string &before, const std::string &after, std::string &bytes) {
+    Lines old, local;
+    std::vector<Edit> edits;
+    if (!patch_records(before, old) || !patch_records(after, local) || !changes(old, local, 1, edits)) return false;
+    auto emit = [&](char op, const Line &line) {
+        bytes += op;
+        bytes.append(line.text);
+        bytes += '\n';
+        if (!line.ending) bytes += "\\ No newline at end of file\n";
+    };
+    auto range = [](size_t start, size_t end) {
+        return std::to_string(start + (end != start)) + "," + std::to_string(end - start);
+    };
+    size_t a = 0, b = 0;
+    for (size_t i = 0; i < edits.size();) {
+        size_t group = i;
+        const auto &first = edits[i++];
+        b += first.start - a;
+        a = first.start;
+        size_t end = first.end, next = b + first.inserted;
+        // Merge overlapping context windows, keeping at least one untouched
+        // record between independently selectable hunks in either direction.
+        while (i < edits.size() && edits[i].start <= end + 6) {
+            next += edits[i].start - end + edits[i].inserted;
+            end = edits[i++].end;
+        }
+        size_t left = std::min<size_t>(3, a), right = std::min<size_t>(3, old.size() - end);
+        bytes += "@@ -" + range(a - left, end + right) + " +" + range(b - left, next + right) + " @@\n";
+        for (size_t j = a - left; j < a; ++j) emit(' ', old[j]);
+        while (group < i) {
+            while (a < edits[group].start) { emit(' ', old[a++]); ++b; }
+            // Consecutive replacements must emit all '-' before any '+'.
+            size_t inserted = 0;
+            do {
+                const auto &edit = edits[group++];
+                while (a < edit.end) emit('-', old[a++]);
+                inserted += edit.inserted;
+            } while (group < i && edits[group].start == a);
+            for (size_t j = 0; j < inserted; ++j) emit('+', local[b++]);
+        }
+        for (size_t j = 0; j < right; ++j) emit(' ', old[end + j]);
+        if (bytes.size() > SzpontUI::max_text_bytes) return false;
+    }
+    return !edits.empty();
+}
+
+void preview_patch(FileJob &job) {
+    const auto &doc = *job.base;
+    const auto &base = doc.baseline;
+    std::string saved, before, after;
+    if (doc.path.empty() || doc.preview || doc.unresolved || doc.sync_pending || doc.publication_barrier ||
+        !doc.version.filesystem || !doc.parent.filesystem || !S_ISREG(doc.identity.st_mode) ||
+        job.inspection.change == DiskChange::Folder || job.inspection.change == DiskChange::Unavailable ||
+        !base.serialize(saved, job.error) || saved != doc.saved ||
+        !(doc.inspect() == job.inspection)) {
+        job.error = "No verified baseline or review expired. Compare again or save a copy.";
+        return;
+    }
+    if (base.encoding != job.buffer.encoding || !job.buffer.serialize(saved, job.error) ||
+        !patch_text(base, before, job.error) || !patch_text(job.buffer, after, job.error)) {
+        if (job.error.empty()) job.error = "A patch cannot change encoding. Save a copy.";
+        return;
+    }
+    if (before == after) { job.error = "No local file changes to export."; return; }
+    std::string bytes = "--- a/document" + patch_identity(base, before) + "\n+++ b/document" +
+                        patch_identity(job.buffer, after) + "\n";
+    if (!build_patch(before, after, bytes)) { job.error = "Patch exceeds comparison or size limits."; return; }
+    for (bool reverse : {false, true}) {
+        FileJob check(Operation::CompareDocument, job.generation, job.revision);
+        check.buffer = reverse ? job.buffer : base;
+        auto &expected = reverse ? base : job.buffer;
+        UnifiedPatch patch;
+        patch.reverse = reverse;
+        bool valid = check.document.baseline.decode(bytes) && patch.parse(check);
+        if (!valid || !patch.apply(check) || check.buffer.text != expected.text ||
+            check.buffer.endings != expected.endings || check.buffer.encoding != expected.encoding) {
+            job.error = "Patch cannot reproduce both versions exactly. Check encoding, separators and preview limits.";
+            return;
+        }
+        if (!reverse) job.fragments = std::move(check.fragments);
+    }
+    job.patch_bytes = std::make_shared<const std::string>(std::move(bytes));
+}
+
+StoreResult export_patch(FileJob &job) {
+    const auto &doc = *job.base;
+    const auto &picked = *job.selection;
+    auto current = [&]() { return doc.inspect() == job.inspection; };
+    if (!job.patch_bytes || picked.path == doc.path || !current() ||
+        (same_generation(doc.parent, picked.parent) &&
+         picked.path.substr(picked.path.rfind('/') + 1) == doc.path.substr(doc.path.rfind('/') + 1)) ||
+        (picked.version && (same_generation(*picked.version, doc.version) ||
+                            same_generation(*picked.version, job.inspection.version)))) {
+        job.error = "Review expired or destination is the document. Check both files.";
+        return StoreResult::Conflict;
+    }
+    ExportProgress progress;
+    return export_bytes(job, progress, *job.patch_bytes, current);
+}
+} // namespace
 
 size_t SaveBatch::recovery_cost(const Document &doc, const Buffer &buffer) {
     size_t total = 0;
@@ -6177,6 +6342,11 @@ void FileJob::run() {
         if (!base || !base->preview) { error = "No active preview."; break; }
         page_job(*this);
         if (base->inspect().change != DiskChange::Unchanged) error = stale_preview;
+        break;
+    case Operation::PreviewPatch:
+        return preview_patch(*this);
+    case Operation::ExportPatch:
+        result = export_patch(*this);
         break;
     case Operation::Collection:
         result = export_collection(*this);
