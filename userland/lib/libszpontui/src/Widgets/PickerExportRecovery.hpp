@@ -5,24 +5,28 @@
 struct PickerExportRecovery : private PickerJournal {
     using Plan = PickerExportPlan;
     using Documents = PickerCollections::Documents;
+    // Up to 4096 distinct approvals (including aliases) plus the hit stream.
+    static constexpr size_t max_journal = 3 * PickerCollections::max_bytes;
     explicit PickerExportRecovery(const PickerViewProfile &p)
         : PickerJournal(p, "file-picker-export-" + std::to_string(p.account)) {}
 
     bool pending() const { return profile.attached() && !matches(marker, {}); }
 
     bool process(PickerCollections::Codec &c, Plan &p, Documents &docs) const {
-        constexpr uint64_t magic = 0x315850454b505a53ULL;
-        uint64_t tag = magic, uid = profile.account, phase = p.phase, relative = !p.base.empty();
+        constexpr uint64_t files = 0x315850454b505a53ULL, positions = 0x325850454b505a53ULL;
+        uint64_t tag = p.source.report ? positions : files, uid = profile.account, phase = p.phase, relative = !p.base.empty();
         uint64_t skip = p.skip, n = docs.size();
         auto home = profile.pinned;
-        if (!c.number(tag) || tag != magic || !c.number(uid) || uid != profile.account ||
+        if (!c.number(tag) || (tag != files && tag != positions) || !c.number(uid) || uid != profile.account ||
             !c.version(home) || !PickerIdentity::same(home, profile.pinned) ||
             !c.number(phase) || phase > Plan::Installed || !c.text(p.target, 255, true) ||
             !CollectionRelocation::safe(p.target) || p.target == "/" || !c.version(p.parent) ||
             !p.parent.filesystem || PickerIdentity::same(p.parent, home) || !c.version(p.destination) ||
             !c.version(p.catalogue) || !c.number(relative) || relative > 1 ||
             (relative && (!c.text(p.base, 255, true) || !CollectionRelocation::safe(p.base) || !c.version(p.root))) ||
-            !c.number(skip) || skip > 1 || !c.number(n) || !n || n > FilePicker::collection_limit) return false;
+            !c.number(skip) || skip > 1 || !c.number(n) || !n ||
+            n > (tag == positions ? PickerCollectionImport::max_hits : FilePicker::collection_limit)) return false;
+        p.source.report = tag == positions;
         p.phase = Plan::Phase(phase);
         p.skip = skip;
         if (phase != Plan::Planned) {
@@ -32,6 +36,7 @@ struct PickerExportRecovery : private PickerJournal {
             if (p.temporary.size() != prefix.size() + 6 || p.temporary.compare(0, prefix.size(), prefix) ||
                 !CollectionRelocation::safe(p.temporary) || parent_dir(p.temporary) != parent_dir(p.target)) return false;
         }
+        if (!c.reading && p.records.size() != n) return false;
         docs.resize(n);
         p.records.resize(n);
         size_t count = 0;
@@ -50,12 +55,29 @@ struct PickerExportRecovery : private PickerJournal {
             ++count;
         }
         if (c.reading) p.count = count;
+        if (p.source.report) {
+            auto &src = p.source;
+            uint64_t hits = src.export_hits.size();
+            if (skip || p.catalogue.filesystem || !PickerCollectionImport::positions(p.target) ||
+                !c.text(src.source, 255, true) || !CollectionRelocation::safe(src.source) || src.source == p.target ||
+                !c.version(src.version) || !src.version.filesystem || PickerIdentity::same(src.version, p.destination) ||
+                !c.identity(src.source_parent, S_IFDIR) || !c.number(hits) || !hits ||
+                hits > PickerCollectionImport::max_hits) return false;
+            src.export_hits.resize(hits);
+            for (auto &hit : src.export_hits) {
+                uint64_t index = hit.document;
+                if (!c.number(index) || index >= n || !c.text(hit.line, PickerCollectionImport::max_report_bytes) ||
+                    !c.text(hit.column, PickerCollectionImport::max_report_bytes)) return false;
+                hit.document = index;
+            }
+            if (p.measure_report()) return false;
+        }
         uint64_t digest = 14695981039346656037ULL;
         for (size_t i = 0; i < (c.reading ? c.pos : c.bytes.size()); ++i)
             digest = (digest ^ (unsigned char)c.bytes[i]) * 1099511628211ULL;
         uint64_t checksum = digest;
         return count && count == p.count && c.number(checksum) && checksum == digest &&
-               (!c.reading || c.pos == c.bytes.size()) && c.bytes.size() <= PickerCollections::max_bytes;
+               (!c.reading || c.pos == c.bytes.size()) && c.bytes.size() <= (p.source.report ? max_journal : PickerCollections::max_bytes);
     }
 
     ProfileRead load(Plan &p, Documents &docs) {
@@ -63,7 +85,7 @@ struct PickerExportRecovery : private PickerJournal {
             return ProfileRead::Unreadable;
         return journal.snapshot([&](int fd, const std::string &) {
             struct stat st{};
-            if (!owned(fd) || fstat(fd, &st) || st.st_size <= 0 || size_t(st.st_size) > PickerCollections::max_bytes ||
+            if (!owned(fd) || fstat(fd, &st) || st.st_size <= 0 || size_t(st.st_size) > max_journal ||
                 fversion(fd, &intent) || !intent.filesystem) return false;
             PickerCollections::Codec c;
             c.reading = true;
@@ -174,6 +196,7 @@ struct PickerExportRecovery : private PickerJournal {
                                  parent_dir(p.target) == parent_dir(old.target))) return EAGAIN;
             if (p.request == Plan::Sync) {
                 if (old.phase != Plan::Installed) return EAGAIN;
+                p.source = old.source;
                 p.count = old.count;
                 p.published = true;
                 return finish(old);
@@ -185,11 +208,14 @@ struct PickerExportRecovery : private PickerJournal {
                 p = old;
                 if (next != old.target) {
                     p.target = next;
+                    p.phase = Plan::Planned;
                     if (int error = p.inspect(profile, docs)) return error;
                     if (!PickerIdentity::same(p.root, old.root)) return EAGAIN;
                 }
             }
             if (p.records != old.records || p.base != old.base || !picker_revision(p.catalogue, old.catalogue)) return EAGAIN;
+            if (p.source.report != old.source.report || p.source.export_hits != old.source.export_hits) return EAGAIN;
+            p.source = old.source;
             p.writing = true;
         } else if (state == ProfileRead::Unreadable) return EACCES;
         else if (state != ProfileRead::Missing || p.ticket.filesystem || p.request != Plan::Publish) return EAGAIN;
@@ -200,20 +226,30 @@ struct PickerExportRecovery : private PickerJournal {
                 if (p.records[i].empty()) issues[i].reason = picker_text("Skipped by approved plan");
             return 0;
         }
-        p.phase = Plan::Planned;
-        p.temporary.clear();
-        p.staged = {};
-        if (!store(p, docs)) return EIO;
-        if (int error = remove_stage(old)) return error;
         Plan::Stage stage;
-        if (int error = stage.prepare(p)) return error;
-        p.phase = Plan::Prepared;
-        p.temporary = stage.name;
-        p.staged = stage.token;
-        auto previous = intent;
-        bool durable = store(p, docs);
-        if (!picker_revision(previous, intent)) stage.name.clear(); // journal owns cleanup
-        if (!durable) return EIO;
+        if (old.phase == Plan::Prepared && p.target == old.target) {
+            // The staged revision already occupies space. Reuse it even if
+            // there is no room for a second copy on the destination volume.
+            p.temporary = old.temporary;
+            p.staged = old.staged;
+            stage.dir = ::open(parent_dir(p.target).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (stage.dir < 0) return errno;
+        } else {
+            p.phase = Plan::Planned;
+            p.temporary.clear();
+            p.staged = {};
+            if (!store(p, docs)) return EIO;
+            if (int error = remove_stage(old)) return error;
+            if (int error = stage.prepare(p)) return error;
+            if (int error = Plan::sync(stage.dir)) return error;
+            p.phase = Plan::Prepared;
+            p.temporary = stage.name;
+            p.staged = stage.token;
+            auto previous = intent;
+            bool durable = store(p, docs);
+            if (!picker_revision(previous, intent)) stage.name.clear(); // journal owns cleanup
+            if (!durable) return EIO;
+        }
         // Journal writes themselves change the tree epoch. Start a fresh
         // verification pass only after the prepared marker is durable.
         auto epoch = szpont_tree_epoch();

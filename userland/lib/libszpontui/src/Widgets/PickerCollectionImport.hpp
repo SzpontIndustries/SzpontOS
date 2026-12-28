@@ -53,7 +53,14 @@ struct PickerCollectionImport {
         std::string first{};
         bool collision{};
     };
-    struct Hit { size_t document; std::string line, column; };
+    struct Hit {
+        size_t document;
+        std::string line, column;
+        bool operator==(const Hit &other) const {
+            return document == other.document && line == other.line && column == other.column;
+        }
+    };
+    std::vector<Hit> export_hits{};
 
     static bool coordinate(const std::string &field) {
         uint64_t value = 0;

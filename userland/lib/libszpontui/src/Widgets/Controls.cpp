@@ -2428,6 +2428,7 @@ struct PickerIO {
     int verify_collection(Job &job) {
         job.issues.resize(job.documents.size());
         job.paths.reserve(job.documents.size());
+        const bool follow_links = !job.export_plan || !job.export_plan->source.report;
         for (size_t i = 0; i < job.documents.size(); ++i) {
             if (generation != job.generation) return ECANCELED;
             const auto &doc = job.documents[i];
@@ -2435,7 +2436,7 @@ struct PickerIO {
             if (job.filter && (!job.filter_from || i >= *job.filter_from) &&
                 !job.filter->matches_extension(picker_key(doc.path.substr(doc.path.rfind('/') + 1))))
                 job.issues[i].reason = picker_text("Outside file type filter");
-            else if (int error = read_document(doc.path, current)) {
+            else if (int error = read_document(doc.path, current, follow_links)) {
                 // Only per-document failures may be explicitly skipped.
                 if (job.clipboard_export && error != ENOENT && error != ENOTDIR && error != EAGAIN &&
                     error != EACCES && error != EPERM && error != EINVAL && error != ELOOP && error != ENAMETOOLONG)
@@ -4192,16 +4193,22 @@ struct FilePicker::Content : Widget {
         update();
     }
 
-    void begin_export(bool saved) {
-        if (!io || sets_busy || relocation || filter_pending || (busy && active != Action::Refresh) ||
-            (!collected->is_visible() && !pending_export) || exporter->is_visible()) return;
+    void begin_export(bool saved, CollectionEdit *positions = nullptr) {
+        if (!io || sets_busy || relocation || exporter->is_visible()) return;
+        if (!positions && (filter_pending || (busy && active != Action::Refresh) ||
+            (!collected->is_visible() && !pending_export))) return;
         auto &panel = *exporter;
         panel.documents.clear();
+        panel.source = {};
         panel.catalogue = {};
         panel.recovery.reset();
         panel.needs_review = pending_export;
         if (pending_export) {
-            panel.title = picker_text("Recover files0 export");
+            panel.title = picker_text("Recover export…");
+        } else if (positions) {
+            panel.title = picker_text("Export positions");
+            panel.documents = std::move(positions->documents);
+            panel.source = std::move(positions->import);
         } else if (saved) {
             int index = set_list->selected();
             if (!sets_loaded || index < 0 || !saved_sets.version.filesystem) return;
@@ -4214,8 +4221,8 @@ struct FilePicker::Content : Widget {
             for (const auto &entry : collection) panel.documents.push_back(entry.document);
             panel.title = picker_text("Export current list");
         }
-        panel.base->set_text({});
-        panel.target->set_text(pending_export ? std::string{} : join_path(directory, "documents.files0"));
+        panel.base->set_text(panel.source.to.empty() ? panel.source.base : panel.source.to);
+        panel.target->set_text(pending_export ? std::string{} : positions ? positions->output : join_path(directory, "documents.files0"));
         panel.skip->set_checked(false);
         panel.reset();
         panel.set_visible(true);
@@ -4239,6 +4246,7 @@ struct FilePicker::Content : Widget {
             plan.writing = true;
         } else {
             if (panel.recovery) plan.ticket = panel.recovery->ticket;
+            else plan.source = panel.source;
             plan.catalogue = panel.catalogue;
             plan.target = panel.target->text();
             plan.base = panel.base->text();
@@ -4260,8 +4268,12 @@ struct FilePicker::Content : Widget {
         picker.set_focused_widget(nullptr);
         exporter->set_visible(false);
         exporter->documents.clear();
+        exporter->source = {};
         exporter->reset();
-        if (!collected->is_visible()) files->set_focus();
+        if (set_review->is_visible()) {
+            picker.set_focus_scope(set_review.get());
+            set_review->list->set_focus();
+        } else if (!collected->is_visible()) files->set_focus();
         else if (exporter->catalogue.filesystem) set_list->set_focus();
         else collected->set_focus();
         update();
@@ -4343,9 +4355,7 @@ struct FilePicker::Content : Widget {
         }
         bool installed = edit.state == ProfileSave::Saved || edit.state == ProfileSave::PublishedUnsynced;
         if (installed && edit.exporting()) {
-            set_review->message = edit.state == ProfileSave::Saved ? picker_text("Positions exported. Selection kept.") :
-                picker_text("Published, but directory sync or verification failed. Check the destination.");
-            set_review->update();
+            begin_export(false, &edit);
             update_collection_buttons();
             return;
         }

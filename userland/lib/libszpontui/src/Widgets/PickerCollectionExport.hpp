@@ -11,6 +11,8 @@ struct PickerExportPlan {
     std::string target, base;
     file_version_t catalogue{}, parent{}, destination{}, root{};
     std::vector<std::string> records;
+    PickerCollectionImport source{};
+    size_t report_bytes{};
     size_t count{};
     bool skip{}, writing{}, published{};
 
@@ -47,7 +49,15 @@ struct PickerExportPlan {
             if (fd < 0) return errno;
             if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return errno;
             std::string bytes;
-            for (const auto &path : plan.records) if (!path.empty()) bytes.append(path).push_back('\0');
+            if (plan.source.report) {
+                bytes.reserve(plan.report_bytes);
+                for (const auto &hit : plan.source.export_hits) {
+                    bytes.append(plan.records[hit.document]).push_back('\0');
+                    bytes.append(hit.line).push_back('\0');
+                    bytes.append(hit.column).push_back('\0');
+                }
+                if (bytes.size() != plan.report_bytes) return EINVAL;
+            } else for (const auto &path : plan.records) if (!path.empty()) bytes.append(path).push_back('\0');
             if (bytes.empty()) return EINVAL;
             for (size_t at = 0; at < bytes.size();) {
                 auto n = write(fd, bytes.data() + at, bytes.size() - at);
@@ -85,6 +95,8 @@ struct PickerExportPlan {
         }
         if (writing && !picker_revision(destination, existing.object)) return EAGAIN;
         destination = existing.object;
+        if (source.report && (!PickerCollectionImport::positions(target) || target == source.source ||
+            PickerIdentity::same(destination, source.version))) return EINVAL;
         for (const auto &doc : docs)
             if (target == doc.path || PickerIdentity::same(destination, doc.approved.file.object)) return EINVAL;
         if (!base.empty()) {
@@ -97,6 +109,18 @@ struct PickerExportPlan {
         return 0;
     }
 
+    int measure_report() {
+        report_bytes = 0;
+        if (source.export_hits.empty() || source.export_hits.size() > PickerCollectionImport::max_hits) return EINVAL;
+        for (const auto &hit : source.export_hits) {
+            if (hit.document >= records.size() || records[hit.document].empty() ||
+                !PickerCollectionImport::coordinate(hit.line) || !PickerCollectionImport::coordinate(hit.column)) return EINVAL;
+            report_bytes += records[hit.document].size() + hit.line.size() + hit.column.size() + 3;
+            if (report_bytes > PickerCollectionImport::max_report_bytes) return EFBIG;
+        }
+        return 0;
+    }
+
     template<class Verify>
     int validate(const PickerViewProfile &profile, const PickerCollections::Documents &docs,
             const std::vector<CollectionIssue> &issues, Verify verify) {
@@ -105,18 +129,20 @@ struct PickerExportPlan {
         } else records.resize(docs.size());
         if (int error = verify()) return error;
         if (int error = inspect(profile, docs)) return error;
+        if (source.report && (skip || !source.current())) return EAGAIN;
         for (size_t i = 0; i < docs.size(); ++i) {
             if (writing && records[i].empty()) continue;
             if (issues[i].reason) {
-                if (writing) return EAGAIN;
+                if (writing || source.report) return EAGAIN;
                 continue;
             }
             const auto &path = docs[i].path;
             if (path.empty() || path.front() != '/' || path.find('\0') != path.npos) return EINVAL;
-            if (!base.empty()) {
+            if (source.report && !CollectionRelocation::safe(path)) return EXDEV;
+            if (!base.empty() || source.report) {
                 // Check components without the profile codec's text restrictions:
                 // tabs and line breaks are literal bytes in a files0 record.
-                if (!CollectionRelocation::below(path, base) || path.find("//") != path.npos ||
+                if ((!base.empty() && !CollectionRelocation::below(path, base)) || path.find("//") != path.npos ||
                     path.find("/../") != path.npos || path.find("/./") != path.npos ||
                     docs[i].approved.file.link.inode || CollectionRelocation::directories(parent_dir(path)))
                     return EXDEV;
@@ -124,6 +150,18 @@ struct PickerExportPlan {
             if (!writing) {
                 records[i] = base.empty() ? path : path.substr(base.size() + (base != "/"));
                 ++count;
+            }
+        }
+        if (source.report) {
+            if (int error = measure_report()) return error;
+            // The old destination stays allocated until the atomic rename.
+            if (phase == Planned) {
+                struct statvfs fs{};
+                if (!statvfs(parent_dir(target).c_str(), &fs)) {
+                    if (fs.f_flag & ST_RDONLY) return EROFS;
+                    uint64_t unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
+                    if (unit && fs.f_blocks && fs.f_bavail <= (report_bytes - 1) / unit) return ENOSPC;
+                }
             }
         }
         return 0;
@@ -134,6 +172,7 @@ struct PickerExportPlan {
 
 struct PickerCollectionExport : Widget {
     PickerCollections::Documents documents;
+    PickerCollectionImport source{};
     file_version_t catalogue{};
     std::optional<PickerExportPlan> preview;
     std::optional<PickerExportPlan> recovery;
@@ -179,8 +218,8 @@ struct PickerCollectionExport : Widget {
         for (auto &button : {cancel, check}) button->set_enabled(!value);
         target->set_enabled(!value && !needs_review);
         base->set_enabled(!value && !recovery && !needs_review);
-        skip->set_enabled(!value && !recovery && !needs_review);
-        skip->set_visible(!recovery);
+        skip->set_enabled(!value && !recovery && !needs_review && !source.report);
+        skip->set_visible(!recovery && !source.report);
         discard->set_visible(bool(recovery));
         discard->set_enabled(!value);
         check->set_text(needs_review ? picker_text("Review again") : picker_text("Preview"));
@@ -202,21 +241,33 @@ struct PickerCollectionExport : Widget {
 
     void receive(PickerExportPlan plan, int error, const std::vector<CollectionIssue> &issues, bool pending) {
         using Plan = PickerExportPlan;
+        auto show_hits = [&] {
+            std::vector<ListEntry> rows;
+            for (const auto &hit : plan.source.export_hits) {
+                rows.push_back({std::to_string(rows.size() + 1) + ". " + display(plan.records[hit.document]),
+                                hit.line + ":" + hit.column, ":file"});
+            }
+            list->set_entries(std::move(rows), true);
+        };
         confirming = false;
         discard->set_text(picker_text("Discard"));
         preview.reset();
         needs_review = pending && error;
         if (!pending || error) recovery.reset();
         if (!error && plan.request == Plan::Review) {
-            title = picker_text("Recover files0 export");
+            source = plan.source;
+            title = source.report ? picker_text("Recover positions0 export") : picker_text("Recover files0 export");
             target->set_text(plan.target);
             base->set_text(plan.base);
             skip->set_checked(plan.skip);
             recovery = plan;
             needs_review = (plan.conflict && plan.phase != Plan::Planned) || plan.phase == Plan::Installed;
-            std::vector<ListEntry> rows;
-            for (const auto &record : plan.records) if (!record.empty()) rows.push_back({display(record), {}, ":file"});
-            list->set_entries(std::move(rows), true);
+            if (source.report) show_hits();
+            else {
+                std::vector<ListEntry> rows;
+                for (const auto &record : plan.records) if (!record.empty()) rows.push_back({display(record), {}, ":file"});
+                list->set_entries(std::move(rows), true);
+            }
             message = plan.conflict && plan.phase == Plan::Planned ? picker_text("Export conflict. Choose a different folder or discard the journal.") :
                 plan.conflict ? picker_text("Export conflict. Check the folder and files or discard the journal.") :
                 plan.phase == Plan::Installed ? picker_text("Published. Retry directory sync without rewriting the list.") :
@@ -227,13 +278,24 @@ struct PickerCollectionExport : Widget {
             list->set_entries({});
         } else if (plan.published) {
             message = error ? picker_text("Published, but directory sync or verification failed. Check the destination.") :
+                plan.source.report ? picker_text("Positions exported. Selection kept.") :
                 picker_text("Exported ") + std::to_string(plan.count) + picker_text(" paths. Use --files0-from with this list.");
         } else if (error) {
             list->set_entries({});
             message = error == EAGAIN || error == EEXIST ? picker_text("Source or destination changed. Preview again or reload sets.") :
                       error == EXDEV ? picker_text("Choose a common folder without links or use absolute paths.") :
+                      error == EFBIG && source.report ? picker_text("Empty or oversized positions0 report (512 KiB maximum).") :
+                      error == EINVAL && source.report && !PickerCollectionImport::positions(plan.target) ?
+                          picker_text("Choose a new absolute .positions0 filename.") :
                       error == EINVAL ? picker_text("Choose a different absolute output file and check the base folder.") :
                       std::string(picker_text("Cannot export: ")) + picker_error(error);
+        } else if (plan.source.report) {
+            show_hits();
+            message = picker_text("Hits: ") + std::to_string(plan.source.export_hits.size()) + " · " +
+                      std::to_string(plan.report_bytes) + " B";
+            if (plan.destination.filesystem) message += picker_text(" · Replace existing file?");
+            save->set_text(plan.destination.filesystem ? picker_text("Replace") : picker_text("Export"));
+            preview = std::move(plan);
         } else {
             std::vector<ListEntry> rows;
             size_t position = 0;
@@ -285,7 +347,8 @@ struct PickerCollectionExport : Widget {
         p.draw_text({x, target->bounds().y, ui_px(80), target->height()}, picker_text("List file"), theme.default_font(), theme.text_primary());
         p.draw_text({x, base->bounds().y, ui_px(80), base->height()}, picker_text("Relative to"), theme.default_font(), theme.text_primary());
         draw_message(p, {x, base->bounds().bottom(), w, ui_px(36)},
-                    picker_text("Relative paths: run grep from this folder; pass it to xdg-open as --base-directory."),
+                    source.report ? picker_text("After moving the project: szpontedit --base-directory=DIR --positions0-from=FILE") :
+                        picker_text("Relative paths: run grep from this folder; pass it to xdg-open as --base-directory."),
                     theme.caption_font(), theme.text_secondary(), 2);
         draw_message(p, {x, list->bounds().bottom(), w, ui_px(48)}, message, theme.default_font(), theme.text_primary(), 2);
     }
