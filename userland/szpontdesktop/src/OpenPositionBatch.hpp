@@ -58,7 +58,11 @@ public:
         std::string data;
         for (const auto &file : files)
             if (!batch.add(file.path, file.version, file.line, file.column, file.encoding, &data)) return -1;
-        int fd = memfd_create("szpontedit-positions", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        return sealed_input("szpontedit-positions", data);
+    }
+
+    static int sealed_input(const char *name, std::string_view data) {
+        int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
         if (fd < 0) return -1;
         if (fd <= STDERR_FILENO) {
             int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);

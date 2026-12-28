@@ -7,12 +7,12 @@ struct OpenCollectionReport {
     using Reader = OpenDispatchJournal::Reader;
     enum Reason : unsigned long {
         Unsent, Recognition, Missing, Denied, Changed, BaseChanged, NoApp, DisplayError,
-        LaunchFailed, Encoding, Skipped, Duplicate, Cancel, Unknown, Delivered
+        LaunchFailed, Encoding, Skipped, Duplicate, Cancel, Unknown, Delivered, EncodingConflict
     };
     static constexpr const char *labels[] = {
         "not-attempted", "recognition", "missing", "access-denied", "changed", "base-changed",
         "no-application", "display-unavailable", "launch-failed", "encoding", "not-selected",
-        "duplicate", "cancelled", "unknown-delivery", "delivered"
+        "duplicate", "cancelled", "unknown-delivery", "delivered", "conflicting-encodings"
     };
     struct Item {
         Reason reason{Unsent};
@@ -27,15 +27,19 @@ struct OpenCollectionReport {
     std::map<std::string, OpenCollectionRoot> roots;
     bool retry{}, inspect{}, accept{}, literal{}, rooted{}, folder{}, created{}, base_ok{};
     bool positioned{};
+    std::string_view matches; // Borrowed from the immutable GrepMatchReview input.
     std::set<size_t> indices;
     std::string base;
     file_version_t identity{}, report_file{};
     std::vector<Item> items;
 
-    const char *format() const { return positioned ? "collection-report/2" : "collection-report/1"; }
+    const char *format() const {
+        if (!matches.empty()) return "collection-report/3";
+        return positioned ? "collection-report/2" : "collection-report/1";
+    }
 
     static void show_position(const Item &item) {
-        if (item.position.line) printf("\tline=%zu\tcolumn=%zu", item.position.line, item.position.column);
+        item.position.print_fields();
     }
 
     static std::string escaped(std::string_view value) {
@@ -63,14 +67,29 @@ struct OpenCollectionReport {
             std::string tag;
             size_t flags;
             if (!in.text(tag, 32)) return false;
-            positioned = tag == "collection-report/2";
-            if (tag != format() || !in.word(flags) || flags > 7 ||
-                !in.text(base) || base.front() != '/' || !in.word(count) || count > Options::max_paths) return false;
+            const bool encoded = tag == "collection-report/3";
+            positioned = encoded || tag == "collection-report/2";
+            if ((!encoded && tag != format()) || !in.word(flags) || flags > 7 ||
+                !in.text(base) || base.front() != '/' || !in.word(count)) return false;
             literal = flags & 1;
             rooted = flags & 2;
             folder = flags & 4;
             if ((rooted && !literal) || (positioned && (!literal || folder))) return false;
-            items.resize(count);
+            // V3 stores the original bounded SZGREP1 stream instead of triples.
+            // Reuse its parser so retry checks the same match, range and context.
+            if (encoded) {
+                if (rooted || base != "/" || count > Options::max_bytes || count > in.data.size()) return false;
+                int fd = OpenPositionBatch::sealed_input("xdg-open-matches", in.data.substr(0, count));
+                if (fd < 0) return false;
+                options.grep = std::make_unique<GrepMatchReview>();
+                bool ok = options.read_paths(fd);
+                if (close(fd) || !ok) return false;
+                in.data.remove_prefix(count);
+                count = 0; // No separate operand list.
+            } else {
+                if (count > Options::max_paths) return false;
+                items.resize(count);
+            }
             size_t left = Options::max_bytes;
             for (size_t i = 0; i < count; ++i) {
                 auto &arg = options.operands.emplace_back();
@@ -93,7 +112,7 @@ struct OpenCollectionReport {
         if (!plan && !count && !in.data.empty()) {
             std::string tag;
             size_t index;
-            if (!in.text(tag, 32) || tag != "repair/1" || !in.word(index) || !index || index > items.size()) return false;
+            if (!matches.empty() || !in.text(tag, 32) || tag != "repair/1" || !in.word(index) || !index || index > items.size()) return false;
             auto &item = items[index - 1];
             OpenCollectionRoot syntax;
             if (historical(item) || !in.text(item.path) || item.path.front() != '/' ||
@@ -110,7 +129,8 @@ struct OpenCollectionReport {
         size_t previous = 0;
         for (size_t n = 0; n < count; ++n) {
             size_t index, reason, uncertain, path;
-            if (!in.word(index) || index <= previous || index > items.size() || !in.word(reason) || reason > Delivered ||
+            if (!in.word(index) || index <= previous || index > items.size() || !in.word(reason) ||
+                reason > (matches.empty() ? Delivered : EncodingConflict) ||
                 !in.word(uncertain) || uncertain > 1 || !in.word(path) || path > 2) return false;
             auto &item = items[index - 1];
             if (item.reason == Delivered) return false;
@@ -161,8 +181,9 @@ struct OpenCollectionReport {
             out.text(format());
             out.word(literal | (rooted << 1) | (folder << 2));
             out.text(base);
-            out.word(args.size());
-            for (size_t i = 0; i < args.size(); ++i) {
+            if (!matches.empty()) out.text(matches);
+            else out.word(args.size());
+            for (size_t i = 0; matches.empty() && i < args.size(); ++i) {
                 out.text(args[i]);
                 if (positioned) {
                     out.word(items[i].position.line);
@@ -221,6 +242,12 @@ struct OpenCollectionReport {
                 return DocumentError;
             }
             created = true;
+            options.positioned_list = positioned;
+            if (options.review && matches.empty()) return Usage;
+            if (!matches.empty() && (options.replacement || options.export_pending || accept)) {
+                fputs("xdg-open: encoded matches require their original source; use --retry-report or regenerate matches\n", stderr);
+                return Usage;
+            }
             if ((!indices.empty() && *indices.rbegin() > items.size()) || (folder && options.mode != Mode::Open))
                 return Usage;
             options.folder = folder;
@@ -275,8 +302,11 @@ struct OpenCollectionReport {
             rooted = options.base_directory;
             folder = options.folder;
             char cwd[PATH_MAX];
-            if (!getcwd(cwd, sizeof(cwd))) return DocumentError;
-            base = cwd;
+            if (options.grep) base = "/"; // All SZGREP1 paths are absolute.
+            else {
+                if (!getcwd(cwd, sizeof(cwd))) return DocumentError;
+                base = cwd;
+            }
             if (rooted) {
                 if (*options.base_directory == '/') base = options.base_directory;
                 else base += std::string(base == "/" ? "" : "/") + options.base_directory;
