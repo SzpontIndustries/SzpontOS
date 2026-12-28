@@ -1540,6 +1540,29 @@ private:
     std::vector<ListEntry> rows_;
 };
 
+// The periodic catalog refresh must not collapse Ctrl/Shift selections. Reset
+// marks only when grouping changes the mapping from row indices to documents.
+class TrialList final : public ListBox {
+public:
+    void refresh(std::vector<ListEntry> rows, const Trial::Batch &samples) {
+        std::vector<std::string> paths;
+        for (const auto &sample : samples) paths.push_back(sample.file.path);
+        rows_ = std::move(rows);
+        if (paths != paths_) {
+            int focus = selected();
+            auto it = focus < 0 ? paths.end() : std::find(paths.begin(), paths.end(), paths_[focus]);
+            set_selected(paths.empty() ? -1 : it == paths.end() ? 0 : int(it - paths.begin()));
+            paths_ = std::move(paths);
+        }
+        update();
+    }
+private:
+    int item_count() const override { return static_cast<int>(rows_.size()); }
+    const ListEntry &item_at(int i) const override { return rows_[i]; }
+    std::vector<ListEntry> rows_;
+    std::vector<std::string> paths_;
+};
+
 class SettingsCenter final : public Widget {
     // Construct the translation registry before any button() member initializer.
     std::vector<std::pair<std::shared_ptr<Button>, std::string>> buttons_;
@@ -2034,7 +2057,6 @@ private:
         }
         invalidate_catalog();
         clear_catalog_error();
-        if (active_tab_ == apps_tab_ && idx != apps_tab_) clear_trial();
         if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
         if (idx == display_tab_) refresh_modes();
@@ -3277,13 +3299,13 @@ private:
         std::unique_ptr<Trial::Request> trial{};
         struct Result : SettingsCatalog::Request::Result {
             XdgRegistry::Choices effective;
-            std::unique_ptr<Trial::Review> trial{};
+            std::unique_ptr<Trial::Batch> trial{};
         };
         Result run() {
             if (trial) {
                 Result result{};
                 result.id = id;
-                result.trial = std::make_unique<Trial::Review>(trial->run());
+                result.trial = std::make_unique<Trial::Batch>(trial->run());
                 return result;
             }
             Result result{SettingsCatalog::Request::run(), {}};
@@ -3318,7 +3340,6 @@ private:
         if (trial_launching_ && !catalog_closed_) return;
         if (trial_pending_) {
             trial_pending_ = false;
-            trial_ = {};
             show_trial();
         }
         ++catalog_generation_;
@@ -3377,6 +3398,7 @@ private:
         auto mime = view == CatalogView::Apps ? selected_mime() : std::string{};
         if (active_tab_ != effective_tab_ && account != catalog_environment_) {
             invalidate_catalog();
+            clear_trial();
             catalog_environment_ = account;
             app_versions_.clear();
             issues_.clear();
@@ -3748,6 +3770,10 @@ private:
     }
 
     void show_emulators() {
+        if (trial_terminal_ != emulator_draft_) {
+            trial_terminal_ = emulator_draft_;
+            invalidate_trials({});
+        }
         std::vector<ListEntry> rows;
         auto local = emulator_base_.records.empty() ? std::string{} : emulator_base_.records.back();
         auto choice = emulator_draft_.value_or(local);
@@ -3768,7 +3794,6 @@ private:
 
     void choose_emulator(int i) {
         if (saving_ || !emulator_ready_ || i < 0 || size_t(i) > emulators_.size()) return;
-        clear_trial();
         imported_emulator_.reset();
         editing_emulator_ = true;
         std::string choice = i ? emulators_[i - 1] : "";
@@ -3776,12 +3801,12 @@ private:
         if (i ? (!records.empty() && records.back() == choice) : records.empty()) emulator_draft_.reset();
         else emulator_draft_ = choice;
         show_emulators();
+        check_trial(false);
         mark_dirty(false);
     }
 
     void discard_emulator() {
         if (saving_) return;
-        clear_trial();
         imported_emulator_.reset();
         emulator_draft_.reset();
         show_emulators();
@@ -3889,7 +3914,6 @@ private:
 
     // A parent preference can affect every subtype and an open import preview.
     void reload_associations() {
-        clear_trial();
         reviewed_handlers_.clear();
         if (active_tab_ == apps_tab_) load_mime_history();
         if (!mime_preview_.rows.empty()) {
@@ -3936,87 +3960,150 @@ private:
         set_status(tr("Cannot restore associations.") + " " + tr(strerror(result.error)), true);
     }
 
-    Trial::Review trial_;
+    Trial::Batch trials_;
+    uint64_t trial_revision_{};
+    std::optional<std::string> trial_terminal_;
     bool trial_pending_{}, trial_launching_{};
     std::vector<pid_t> trial_children_;
     std::map<std::string, SzpontDesktop::XdgApp> selected_handlers_;
+    // MIME keys pin imported choices; absolute paths pin individual launched samples.
     std::map<std::string, Trial::Approval> tested_handlers_;
+    std::shared_ptr<TrialList> trial_samples_{std::make_shared<TrialList>()};
     std::shared_ptr<ListBox> trial_details_{std::make_shared<ListBox>()};
     std::shared_ptr<Label> trial_status_{std::make_shared<Label>()};
-    std::shared_ptr<Button> trial_open_{button("Open with proposed app")};
+    std::shared_ptr<Button> trial_open_{button("Open selected samples")};
+    std::shared_ptr<Button> trial_retry_{button("Recheck selected samples")};
     std::shared_ptr<Button> trial_review_{button("Review changes")};
     std::shared_ptr<Button> trial_cancel_{button("Clear trial")};
 
-    void show_trial() {
-        const auto &r = trial_;
-        bool chosen = !r.file.path.empty();
-        bool ready = chosen && !trial_pending_ && !r.problem && !r.app.id.empty();
-        trial_open_->set_enabled(ready && !r.pid);
-        trial_review_->set_enabled(ready && r.pid > 0);
-        trial_cancel_->set_enabled((chosen || r.problem) && !trial_launching_);
-        auto printable = [](std::string value) {
-            for (auto &c : value) if (static_cast<unsigned char>(c) < 32 || c == 127) c = '?';
-            return value;
-        };
+    static std::string trial_text(std::string value) {
+        for (auto &c : value) if (static_cast<unsigned char>(c) < 32 || c == 127) c = '?';
+        return value;
+    }
+
+    void invalidate_trials(const std::string &mime) {
+        if (trials_.empty()) return;
+        if (trial_pending_ && !trial_launching_) invalidate_catalog();
+        for (auto &r : trials_) {
+            if (mime.empty() ? !r.app.terminal : (r.mime != mime && r.source != mime)) continue;
+            tested_handlers_.erase(r.file.path);
+            r.reset(++trial_revision_);
+        }
+        show_trial();
+    }
+
+    void validate_trials() {
+        for (auto &r : trials_) {
+            if (!r.pid && !r.ready()) continue;
+            if (auto problem = r.stale(emulator_draft_)) {
+                tested_handlers_.erase(r.file.path);
+                r.pid = 0;
+                r.problem = problem;
+            }
+        }
+    }
+
+    void show_trial_selection() {
+        int index = trial_samples_->selected();
+        bool chosen = index >= 0 && size_t(index) < trials_.size();
+        const Trial::Review empty{};
+        const auto &r = chosen ? trials_[index] : empty;
+        const auto &marks = trial_samples_->selected_indices();
+        bool ready = std::any_of(marks.begin(), marks.end(), [this](int i) { return trials_[i].ready(); });
+        trial_open_->set_enabled(!trial_pending_ && ready);
+        trial_retry_->set_enabled(!trial_pending_ && !marks.empty());
+        trial_review_->set_enabled(!trial_pending_ && std::any_of(trials_.begin(), trials_.end(),
+            [](const auto &sample) { return sample.pid > 0; }));
+        trial_cancel_->set_enabled(!trials_.empty() && !trial_launching_);
         std::vector<ListEntry> rows;
-        if (chosen) rows.push_back({r.mime.empty() ? tr("Sample") : r.mime, printable(r.file.path), {}});
+        if (chosen) rows.push_back({r.mime.empty() ? tr("Sample") : r.mime, trial_text(r.file.path), {}});
         if (r.version.valid()) {
             rows.push_back({tr("Current: ") + (r.current.id.empty() ? tr("No compatible application installed") :
-                            printable(r.current.name)), r.current.id, r.current.icon});
+                            trial_text(r.current.name)), r.current.id, r.current.icon});
             auto next = r.app.id.empty() ? r.proposed : r.app.name;
             auto detail = r.proposed;
             if (!r.source.empty() && r.source != r.mime) detail += "  •  " + r.source;
             if (!r.terminal.empty()) detail += "  •  " + r.terminal;
-            rows.push_back({tr("Proposed: ") + (next.empty() ? "—" : printable(next)), printable(detail), r.app.icon});
+            rows.push_back({tr("Proposed: ") + (next.empty() ? "—" : trial_text(next)), trial_text(detail), r.app.icon});
         }
         trial_details_->set_entries(std::move(rows));
         auto message = tr(trial_launching_ ? "Checking and launching…" : trial_pending_ ? "Checking document…" :
             r.problem ? r.problem : r.pid > 0 ? "Launched. Review changes to save the association." :
-            ready ? "Ready to open the original document." : "Choose a sample for a pending app choice.");
+            r.ready() ? "Ready to open the original document." : chosen ? "Recheck selected samples" : "Choose a sample for a pending app choice.");
         if (r.error) message += " " + tr(strerror(r.error));
         trial_status_->set_text(message);
         trial_status_->set_font(current_theme().caption_font());
         trial_status_->set_color(r.problem ? current_theme().danger() : r.pid > 0 ? current_theme().success() : current_theme().text_primary());
     }
 
+    void show_trial() {
+        std::stable_sort(trials_.begin(), trials_.end(), [](const auto &a, const auto &b) {
+            return std::tie(a.mime, a.source) < std::tie(b.mime, b.source);
+        });
+        std::vector<ListEntry> rows;
+        for (const auto &r : trials_) {
+            auto group = r.mime.empty() ? tr("Sample") : r.mime;
+            if (!r.source.empty() && r.source != r.mime) group += " ← " + r.source;
+            auto name = r.file.path.substr(r.file.path.rfind('/') + 1);
+            auto title = std::string(r.problem ? "! " : r.pid ? "✓ " : "") + trial_text(name);
+            auto detail = group + "  ·  " + (r.current.id.empty() ? "—" : r.current.id) + " → " +
+                          (r.proposed.empty() ? "—" : r.proposed);
+            rows.push_back({title, trial_text(detail), r.app.icon});
+        }
+        trial_samples_->refresh(std::move(rows), trials_);
+        show_trial_selection();
+    }
+
     void clear_trial() {
         if (trial_launching_) return;
-        if (trial_pending_) return invalidate_catalog();
-        if (trial_.file.path.empty() && !trial_.problem) return;
-        trial_ = {};
+        if (trial_pending_) invalidate_catalog();
+        for (const auto &r : trials_) tested_handlers_.erase(r.file.path);
+        trials_.clear();
         show_trial();
     }
 
-    void trial_ready(Trial::Review result) {
+    void trial_ready(Trial::Batch results) {
         trial_pending_ = false;
         if (trial_launching_) {
             trial_launching_ = false;
             mode_wait_->set_visible(false);
             window_.set_focus_scope(nullptr);
         }
-        if (result.pid > 0) {
-            trial_children_.push_back(result.pid);
-            tested_handlers_[result.source] = {result.app.id, result.app.desktop_file, result.terminal,
-                                                result.desktop, result.emulator};
+        std::map<uint64_t, Trial::Review *> pending;
+        for (auto &r : trials_) pending.emplace(r.revision, &r);
+        for (auto &result : results) {
+            if (result.pid > 0) trial_children_.push_back(result.pid);
+            auto it = pending.find(result.revision);
+            if (it == pending.end() || it->second->file.path != result.file.path) continue;
+            if (result.pid > 0) tested_handlers_[result.file.path] = result.approval();
+            *it->second = std::move(result);
         }
-        trial_ = std::move(result);
+        validate_trials();
         show_trial();
     }
 
-    void check_trial(bool launch) {
+    void check_trial(bool launch, bool retry = false) {
         if (saving_ || transaction_ || trial_pending_ || active_tab_ != apps_tab_ || recovering()) return;
-        if (launch && (trial_.problem || trial_.app.id.empty() || trial_.pid)) return;
-        if (!catalog_worker_ || catalog_discard_) {
-            trial_.problem = "Refresh applications and try again.";
-            return show_trial();
+        Trial::Batch samples;
+        for (size_t i = 0; i < trials_.size(); ++i) {
+            auto &r = trials_[i];
+            if ((launch || retry) && !trial_samples_->selected_indices().count(int(i))) continue;
+            if (launch && !r.ready()) continue;
+            if (retry) {
+                tested_handlers_.erase(r.file.path);
+                r.reset(++trial_revision_);
+            } else if (!launch && (r.problem || r.version.valid())) continue;
+            samples.push_back(r);
         }
+        if (samples.empty()) return;
+        if (!catalog_worker_ || catalog_discard_) return set_status(tr("Refresh applications and try again."), true);
         // Serialize probes with the catalog scan. The save worker already
         // drains this worker before publishing any account environment changes.
         invalidate_catalog();
         CatalogRequest job{};
         job.id = ++catalog_generation_;
         job.trial = std::make_unique<Trial::Request>(Trial::Request{
-            trial_, app_drafts_, app_base_, selected_handlers_, emulator_draft_, launch});
+            std::move(samples), app_drafts_, app_base_, selected_handlers_, emulator_draft_, launch});
         trial_pending_ = catalog_pending_ = true;
         trial_launching_ = launch;
         if (launch) {
@@ -4031,55 +4118,66 @@ private:
     void pick_trial(bool folder) {
         if (saving_ || transaction_ || trial_launching_ || active_tab_ != apps_tab_ || recovering() ||
             (picker_ && picker_->is_visible())) return;
-        clear_trial();
-        picker_ = std::make_shared<FilePicker>(tr(folder ? "Choose folder" : "Choose one file"), false, "", &window_);
-        auto accept = [this, folder, picker = picker_.get()](const FilePicker::OpenFile &file) {
+        picker_ = std::make_shared<FilePicker>(tr(folder ? "Choose folder" : "Choose documents"), false, "", &window_);
+        auto accept = [this, folder, picker = picker_.get()](const std::vector<FilePicker::OpenFile> &files) {
             if (picker != picker_.get() || active_tab_ != apps_tab_ || saving_ || transaction_ || trial_launching_) return;
-            clear_trial();
-            if (file.path.empty()) {
-                trial_.problem = "Choose just one file.";
-                return show_trial();
+            if (trial_pending_) invalidate_catalog();
+            auto account = SettingsCatalog::environment();
+            for (const auto &file : files) {
+                if (file.path.empty()) continue;
+                auto it = std::find_if(trials_.begin(), trials_.end(), [&](const auto &r) { return r.file.path == file.path; });
+                if (it == trials_.end()) it = trials_.emplace(trials_.end());
+                tested_handlers_.erase(file.path);
+                *it = {};
+                it->file = {file.path, file.version, file.parent};
+                it->folder = folder;
+                it->account = account;
+                it->revision = ++trial_revision_;
             }
-            trial_.file = {file.path, file.version, file.parent};
-            trial_.folder = folder;
-            trial_.account = SettingsCatalog::environment();
             check_trial(false);
         };
         if (folder) {
             picker_->choose_directory().connect([accept](const std::string &path, file_version_t version) {
-                accept({path, version, {}});
+                accept({{path, version, {}}});
             });
         } else {
             // on_path alone loses the file and parent tokens approved by the picker.
             picker_->set_multiple(true);
-            picker_->on_paths.connect([accept](const std::vector<FilePicker::OpenFile> &files) {
-                accept(files.size() == 1 ? files.front() : FilePicker::OpenFile{});
-            });
+            picker_->on_paths.connect(accept);
         }
         picker_->show();
     }
 
     void build_trial(const std::shared_ptr<TabPage> &page) {
-        auto card = std::make_shared<SectionCard>("Test an app association", "Opening a sample does not save settings.");
-        auto file = button("Choose one file"), folder = button("Choose folder");
+        auto card = std::make_shared<SectionCard>("Test an app association", "Ctrl/Shift: select samples. Opening them does not save settings.");
+        auto file = button("Choose documents"), folder = button("Choose folder");
+        trial_samples_->set_multiple(true);
+        trial_samples_->on_selected.connect([this](int) { show_trial_selection(); });
+        trial_retry_->on_click.connect([this] { check_trial(false, true); });
         file->on_click.connect([this] { pick_trial(false); });
         folder->on_click.connect([this] { pick_trial(true); });
         trial_cancel_->on_click.connect([this] { clear_trial(); });
         trial_open_->on_click.connect([this] { check_trial(true); });
         trial_review_->on_click.connect([this] {
-            if (saving_ || trial_pending_ || trial_.pid <= 0 || trial_.problem) return;
-            unsigned sections = repairs_.count(trial_.source) ? Repairs : Apps;
-            if (trial_.source != trial_.mime && app_drafts_.count(trial_.mime))
-                sections |= repairs_.count(trial_.mime) ? Repairs : Apps;
-            if (trial_.app.terminal && emulator_draft_) sections |= Apps;
+            if (saving_ || trial_pending_) return;
+            validate_trials();
+            unsigned sections = 0;
+            for (const auto &r : trials_) if (r.pid > 0) {
+                sections |= repairs_.count(r.source) ? Repairs : Apps;
+                if (r.source != r.mime && app_drafts_.count(r.mime))
+                    sections |= repairs_.count(r.mime) ? Repairs : Apps;
+                if (r.app.terminal && emulator_draft_) sections |= Apps;
+            }
+            if (!sections) return show_trial();
             select_tab(review_tab_);
             for (auto &[section, toggle] : review_switches_) toggle->set_checked(sections & section, false);
         });
         card->add_full_widget(file, 36);
         card->add_full_widget(folder, 36);
+        card->add_full_widget(trial_samples_, 200);
         card->add_full_widget(trial_details_, 150);
         card->add_full_widget(trial_status_, 28);
-        for (auto &action : {trial_open_, trial_cancel_, trial_review_}) card->add_full_widget(action, 36);
+        for (auto &action : {trial_open_, trial_retry_, trial_cancel_, trial_review_}) card->add_full_widget(action, 36);
         page->add_card(card);
     }
 
@@ -4174,7 +4272,7 @@ private:
 
     void discard_app(const std::string &mime) {
         tested_handlers_.erase(mime);
-        if (app_drafts_.count(mime)) clear_trial();
+        if (app_drafts_.count(mime)) invalidate_trials(mime);
         selected_handlers_.erase(mime);
         inherited_base_.erase(mime);
         repairs_.erase(mime);
@@ -4184,7 +4282,7 @@ private:
     }
 
     void stage_app(const std::string &mime, const std::string &id) {
-        clear_trial();
+        invalidate_trials(mime);
         tested_handlers_.erase(mime);
         selected_handlers_.erase(mime);
         if (!id.empty() && mime == displayed_mime_) {
@@ -4213,23 +4311,15 @@ private:
         if (catalog_discard_) invalidate_catalog();
         // Allow choosing the sample first. A change of handler always needs
         // a fresh preview and an explicit Open, even for the same desktop ID.
-        auto sample = trial_.file;
-        bool folder = trial_.folder;
-        bool repeat = !sample.path.empty() && (mime == trial_.mime || mime == XdgRegistry::document_parent(trial_.mime));
         if (!issues_.count(mime) && id == handlers_.front().id && app_versions_.at(mime).has_local_default()) discard_app(mime);
         else stage_app(mime, id);
-        if (repeat) {
-            clear_trial();
-            trial_.file = std::move(sample);
-            trial_.folder = folder;
-            trial_.account = SettingsCatalog::environment();
-            check_trial(false);
-        }
+        check_trial(false);
         show_apps();
         mark_dirty(false);
     }
 
     void show_apps() {
+        validate_trials();
         show_trial();
         show_issues();
         mime_types_->refresh(app_versions_, app_drafts_);
@@ -7895,7 +7985,7 @@ private:
         }
         for (auto &row : mime_preview_.rows) {
             if (!row.selected) continue;
-            clear_trial();
+            invalidate_trials(row.mime);
             if (!row.target.empty()) {
                 const auto &handler = reviewed_handlers_.at(row.mime);
                 selected_handlers_[row.mime] = handler.app;
@@ -10338,6 +10428,7 @@ private:
     }
 
     void build_review() {
+        validate_trials();
         auto page = std::make_shared<TabPage>("ReviewPage");
         pages_[review_tab_] = page;
         review_switches_.clear();
@@ -10384,17 +10475,23 @@ private:
             add(Startup, id, base ? startup_label(startup_saved(*base)) : tr("(missing)"), startup_label(value));
         }
         for (auto &[mime, id] : app_drafts_) {
+            auto label = mime;
+            size_t launched = 0, total = 0;
+            for (const auto &r : trials_) if (r.source == mime || r.mime == mime) {
+                ++total;
+                if (r.pid > 0) ++launched;
+            }
+            if (total) label += " · " + tr("Samples launched: ") + std::to_string(launched) + "/" + std::to_string(total);
             if (auto it = repairs_.find(mime); it != repairs_.end()) {
                 const auto &issue = it->second;
                 auto before = stored_label(issue) + " (" + issue_reason(issue.issue) + "; " + tr("Opens with: ") +
                     (issue.effective.empty() ? tr("No compatible application installed") : issue.effective) + ")";
-                add(Repairs, mime, before, id.empty() ? tr("Inherited") : id + ".desktop");
+                add(Repairs, label, before, id.empty() ? tr("Inherited") : id + ".desktop");
                 continue;
             }
             std::string old;
             if (!app_base_.at(mime).stored_default(old)) old = tr("Multiple or invalid defaults");
             auto source = imported_apps_.find(mime);
-            auto label = mime;
             if (source != imported_apps_.end() && !source->second.preset_name.empty())
                 label += " • " + source->second.preset_name;
             add(Apps, label, old.empty() ? tr("Inherited") : old, id.empty() ? tr("Inherited") : id);
@@ -10774,6 +10871,7 @@ private:
             file_version_t input_version{};
             std::string input_prompt{};
             std::map<std::string, Trial::Approval> tested_handlers{};
+            Trial::Batch samples{};
             std::optional<RegionalProfiles::Selection> regional{};
             std::optional<SettingsDraft::Shortcuts> shortcuts{};
             std::optional<EffectiveSession::Recovery> active_restore{};
@@ -11090,6 +11188,12 @@ private:
         }
 
         bool handlers_current() {
+            for (const auto &sample : draft.samples) {
+                if (auto problem = sample.stale(draft.emulator)) {
+                    save_error_ = trial_text(sample.file.path) + ": " + tr(problem);
+                    return false;
+                }
+            }
             for (const auto &[mime, approval] : draft.tested_handlers) {
                 if (approval.current()) continue;
                 save_error_ = mime + " (" + approval.id + ".desktop): " + tr(Trial::changed);
@@ -12919,6 +13023,13 @@ private:
             auto tested = tested_handlers_.find(mime);
             if (tested != tested_handlers_.end() && tested->second.id == id)
                 draft.tested_handlers.emplace(mime, tested->second);
+            for (const auto &r : trials_) {
+                if (r.pid <= 0 || r.source != mime || r.proposed != id) continue;
+                auto pin = tested_handlers_.find(r.file.path);
+                if (pin == tested_handlers_.end()) continue;
+                draft.tested_handlers.emplace(mime, pin->second);
+                draft.samples.push_back(r);
+            }
             draft.versions.emplace(mime, app_base_.at(mime));
             if (auto it = imported_apps_.find(mime); it != imported_apps_.end()) {
                 draft.imports.push_back(it->second);

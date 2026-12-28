@@ -28,7 +28,7 @@ struct Entry {
 
     bool matches(const std::string &name) const {
         auto now = capture(name);
-        return path == now.path && DocumentLaunch::same_object(version, now.version) &&
+        return !path.empty() && path == now.path && DocumentLaunch::same_object(version, now.version) &&
                version.changes == now.version.changes;
     }
 };
@@ -57,6 +57,36 @@ struct Review {
     const char *problem{};
     int error{};
     pid_t pid{};
+    uint64_t revision{};
+
+    bool ready() const { return !problem && !app.id.empty() && !pid; }
+
+    Approval approval() const { return {app.id, app.desktop_file, terminal, desktop, emulator}; }
+
+    // Retain the picker's identity even on retry. A replacement needs a new pick.
+    void reset(uint64_t next) {
+        Review fresh;
+        fresh.file = file;
+        fresh.folder = folder;
+        fresh.account = account;
+        fresh.mime = mime;
+        fresh.revision = next;
+        *this = std::move(fresh);
+    }
+
+    const char *stale(const std::optional<std::string> &terminal_draft) const {
+        if (account != SettingsCatalog::environment()) return conflict;
+        if (!accessible()) return unavailable;
+        if (!approval().current()) return changed;
+        if (!terminal.empty()) {
+            DesktopConfig config;
+            if (terminal_draft) config.terminal = terminal_draft->empty()
+                ? DesktopConfig::load("/etc/szpontdesktop.conf").terminal : *terminal_draft;
+            else if (!ConfigSources().read(config)) return changed;
+            if (config.terminal != terminal || !TerminalChoice::available(terminal)) return changed;
+        }
+        return nullptr;
+    }
 
     bool accessible() const {
         struct stat st{};
@@ -73,16 +103,21 @@ struct Review {
     }
 };
 
+using Batch = std::vector<Review>;
+
 struct Request {
-    Review review;
+    Batch samples;
     XdgRegistry::Choices drafts;
     XdgRegistry::Versions bases;
     std::map<std::string, XdgApp> selections;
     std::optional<std::string> terminal_draft;
     bool launch{};
 
-    const char *inspect() {
-        auto &r = review;
+    // A fixed draft has one effective source per recognized type. Share only
+    // successful previews; launch always resolves the association again.
+    using Previews = std::map<std::string, const Review *>;
+
+    const char *inspect(Review &r, const Previews &previews) {
         auto &file = r.file;
         if (r.account != SettingsCatalog::environment()) return conflict;
         if (!launch && r.folder) {
@@ -96,6 +131,18 @@ struct Request {
         if (error || !r.accessible() || (launch && mime != r.mime)) return unavailable;
         if (mime.empty()) return "Unsupported document type.";
         r.mime = mime;
+        if (auto found = previews.find(mime); found != previews.end()) {
+            const auto &group = *found->second;
+            r.source = group.source;
+            r.proposed = group.proposed;
+            r.version = group.version;
+            r.current = group.current;
+            r.app = group.app;
+            r.desktop = group.desktop;
+            r.terminal = group.terminal;
+            r.emulator = group.emulator;
+            return r.stale(terminal_draft);
+        }
         XdgRegistry::Version version;
         auto current = XdgRegistry::read_only_default(mime, version, error);
         if (error || !version.valid()) return "Cannot read account associations.";
@@ -111,7 +158,10 @@ struct Request {
         if ((choice == drafts.end() && !version.has_local_default()) ||
             (choice != drafts.end() && choice->second.empty())) {
             auto parent = XdgRegistry::document_parent(mime);
-            if (!parent.empty()) choice = drafts.find(std::string(parent));
+            if (!parent.empty()) {
+                if (!launch) r.source = parent;
+                choice = drafts.find(std::string(parent));
+            }
         }
         if (choice == drafts.end() || choice->second.empty()) return "Choose an app for this type first.";
         if (launch && (r.source != choice->first || r.proposed != choice->second)) return changed;
@@ -159,9 +209,14 @@ struct Request {
         return nullptr;
     }
 
-    Review run() {
-        review.problem = inspect();
-        return std::move(review);
+    Batch run() {
+        Previews previews;
+        for (auto &sample : samples) {
+            sample.problem = inspect(sample, previews);
+            if (sample.problem) sample.pid = 0;
+            else if (!launch) previews.emplace(sample.mime, &sample);
+        }
+        return std::move(samples);
     }
 };
 } // namespace SettingsMimeTrial
