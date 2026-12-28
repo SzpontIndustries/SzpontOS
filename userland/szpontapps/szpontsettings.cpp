@@ -72,6 +72,7 @@ namespace Bindings = SettingsTransfer::Bindings;
 namespace Sets = SettingsTransfer::Picker;
 namespace Regions = SettingsTransfer::Regions;
 namespace Named = SettingsTransfer::Named;
+namespace DocPins = SettingsTransfer::DocumentPins;
 namespace Trial = SettingsMimeTrial;
 
 using namespace SzpontUI;
@@ -5794,8 +5795,8 @@ private:
                               RuleSection *rules = nullptr, Clips::Section *snippets = nullptr,
                               Launcher::Section *queries = nullptr, Searches::Sections *catalogs = nullptr,
                               Bindings::Section *keys = nullptr, Sets::Section *sets = nullptr, Regions::Section *regions = nullptr,
-                              Named::Section *named = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named) : draft.decode(bytes))
+                              Named::Section *named = nullptr, DocPins::Section *documents = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named, documents) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -5944,7 +5945,8 @@ private:
         Sets::Section sets;
         Regions::Section regions;
         Named::Section named;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys, &sets, &regions, &named))
+        DocPins::Section documents;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys, &sets, &regions, &named, &documents))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -5959,7 +5961,7 @@ private:
             source.choose_destination(source.embedded->bytes.front());
             check.look.wallpaper = "/-";
         }
-        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1] || keys || sets || regions || named) {
+        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1] || keys || sets || regions || named || documents) {
             // Keep only the portable fields for repeated comparisons. Optional
             // sections have their own immutable snapshots and file.base still
             // guards the complete original backup through Apply.
@@ -6053,6 +6055,8 @@ private:
         reset_sets(std::move(sets));
         backup_regions_ = std::move(regions);
         backup_named_ = std::move(named);
+        backup_documents_ = std::move(documents);
+        refresh_document_import();
         refresh_named_import();
         refresh_region_import();
         if (active_tab_ != presets_tab_ || browse_index_ >= 0) select_tab(presets_tab_);
@@ -6105,6 +6109,10 @@ private:
                 validation_error = decode_preset(bytes, check, true);
                 if (validation_error) return BackupState::Invalid;
                 if (!target) return journal.finish();
+                if (!point && export_documents_->is_checked() && !document_export_.matches()) {
+                    validation_error = DocPins::changed;
+                    return BackupState::Failed;
+                }
                 if (!point && export_named_->is_checked() && !named_export_.matches()) {
                     validation_error = Named::changed;
                     return BackupState::Failed;
@@ -6260,8 +6268,13 @@ private:
                 validation_error = named_marks_.empty() ? "Select session presets first." : Named::changed;
                 return BackupState::Failed;
             }
+            DocPins::Section documents;
+            if (export_documents_->is_checked() && !SettingsBackup::Journal::capture_documents(document_export_, document_marks_, documents)) {
+                validation_error = document_export_.matches() ? "Select launcher pins first." : DocPins::changed;
+                return BackupState::Failed;
+            }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named);
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named, documents);
             std::string().swap(image);
             auto result = publish(bytes);
             if (result == BackupState::Complete || journal.version.filesystem) {
@@ -6269,6 +6282,7 @@ private:
                 reset_set_export(false);
                 reset_region_export(false);
                 reset_named_export(false);
+                reset_document_export(false);
                 catalogs_[Searches::Terminal].include->set_checked(false, false);
             }
             if (queries.catalog && (result == BackupState::Complete || journal.version.filesystem)) reset_query_export(false);
@@ -6784,6 +6798,8 @@ private:
         reset_sets({});
         backup_regions_.reset();
         backup_named_.reset();
+        backup_documents_.reset();
+        refresh_document_import();
         refresh_named_import();
         refresh_region_import();
         reset_key_preview();
@@ -7258,6 +7274,102 @@ private:
         mark_dirty(false);
         preview_preset();
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
+    }
+
+    DocPins::Snapshot document_export_;
+    std::vector<bool> document_marks_;
+    DocPins::Section backup_documents_;
+    std::optional<DocPins::Plan> document_import_;
+    std::shared_ptr<Switch> export_documents_{std::make_shared<Switch>("", false)},
+                            replace_documents_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<ListBox> document_exports_{std::make_shared<ListBox>()}, document_rows_{std::make_shared<ListBox>()},
+                             document_result_{std::make_shared<ListBox>()};
+
+    void show_document_export(int index) {
+        std::vector<ListEntry> rows;
+        for (size_t i = 0; i < document_marks_.size(); ++i) {
+            auto &e = document_export_.pins.entries[i];
+            rows.push_back({tr(document_marks_[i] ? "Included" : "Excluded") + " · " + e.label, e.file.path, {}});
+        }
+        document_exports_->set_entries(std::move(rows));
+        document_exports_->set_selected(index, false);
+    }
+
+    void reset_document_export(bool enabled) {
+        if (enabled && (!document_export_.capture() || document_export_.pins.entries.empty())) {
+            enabled = false;
+            set_status(tr("No readable launcher pins."), true);
+        }
+        if (!enabled) document_export_ = {};
+        document_marks_.assign(document_export_.pins.entries.size(), false);
+        export_documents_->set_checked(enabled, false);
+        show_document_export(enabled ? 0 : -1);
+    }
+
+    void show_document_import(int index) {
+        std::vector<ListEntry> rows, result;
+        if (document_import_) {
+            for (size_t i = 0; i < document_import_->rows.size(); ++i) {
+                const auto &row = document_import_->rows[i];
+                const auto &r = (*backup_documents_)[i];
+                auto label = tr(row.include ? "Included" : "Excluded") + " · " + tr(row.status) + " · " +
+                    tr(r.folder ? "Folder" : "Document") + " #" + std::to_string(i + 1) + " " + r.label;
+                rows.push_back({label, row.local.empty() ? row.path : row.path + " · " + row.local, {}});
+            }
+            for (auto &e : document_import_->result(replace_documents_->is_checked()))
+                result.push_back({"#" + std::to_string(result.size() + 1) + " " + e.label, e.file.path, {}});
+        }
+        if (rows.empty()) rows.push_back({tr(!backup_documents_ ? "No launcher pins in backup." :
+            !document_import_ ? DocPins::changed : "Empty pin list"), {}, {}});
+        document_rows_->set_entries(std::move(rows));
+        document_rows_->set_selected(index, false);
+        document_result_->set_entries(std::move(result));
+    }
+
+    void refresh_document_import() {
+        document_import_.reset();
+        replace_documents_->set_checked(false, false);
+        if (backup_documents_ && preset_file_.matches(preset_file_.base) &&
+            !document_import_.emplace().preview(*backup_documents_)) document_import_.reset();
+        show_document_import(0);
+    }
+
+    void apply_document_import(bool confirmed) {
+        if (saving_ || recovering() || pending_mode_ || !portable_ || !document_import_ || !backup_documents_ ||
+            !document_import_->current(preset_file_)) return set_status(tr(DocPins::changed), true);
+        auto &plan = *document_import_;
+        bool replace = replace_documents_->is_checked();
+        auto next = plan.result(replace);
+        if (next.size() > DocPins::Pins::limit) return set_status(tr("Too many launcher pins (maximum 64)."), true);
+        if (next == plan.base.pins.entries || (next.empty() && (!history_local_ || !backup_documents_->empty())))
+            return set_status(tr("Select launcher pins first."), true);
+        if (!confirmed) {
+            auto message = tr(replace ? "Replace" : "Merge") + ": " + std::to_string(plan.base.pins.entries.size()) +
+                " → " + std::to_string(next.size()) + "\n" + tr("Only the previewed list will be saved. Files stay in place.");
+            return mode_dialog_->present(tr("Restore launcher pins"), message, tr("Apply"), [this] { apply_document_import(true); });
+        }
+        SettingsPresets::Draft prior{saved_region_, displayed_app_, saved_terminal_}, checked;
+        SettingsHistory::Local local;
+        local.shell = prior.term.shell;
+        if (!SettingsTransfer::artwork(prior.look.wallpaper)) local.wallpaper = prior.look.wallpaper;
+        auto bytes = SettingsTransfer::encode(prior, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, plan.base.portable());
+        SettingsHistory::Store history;
+        bool checkpoint_failed = false;
+        auto saved = plan.publish(preset_file_, std::move(next), [&] {
+            bool ready = !SettingsTransfer::decode(bytes, prior, checked) &&
+                history.stage(local, bytes, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &preset_file_, &plan.base) &&
+                history.ready() && plan.current(preset_file_);
+            checkpoint_failed = !history.finish(ready) || !ready;
+            return !checkpoint_failed;
+        });
+        reset_document_export(false);
+        refresh_history();
+        refresh_document_import();
+        if (checkpoint_failed) return set_status(tr("Cannot create a verified restore point. Settings not saved."), true);
+        if (saved == ProfileSave::PublishedUnsynced || saved == ProfileSave::Indeterminate)
+            return set_status(tr("Check launcher pins and restore history. Sync not confirmed."), true);
+        set_status(tr(saved == ProfileSave::Saved ? "Launcher pins saved. Use Restore points to undo." : DocPins::changed),
+                   saved != ProfileSave::Saved);
     }
 
     Named::Snapshot named_export_;
@@ -7750,6 +7862,17 @@ private:
             show_named_export(i);
         });
         backup->add_full_widget(mark_preset, 38);
+        backup->add_row("Export pinned documents and folders", "Labels, paths and metadata only. No file contents.", export_documents_);
+        export_documents_->on_toggled.connect([this](bool enabled) { reset_document_export(enabled); });
+        backup->add_full_widget(document_exports_, 132);
+        auto mark_document = button("Include / exclude pin");
+        mark_document->on_click.connect([this] {
+            size_t i = document_exports_->selected();
+            if (i >= document_marks_.size()) return;
+            document_marks_[i] = !document_marks_[i];
+            show_document_export(i);
+        });
+        backup->add_full_widget(mark_document, 38);
         backup->add_row("Export document sets", "Selected names and paths are saved unencrypted.", export_sets_);
         export_sets_->on_toggled.connect([this](bool enabled) { reset_set_export(enabled); });
         backup->add_full_widget(export_set_list_, 132);
@@ -7830,6 +7953,26 @@ private:
         refresh->on_click.connect([this] { refresh_backup(); set_status({}); });
         backup->add_full_widget(dir_actions({finish_backup_, discard_backup_, refresh}), 38);
         page->add_card(backup);
+        auto documents = std::make_shared<SectionCard>("Restore launcher pins", "Approve local targets individually. Home paths follow this account.");
+        documents->add_full_widget(document_rows_, 174);
+        auto toggle_document = button("Include / exclude pin"), reload_documents = button("Refresh"), save_documents = button("Restore launcher pins");
+        toggle_document->on_click.connect([this] {
+            size_t i = document_rows_->selected();
+            if (!document_import_ || i >= document_import_->rows.size()) return;
+            auto &row = document_import_->rows[i];
+            if (!row.target) return set_status(tr(row.status), true);
+            row.include = !row.include;
+            show_document_import(i);
+        });
+        reload_documents->on_click.connect([this] { refresh_document_import(); });
+        save_documents->on_click.connect([this] { apply_document_import(false); });
+        documents->add_full_widget(dir_actions({toggle_document, reload_documents}), 38);
+        documents->add_row("Replace", "Off: merge accepted pins first. On: remove all other pins.", replace_documents_);
+        replace_documents_->on_toggled.connect([this](bool) { show_document_import(document_rows_->selected()); });
+        documents->add_full_widget(document_result_, 132);
+        documents->add_full_widget(save_documents, 38);
+        page->add_card(documents);
+        refresh_document_import();
         auto named = std::make_shared<SectionCard>("Restore session presets", "Account → backup. Active settings stay unchanged.");
         named->add_full_widget(named_rows_, 156);
         named_rows_->on_selected.connect([this](int i) { select_named_import(i); });
@@ -10069,12 +10212,19 @@ private:
                 history_versions[presets.root] = presets.directory;
                 for (auto &[name, file] : presets.files) history_versions[file.path] = file.base;
             }
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, library, named);
+            DocPins::Snapshot pins;
+            DocPins::Section documents;
+            if (pins.capture()) {
+                documents = pins.portable();
+                history_versions[pins.path] = pins.version;
+            }
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, library, named, documents);
             std::string().swap(image);
             SettingsPresets::Draft checked;
             if (cancelled || SettingsTransfer::decode(data, prior, checked) ||
                 !history.stage(local, data, snapshot, places, draft.searches ? &draft.searches->base : nullptr,
-                               keys ? &key_snapshot : nullptr, sets ? &set_snapshot : nullptr, library ? &regional : nullptr) ||
+                               keys ? &key_snapshot : nullptr, sets ? &set_snapshot : nullptr, library ? &regional : nullptr,
+                               nullptr, documents ? &pins : nullptr) ||
                 !stable_history()) return false;
             save_error_.clear();
             return true;

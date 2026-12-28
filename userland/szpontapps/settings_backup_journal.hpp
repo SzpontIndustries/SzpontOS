@@ -143,6 +143,13 @@ class Journal {
     }
 
 public:
+    static bool capture_documents(const SettingsTransfer::DocumentPins::Snapshot &reviewed,
+                                  const std::vector<bool> &marks, SettingsTransfer::DocumentPins::Section &out) {
+        if (marks.size() != reviewed.pins.entries.size() || !reviewed.matches()) return false;
+        out = reviewed.portable(&marks);
+        return !out->empty() && reviewed.matches();
+    }
+
     static bool capture_catalogs(const SettingsTransfer::AppSearch::FileExport *files, bool terminal,
                                  SettingsTransfer::AppSearch::Sections &out) {
         namespace Search = SettingsTransfer::AppSearch;

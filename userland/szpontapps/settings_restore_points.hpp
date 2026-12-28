@@ -188,7 +188,9 @@ public:
                const SettingsTransfer::Bindings::Snapshot *keys = nullptr,
                const SettingsTransfer::Picker::Snapshot *sets = nullptr,
                const SettingsTransfer::Regions::Snapshot *regions = nullptr,
-               const FileSnapshot *source = nullptr) {
+               const FileSnapshot *source = nullptr,
+               const SettingsTransfer::DocumentPins::Snapshot *documents = nullptr) {
+        if (documents && !documents->matches()) return false;
         if (regions && !regions->matches()) return false;
         if (sets && !sets->matches()) return false;
         if (keys && !keys->matches()) return false;
