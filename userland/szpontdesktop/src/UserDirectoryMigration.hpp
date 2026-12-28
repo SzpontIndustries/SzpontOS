@@ -95,7 +95,7 @@ struct Allocation {
 enum class CopyPass { Plan, Fill, Verify, Prefix };
 bool regular(const string &, const string &, const CopyEntry &, CopyPass, Allocation * = nullptr);
 
-bool capacity(Migration &m, int fd, bool preview, Allocation &layout) {
+bool capacity(Migration &m, int fd, bool preview, Allocation &layout, bool tsv = false) {
     struct statvfs fs{};
     struct statfs type{};
     if (fstatvfs(fd, &fs) || fstatfs(fd, &type)) return problem(m.to, errno);
@@ -104,6 +104,8 @@ bool capacity(Migration &m, int fd, bool preview, Allocation &layout) {
     layout = {unit, 0, 0, type.f_type == 0xef53};
     const bool tmpfs = type.f_type == 0x01021994;
     auto &c = m.copy;
+    if (fs.f_namemax && (m.to.size() - m.to.rfind('/') - 1 > fs.f_namemax || fs.f_namemax < 11))
+        return problem(m.to, ENAMETOOLONG);
     Inventory partial;
     bool resume = c.container.filesystem != 0;
     if (resume) {
@@ -171,7 +173,8 @@ bool capacity(Migration &m, int fd, bool preview, Allocation &layout) {
         if (dir.space.blocks > ~0UL - blocks) return problem(m.to, EOVERFLOW);
         blocks += dir.space.blocks;
     }
-    if (preview && printf("%zu entries; blocks (%lu bytes): %lu required, %lu available; inodes: %lu required, %lu available\n",
+    if (preview && printf(tsv ? "capacity\t%zu\t%lu\t%lu\t%lu\t%lu\t%lu\n" :
+                          "%zu entries; blocks (%lu bytes): %lu required, %lu available; inodes: %lu required, %lu available\n",
                           m.copy.entries.size(), unit, blocks, (unsigned long)fs.f_bavail,
                           inodes, (unsigned long)fs.f_favail) < 0) return false;
     if (fs.f_flag & ST_RDONLY) return problem(m.to, EROFS);
@@ -512,10 +515,19 @@ bool clean_tree(const Migration &m, bool rollback, const string &file, file_vers
     return true;
 }
 
+#include "UserDirectoryRetarget.hpp"
+
 bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profile &record,
                   const string &home, const string &config, const string &journal,
-                  int root, int dir, int left, int right, bool committed) {
+                  int root, int dir, int left, int right, bool committed, file_version_t priorParent) {
     auto &c = m.copy;
+    const bool preparing = request.move || request.retarget;
+    const bool priorSealed = c.sealed;
+    RetiredCopy old;
+    if (request.retarget) {
+        old = {m.to, c.box, m.tmp, priorParent, c.container, c.entries.at("").target, m.after};
+        if (!redirect_copy(m, request, profile, home, config, journal, old)) return false;
+    }
     const auto src = parent_of(m.from), dst = parent_of(m.to), file = config + "/user-dirs.dirs";
     auto anchors = [&]() {
         return identity(home, m.account, false) && identity(config, m.configDir, false) &&
@@ -525,16 +537,22 @@ bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profil
     };
     Allocation layout{};
     if (!anchors()) return false;
-    if (request.move) {
+    if (preparing) {
         c.active = true;
         c.box = (dst == "/" ? "" : dst) + string("/.xdg-XXXXXX");
         if (int rc = directory(m.from, false)) return problem(m.from, rc);
-        if (!missing(m.to) || !inventory(m.from, m.sourceParent.filesystem, c.entries, true)) return false;
+        if (!missing(m.to) || (request.move && !inventory(m.from, m.sourceParent.filesystem, c.entries, true))) return false;
         m.tree = c.entries.at("").source;
-        if (!capacity(m, right, request.preview && !request.tsv, layout)) return false;
+        if (!capacity(m, right, request.preview && (!request.tsv || request.retarget), layout, request.tsv)) return false;
         for (auto path : {&src, &dst, &home, &config})
             if (access(path->c_str(), W_OK)) return problem(*path, errno);
-        if (request.preview) return m.report("preview", request.tsv);
+        if (request.preview) {
+            if (!request.retarget) return m.report("preview", request.tsv);
+            if (!anchors() || !identity(old.tmp, old.staged) || !missing(m.to)) return false;
+            for (const auto &[suffix, e] : c.entries)
+                if (!identity(m.from + suffix, e.source)) return false;
+            return !fflush(stdout);
+        }
     } else if (!committed) {
         Profile staged;
         if (!staged.load(m.tmp, home) || !same(staged.version, m.after) ||
@@ -543,7 +561,7 @@ bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profil
 
     bool published = committed;
     auto &tree = c.entries.at("").target;
-    if (!request.move && !committed) {
+    if (!preparing && !committed) {
         file_version_t live{};
         if (!szpont_lversion(m.to.c_str(), &live)) {
             published = same(live, tree, false);
@@ -555,6 +573,13 @@ bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profil
     if (published && !committed && !published_tree(m, publishedRoot)) return false;
     auto validate = [&]() {
         if (!anchors()) return false;
+        if (request.retarget) {
+            bool offline;
+            if (!identity(old.tmp, old.staged) || !unpublished(old, priorSealed, offline) ||
+                !identity(c.work(), tree)) return false;
+            for (auto path : {&src, &dst, &home, &config})
+                if (int rc = directory(*path, false, *path == home || *path == config)) return problem(*path, rc);
+        }
         if (request.rollback && !identity(m.from, m.tree, false)) return false;
         if (published && !committed && !identity(m.to, publishedRoot)) return false;
         if (!committed && !identity(m.tmp, m.after)) return false;
@@ -597,11 +622,13 @@ bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profil
     };
 
     Descriptor box{-1};
-    if (request.move) {
+    if (preparing) {
         if (!stage(config, profile.data, m.tmp, m.after)) return false;
         c.box.replace(c.box.size() - 6, 6, m.tmp.substr(m.tmp.size() - 6));
         auto prepare = [&]() {
-            if (c.box == m.to) return problem(c.box, EEXIST);
+            if (c.box == m.to || c.retired.count(c.box)) return problem(c.box, EEXIST);
+            for (const auto &[path, prior] : c.retired)
+                if (prior.tmp == m.tmp) return problem(m.tmp, EEXIST);
             if (szpont_stage(c.box.c_str(), nullptr, &c.container)) return problem(c.box, errno);
             box.fd = open(c.box.c_str(), copyDir);
             if (box.fd < 0 || szpont_stage(c.work().c_str(), nullptr, &tree)) return problem(c.box, errno);
@@ -614,6 +641,12 @@ bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profil
                 discard(c.box, live);
             szpont_publish_file(m.tmp.c_str(), nullptr, 0, &m.after, nullptr);
             return false;
+        }
+        if (request.retarget) {
+            // The CAS above is the only switch point. Do not retire anything
+            // until its directory entry has reached stable storage.
+            if (!durable(root, home)) return false;
+            return m.report("retargeted; use --resume", false);
         }
     } else if (!committed) {
         box.fd = open(c.box.c_str(), copyDir);
@@ -629,9 +662,23 @@ bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profil
     if (request.status) {
         if (published && !identity(m.to, tree, false)) return false;
         if (!published && !identity(c.work(), tree, false)) return false;
+        if (!request.tsv && !c.retired.empty()) {
+            if (!published && printf("Active workspace: %s\n", c.box.c_str()) < 0) return false;
+            for (const auto &[path, prior] : c.retired)
+                if (printf("Previous workspace (not reused): %s\n", path.c_str()) < 0) return false;
+        }
         return m.report(committed ? "committed" : published ? "moved" : "prepared", request.tsv);
     }
     if (!durable(root, home)) return false;
+    if (!published) {
+        for (const auto &[path, prior] : c.retired) {
+            if (!retire_workspace(m, prior, file, journal, record.version))
+                fprintf(stderr, "xdg-user-dirs-update: retained previous workspace %s\n", path.c_str());
+            if (!anchors()) return false;
+            if (szpont_publish_file(prior.tmp.c_str(), nullptr, 0, &prior.staged, nullptr) && errno != ENOENT)
+                problem(prior.tmp + " retained", errno);
+        }
+    }
     if (!request.rollback && !c.sealed) {
         if (!request.move && !capacity(m, right, false, layout)) return false;
         if (!populate(m, layout) || !seal_copy(m) || !durable(box.fd, c.box) || !checkpoint() || !durable(root, home))

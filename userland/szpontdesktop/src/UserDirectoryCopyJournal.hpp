@@ -11,11 +11,19 @@ struct CopyEntry {
     file_version_t partial{};
 };
 
+// v4 keeps superseded workspaces separate from the active manifest. These
+// tokens authorize a cleanup attempt only, never reuse of copied bytes.
+struct RetiredCopy {
+    string to, box, tmp;
+    file_version_t parent{}, container{}, tree{}, staged{};
+};
+
 struct CopyJournal {
     bool active{}, sealed{};
     string box;
     file_version_t container{};
     std::map<string, CopyEntry> entries;
+    std::map<string, RetiredCopy> retired;
 
     string work() const { return box + "/tree"; }
 
@@ -35,10 +43,16 @@ struct CopyJournal {
             number(e.mode); number(e.size);
             token(e.source); token(e.target);
         }
+        if (retired.empty()) return;
+        number(retired.size());
+        for (const auto &[path, old] : retired) {
+            text += old.to + '\n' + path + '\n' + old.tmp + '\n';
+            token(old.parent); token(old.container); token(old.tree); token(old.staged);
+        }
     }
 
     bool decode(const string &text, size_t &pos, const string &from, const string &to,
-                file_version_t tree, file_version_t parent) {
+                file_version_t tree, file_version_t parent, const string &tmp, bool redirected) {
         auto end = text.find('\n', pos);
         if (end == string::npos) return false;
         box = text.substr(pos, end - pos);
@@ -83,6 +97,30 @@ struct CopyJournal {
                 ((sealed || path.empty()) ? e.target.filesystem != parent.filesystem : e.target.filesystem != 0) ||
                 !entries.emplace(path, e).second) return false;
         }
-        return entries.count("") && S_ISDIR(entries.at("").mode) && same(entries.at("").source, tree);
+        if (!entries.count("") || !S_ISDIR(entries.at("").mode) || !same(entries.at("").source, tree)) return false;
+        if (!redirected) return true;
+        if (!number(count) || !count || count > 128) return false;
+        auto path = [&](string &out) {
+            auto end = text.find('\n', pos);
+            if (end == string::npos || end - pos >= 256) return false;
+            out = text.substr(pos, end - pos);
+            pos = end + 1;
+            return absolute(out) && strip_slash(out) == out;
+        };
+        while (count--) {
+            RetiredCopy old;
+            if (!path(old.to) || !path(old.box) || !path(old.tmp) || !token(old.parent) ||
+                !token(old.container) || !token(old.tree) || !token(old.staged)) return false;
+            auto dir = parent_of(old.to);
+            auto stem = (dir == "/" ? string{} : dir) + "/.xdg-";
+            if (old.box.size() != stem.size() + 6 || old.box.compare(0, stem.size(), stem) ||
+                parent_of(old.box) != dir || old.box == old.to || contains(old.box, to) ||
+                contains(old.box, box) || contains(old.box, from) || contains(from, old.box) ||
+                old.tmp == tmp || old.tmp.size() != tmp.size() || parent_of(old.tmp) != parent_of(tmp) ||
+                old.tmp.compare(0, tmp.size() - 6, tmp, 0, tmp.size() - 6) || !old.staged.filesystem ||
+                !old.parent.filesystem || old.container.filesystem != old.parent.filesystem ||
+                old.tree.filesystem != old.parent.filesystem || !retired.emplace(old.box, old).second) return false;
+        }
+        return true;
     }
 };

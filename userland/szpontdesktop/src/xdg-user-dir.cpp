@@ -304,7 +304,7 @@ bool publish(const string &config, int dir, const Profile &profile) {
 }
 
 struct Request {
-    bool inspect{}, force{}, move{}, preview{}, resume{}, rollback{}, status{}, tsv{};
+    bool inspect{}, force{}, move{}, retarget{}, preview{}, resume{}, rollback{}, status{}, tsv{};
     string name, path;
 };
 
@@ -345,7 +345,9 @@ struct Migration {
     }
 
     string encode() const {
-        string text = (copy.active ? "xdg-user-dirs-move-v3\n" : "xdg-user-dirs-move-v2\n") + name + '\n' + from + '\n' + to + '\n' + tmp + '\n';
+        const char *magic = !copy.retired.empty() ? "xdg-user-dirs-move-v4\n" :
+                            copy.active ? "xdg-user-dirs-move-v3\n" : "xdg-user-dirs-move-v2\n";
+        string text = magic + name + '\n' + from + '\n' + to + '\n' + tmp + '\n';
         for (auto v : {tree, sourceParent, targetParent, account, configDir, before, after})
             for (auto n : {v.filesystem, v.inode, v.generation, v.changes}) text += std::to_string(n) + '\n';
         text += std::to_string(suffixes.size()) + '\n';
@@ -365,7 +367,8 @@ struct Migration {
         };
         auto magic = line();
         legacy = magic == "xdg-user-dirs-move-v1";
-        copy.active = magic == "xdg-user-dirs-move-v3";
+        bool redirected = magic == "xdg-user-dirs-move-v4";
+        copy.active = redirected || magic == "xdg-user-dirs-move-v3";
         if (!legacy && !copy.active && magic != "xdg-user-dirs-move-v2") return false;
         name = line(); from = line(); to = line(); tmp = line();
         auto prefix = config + "/.user-dirs.";
@@ -395,7 +398,7 @@ struct Migration {
             }
             if (count != std::to_string(suffixes.size()) || !suffixes.count(name) || !suffixes.at(name).empty()) return false;
         }
-        if (copy.active && !copy.decode(text, pos, from, to, tree, targetParent)) return false;
+        if (copy.active && !copy.decode(text, pos, from, to, tree, targetParent, tmp, redirected)) return false;
         return pos == text.size() && !same(before, after, false);
     }
 };
@@ -429,6 +432,11 @@ bool migrate(const string &home, const string &config, int dir, const string &jo
         return problem("unsafe migration paths", EINVAL);
 
     const bool committed = same(profile.version, m.after);
+    if (request.retarget) {
+        if (committed) return problem("profile already committed; use --resume", EPERM);
+        if (!m.copy.active) return problem("no copy manifest for retarget", ENOTSUP);
+        if (!request.name.empty() && request.name != m.name) return problem(request.name, EINVAL);
+    }
     // A v1 staged image only changed its primary key. Never reinterpret it
     // using new migration rules during recovery.
     if (!committed && !m.legacy) {
@@ -459,23 +467,24 @@ bool migrate(const string &home, const string &config, int dir, const string &jo
         if (!profile.assign(paths, home)) return false;
     }
 
-    const auto src = parent_of(m.from), dst = parent_of(m.to);
+    const auto src = parent_of(m.from), dst = parent_of(request.retarget ? request.path : m.to);
     constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     Descriptor root{open(home.c_str(), flags)}, left{open(src.c_str(), flags)}, right{open(dst.c_str(), flags)};
-    auto bind = [&](const string &path, int fd, file_version_t &id) {
+    auto bind = [&](const string &path, int fd, file_version_t &id, bool fresh = false) {
         if (int rc = directory(path, false, path == home || path == config)) return problem(path, rc);
         file_version_t live{};
         if (fd < 0 || fversion(fd, &live)) return problem(path, fd < 0 ? ENOENT : errno);
-        if (request.move) id = live;
+        if (request.move || fresh) id = live;
         return same(id, live, false) || problem(path + " replaced", EAGAIN);
     };
+    const auto priorParent = m.targetParent;
     if (!bind(home, root.fd, m.account) || !bind(config, dir, m.configDir) ||
-        !bind(src, left.fd, m.sourceParent) || !bind(dst, right.fd, m.targetParent)) return false;
-    if (m.sourceParent.filesystem != m.targetParent.filesystem) {
+        !bind(src, left.fd, m.sourceParent) || !bind(dst, right.fd, m.targetParent, request.retarget)) return false;
+    if (m.sourceParent.filesystem != m.targetParent.filesystem || !m.copy.retired.empty() || request.retarget) {
         if (!request.move && !m.copy.active) return problem(journal, EINVAL);
         if (flock(root.fd, LOCK_EX | LOCK_NB)) return problem(journal, errno);
         return migrate_copy(m, request, profile, record, home, config, journal, root.fd, dir,
-                            left.fd, right.fd, committed);
+                            left.fd, right.fd, committed, priorParent);
     }
     if (m.copy.active) return problem(journal, EINVAL);
 
@@ -618,7 +627,7 @@ bool initialize(const string &home, const string &config, const Request &request
     }
     if (!read_settings(config + "/user-dirs.conf", options)) return false;
     bool disabled = !strcasecmp(options["enabled"].c_str(), "false") || options["enabled"] == "0";
-    const bool migration = request.move || request.resume || request.rollback;
+    const bool migration = request.move || request.retarget || request.resume || request.rollback;
     if (disabled && !request.inspect && !request.rollback)
         return (!migration && request.name.empty()) || problem("updates disabled by user-dirs.conf", EPERM);
     if (!migration && !request.inspect && journal.size() < 256) {
@@ -711,6 +720,19 @@ int main(int argc, char **argv) {
         else if (argc == 2 && !strcmp(argv[1], "--force")) request.force = true;
         else if (argc == 2 && !strcmp(argv[1], "--resume")) request.resume = true;
         else if (argc == 2 && !strcmp(argv[1], "--rollback")) request.rollback = true;
+        else if (argc >= 3 && (!strcmp(argv[1], "--retarget") ||
+                 ((!strcmp(argv[1], "--dry-run") || !strcmp(argv[1], "--preview")) && !strcmp(argv[2], "--retarget")))) {
+            int first = !strcmp(argv[1], "--retarget") ? 2 : 3;
+            if (first == 2 && !strcmp(argv[first], "--dry-run")) ++first;
+            request.retarget = true;
+            request.preview = first == 3;
+            if (argc - first == 2) {
+                request.name = argv[first++];
+                syntax = !name_ok(request.name);
+            }
+            syntax = syntax || argc - first != 1 || !absolute(argv[first]);
+            if (!syntax) request.path = strip_slash(argv[first]);
+        }
         else if ((argc == 4 && !strcmp(argv[1], "--move")) ||
                  (argc == 5 && (!strcmp(argv[1], "--dry-run") || !strcmp(argv[1], "--preview")) &&
                   !strcmp(argv[2], "--move"))) {
@@ -728,11 +750,12 @@ int main(int argc, char **argv) {
     }
     if (help || syntax) {
         fprintf(help ? stdout : stderr, "Usage: %s%s\n", tool,
-                paths ? " [--get-backend] [--] PATH..." : update ? " [--inspect | --force | --set NAME ABSOLUTE_PATH | [[--tsv] --dry-run] --move NAME ABSOLUTE_PATH | [--tsv] --status | --resume | --rollback]" : " NAME");
+                paths ? " [--get-backend] [--] PATH..." : update ? " [--inspect | --force | --set NAME ABSOLUTE_PATH | [[--tsv] --dry-run] --move NAME ABSOLUTE_PATH | [[--tsv] --dry-run] --retarget [NAME] ABSOLUTE_PATH | [--tsv] --status | --resume | --rollback]" : " NAME");
         if (help && update) puts("  --inspect, --list  Show locations and their state without writing\n"
                                  "  --force            Also recreate missing custom directories under HOME\n"
                                  "  --set NAME PATH    Set one location without moving files; HOME disables it\n"
                                  "  --move NAME PATH   Move to an unused path, verifying copies across volumes\n"
+                                 "  --retarget [NAME] PATH  Redirect a pending unpublished copy; run --resume to finish\n"
                                  "  --dry-run, --preview  List assignments and cross-volume resource needs without writing\n"
                                  "  --status           Inspect a pending move (idle, prepared, moved, committed or conflict)\n"
                                  "  --tsv              Preview/status records: state TAB PHASE [TAB NAME], then change TAB NAME TAB OLD TAB NEW\n"
