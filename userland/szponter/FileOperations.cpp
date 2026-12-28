@@ -1056,7 +1056,8 @@ bool rename_only(const TransferPlan &plan, bool moving) {
 Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &source, bool moving,
                      bool measure = false, bool synchronization = false, VolumeBudget *group = nullptr) {
     const auto &parent = plan.destination_parent;
-    if (rename_only(plan, moving)) return ok(); // Guarded rename, no staging.
+    const bool rename = rename_only(plan, moving);
+    if (rename && !group) return ok(); // Collections also display zero-cost volumes.
     struct statvfs stats{};
     // statvfs has no type field. Ext2 allocates a block for '.' and '..';
     // memory-backed mounts instead report a shared pool of free pages.
@@ -1097,6 +1098,7 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     c.free_nodes = stats.f_favail;
     bool shortage = false;
     for (const auto &step : plan.steps) {
+        if (rename) break;
         if (step.done || step.skipped || step.folder.filesystem) continue;
         if ((!p.log && !group) || moving) files.clear();
         // New Ext2 directories start with '.' and '..'. Account for name
@@ -1187,7 +1189,9 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     if (shortage || c.node_shortage) c.state = SpaceState::Shortage;
     else if (c.state != SpaceState::Unavailable) c.state = SpaceState::Estimate;
     show_capacity(p, c);
-    return c.state == SpaceState::Shortage ? fail(ENOSPC, "before staging") : ok();
+    // A collection is admitted against the final sample and the peak of
+    // the entire selected stream, not a shortage observed mid-scan.
+    return !group && c.state == SpaceState::Shortage ? fail(ENOSPC, "before staging") : ok();
 }
 
 // Keep the snapshot private to the worker. The UI receives an immutable

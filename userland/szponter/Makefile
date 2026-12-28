@@ -22,6 +22,14 @@ CXXFLAGS_SZPONTER := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 
 all: $(TARGET_BIN) $(SYMLINK_BIN)
 
+# Standalone builds bypass the top-level sysroot phase. Refresh the exported
+# declarations and their runtime together before compiling against them.
+ifeq ($(MAKELEVEL),0)
+$(SYSROOT_STAMP): $(shell find $(ROOT_DIR)/libc/include $(ROOT_DIR)/libc/src $(ROOT_DIR)/kernel/include/uapi -type f) $(ROOT_DIR)/libc/Makefile
+	@$(MAKE) -C $(ROOT_DIR)/libc sysroot
+$(OBJS): $(SYSROOT_STAMP)
+endif
+
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@
 

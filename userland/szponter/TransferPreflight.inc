@@ -43,6 +43,7 @@ Result transfer_access(Progress &p, const LogItem &item, bool moving) {
 Result plan_collection(Progress &p, Request &request, TransferLog &log, bool recovering) {
     const bool approved = !request.planned.empty();
     const bool moving = request.operation == Operation::Move;
+    if (!request.held.empty() && request.held.size() != request.sources.size()) return fail(EINVAL, "invalid root selection");
     if (approved && request.planned.size() != request.sources.size()) return fail(EINVAL, "invalid transfer plan");
     std::set<std::string> paths;
     std::map<std::string, int> unavailable;
@@ -73,9 +74,10 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
             if (!record->plan) return fail(EINVAL, "missing transfer snapshot");
         }
         auto &plan = *record->plan;
+        const bool held = !request.held.empty() && request.held[i];
         if (approved && plan.deferred) {
             ++result.deferred;
-            result.report.push_back("Deferred: " + encode_path(source.path));
+            result.report.push_back("[ ] Deferred: " + encode_path(source.path));
             continue;
         }
         bool deferrable = !approved && !recovering && request.operation != Operation::Duplicate;
@@ -108,6 +110,14 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
             }
             if (plan.tree.empty() || !same(plan.tree.front().source, source.version) ||
                 !same_object(plan.destination_parent.version, request.directory)) return fail(EAGAIN, "snapshot changed");
+            // Keep the full snapshot, but no decisions about names or
+            // replacements. Recovery resolves those against live targets.
+            if (held) {
+                if (approved || !fits(target)) return fail(EINVAL, "invalid deferred target");
+                plan.deferred = ENOSPC;
+                ++result.deferred;
+                return ok();
+            }
             if (approved || recovering) {
                 Source parent;
                 auto r = pin_parent(source.path, parent, plan.source_parent.version);
@@ -183,7 +193,9 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
             }
             auto access = transfer_access(p, *record, moving);
             if (!access.ok) return access;
-            if (rename_only(plan, moving)) return ok();
+            // A race during sparse measurement can leave a partial link or
+            // replacement balance. Never admit another root on that basis.
+            deferrable = false;
             auto &budget = volumes[plan.destination_parent.version.filesystem];
             return plan_capacity(p, plan, source.path, moving, true, false, &budget);
         };
@@ -202,20 +214,25 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                 result.error = r.error;
                 result.conflict = r.conflict;
             }
-            status = r.error == ENOSPC && p.capacity.state == SpaceState::Shortage ?
-                (p.capacity.node_shortage ? "Insufficient inodes" : "Insufficient blocks") : r.detail;
-        } else if (record->skipped) status = "Skip";
+            status = r.detail;
+        } else if (held) status = "Pending in Undo history";
+        else if (record->skipped) status = "Skip";
         else if (rename_only(plan, moving)) status = "Rename · no staging";
         else {
             status = plan.steps.front().folder.filesystem ? "Merge" : plan.steps.front().replace.filesystem ?
                 "Replace" : plan.steps.front().naming == Naming::Alternate ? "Keep both" : moving ? "Move" : "Copy";
             status += " · " + std::to_string(plan.tree.size()) + " entries";
         }
-        result.report.push_back(status + ": " + encode_path(source.path));
+        result.report.push_back(std::string(held ? "[ ] " : plan.deferred || record->skipped ? "[-] " : "[x] ") +
+                                status + ": " + encode_path(source.path));
     }
     p.item = 0;
     for (const auto &[fs, volume] : volumes) {
         const auto &c = volume.peak;
+        if (c.state == SpaceState::Shortage && result.ok) {
+            result.ok = false;
+            result.error = ENOSPC;
+        }
         if (result.capacity.state != SpaceState::Shortage) result.capacity = c;
         auto usage = [](bool known, size_t needed, size_t free) {
             if (!known) return std::string("unknown");
@@ -230,19 +247,26 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
     })) {
         result.ok = false;
         result.error = EACCES;
+        result.detail = "Select at least one available root";
+        return result;
     }
-    result.detail = !result.ok ? "Transfer blocked · review sources" : result.deferred ?
+    result.detail = result.error == ENOSPC ? (request.sources.size() > 1 ? "Insufficient space · toggle roots to fit" : "Insufficient space") :
+        !result.ok ? "Transfer blocked · review sources" : result.deferred ?
         "Leave " + std::to_string(result.deferred) + " pending in Undo history?" : "Review transfer";
     return result;
 }
 
 Result collection_review(Request &request, TransferLog &log, Result r) {
     if (r.error == ECANCELED) return cancelled();
-    if (r.report.empty()) {
+    if (r.report.size() < request.sources.size()) {
         r.report.push_back(r.detail);
         for (const auto &source : request.sources) r.report.push_back(encode_path(source.path));
     }
     r.report.insert(r.report.begin(), "Destination: " + encode_path(request.destination));
+    if (request.sources.size() > 1) {
+        if (request.held.empty()) request.held.resize(request.sources.size());
+        r.report.insert(r.report.begin() + 1, "Enter or double-click a root to toggle and recalculate. Unchecked roots stay pending.");
+    }
     request.planned.clear();
     if (r.ok) for (auto &item : log.items) request.planned.push_back(std::move(item.plan));
     request.can_redirect = true;

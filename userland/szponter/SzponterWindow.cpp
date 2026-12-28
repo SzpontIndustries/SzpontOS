@@ -387,6 +387,7 @@ public:
         rows->on_activated.connect([this](int row) {
             if (pending.comparison) return toggle_change();
             if (row < 0 || size_t(row) >= line_numbers.size()) return;
+            if (reviewing && !pending.held.empty()) return discard->on_click();
             auto index = line_numbers[row] - 1;
             if (index >= pending.pending_transfers.size()) return;
             auto &choice = pending.pending_transfers[index];
@@ -2021,12 +2022,12 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             if (row < 0 || size_t(row) >= report_->line_numbers.size() || job.sources.size() <= 1) return;
             auto index = report_->line_numbers[row] - (report_->lines.size() - job.sources.size());
             if (index >= job.sources.size()) {
-                report_->summary = "Select a source row to exclude";
+                report_->summary = "Select a source row to toggle";
                 return update();
             }
-            job.protected_sources.push_back(job.sources[index].path);
-            job.sources.erase(job.sources.begin() + index);
-            if (!job.source_parents.empty()) job.source_parents.erase(job.source_parents.begin() + index);
+            if (index >= job.held.size()) return;
+            job.held[index] = !job.held[index];
+            job.review_focus = index;
             return report_->recalculate->on_click();
         }
         if (report_->pending.operation == Operation::FindLinks) return hard_link_action(true);
@@ -6476,12 +6477,12 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     }
     if (report_->reviewing) {
         report_->done->set_text("Cancel");
-        report_->retry->set_text(!result.ok ? "Recalculate" : result.deferred ? "Run available only" : "Confirm transfer");
+        report_->retry->set_text(!result.ok ? "Recalculate" : result.deferred ? "Confirm subset" : "Confirm transfer");
         report_->recalculate->set_enabled(true);
         report_->retry->set_visible(true);
         report_->recalculate->set_visible(result.ok);
-        report_->discard->set_text("Exclude selected");
-        report_->discard->set_visible(!result.deferred && report_->pending.sources.size() > 1);
+        report_->discard->set_text("Toggle root");
+        report_->discard->set_visible(report_->pending.sources.size() > 1);
         report_->folder->set_visible(true);
         report_->redirect->set_visible(true);
     }
@@ -6514,7 +6515,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->arrange({0, 0, width(), height()});
     if (report_->reviewing) {
         auto &numbers = report_->line_numbers;
-        auto first = report_->lines.size() - report_->pending.sources.size();
+        auto first = report_->lines.size() - report_->pending.sources.size() + report_->pending.review_focus;
         report_->rows->set_selected(int(std::lower_bound(numbers.begin(), numbers.end(), first) - numbers.begin()));
     }
     if (history || report_->pending.operation == Operation::FindLinks) report_->rows->set_selected(0);

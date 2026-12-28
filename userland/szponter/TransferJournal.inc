@@ -771,7 +771,8 @@ Result recovery_report(TransferLog &log, Result r) {
             row.changed = row.replacement || !row.changed_leaves.empty();
             if (row.replacement) row.source.version = row.replacement->tree.front().source;
             for (const auto &leaf : row.changed_leaves) r.report.push_back("Changed: " + encode_path(leaf.path));
-            if (row.issue.empty() && plan.deferred) row.issue = strerror(plan.deferred);
+            if (row.issue.empty() && plan.deferred) row.issue = plan.deferred == ENOSPC ?
+                "Deferred by selection" : strerror(plan.deferred);
             r.pending_transfers.push_back(std::move(row));
         }
         r.report.push_back(encode_path(item.source.path) + " → " + encode_path(item.target));
@@ -995,6 +996,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
     // Failed writes (including late fsync errors) leave the last on-disk
     // envelope authoritative. Never follow them with a speculative save.
     if (log.error || r.sync_failed || r.cleanup_failed || (r.error && (r.published || r.error != EEXIST)) || pending()) {
+        const bool subset = r.ok && !recovering && std::any_of(request.held.begin(), request.held.end(), [](bool held) { return held; });
         if (!recovering && !log.batch && !r.published && r.error == EEXIST && !r.cleanup_failed && !log.error &&
             (!log.project || !log.items.front().plan->steps.front().ready)) {
             auto saved = promote(log, true);
@@ -1004,7 +1006,11 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
         if (log.error || r.sync_failed || r.cleanup_failed) r.remaining.reset();
         if (log.error) { r.error = log.error; r.detail = "Transfer checkpoint failed: " + std::string(strerror(log.error)); }
         r.ok = false;
-        if (!log.error && !r.remaining && !r.cleanup_failed) return recovery_report(log, std::move(r));
+        if (!log.error && !r.remaining && !r.cleanup_failed) {
+            auto report = recovery_report(log, std::move(r));
+            if (subset) report.detail = "Subset complete · pending in Undo history: " + std::to_string(report.pending_transfers.size());
+            return report;
+        }
         r.report.push_back("Open Undo history to review the interrupted transfer.");
         return r;
     }
