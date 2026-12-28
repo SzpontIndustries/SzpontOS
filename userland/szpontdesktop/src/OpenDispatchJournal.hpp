@@ -69,6 +69,7 @@ public:
 
     // Outside the v1 delivery result range. One frame commits the entire edit.
     static constexpr unsigned long correction = 4, correction_version = 1;
+    bool current() const { return attached(); }
     bool aliases(const file_version_t &file) const { return DocumentLaunch::same_object(held, file); }
     OpenDispatchJournal() = default;
     OpenDispatchJournal(const OpenDispatchJournal &) = delete;

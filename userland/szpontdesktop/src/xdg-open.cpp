@@ -71,7 +71,7 @@ constexpr const char *usage =
     "  --relocate-base=DIR    With --review-report, preview a new root without writing or launching.\n"
     "                         With --retry-report, save and retry matching records under DIR.\n"
     "                         Rooted reports only; no links in records. Copies require explicit approval.\n"
-    "  --index=N[,N...]       Restrict retry or export to original 1-based indices (repeatable)\n"
+    "  --index=N[,N...]       Restrict resume, retry or export to original 1-based indices (repeatable)\n"
     "  --report-version=HEX   Require the reviewed report revision for retry\n"
     "  --accept-changed       Approve changed documents or directories for indexed retries or repairs\n"
     "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
@@ -101,7 +101,9 @@ constexpr const char *usage =
     "  --remember   Save --choose or --app selections for this account\n"
     "               Review or undo saved choices and resets with xdg-mime history / undo\n"
     "  --state=FILE Create a new dispatch journal instead of --remaining0; only selected paths can resume\n"
-    "  --resume=FILE Resume pending journal groups (unknown results require --retry-unknown)\n"
+    "  --resume=FILE [--index=N[,N...]] [--review] [--retry-unknown]\n"
+    "               Resume pending records in journal order. Review narrows the indexed selection;\n"
+    "               use i for individual positions. Unselected records remain pending.\n"
     "  --review-state=FILE Show every journal record, saved text position and result\n"
     "    --relocate-base=DIR  Preview pending records beneath a new base (rooted journals only)\n"
     "    --index=N --replace-with=PATH  Preview one literal replacement (any journal)\n"
@@ -330,8 +332,8 @@ struct Options {
         if (replacement && (!correction || failures.relocate || failures.indices.size() != 1)) return false;
         if (apply && !correction) return false;
         if (failures.relocate && !failures.retry && !failures.inspect && !correction) return false;
-        if ((!failures.indices.empty() && !failures.retry && !correction && !export_pending) ||
-            (failures.accept && failures.indices.empty())) return false;
+        if ((!failures.indices.empty() && !resume && !failures.retry && !correction && !export_pending) ||
+            (failures.accept && (resume || failures.indices.empty()))) return false;
         if (failures.name) {
             if (remaining0 || remember || position.line || position.column ||
                 (mode != Mode::Open && mode != Mode::App && mode != Mode::Choose)) return false;
@@ -340,7 +342,7 @@ struct Options {
                        (mode == Mode::Open || (failures.retry && mode == Mode::App));
         }
         if (resume || review_state || discard)
-            return operands.empty() && !files0_from && !base_directory && !remaining0 && !review && !folder &&
+            return operands.empty() && !files0_from && !base_directory && !remaining0 && (!review || resume) && !folder &&
                    !remember && !position.line && !position.column && mode == Mode::Open;
         if (state && (remaining0 || (mode != Mode::Open && mode != Mode::Choose && mode != Mode::App))) return false;
         if (base_directory && (!files0_from || clipboard)) return false;
@@ -688,6 +690,7 @@ int choose(int tty, const std::string &mime, Handler &handler) {
 
 struct Review {
     int tty{-1};
+    bool resuming{};
     size_t errors{}, duplicates{}, missing{};
     int failure{};
     std::set<std::string> paths;
@@ -709,6 +712,8 @@ struct Review {
             if (doc.position.line)
                 label = "#" + std::to_string(doc.input_index + 1) + " +" + std::to_string(doc.position.line) +
                         ":" + std::to_string(doc.position.column) + "  " + label;
+            else if (resuming) label = "#" + std::to_string(doc.input_index + 1) + "  " + label;
+            if (resuming && !doc.position.encoding.empty()) label += " [" + doc.position.encoding + "]";
             if (doc.grep ? !doc.grep->inspect(doc.grep_index, filter, label) : label.find(filter) == std::string::npos)
                 continue;
             matched = true;
@@ -1500,6 +1505,10 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                     continue;
                 }
                 if (!error && !dispatch.matches(batch, terminal)) error = Conflict;
+                if (!error && (options.state || options.resume) && !dispatch.journal.current()) {
+                    fputs("xdg-open: dispatch journal changed; dispatch stopped\n", stderr);
+                    return launched ? PartialLaunch : Conflict;
+                }
                 if (!error && report.name && !report.attached()) {
                     fputs("xdg-open: collection report changed; dispatch stopped\n", stderr);
                     return launched ? PartialLaunch : Conflict;

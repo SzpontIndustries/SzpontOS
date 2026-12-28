@@ -293,6 +293,48 @@ struct Dispatch {
         return true;
     }
 
+    int review_pending(Review &review, std::vector<Batch> &saved) const {
+        // Review across Exec size boundaries, but never let one approval cover
+        // both ordinary retries and potentially duplicate deliveries.
+        struct Selection {
+            std::vector<std::string> types;
+            std::map<std::string, Handler> handlers;
+            std::vector<OpenDocument> documents;
+        };
+        Selection pending, uncertain;
+        std::vector<OpenDocument *> original(items.size());
+        for (auto &batch : saved) for (auto &doc : batch.documents) {
+            auto &selection = items[doc.input_index].result == Unknown ? uncertain : pending;
+            auto &handler = selection.handlers[doc.mime];
+            if (!handler.count) {
+                handler.app = batch.handler->app;
+                selection.types.push_back(doc.mime);
+            } else if (Handler::key(handler.app) != Handler::key(batch.handler->app)) return Conflict;
+            ++handler.count;
+            original[doc.input_index] = &doc;
+            selection.documents.push_back(std::move(doc));
+        }
+        if (pending.documents.empty() && uncertain.documents.empty()) return 0;
+        if (!review.connect()) return AssociationError;
+        review.resuming = true;
+        for (auto *selection : {&pending, &uncertain}) {
+            if (selection->documents.empty()) continue;
+            if (selection == &uncertain && dprintf(review.tty,
+                "Unknown deliveries: retrying these records may open duplicates.\n") < 0) return AssociationError;
+            if (int error = review.confirm(selection->types, selection->handlers, selection->documents, false)) {
+                if (error == Cancelled) fputs("xdg-open: cancelled\n", stderr);
+                return error;
+            }
+            // Restore plan order, not prompt order. Even identical paths can
+            // identify different positions in the same editor tab.
+            for (auto &doc : selection->documents) {
+                doc.selected = doc.selected || selection->handlers.at(doc.mime).selected;
+                *original[doc.input_index] = std::move(doc);
+            }
+        }
+        return 0;
+    }
+
     int restore(Options &options, std::vector<Batch> &batches, Review &review, const std::string &terminal) {
         auto name = options.resume ? options.resume : options.discard ? options.discard : options.review_state;
         std::vector<Batch> saved;
@@ -323,21 +365,24 @@ struct Dispatch {
         }
         if (options.export_pending) return export_pending(options, saved, source);
         if (options.replacement || options.failures.relocate) return relocate(options, saved, terminal);
+        const auto &indices = options.failures.indices;
+        if (!indices.empty() && *indices.rbegin() > items.size()) {
+            fputs("xdg-open: index outside dispatch journal\n", stderr);
+            return Usage;
+        }
+        auto requested = [&](size_t index) { return indices.empty() || indices.count(index + 1); };
         file_version_t now{};
         bool base_ok = base.empty() || (options.root.prepare(base.c_str()) &&
             options.root.join(".") == canonical + (canonical == "/" ? "." : "/.") &&
             !szpont_lversion(canonical.c_str(), &now) && DocumentLaunch::same_object(identity, now));
-        if (!base_ok && std::any_of(items.begin(), items.end(), [](const Item &item) {
-            return item.group && item.result != Confirmed && item.destination.empty();
-        })) fputs("xdg-open: collection base changed or unavailable\n", stderr);
+        bool warned_base = false;
         std::vector<std::string> status(items.size(), "skipped");
         PositionInterpretations interpretations;
-        for (const auto &batch : saved) for (const auto &doc : batch.documents)
+        if (options.review_state) for (const auto &batch : saved) for (const auto &doc : batch.documents)
             if (items[doc.input_index].result != Confirmed) interpretations.add(doc);
         Candidates candidates;
         for (size_t i = 0; i < saved.size(); ++i) {
             auto &batch = saved[i];
-            auto &handler = groups[i].handler;
             // A multi-file Exec may span several associations. An obsolete
             // default for one type must not suppress other eligible types.
             std::map<std::string, bool> checked;
@@ -346,22 +391,21 @@ struct Dispatch {
                 if (fresh) entry->second = eligible(groups[i], batch.documents.size(), doc, options, terminal, candidates);
                 return entry->second;
             };
-            size_t previous = 0;
-            OpenPositionBatch budget;
+            std::vector<OpenDocument> ready;
             for (auto &doc : batch.documents) {
+                if (!requested(doc.input_index)) continue;
                 const auto &item = items[doc.input_index];
                 auto &label = status[doc.input_index];
                 if (item.result == Confirmed) { label = "confirmed"; continue; }
                 if (interpretations.conflicting(doc)) {
                     label = "conflicting-encodings";
-                    if (options.resume) fprintf(stderr, "xdg-open: conflicting encodings for %s; review matches again\n",
-                                                printable(doc.path).c_str());
                     review.failure = Conflict;
                     continue;
                 }
                 bool unknown = item.result == Unknown;
                 if (unknown && options.resume && !options.retry_unknown) {
-                    fprintf(stderr, "xdg-open: unknown result for %s; use --retry-unknown to repeat\n", printable(doc.path).c_str());
+                    fprintf(stderr, "xdg-open: unknown result for #%zu %s; use --retry-unknown to repeat\n",
+                            doc.input_index + 1, printable(doc.path).c_str());
                     review.failure = Conflict;
                     continue;
                 }
@@ -372,6 +416,10 @@ struct Dispatch {
                     located = (!fresh || it->second.prepare(item.destination.c_str(), true)) &&
                         doc.root->path() == item.destination && DocumentLaunch::same_object(item.root, doc.root->version());
                 } else if (!base.empty()) {
+                    if (!base_ok && !warned_base) {
+                        fputs("xdg-open: collection base changed or unavailable\n", stderr);
+                        warned_base = true;
+                    }
                     const auto &record = options.operands[doc.input_index];
                     located = base_ok && options.root.valid_record(record) && options.root.join(record) == doc.operand &&
                               options.root.contains(doc.path);
@@ -380,19 +428,14 @@ struct Dispatch {
                 label = unknown ? "unknown" : item.result == Failed ? "failed" : "unsent";
                 if (!current || !available(doc)) {
                     label += !current ? ":stale" : ":stale-application";
+                    if (options.resume) fprintf(stderr, "xdg-open: skipping #%zu (%s): %s\n", doc.input_index + 1,
+                                                label.c_str(), printable(doc.path).c_str());
                     review.failure = Conflict;
                     continue;
                 }
-                if (!options.resume) continue;
-                // A correction may lengthen paths or turn aliases into distinct
-                // tabs. Repartition before writing an intent for the new run.
-                bool split = previous != item.attempt || batches.empty() || batches.back().handler != &handler ||
-                    (doc.folder && !DocumentLaunch::same_object(doc.directory, batches.back().documents.front().directory));
-                if (doc.position.line && batch.documents.size() > 1 && !fit_position(budget, doc, split)) return DocumentError;
-                if (split) batches.push_back({&handler, {}});
-                previous = item.attempt;
-                batches.back().documents.push_back(std::move(doc));
+                if (options.resume) ready.push_back(std::move(doc));
             }
+            if (options.resume) batch.documents = std::move(ready);
         }
         if (options.review_state) {
             if (!base.empty()) printf("base\t%s\t%s\n", printable(base).c_str(), base_ok ? "current" : "stale");
@@ -407,6 +450,32 @@ struct Dispatch {
                 putchar('\n');
             }
             return fflush(stdout) ? DocumentError : 0;
+        }
+        if (options.review) {
+            if (int error = review_pending(review, saved)) return error;
+        }
+        for (const auto &batch : saved) for (const auto &doc : batch.documents)
+            if (!options.review || doc.selected) interpretations.add(doc);
+        for (auto &batch : saved) {
+            size_t previous = 0;
+            OpenPositionBatch budget;
+            for (auto &doc : batch.documents) {
+                if (options.review && !doc.selected) continue;
+                if (interpretations.conflicting(doc)) {
+                    fprintf(stderr, "xdg-open: conflicting encodings for %s; review matches again\n", printable(doc.path).c_str());
+                    review.failure = Conflict;
+                    continue;
+                }
+                const auto &item = items[doc.input_index];
+                // A correction may lengthen paths or turn aliases into distinct
+                // tabs. Repartition before writing an intent for the new run.
+                bool split = previous != item.attempt || batches.empty() || batches.back().handler != batch.handler ||
+                    (doc.folder && !DocumentLaunch::same_object(doc.directory, batches.back().documents.front().directory));
+                if (doc.position.line && batch.documents.size() > 1 && !fit_position(budget, doc, split)) return DocumentError;
+                if (split) batches.push_back({batch.handler, {}});
+                previous = item.attempt;
+                batches.back().documents.push_back(std::move(doc));
+            }
         }
         options.review = true; // skip stale guards without re-approving their replacements
         return 0;
