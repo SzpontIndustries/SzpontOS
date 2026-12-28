@@ -46,6 +46,7 @@ constexpr char private_files[] = "application/x-szponter-file-v1";
 constexpr char search_cut[] = "application/x-szponter-search-cut-v1";
 constexpr char gnome_files[] = "x-special/gnome-copied-files";
 constexpr char uri_list[] = "text/uri-list";
+constexpr char project_manifest_name[] = "manifest.svproject";
 
 using DirectoryBookmarks::valid_bookmark;
 using BookmarkOperation = DirectoryBookmarks::Job::Operation;
@@ -2115,6 +2116,9 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (selected_item(item)) open_item(item);
         else open_selection(false);
     });
+    browse_project_.on_click.connect([this] { act_on_project(ProjectAction::Browse); });
+    open_project_.on_click.connect([this] { act_on_project(ProjectAction::Open); });
+    import_project_.on_click.connect([this] { act_on_project(ProjectAction::Import); });
     inspect_.on_click.connect([this] { show_properties(); });
     properties_->done->on_click.connect([this] { dismiss_properties(); });
     properties_->links->on_click.connect([this] { find_hard_links(); });
@@ -5248,6 +5252,84 @@ void SzponterWindow::apply_link(FileOperations::Request repair, bool open) {
     });
 }
 
+std::optional<SzponterWindow::ViewProject> SzponterWindow::inspect_project(const FileItem &item) const {
+    if (item.is_symlink || !item.version.filesystem || !item.parent.filesystem) return {};
+    const bool directory = S_ISDIR(item.mode);
+    if (!directory && (!S_ISREG(item.mode) || item.name != project_manifest_name)) return {};
+
+    const auto parent = DocumentManifest::folder(item.full_path);
+    ViewProject project{directory ? item.full_path : parent};
+    if (protected_path(project.folder)) return {};
+    const auto path = (project.folder == "/" ? project.folder : project.folder + '/') + project_manifest_name;
+
+    int dir = open(project.folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return {};
+    struct stat st{};
+    int fd = -1;
+    if (!fversion(dir, &project.directory) && same_object(project.directory, directory ? item.version : item.parent) &&
+        !fstatat(dir, project_manifest_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode))
+        fd = openat(dir, project_manifest_name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
+    if (fd < 0) {
+        ::close(dir);
+        return {};
+    }
+
+    // Recognize the marker only. SzpontView checks the checksum, records and images.
+    char magic[4];
+    size_t size = 0;
+    bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 10 &&
+                 !fversion(fd, &project.manifest) && project.manifest.filesystem &&
+                 (directory || same_version(item.version, project.manifest));
+    while (valid && size < sizeof magic) {
+        auto n = read(fd, magic + size, sizeof magic - size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) valid = false;
+        else size += n;
+    }
+    file_version_t now{};
+    valid = valid && !memcmp(magic, "SVJ1", sizeof magic) &&
+            !fversion(fd, &now) && same_version(project.manifest, now) &&
+            !szpont_lversion(path.c_str(), &now) && same_version(project.manifest, now) &&
+            !fversion(dir, &now) && same_version(project.directory, now) &&
+            !szpont_lversion(project.folder.c_str(), &now) && same_version(project.directory, now) &&
+            (!directory || directory_matches(parent, item.parent));
+    ::close(fd);
+    ::close(dir);
+    if (!valid) return {};
+    return project;
+}
+
+void SzponterWindow::act_on_project(ProjectAction action) {
+    auto expected = std::exchange(menu_project_, std::nullopt);
+    if (!expected || closing_ || request_ || editing_name() || in_trash()) return;
+
+    FileItem item;
+    auto project = selected_item(item) && current_directory() ? inspect_project(item) : std::nullopt;
+    if (!project || project->folder != expected->folder ||
+        !same_version(project->directory, expected->directory) || !same_version(project->manifest, expected->manifest)) {
+        if (recursive_) load_directory(current_path_, Route::Refresh);
+        else schedule_scan();
+        return paste_status(tr("Project folder or manifest changed. Reopen the menu to check again.",
+                               "Katalog projektu lub manifest się zmienił. Otwórz menu, aby sprawdzić ponownie."));
+    }
+
+    if (action == ProjectAction::Browse) {
+        load_directory(project->folder, Route::Open, -1, project_manifest_name);
+        if (request_) {
+            request_->identity = project->directory;
+            request_->opened = true;
+        }
+        return;
+    }
+    cancel_open();
+    using App = SzpontDesktop::XdgApp;
+    const char *option = action == ProjectAction::Import ? "--import-project" : "--open-project";
+    if (App::launch_command({"/usr/bin/szpontview", option, project->folder}, {}, App::LaunchMode::Detached) < 0)
+        return paste_status(std::string(tr("Could not start SzpontView: ", "Nie można uruchomić SzpontView: ")) + error_text(errno));
+    error_.clear();
+    update(status_);
+}
+
 void SzponterWindow::open_item(const FileItem &item) {
     if (request_ || executor_.creating() || pending_created_.filesystem) return;
     if (in_trash()) return prompt_trash_action(false);
@@ -7365,6 +7447,8 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
     if (editing_name() || request_ || menu_->is_visible()) return;
     hint_->hide();
     selection_state();
+    menu_project_.reset();
+    open_action_.set_text(tr("Open  Enter", "Otwórz  Enter"));
     bool trash = in_trash(), writable_view = !recursive_ && !protected_path(current_path_);
     std::vector<Button *> actions;
     auto add = [&](Button *button) {
@@ -7374,11 +7458,15 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
     if (item) {
         if (!trash) {
             add(&open_action_);
-            add(open_with_btn_.get());
-            add(&terminal_tabs_);
-            if (selected_.size() == 2) add(&compare_action_);
             FileItem entry;
             if (selected_item(entry)) {
+                if (entry.type == FileType::Directory)
+                    open_action_.set_text(tr("Browse folder  Enter", "Przeglądaj katalog  Enter"));
+                if (current_directory() && (menu_project_ = inspect_project(entry))) {
+                    if (entry.type != FileType::Directory) add(&browse_project_);
+                    add(&open_project_);
+                    add(&import_project_);
+                }
                 if (entry.occurrences) add(&occurrences_action_);
                 create_link_.set_enabled(!executor_.active());
                 locate_target_.set_enabled(!executor_.active());
@@ -7386,6 +7474,9 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
                 if (entry.is_symlink) add(&locate_target_);
                 else if (writable_view && (S_ISDIR(entry.mode) || S_ISREG(entry.mode))) add(&create_link_);
             }
+            add(open_with_btn_.get());
+            add(&terminal_tabs_);
+            if (selected_.size() == 2) add(&compare_action_);
         } else if (context) add(restore_btn_.get());
         if (context) {
             add(copy_btn_.get());

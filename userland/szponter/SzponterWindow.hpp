@@ -251,6 +251,13 @@ private:
     size_t search_check_{};
     bool unavailable_{false}, dirty_{false};
     void open_item(const FileItem &item);
+    struct ViewProject {
+        std::string folder;
+        file_version_t directory{}, manifest{};
+    };
+    enum class ProjectAction { Browse, Open, Import };
+    std::optional<ViewProject> inspect_project(const FileItem &item) const;
+    void act_on_project(ProjectAction action);
     void open_windows(bool selected);
     void open_selection(bool choose, bool compare = false);
     struct OpenJob;
@@ -369,6 +376,7 @@ private:
     std::shared_ptr<ToolHint> hint_;
     std::shared_ptr<ActionMenu> menu_;
     std::map<std::string, file_version_t> menu_selection_;
+    std::optional<ViewProject> menu_project_;
     std::shared_ptr<ToolButton> back_, forward_, up_, refresh_, recursive_btn_, contents_btn_, case_btn_, reveal_btn_,
         new_folder_btn_, new_document_btn_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, trash_btn_, undo_btn_,
         restore_btn_, empty_btn_, mode_, sort_btn_, direction_btn_, more_, pin_, unpin_;
@@ -376,6 +384,9 @@ private:
     std::vector<SzpontUI::Rect> dividers_;
     SzpontUI::Rect places_title_;
     SzpontUI::Button open_action_{tr("Open  Enter", "Otwórz  Enter")}, inspect_{tr("Properties  Alt+Enter", "Właściwości  Alt+Enter")};
+    SzpontUI::Button browse_project_{tr("Browse folder", "Przeglądaj katalog")};
+    SzpontUI::Button open_project_{tr("Open project in SzpontView", "Otwórz projekt w SzpontView")};
+    SzpontUI::Button import_project_{tr("Import into SzpontView library", "Importuj do biblioteki SzpontView")};
     SzpontUI::Button create_link_{tr("Create symbolic link…", "Utwórz dowiązanie symboliczne…")}, locate_target_{tr("Show link target in folder", "Pokaż cel w katalogu")};
     SzpontUI::Button repair_selected_{tr("Repair selected links…", "Napraw zaznaczone dowiązania…")}, repair_tree_{tr("Repair links in folder…", "Napraw dowiązania w katalogu…")};
     std::shared_ptr<SzpontUI::Button> link_mode_{std::make_shared<SzpontUI::Button>(tr("Relative", "Względne"))};
