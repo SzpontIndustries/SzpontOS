@@ -3,6 +3,7 @@
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <string>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <map>
@@ -259,7 +260,8 @@ struct ConflictReview {
         unsigned long content{};
         uint32_t first[3]{}, last[3]{};
         Resolution choice{};
-        unsigned char reserved[7]{};
+        // Former RA padding. Zero means a legacy, exact-snapshot-only key.
+        std::array<unsigned char, 7> context{};
     };
     std::vector<Part> parts;
     size_t active{};
@@ -617,6 +619,7 @@ struct FileJob {
     std::unique_ptr<Document> previewed;
     std::unique_ptr<Document> reviewed;
     std::vector<ChangeFragment> fragments;
+    size_t restored_choices{};
     std::shared_ptr<const ConflictReview> review;
     bool closing_review{};
     std::optional<UnifiedPatch> patch;

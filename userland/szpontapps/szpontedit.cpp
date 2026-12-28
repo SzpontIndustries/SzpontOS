@@ -666,6 +666,8 @@ protected:
         else if (preview_) heading = (items[index_].selected ? "[x] " : "[ ] ") + heading +
             ui_text(" · selected: ") + std::to_string(selected_);
         if (job_->nano && !preview_) heading = ui_text("After nano · ") + heading;
+        if (!preview_ && job_->restored_choices && job_->overwrite_blocked.empty())
+            heading += ui_text(" — restored choices: ") + std::to_string(job_->restored_choices);
         if (pending_ && !preview_) heading += ui_text(" — unresolved: ") + std::to_string(pending_);
         if (!draft_status_.empty() && job_->overwrite_blocked.empty()) heading += " — " + render(draft_status_);
         if (job_->op == Operation::CompareDocument) {
@@ -3521,7 +3523,18 @@ private:
                 job->overwrite_blocked.empty() && std::all_of(job->fragments.begin(), job->fragments.end(),
                     [](const auto &part) { return part.resolution == Resolution::Automatic; }))
                 return merge_review(*job);
-            if (job->review && job->overwrite_blocked.empty()) review_->checkpoint(job->review);
+            if (job->overwrite_blocked.empty()) {
+                if (job->review) review_->checkpoint(job->review);
+                else if (conflict_) {
+                    // A subsequent write resolved the last conflict. Do not
+                    // replay its decisions if the old text reappears later.
+                    conflict_.reset();
+                    cancel_recovery();
+                    if (dirty()) publish();
+                    else retire_session();
+                    title();
+                }
+            }
             review_->present(std::move(job));
             break;
         case Operation::Open:
@@ -3571,6 +3584,28 @@ private:
                 }
                 bool stable = observed_ == job->inspection;
                 inspected(job->inspection);
+                // Wait out truncate/write sequences. Refresh only the disk
+                // panel, never a patch preview or a private nano transfer.
+                const auto *panel = review_->review();
+                if (job->nano && nano_watch_ && !nano_watch_->transfer && !nano_watch_->failed &&
+                    panel && panel->op == Operation::Compare && current(*panel) && review_->reload->is_enabled() &&
+                    panel->inspection == observed_ && panel->document.inspect().change == DiskChange::Unchanged) {
+                    // The final write is already on screen. Closing this panel
+                    // must not start a second comparison of the same image.
+                    stop_nano_watch();
+                    break;
+                }
+                if ((stable || job->nano) && panel && panel->op == Operation::Compare &&
+                    is_visible() && current(*panel) && !review_->preview() && !interactive_ &&
+                    !dialog_->is_visible() && !(picker_ && picker_->is_visible()) &&
+                    !review_->reload->is_enabled() && (observed_.change == DiskChange::Contents ||
+                    observed_.change == DiskChange::Replaced || observed_.change == DiskChange::Unchanged)) {
+                    const bool nano = nano_watch_ && !nano_watch_->transfer && !nano_watch_->failed &&
+                                      observed_.change != DiskChange::Unchanged;
+                    end_review();
+                    if (nano) nano_watch_->handled = observed_;
+                    return compare({}, nano);
+                }
                 if (nano_watch_) reconcile_nano(stable || job->nano);
             }
             break;

@@ -831,6 +831,7 @@ inline std::string_view tr(std::string_view text) {
         {"No text differences — check file identity and permissions.", "Brak różnic w tekście — sprawdź tożsamość i uprawnienia pliku."},
         {"Change ", "Zmiana "},
         {" — unresolved: ", " — nierozstrzygnięte: "},
+        {" — restored choices: ", " — przywrócone decyzje: "},
         {"No text differences", "Brak różnic w tekście"},
         {" — Source: ", " — Źródło: "},
         {"F3 / Shift+F3: change    Arrows / PgUp / PgDn: scroll    Esc: keep local", "F3 / Shift+F3: zmiana    Strzałki / PgUp / PgDn: przewiń    Esc: zachowaj lokalne"},
