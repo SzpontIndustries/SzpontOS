@@ -25,6 +25,7 @@ struct LauncherCollectionRecovery {
     enum class Change { Original, File, Project };
     struct Row {
         Report::Item item;
+        LauncherPositionReview position;
         DocumentLaunch::File candidate;
         file_version_t candidate_root{};
         std::string mime, suggestion, problem;
@@ -203,6 +204,7 @@ struct LauncherCollectionRecovery {
             for (size_t i = 0; i < report.items.size(); ++i) {
                 auto &row = rows.emplace_back();
                 row.item = report.items[i];
+                row.position.original = row.item.position;
                 auto &item = row.item;
                 if (item.path.empty()) item.path = encoded ? operands[i] : (base == "/" ? base : base + '/') + operands[i];
                 auto mime = item.mime.empty() ? XdgRegistry::document_type(item.path.substr(item.path.rfind('/') + 1)) : item.mime;
@@ -217,7 +219,7 @@ struct LauncherCollectionRecovery {
         std::string indices;
         preview = true;
         bool first = true;
-        LauncherPositionReview::Cache decoded;
+        LauncherPositionReview::Batch decoded;
         if (change != Change::Original && (target.empty() || target.front() != '/' || target.size() >= PATH_MAX)) return false;
         for (size_t i = 0; i < rows.size(); ++i) {
             auto &row = rows[i];
@@ -234,21 +236,23 @@ struct LauncherCollectionRecovery {
             XdgCli::Document doc("launcher");
             doc.approved = true;
             row.problem.clear();
+            if (!apply) row.position.result = {};
             row.changed = false;
             if ((fresh && !root.prepare(dir.c_str(), true)) || !root.snapshot(leaf, doc.path, doc.directory, doc.version, &doc.operand)) {
                 row.problem = shell_text("Missing, inaccessible or linked", "Brak, odmowa dostępu lub dowiązanie");
             } else {
                 doc.parent = doc.path.substr(0, std::max<size_t>(1, doc.path.rfind('/')));
                 auto expected = item.mime.empty() ? XdgRegistry::document_type(item.path.substr(item.path.rfind('/') + 1)) : item.mime;
-                bool probed = doc.probe(doc.mime);
+                bool probed = decoded.probe(doc);
+                // Apply below requires the exact snapshot checked by Preview.
+                if (!apply && report.positioned && probed && !report.journal.aliases(doc.version))
+                    decoded.add(doc, row.position);
                 if (report.versioned && probed) LauncherPositionReview::infer_text(doc);
                 if (encoded && probed && doc.mime.empty() && !item.mime.empty()) doc.mime = item.mime;
                 if (report.journal.aliases(doc.version) || !probed || !report.compatible(item, doc, expected))
                     row.problem = shell_text("Incompatible type", "Niezgodny typ");
                 if (!item.position.matches(doc.version))
                     row.problem = shell_text("Version changed · reopen the manifest", "Zmieniona wersja · otwórz manifest ponownie");
-                else if (report.versioned && LauncherPositionReview::check(doc, item.position.encoding, decoded) != Report::Unsent)
-                    row.problem = shell_text("Unreadable or incompatible encoding", "Błąd odczytu lub niezgodne kodowanie");
                 for (size_t n = 0; n < rows.size(); ++n) {
                     if ((rows[n].item.reason == Report::Delivered && DocumentLaunch::same_object(rows[n].item.file, doc.version)) ||
                         (n < i && rows[n].selected && DocumentLaunch::same_object(rows[n].candidate.version, doc.version) &&
@@ -294,6 +298,17 @@ struct LauncherCollectionRecovery {
             first = false;
         }
         if (first || !report.attached()) return false;
+        if (!apply) {
+            decoded.check();
+            for (auto &row : rows) if (row.selected) {
+                auto &result = row.position.result;
+                if (result.reason != Report::Unsent) {
+                    row.problem = result.problem;
+                    preview = false;
+                }
+            }
+            return report.attached();
+        }
         if (apply) {
             if (!report.checkpoint(operands)) return false;
             revision = report.revision();

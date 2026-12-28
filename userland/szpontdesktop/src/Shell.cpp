@@ -2898,15 +2898,20 @@ class LauncherWindow::ProjectPreview final : public SzpontUI::Window {
     LauncherWindow &owner_;
     std::shared_ptr<Job> job_;
     std::shared_ptr<ListBox> list_ = std::make_shared<ListBox>();
+    std::shared_ptr<TextBox> coordinate_ = std::make_shared<TextBox>();
+    std::shared_ptr<Button> check_ = std::make_shared<Button>();
     std::shared_ptr<Button> format_ = std::make_shared<Button>(), base_ = std::make_shared<Button>(),
         mark_ = std::make_shared<Button>(), all_ = std::make_shared<Button>(), app_ = std::make_shared<Button>(),
         cancel_ = std::make_shared<Button>(), open_ = std::make_shared<Button>();
     std::string heading_, status_;
-    bool working_{}, ready_{}, dispatching_{}, failed_{};
+    std::string reviewed_coordinate_;
+    bool working_{}, ready_{}, dispatching_{}, failed_{}, can_mark_{}, can_open_{};
     size_t next_{};
 
     void start(bool apply) {
         ready_ = false;
+        coordinate_->set_enabled(false);
+        check_->set_enabled(false);
         for (auto &button : {format_, base_, mark_, all_, app_, open_}) button->set_enabled(false);
         list_->set_entries({});
         status_ = apply ? shell_text("Rechecking documents…", "Ponowne sprawdzanie dokumentów…") :
@@ -2943,8 +2948,18 @@ class LauncherWindow::ProjectPreview final : public SzpontUI::Window {
         auto candidate = ready_ && i >= 0 && size_t(i) < job_->rows.size() ? &job_->rows[i] : nullptr;
         bool changed = candidate && candidate->position.confirmable;
         bool conflict = candidate && candidate->item.reason == Report::EncodingConflict;
-        mark_->set_enabled(row || changed || conflict);
-        mark_->set_text(changed ? shell_text("Approve new version", "Zatwierdź nową wersję") :
+        bool editable = candidate && job_->positions && (row || changed || conflict ||
+            (candidate->position.result.out_of_range && !candidate->item.mime.empty() &&
+             !job_->handlers.at(candidate->item.mime).apps.empty()));
+        coordinate_->set_enabled(editable);
+        check_->set_enabled(editable);
+        reviewed_coordinate_ = editable ? std::to_string(candidate->position.requested_line()) + ":" +
+                                          std::to_string(candidate->position.requested_column()) : "";
+        coordinate_->set_text(reviewed_coordinate_);
+        can_mark_ = row || changed || conflict;
+        mark_->set_enabled(can_mark_);
+        open_->set_enabled(ready_ && can_open_);
+        mark_->set_text(changed ? shell_text("Approve position", "Zatwierdź pozycję") :
                         conflict ? shell_text("Use this encoding", "Użyj tego kodowania") :
                                    shell_text("Toggle (Enter)", "Zaznacz/odznacz (Enter)"));
         app_->set_enabled(row && job_->handlers.at(row->item.mime).apps.size() > 1);
@@ -2967,22 +2982,28 @@ class LauncherWindow::ProjectPreview final : public SzpontUI::Window {
             } else {
                 title = "[–] ";
                 detail = row.outside ? shell_text("Outside base or linked", "Poza bazą lub dowiązanie") :
-                         row.position.confirmable ? shell_text("Outdated version", "Nieaktualna wersja") :
+                         !row.position.result.problem.empty() ? row.position.result.problem.c_str() :
+                         row.position.confirmable && !row.position.original.matches(item.file) ? shell_text("Outdated version", "Nieaktualna wersja") :
+                         row.position.confirmable ? shell_text("Check correction", "Sprawdź korektę") :
                          job_->positions && item.reason == Report::NoApp ? shell_text("No compatible editor", "Brak zgodnego edytora") :
                          item.reason == Report::Duplicate ? shell_text("Duplicate", "Duplikat") : collection_reason(item);
+                if (!row.position.result.problem.empty() && !row.position.original.matches(item.file))
+                    detail += shell_text(" · outdated version", " · nieaktualna wersja");
             }
             const auto &pos = row.position.original;
-            if (pos.line) title += "+" + std::to_string(pos.line) + ":" + std::to_string(pos.column) + " · ";
+            if (pos.line) title += "+" + std::to_string(row.position.requested_line()) + ":" +
+                                   std::to_string(row.position.requested_column()) + " · ";
+            if (!row.position.result.context.empty()) detail += " · " + row.position.result.context;
             if (!pos.encoding.empty()) title += pos.encoding + " · ";
             title += Report::escaped(row.record.substr(row.record.rfind('/') + 1));
             entries.push_back({title, detail + " · " + Report::escaped(item.path.empty() ? row.record : item.path), ":file"});
         }
         list_->set_entries(std::move(entries), preserve);
         if (!ready_) return;
+        can_open_ = marked != 0;
         controls(list_->selected());
         all_->set_enabled(eligible != 0);
         all_->set_text(marked ? shell_text("Clear marks", "Odznacz wszystkie") : shell_text("Mark all", "Zaznacz wszystkie"));
-        open_->set_enabled(marked != 0);
         status_ = shell_text("Selected: ", "Zaznaczono: ") + std::to_string(marked) + " / " + std::to_string(eligible) +
                   shell_text(" · skipped: ", " · pominięto: ") + std::to_string(job_->rows.size() - eligible);
         update();
@@ -3000,6 +3021,33 @@ public:
         : Window({1, 1}, shell_text("Open project", "Otwórz projekt")), owner_(owner) {
         set_visible(false);
         add_child(list_);
+        add_child(coordinate_);
+        add_child(check_);
+        coordinate_->set_enabled(false);
+        check_->set_enabled(false);
+        coordinate_->set_placeholder(shell_text("Line:column", "Wiersz:kolumna"));
+        check_->set_text(shell_text("Preview position", "Podgląd pozycji"));
+        auto correct = [this] {
+            int i = list_->selected();
+            if (!ready_ || !check_->is_enabled() || i < 0 || size_t(i) >= job_->rows.size()) return;
+            auto &row = job_->rows[i];
+            if (!row.position.edit(coordinate_->text())) {
+                status_ = shell_text("Enter line:column, e.g. 12:4", "Podaj wiersz:kolumnę, np. 12:4");
+                update();
+                return;
+            }
+            row.selected = false;
+            job_->editing = i;
+            start(false);
+        };
+        check_->on_click.connect(correct);
+        coordinate_->on_return_pressed.connect([correct](const std::string &) { correct(); });
+        coordinate_->on_text_changed.connect([this](const std::string &value) {
+            if (!ready_ || !coordinate_->is_enabled()) return;
+            bool reviewed = value == reviewed_coordinate_;
+            mark_->set_enabled(reviewed && can_mark_);
+            open_->set_enabled(reviewed && can_open_);
+        });
         for (auto &button : {format_, base_, mark_, all_, app_, cancel_, open_}) {
             add_child(button);
             button->set_enabled(button == cancel_);
@@ -3080,6 +3128,8 @@ public:
         }
         if (!working_ || !job_->done) return;
         working_ = false;
+        auto edited = job_->editing;
+        job_->editing = std::string::npos;
         format_->set_enabled(!job_->applying && !job_->versioned);
         if (job_->versioned) format_->set_text("positions0 · SZPOS1");
         base_->set_enabled(!job_->applying);
@@ -3096,6 +3146,13 @@ public:
                 ready_ = true;
                 heading_ = shell_text("Base: ", "Baza: ") + Report::escaped(job_->base) + " · " + Report::escaped(job_->source.path);
                 render(false);
+                if (edited < job_->rows.size()) {
+                    list_->set_selected(int(edited));
+                    controls(int(edited));
+                    auto &position = job_->rows[edited].position;
+                    if (position.confirmable) status_ = shell_text("Review the cursor and approve the position.",
+                        "Sprawdź kursor i zatwierdź pozycję.");
+                }
                 list_->set_focus();
             }
             break;
@@ -3116,7 +3173,10 @@ private:
         format_->set_bounds({pad, pad, half, row});
         base_->set_bounds({2 * pad + half, pad, half, row});
         int top = pad + row + ui_px(52);
-        list_->set_bounds({pad, top, width() - 2 * pad, std::max(0, bottom - row - 2 * pad - top)});
+        int edit = bottom - 2 * (row + pad);
+        list_->set_bounds({pad, top, width() - 2 * pad, std::max(0, edit - pad - top)});
+        coordinate_->set_bounds({pad, edit, half, row});
+        check_->set_bounds({2 * pad + half, edit, half, row});
         int x = pad;
         for (auto &button : {mark_, all_, app_}) {
             button->set_bounds({x, bottom - pad - row, third, row});
@@ -5233,6 +5293,7 @@ void CollectionWindow::render(bool preserve) {
             if (app != model_.choices.end()) detail = app->second;
             if (!row.problem.empty()) detail = row.problem;
             else if (row.changed) detail = std::string(shell_text("Changed target · ", "Zmieniony cel · ")) + detail;
+            if (!row.position.result.context.empty()) detail += " · " + row.position.result.context;
             detail += " → " + Collection::OpenCollectionReport::escaped(row.candidate.path);
         } else detail += " · " + Collection::OpenCollectionReport::escaped(path);
         entries.push_back({title, detail, ":file"});

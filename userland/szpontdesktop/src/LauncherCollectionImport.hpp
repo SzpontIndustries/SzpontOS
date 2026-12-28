@@ -25,6 +25,7 @@ struct LauncherCollectionImport {
     std::string bytes, base;
     file_version_t directory{};
     bool positions{}, versioned{}, explicit_base{}, applying{};
+    size_t editing{std::string::npos};
     std::vector<Row> rows;
     std::map<std::string, Handlers> handlers;
     std::vector<std::vector<std::string>> commands;
@@ -119,8 +120,9 @@ struct LauncherCollectionImport {
     }
 
     Report::Reason inspect(Row &row, OpenCollectionRoot &root, std::map<std::string, Handlers> &cache,
-                           LauncherPositionReview::Cache &decoded) {
+                           LauncherPositionReview::Batch &decoded) {
         auto &item = row.item;
+        if (!applying) row.position.result = {};
         if (!root.valid_record(row.record)) {
             row.outside = true;
             return Report::Recognition;
@@ -133,36 +135,35 @@ struct LauncherCollectionImport {
             row.outside = error == ELOOP;
             return Report::issue(error, error == EAGAIN ? Report::Changed : Report::Recognition);
         }
-        if (applying && Report::changed_guard(item, root.version(), doc) != Report::Unsent) return Report::Changed;
+        bool recheck = applying || editing != std::string::npos;
+        if (recheck && Report::changed_guard(item, root.version(), doc) != Report::Unsent) return Report::Changed;
         doc.parent = doc.path.substr(0, std::max<size_t>(1, doc.path.rfind('/')));
         item.path = doc.path;
         item.file = doc.version;
         item.parent = doc.directory;
         item.base = root.version();
-        if (!doc.probe(doc.mime)) return Report::issue(errno, Report::Recognition);
-        if (versioned) {
-            auto result = LauncherPositionReview::check(doc, row.position.original.encoding, decoded);
-            if (result != Report::Unsent) return result;
-            LauncherPositionReview::infer_text(doc);
-        }
+        if (!decoded.probe(doc)) return Report::issue(errno, Report::Recognition);
+        // An apply pass can reuse the reviewed result only after changed_guard
+        // has checked the exact file version, parent and root above.
+        if (positions && !applying) decoded.add(doc, row.position);
+        if (versioned) LauncherPositionReview::infer_text(doc);
         if (doc.mime.empty()) return Report::Recognition;
         if (positions && doc.mime != "text/plain" && XdgRegistry::document_parent(doc.mime) != "text/plain")
             return Report::Recognition;
         auto &available = resolve(cache, doc.mime);
-        if (!root.matches(row.record, doc.path, doc.directory, doc.version)) return Report::Changed;
-        if (!applying) item.mime = doc.mime;
+        if (!recheck) item.mime = doc.mime;
         if (available.apps.empty()) return Report::NoApp;
-        if (applying) {
+        if (recheck) {
             const auto &reviewed = handlers.at(item.mime);
             if (item.mime != doc.mime || !available.version.same_association(reviewed.version)) return Report::Changed;
             if (row.choice >= available.apps.size() || available.apps[row.choice] != reviewed.apps[row.choice])
                 return Report::NoApp;
         }
-        if (!applying && positions) {
+        if (!recheck && positions) {
             auto editor = std::find_if(available.apps.begin(), available.apps.end(), [](const auto &a) { return a.first == "szpontedit"; });
             if (editor != available.apps.end()) row.choice = editor - available.apps.begin();
         }
-        if (!row.position.approved && !row.position.original.matches(item.file)) {
+        if (!row.position.approved && (row.position.line || !row.position.original.matches(item.file))) {
             row.position.confirmable = !applying;
             return Report::Changed;
         }
@@ -210,9 +211,34 @@ struct LauncherCollectionImport {
         std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> tabs;
         std::vector<std::vector<size_t>> hits;
         std::vector<size_t> batch;
+        // A correction may grow the literal report beyond its input limit.
+        // Count pending rows and preserved leading zeros separately from argv.
+        const size_t header = versioned ? DocumentLaunch::position_header.size() : 0;
+        size_t bytes = header;
+        auto fits = [&](const Row &row) {
+            const auto &p = row.position;
+            size_t size = row.record.size() + 3;
+            if (versioned) size += p.original.metadata.size() + 1;
+            if (p.approved && p.line) size += std::to_string(p.line).size() + std::to_string(p.column).size();
+            else size += p.original.line_field.size() + p.original.column_field.size();
+            if (size > Recovery::max_bytes - header) { errno = EINVAL; return false; }
+            if (size > Recovery::max_bytes - bytes) { errno = E2BIG; return false; }
+            bytes += size;
+            return true;
+        };
+        OpenPositionBatch budget;
+        auto flush = [&] {
+            std::sort(batch.begin(), batch.end());
+            if (!save(app, batch)) return false;
+            batch.clear();
+            budget = {};
+            bytes = header;
+            return true;
+        };
         for (auto i : indices) {
             auto &row = rows[i];
             if (!row.selected || row.item.reason != Report::Unsent) {
+                if (!fits(row) && (errno != E2BIG || !flush() || !fits(row))) return false;
                 batch.push_back(i);
                 continue;
             }
@@ -221,23 +247,16 @@ struct LauncherCollectionImport {
             if (fresh) hits.emplace_back();
             hits[it->second].push_back(i);
         }
-        OpenPositionBatch budget;
-        auto flush = [&] {
-            std::sort(batch.begin(), batch.end());
-            if (!save(app, batch)) return false;
-            batch.clear();
-            budget = {};
-            return true;
-        };
         auto add = [&](size_t i) {
             auto &row = rows[i];
-            auto &pos = row.position.original;
-            return budget.add(row.item.path, row.item.file, pos.line, pos.column, pos.encoding);
+            auto &pos = row.position;
+            return fits(row) && budget.add(row.item.path, row.item.file, pos.requested_line(), pos.requested_column(), pos.original.encoding);
         };
         for (const auto &tab : hits) {
             if (!std::all_of(tab.begin(), tab.end(), add)) {
                 if (errno != E2BIG || (!batch.empty() && !flush())) return false;
                 budget = {};
+                bytes = header;
                 // A single tab can itself exceed the sealed stream limit.
                 for (auto i : tab) {
                     if (!add(i) && (errno != E2BIG || batch.empty() || !flush() || !add(i))) return false;
@@ -287,13 +306,14 @@ struct LauncherCollectionImport {
     Result prepare() {
         commands.clear();
         if (!read_source()) return Result::ManifestChanged;
-        if (!applying && !parse()) return Result::Invalid;
+        bool edit = editing != std::string::npos;
+        if (!applying && !edit && !parse()) return Result::Invalid;
         OpenCollectionRoot root;
         if (!root.prepare(base.c_str(), true) || (directory.filesystem && !DocumentLaunch::same_object(directory, root.version())))
             return Result::BaseChanged;
         directory = root.version();
         std::map<std::string, Handlers> cache;
-        LauncherPositionReview::Cache decoded;
+        LauncherPositionReview::Batch decoded;
         std::set<std::string> seen;
         std::map<std::string, std::vector<size_t>> groups;
         std::string primary;
@@ -304,11 +324,26 @@ struct LauncherCollectionImport {
             }
         }
         for (size_t i = 0; i < rows.size() && !stop; ++i) {
+            if (edit && i != editing) continue;
+            auto &row = rows[i];
+            if (!applying || row.selected) row.item.reason = inspect(row, root, cache, decoded);
+        }
+        decoded.check(&stop);
+        for (size_t i = 0; i < rows.size() && !stop; ++i) {
+            if (edit && i != editing) continue;
             auto &row = rows[i];
             auto &item = row.item;
             if (applying && (row.outside || row.position.unsupported || item.reason == Report::Duplicate ||
                              (!row.selected && item.reason == Report::Unsent))) continue;
-            if (!applying || row.selected) item.reason = inspect(row, root, cache, decoded);
+            if ((!applying || row.selected) && (item.reason == Report::Unsent || row.position.confirmable) &&
+                !root.matches(row.record, item.path, item.parent, item.file)) {
+                item.reason = Report::Changed;
+                row.position.result = {};
+                row.position.confirmable = false;
+            } else if ((!applying || row.selected) && row.position.result.reason != Report::Unsent) {
+                item.reason = row.position.result.reason;
+                row.position.confirmable = false;
+            }
             if (!applying) {
                 if (!positions && item.reason == Report::Unsent && !seen.insert(item.path).second) item.reason = Report::Duplicate;
                 row.selected = item.reason == Report::Unsent;
@@ -322,6 +357,7 @@ struct LauncherCollectionImport {
         }
         if (stop || !current()) return Result::ManifestChanged;
         if (!root.current()) return Result::BaseChanged;
+        if (edit) return Result::Ready;
         if (!applying) {
             if (versioned) check_conflicts();
             handlers = std::move(cache);
