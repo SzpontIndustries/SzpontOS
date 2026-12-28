@@ -7,21 +7,29 @@
 #include <string_view>
 
 namespace SzponTerm {
-// UI thread only. English message IDs also identify diagnostics written by
-// older versions to SZR1 and closed-tab history. Never look up user data.
-inline bool polish = false;
-
-// ThemeManager applies system-only mode and LC_ALL/LC_MESSAGES overrides.
-// Advance even on timezone-only updates. PTY environments are independent.
-inline bool apply_region(const SzpontUI::ThemeManager::Region &region) {
-    static uint64_t revision{};
-    if (!region || region->revision <= revision) return false;
-    revision = region->revision;
-    const bool previous = polish;
-    polish = region->messages == "pl_PL.UTF-8";
-    return polish != previous;
+// ThemeManager installs the snapshot before notifying terminal-profile and
+// appearance observers. Read the same effective messages as TerminalWidget
+// even when a window is created inside one of those earlier notifications.
+inline bool polish_messages() {
+    return SzpontUI::ThemeManager::instance().region()->messages == "pl_PL.UTF-8";
 }
 
+class RegionSubscription {
+public:
+    explicit RegionSubscription(SzpontUI::Signal<SzpontUI::ThemeManager::Region>::Callback callback)
+        : id_(SzpontUI::ThemeManager::instance().region_changed.connect(std::move(callback))) {}
+    RegionSubscription(const RegionSubscription &) = delete;
+    RegionSubscription &operator=(const RegionSubscription &) = delete;
+    ~RegionSubscription() { disconnect(); }
+    void disconnect() {
+        if (id_) SzpontUI::ThemeManager::instance().region_changed.disconnect(std::exchange(id_, 0));
+    }
+private:
+    SzpontUI::ConnectionId id_;
+};
+
+// English message IDs also identify diagnostics written by older versions
+// to SZR1 and closed-tab history. Never look up user data.
 inline const char *translate_pl(const char *id) {
     struct Message { std::string_view key; const char *translation; };
     static constexpr Message messages[] = {
@@ -253,7 +261,9 @@ inline const char *translate_pl(const char *id) {
         {"Enter toggles a pane · Esc cancels", "Enter przełącza panel · Esc anuluje"},
         {"Environment", "Środowisko"},
         {"Exec", "Uruchamianie"},
+        {"Exit ", "Kod wyjścia "},
         {"Exit anyway", "Wyjdź mimo to"},
+        {"Exited", "Zakończono"},
         {"Expected relative path beneath base", "Wymagana ścieżka względna w katalogu bazowym"},
         {"Export", "Eksportuj"},
         {"Export Project Folders (.files0)…", "Eksportuj foldery projektu (.files0)…"},
@@ -563,6 +573,7 @@ inline const char *translate_pl(const char *id) {
         {"Shell exited", "Powłoka zakończona"},
         {"Shell exited during restore", "Powłoka zakończyła pracę podczas przywracania"},
         {"Shell launch failed", "Błąd uruchamiania powłoki"},
+        {"Signal ", "Sygnał "},
         {"Signals", "Sygnały"},
         {"Skip", "Pomiń"},
         {"Skip Save", "Pomiń zapis"},
@@ -679,7 +690,7 @@ inline const char *translate_pl(const char *id) {
     return it != std::end(messages) && it->key == key ? it->translation : id;
 }
 
-inline const char *tr(const char *id) { return polish ? translate_pl(id) : id; }
+inline const char *tr(const char *id) { return polish_messages() ? translate_pl(id) : id; }
 
 // Prompts and queued notices can outlive a region revision. Compose both
 // labels at the decision point, keeping paths and user text literal in both.
@@ -690,7 +701,7 @@ struct PromptText {
     PromptText(const std::string &literal) : en(literal), pl(literal) {}
     PromptText(std::string english, std::string translated)
         : en(std::move(english)), pl(std::move(translated)) {}
-    const std::string &text() const { return polish ? pl : en; }
+    const std::string &text() const { return polish_messages() ? pl : en; }
     friend PromptText operator+(const PromptText &a, const PromptText &b) {
         return {a.en + b.en, a.pl + b.pl};
     }
@@ -716,7 +727,7 @@ inline std::string reason_pl(const std::string &reason) {
 }
 
 inline std::string reason_text(const std::string &reason) {
-    return polish ? reason_pl(reason) : reason;
+    return polish_messages() ? reason_pl(reason) : reason;
 }
 
 inline PromptText diagnostic(const std::string &reason) {

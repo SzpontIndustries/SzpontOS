@@ -183,17 +183,21 @@ int main(int argc, char *argv[]) {
 
     SzponTerm::Workspace workspace{};
     auto &themes = ThemeManager::instance();
-    SzponTerm::apply_region(themes.region());
     workspace.size = {init_w, init_h};
     // Project shells can be saved as a named set. Automatic saving stays off.
     workspace.isolated = isolated && !folders;
-    auto *terminal = workspace.create(custom_title);
-    if (!terminal) return 1;
-    auto &changes = themes.region_changed;
-    auto connection = changes.connect([&workspace, &themes](const ThemeManager::Region &region) {
-        if (region != themes.region() || !SzponTerm::apply_region(region)) return;
+    // One subscription for the whole workspace, including restored windows.
+    // TerminalSession independently reads the account at each PTY launch.
+    auto previous = themes.region();
+    SzponTerm::RegionSubscription connection([&](const ThemeManager::Region &region) {
+        if (!region || region != themes.region() || region->revision <= previous->revision) return;
+        bool translate = previous->messages != region->messages;
+        previous = region;
+        if (!translate) return;
         for (auto &entry : workspace.windows) entry.first->language_changed();
     });
+    auto *terminal = workspace.create(custom_title);
+    if (!terminal) return 1;
 
     if (folders) terminal->open_project(collection, old_base, base, custom_title);
     else if (!collection.empty()) terminal->open_documents(collection, positions, base, custom_title);
@@ -203,7 +207,7 @@ int main(int argc, char *argv[]) {
     else terminal->restore_session(custom_title, session_set, true);
 
     int status = app.exec();
-    changes.disconnect(connection);
+    connection.disconnect();
     for (auto &entry : workspace.windows) entry.first->finish_session_write();
     return status;
 }

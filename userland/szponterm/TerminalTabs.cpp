@@ -65,11 +65,13 @@ std::shared_ptr<FilePicker> terminal_picker(const char *title, bool save, const 
                                             Window *parent, std::vector<FilePicker::Filter> filters = {}) {
     auto picker = std::make_shared<FilePicker>(title, save, path, parent, std::move(filters));
     picker->set_title(tr(title));
-    auto connection = ThemeManager::instance().region_changed.connect(
-        [weak = std::weak_ptr<FilePicker>(picker), caption = msg(title)](auto) {
+    auto connection = std::make_shared<RegionSubscription>(
+        [weak = std::weak_ptr<FilePicker>(picker), caption = msg(title)](const auto &region) {
+            if (!region || region != ThemeManager::instance().region()) return;
             if (auto window = weak.lock()) window->set_title(caption.text());
         });
-    picker->on_close.connect([connection] { ThemeManager::instance().region_changed.disconnect(connection); });
+    // Destroying a parent or replacing a picker need not emit on_close.
+    picker->on_close.connect([connection] { connection->disconnect(); });
     return picker;
 }
 
@@ -1727,14 +1729,19 @@ void TerminalTabs::session_result(Job job) {
     }
 }
 
-std::string TerminalTabs::tab_title(const TerminalWidget &tab) const {
+PromptText TerminalTabs::tab_caption(const TerminalWidget &tab) const {
     auto it = names_.find(&tab);
     const auto &title = it == names_.end() ? tab.title() : it->second;
-    if (tab.closing()) return tr("[Closing] ") + title;
+    if (tab.closing()) return msg("[Closing] ") + title;
     auto shell = shell_dirs_.find(&tab);
     if (shell != shell_dirs_.end() && shell->second.failed)
-        return tr("[Retry] ") + (title.empty() ? shell->second.path : title);
-    if (tab.finished()) return "[" + tab.exit_label() + "] " + title;
+        return msg("[Retry] ") + (title.empty() ? shell->second.path : title);
+    if (tab.finished()) {
+        const auto status = tab.exit_label();
+        auto split = status.find(' ');
+        auto prefix = split == status.npos ? status : status.substr(0, split + 1);
+        return "[" + msg(prefix.c_str()) + status.substr(prefix.size()) + "] " + title;
+    }
     return title;
 }
 
@@ -1793,10 +1800,11 @@ void TerminalTabs::browse_folders(FolderScope scope, Tab origin) {
             auto saved = shell_dirs_.find(view.get());
             if (saved != shell_dirs_.end() && saved->second.path == dir.path)
                 dir.identity = saved->second.identity;
-            std::string label, problem;
+            PromptText label;
+            std::string problem;
             if (exporting_folders_) {
-                auto title = tab_title(*tabs_[i].selected);
-                if (!title.empty() && valid_name(title)) label += " · " + title;
+                auto title = tab_caption(*tabs_[i].selected);
+                if (!title.en.empty() && valid_name(title.en) && valid_name(title.pl)) label = " · " + title;
                 if (saved != shell_dirs_.end()) dir.id = saved->second.id;
                 if (!clean_path(dir.path, true)) problem = "Folder unavailable";
                 else if (check_directory(dir) != Location::Ready || access(dir.path.c_str(), R_OK | X_OK))
@@ -2041,9 +2049,9 @@ struct TerminalTabs::Transcript {
     struct Source {
         std::weak_ptr<TerminalWidget> view;
         size_t tab, pane;
-        std::string title;
+        PromptText title;
         std::string header() const {
-            return tr("=== Tab ") + std::to_string(tab) + tr(" / Pane ") + std::to_string(pane) + title + " ===";
+            return tr("=== Tab ") + std::to_string(tab) + tr(" / Pane ") + std::to_string(pane) + title.text() + " ===";
         }
     };
     std::vector<Source> sources;
@@ -2062,13 +2070,14 @@ void TerminalTabs::choose_transcript() try {
         for (size_t j = 0; j < panes.size(); ++j) {
             const auto &view = panes[j].view;
             if (!view->transcript_source()) continue;
-            auto title = tab_title(*view);
-            bool safe = !title.empty() && valid_name(title);
+            auto caption = tab_caption(*view);
+            const auto &title = caption.en;
+            bool safe = !title.empty() && valid_name(title) && valid_name(caption.pl);
             for (size_t pos = 0; safe && pos < title.size();) {
                 auto cp = StringUtils::decode_utf8(title, pos);
                 safe = !(cp >= 0x80 && cp <= 0x9f) && cp != 0x2028 && cp != 0x2029;
             }
-            draft->sources.push_back({view, i + 1, j + 1, safe ? " — " + title : ""});
+            draft->sources.push_back({view, i + 1, j + 1, safe ? " — " + caption : PromptText{}});
         }
     }
     if (draft->sources.empty()) return session_notice(msg("No running terminals to export"));
@@ -2169,7 +2178,7 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
         if (!sessions_->is_visible() || dialog_->is_visible() || closing_window_ || index < 0) return;
         if (!actions_.empty()) {
             if (size_t(index) >= actions_.size()) return;
-            auto invoke = std::move(actions_[index]);
+            auto invoke = std::move(actions_[index].invoke);
             hide_sessions();
             return invoke(*this);
         }
@@ -2419,7 +2428,7 @@ void TerminalTabs::update_hints() {
 void TerminalTabs::sync_window_title() {
     if (tabs_.empty()) return;
     if (sessions_->is_visible()) refresh_sessions();
-    auto title = tab_title(*current());
+    auto title = tab_caption(*current()).text();
     window_.set_title(title.empty() ? "SzponTerm" : title + " — SzponTerm");
     update(tab_bar_rect_);
 }
@@ -4583,7 +4592,7 @@ void TerminalTabs::review_closed(HistoryEntry entry, const PromptText &problem, 
     auto detail = problem.en.empty() && valid_name(entry->failure) ? diagnostic(entry->failure) : problem;
     dialog_->present(msg("Closed tab ") + std::to_string(entry->position + 1) + msg(", pane ") + std::to_string(index + 1), path + "\n" + detail,
         msg("Change folder"), [this, entry, index] {
-            history_picker_ = std::make_shared<FilePicker>("Choose working directory", false, home_directory(), &window_);
+            history_picker_ = terminal_picker("Choose working directory", false, home_directory(), &window_);
             history_picker_->choose_directory().connect([weak = weak_from_this(), entry, index](const std::string &path, file_version_t token) {
                 auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
                 if (!self || self->closing_window_ || self->session_busy()) return;
@@ -4978,69 +4987,65 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background, int split_in
 
 void TerminalTabs::show_actions(Tab tab) {
     if (!tab || tabs_.empty() || closing_window_ || dialog_->is_visible()) return;
-    if (actions_.empty()) {
-        cancel_drag();
-        hide_sessions();
-        menu_job_.reset();
-    } else actions_.clear();
-    std::vector<ListEntry> entries;
+    cancel_drag();
+    hide_sessions();
+    menu_job_.reset();
     auto action = [&](const char *label, auto invoke) {
-        entries.push_back({label, {}, {}});
-        actions_.emplace_back(std::move(invoke));
+        actions_.push_back({label, std::move(invoke)});
     };
-    action(tr("New Tab"), [](TerminalTabs &t) { t.add_tab(); });
-    action(tr("Split Vertically  Ctrl+Alt+V"), [](TerminalTabs &t) { t.split_pane(true); });
-    action(tr("Split Horizontally  Ctrl+Alt+H"), [](TerminalTabs &t) { t.split_pane(false); });
-    action(tr("Next Pane  Ctrl+Alt+Right"), [](TerminalTabs &t) { t.cycle_pane(1); });
-    action(tr("Move Pane…  Ctrl+Alt+M"), [](TerminalTabs &t) { t.choose_pane_target(); });
-    action(tr("Close Pane  Ctrl+Shift+W"), [](TerminalTabs &t) { t.request_close(t.current()); });
-    action(tr("Reopen Closed Tab  Ctrl+Shift+T"), [](TerminalTabs &t) { t.reopen_tab(); });
-    action(tr("Closed Tab History…"), [](TerminalTabs &t) { t.show_history(); });
-    action(tr("New Tab in Folder…  Ctrl+Shift+Y"), [](TerminalTabs &t) { t.choose_directory(); });
-    action(tr("Open Pane Folder in Szponter  Ctrl+Alt+O"), [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
+    action("New Tab", [](TerminalTabs &t) { t.add_tab(); });
+    action("Split Vertically  Ctrl+Alt+V", [](TerminalTabs &t) { t.split_pane(true); });
+    action("Split Horizontally  Ctrl+Alt+H", [](TerminalTabs &t) { t.split_pane(false); });
+    action("Next Pane  Ctrl+Alt+Right", [](TerminalTabs &t) { t.cycle_pane(1); });
+    action("Move Pane…  Ctrl+Alt+M", [](TerminalTabs &t) { t.choose_pane_target(); });
+    action("Close Pane  Ctrl+Shift+W", [](TerminalTabs &t) { t.request_close(t.current()); });
+    action("Reopen Closed Tab  Ctrl+Shift+T", [](TerminalTabs &t) { t.reopen_tab(); });
+    action("Closed Tab History…", [](TerminalTabs &t) { t.show_history(); });
+    action("New Tab in Folder…  Ctrl+Shift+Y", [](TerminalTabs &t) { t.choose_directory(); });
+    action("Open Pane Folder in Szponter  Ctrl+Alt+O", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         t.browse_folders(FolderScope::Pane, weak.lock());
     });
-    action(tr("Open Folders of This Tab in Szponter"), [](TerminalTabs &t) { t.browse_folders(FolderScope::ActiveTab); });
-    action(tr("Choose Session Folders…"), [](TerminalTabs &t) { t.browse_folders(FolderScope::Selection); });
-    action(tr("Open Copied Locations in Tabs…"), [](TerminalTabs &t) { t.choose_project(true); });
-    action(tr("Open Project Folders (.files0)…"), [](TerminalTabs &t) { t.choose_project(false); });
-    if (document_report_) action(tr("Nano launch report"), [](TerminalTabs &t) {
+    action("Open Folders of This Tab in Szponter", [](TerminalTabs &t) { t.browse_folders(FolderScope::ActiveTab); });
+    action("Choose Session Folders…", [](TerminalTabs &t) { t.browse_folders(FolderScope::Selection); });
+    action("Open Copied Locations in Tabs…", [](TerminalTabs &t) { t.choose_project(true); });
+    action("Open Project Folders (.files0)…", [](TerminalTabs &t) { t.choose_project(false); });
+    if (document_report_) action("Nano launch report", [](TerminalTabs &t) {
         if (t.closing_window_ || t.dialog_->is_visible() || t.session_busy()) return;
         t.preview_ = t.document_report_;
         t.review_documents();
     });
-    action(tr("Retry Project Folders…"), [](TerminalTabs &t) {
+    action("Retry Project Folders…", [](TerminalTabs &t) {
         if (t.closing_window_ || t.dialog_->is_visible() || t.session_busy()) return;
         if (!t.project_retry_) return t.session_notice(msg("No failed project folders to retry."));
         t.review_project(t.project_retry_);
     });
-    action(tr("Export Project Folders (.files0)…"), [](TerminalTabs &t) { t.browse_folders(FolderScope::Project); });
-    action(tr("Retry Failed Tab…  Ctrl+Shift+R"), [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
+    action("Export Project Folders (.files0)…", [](TerminalTabs &t) { t.browse_folders(FolderScope::Project); });
+    action("Retry Failed Tab…  Ctrl+Shift+R", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         if (auto target = weak.lock()) t.retry_tab(target);
     });
-    action(tr("New Window  Ctrl+Shift+O"), [](TerminalTabs &t) { t.new_window(WindowAction::NewShell); });
-    action(tr("Detach Tab  Ctrl+Shift+D"), [](TerminalTabs &t) { t.new_window(WindowAction::DetachTab); });
-    action(tr("All Tabs  Ctrl+Shift+L"), [](TerminalTabs &t) { t.toggle_sessions(); });
-    action(tr("Export Tabs and Panes…  Ctrl+Shift+U"), [](TerminalTabs &t) { t.choose_transcript(); });
-    action(tr("Rename Tab  Ctrl+Shift+N"), [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
+    action("New Window  Ctrl+Shift+O", [](TerminalTabs &t) { t.new_window(WindowAction::NewShell); });
+    action("Detach Tab  Ctrl+Shift+D", [](TerminalTabs &t) { t.new_window(WindowAction::DetachTab); });
+    action("All Tabs  Ctrl+Shift+L", [](TerminalTabs &t) { t.toggle_sessions(); });
+    action("Export Tabs and Panes…  Ctrl+Shift+U", [](TerminalTabs &t) { t.choose_transcript(); });
+    action("Rename Tab  Ctrl+Shift+N", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         if (auto target = weak.lock()) t.rename_tab(target);
     });
     if (!workspace_.isolated) {
-        action(tr("Session Sets  Ctrl+Shift+J"), [](TerminalTabs &t) { t.manage_sets(); });
-        action(tr("Resume interrupted restore…"), [](TerminalTabs &t) {
+        action("Session Sets  Ctrl+Shift+J", [](TerminalTabs &t) { t.manage_sets(); });
+        action("Resume interrupted restore…", [](TerminalTabs &t) {
             if (t.closing_window_ || t.dialog_->is_visible() || t.session_busy()) return;
             auto job = std::make_shared<SessionWrite>();
             job->task = SessionWrite::Task::Restore;
             job->recovery_only = true;
             t.recover_restore(job);
         });
-        action(tr("Review Failed Merge…"), [](TerminalTabs &t) { t.retry_merge(); });
-        action(tr("Open Last Session"), [](TerminalTabs &t) { t.restore_session(); });
-        action(tr("Clear Last Session…"), [](TerminalTabs &t) { t.clear_session(); });
+        action("Review Failed Merge…", [](TerminalTabs &t) { t.retry_merge(); });
+        action("Open Last Session", [](TerminalTabs &t) { t.restore_session(); });
+        action("Clear Last Session…", [](TerminalTabs &t) { t.clear_session(); });
     }
-    action(tr("Preferences"), [](TerminalTabs &t) { t.open_preferences(); });
+    action("Preferences", [](TerminalTabs &t) { t.open_preferences(); });
     layout_tabs(false);
-    sessions_->set_entries(std::move(entries));
+    refresh_choices();
     sessions_->set_selected(0);
     sessions_->set_visible(true);
     sessions_->set_focus();
@@ -5048,41 +5053,42 @@ void TerminalTabs::show_actions(Tab tab) {
 
 void TerminalTabs::choose_pane_target() {
     if (tabs_.empty() || closing_window_ || dialog_->is_visible() || current()->closing()) return;
-    if (pane_targets_.empty()) {
-        cancel_drag();
-        hide_sessions();
-        if (session_busy() || waiting_preferences_ || !checking_history_.empty() || current()->export_pending())
-            return session_notice(msg("Finish the pending terminal operation before moving a pane."));
-    } else pane_targets_.clear();
+    cancel_drag();
+    hide_sessions();
+    if (session_busy() || waiting_preferences_ || !checking_history_.empty() || current()->export_pending())
+        return session_notice(msg("Finish the pending terminal operation before moving a pane."));
 
-    std::vector<ListEntry> rows;
-    if (tabs_[active_tab_].panes.size() > 1) {
-        rows.push_back({tr("Move to New Tab"), {}, {}});
-        pane_targets_.push_back({PaneAction::NewTab, {}});
-    }
-    rows.push_back({tr("Move to New Window"), {}, {}});
-    pane_targets_.push_back({PaneAction::NewWindow, {}});
+    if (tabs_[active_tab_].panes.size() > 1)
+        pane_targets_.push_back({PaneAction::NewTab, {}, msg("Move to New Tab")});
+    pane_targets_.push_back({PaneAction::NewWindow, {}, msg("Move to New Window")});
     // Only windows sharing the same ID pool can exchange live session records.
     auto list = [&](TerminalTabs &owner) {
         if (owner.set_ != set_ || owner.closing_window_ || owner.waiting_preferences_) return;
         for (size_t i = 0; i < owner.tabs_.size(); ++i) {
             const auto &group = owner.tabs_[i];
             if (group.contains(current().get()) || group.selected->closing()) continue;
-            std::string label = &owner == this ? tr("Tab ") : tr("Window ") + std::to_string(owner.window_order_ + 1) + tr(" · Tab ");
-            label += std::to_string(i + 1) + ": " + owner.tab_title(*group.selected);
-            rows.push_back({tr("Split Vertically · ") + label, {}, {}});
-            pane_targets_.push_back({PaneAction::Columns, group.selected});
-            rows.push_back({tr("Split Horizontally · ") + label, {}, {}});
-            pane_targets_.push_back({PaneAction::Rows, group.selected});
+            auto prefix = &owner == this ? msg("Tab ") : msg("Window ") + std::to_string(owner.window_order_ + 1) + msg(" · Tab ");
+            auto label = prefix + std::to_string(i + 1) + ": " + owner.tab_caption(*group.selected);
+            pane_targets_.push_back({PaneAction::Columns, group.selected, msg("Split Vertically · ") + label});
+            pane_targets_.push_back({PaneAction::Rows, group.selected, msg("Split Horizontally · ") + label});
         }
     };
     list(*this);
     for (auto &[owner, window] : workspace_.windows) if (owner != this) list(*owner);
     layout_tabs(false);
-    sessions_->set_entries(std::move(rows));
+    refresh_choices();
     sessions_->set_selected(0);
     sessions_->set_visible(true);
     sessions_->set_focus();
+}
+
+// Do not enumerate windows or rebind actions on a language change. A window
+// can close while the menu is open; its row must never target a different PTY.
+void TerminalTabs::refresh_choices() {
+    std::vector<ListEntry> rows;
+    for (const auto &action : actions_) rows.push_back({tr(action.message), {}, {}});
+    for (const auto &target : pane_targets_) rows.push_back({target.label.text(), {}, {}});
+    sessions_->set_entries(std::move(rows), sessions_->is_visible());
 }
 
 void TerminalTabs::move_pane(PaneTarget target) {
@@ -5558,12 +5564,11 @@ void TerminalTabs::language_changed() {
     if (sessions_->is_visible()) {
         int selected = sessions_->selected();
         int first = sessions_->first_visible();
-        if (!actions_.empty() && !tabs_.empty()) show_actions(current());
+        if (!actions_.empty() || !pane_targets_.empty()) refresh_choices();
         else if (menu_job_) show_sets(menu_job_);
         else if (closed_tabs_) display_history(*closed_tabs_, selected);
         else if (transcript_) show_transcript(selected);
         else if (!folder_sources_.empty()) show_folders(selected);
-        else if (!pane_targets_.empty()) choose_pane_target();
         else refresh_sessions();
         sessions_->set_selected(selected);
         sessions_->restore_view(first);
@@ -5600,7 +5605,7 @@ void TerminalTabs::refresh_sessions() {
     if (!actions_.empty() || menu_job_ || closed_tabs_ || transcript_ || !pane_targets_.empty() || !folder_sources_.empty()) return;
     std::vector<ListEntry> entries;
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        std::string label = std::to_string(i + 1) + ". " + tab_title(*tabs_[i].selected);
+        std::string label = std::to_string(i + 1) + ". " + tab_caption(*tabs_[i].selected).text();
         if (tabs_[i].panes.size() > 1) label += " · " + std::to_string(tabs_[i].panes.size()) + tr(" panes");
         if (has_bell(tabs_[i].selected)) label.insert(0, "! ");
         entries.push_back({std::move(label), {}, {}});
@@ -5670,6 +5675,7 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
         rx -= gap;
         return r;
     };
+    const bool polish = polish_messages();
     int picker_width = ui_px(polish ? 52 : 38);
     sessions_btn_ = {std::max(0, rx - picker_width), btn_y, std::min(width(), picker_width), btn_h};
     rx = sessions_btn_.x - gap;
@@ -5859,7 +5865,7 @@ void TerminalTabs::on_paint(Painter &painter) {
             label.width -= ui_px(12);
         }
         painter.push_clip(label);
-        painter.draw_text(label, tab_title(*tab), theme.caption_font(), active ? pal.fg : theme.text_secondary(),
+        painter.draw_text(label, tab_caption(*tab).text(), theme.caption_font(), active ? pal.fg : theme.text_secondary(),
                           TextAlignment::Left, VerticalAlignment::Center);
         painter.pop_clip();
         if (!close_box.is_empty()) draw_symbol(painter, Symbol::Close, close_box.shrunk_by({ui_px(3)}), theme.text_muted());

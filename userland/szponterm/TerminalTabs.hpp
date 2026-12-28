@@ -224,12 +224,17 @@ private:
     void drag_scroll();
     void rename_tab(Tab tab);
     void apply_name(Tab tab, std::string name);
-    std::string tab_title(const SzpontTerminal::TerminalWidget &tab) const;
+    PromptText tab_caption(const SzpontTerminal::TerminalWidget &tab) const;
     void layout_tabs(bool reveal_active);
     void scroll_tabs(int delta);
     void toggle_sessions();
     void show_actions(Tab tab);
-    std::vector<std::function<void(TerminalTabs &)>> actions_;
+    struct MenuAction {
+        const char *message;
+        std::function<void(TerminalTabs &)> invoke;
+    };
+    std::vector<MenuAction> actions_;
+    void refresh_choices();
     struct Transcript;
     std::shared_ptr<Transcript> transcript_;
     void choose_transcript();
@@ -271,7 +276,7 @@ private:
         std::weak_ptr<SzpontTerminal::TerminalWidget> view;
         pid_t leader;
         size_t tab, pane;
-        std::string title;
+        PromptText title;
         PromptText label() const;
         SessionDirectory directory;
         bool selected{};
@@ -303,6 +308,7 @@ private:
     struct PaneTarget {
         PaneAction action;
         std::weak_ptr<SzpontTerminal::TerminalWidget> anchor;
+        PromptText label;
     };
     std::vector<PaneTarget> pane_targets_;
     void choose_pane_target();
