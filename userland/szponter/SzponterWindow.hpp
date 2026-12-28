@@ -205,12 +205,15 @@ private:
     SzpontUI::Button import_list_{tr("Import .files0 or .positions0…", "Importuj .files0 lub .positions0…")};
     SzpontUI::Button transfer_list_{tr("Copy or move .files0…", "Kopiuj lub przenieś .files0…")};
     SzpontUI::Button collect_files_{tr("Collect documents from folders…", "Zbierz dokumenty z katalogów…")};
-    SzpontUI::Button export_selection_{tr("Export selection (NUL)…", "Eksportuj zaznaczenie (NUL)…")};
+    SzpontUI::Button export_selection_{tr("Export selection (.files0)…", "Eksportuj zaznaczenie (.files0)…")};
     SzpontUI::Button export_results_{tr("Export all results (NUL)…", "Eksportuj wszystkie wyniki (NUL)…")};
     SzpontUI::Button export_positions_{tr("Export selected matches (.positions0)…", "Eksportuj zaznaczone trafienia (.positions0)…")};
     SzpontUI::Button export_all_positions_{tr("Export all matches (.positions0)…", "Eksportuj wszystkie trafienia (.positions0)…")};
     void pick_manifest(bool save, bool all, bool positions = false, const OccurrencePanel *panel = nullptr, bool transfer = false);
     void pick_manifest_root(std::shared_ptr<Search> job, bool destination);
+    void choose_project_paths(std::shared_ptr<Search> job);
+    void review_project(std::shared_ptr<Search> job);
+    void confirm_manifest(bool change_base = false);
     void show_manifest_picker(std::shared_ptr<Search> job, bool all = false);
     void start_manifest(std::shared_ptr<Search> job);
     void finish_manifest();

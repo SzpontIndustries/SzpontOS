@@ -25,6 +25,7 @@ using Target = SzpontUI::FilePicker::SaveTarget;
 struct Record {
     File file;
     size_t line{}, column{}, ordinal{};
+    bool directory{};
 };
 
 inline bool positioned(const std::string &path) {
@@ -60,7 +61,7 @@ inline bool current(const File &file) {
            !szpont_lversion(file.path.c_str(), &now) && matches(now, file.version);
 }
 
-inline int load(const File &source, std::vector<Record> &files, std::string &issue, bool relocating = false) {
+inline int load(const File &source, std::vector<Record> &files, std::string &issue) {
     if (!current(source)) return EAGAIN;
     int fd = open(source.path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
     if (fd < 0) return errno;
@@ -106,13 +107,10 @@ inline int load(const File &source, std::vector<Record> &files, std::string &iss
         if (!field(path)) return invalid(tr("Missing final NUL.", "Brak końcowego NUL."));
         if (path.empty() || path.size() >= PATH_MAX) return invalid(tr("Invalid path.", "Błędna ścieżka."));
         record.file.path = path;
-        if ((!positions && !relocating) || path.front() == '/') {
-            if (!valid(record.file.path)) return invalid(tr("Expected a canonical absolute path.", "Wymagana kanoniczna ścieżka bezwzględna."));
-        }
-        if (positions || relocating) {
-            if (!files.empty() && (files.front().file.path.front() == '/') != (path.front() == '/'))
-                return invalid(tr("Cannot mix absolute and base-relative paths.", "Nie można mieszać ścieżek bezwzględnych i względnych."));
-        }
+        if (path.front() == '/' && !valid(record.file.path))
+            return invalid(tr("Expected a canonical absolute path.", "Wymagana kanoniczna ścieżka bezwzględna."));
+        if (!files.empty() && (files.front().file.path.front() == '/') != (path.front() == '/'))
+            return invalid(tr("Cannot mix absolute and base-relative paths.", "Nie można mieszać ścieżek bezwzględnych i względnych."));
         if (positions) {
             if (!field(line) || !field(column)) return invalid(tr("Incomplete position record.", "Niepełny wpis pozycji."));
             if (!number(line, record.line)) return invalid(tr("Invalid or out-of-range line.", "Błędny wiersz lub poza zakresem."));
@@ -129,7 +127,23 @@ struct ExportPlan {
     std::optional<File> source;
     SzpontDesktop::OpenCollectionRoot base;
     bool positions{}, relative{};
-    size_t prefix{};
+
+    size_t prefix() const { return relative ? base.path().size() + (base.path() != "/") : 0; }
+
+    // Directory records name objects, not snapshots of their children. In
+    // particular, staging the manifest inside one changes its change counter.
+    bool verify(const Record &record, const SzpontDesktop::OpenCollectionRoot &root) const {
+        const auto &file = record.file;
+        if (positions && !relative) return current(file);
+        std::string absolute;
+        file_version_t parent{}, version{};
+        if (!root.contains(file.path) ||
+            !root.snapshot(file.path.substr(root.path().size() + (root.path() != "/")), absolute, parent, version) ||
+            absolute != file.path || !matches(parent, file.parent, false) ||
+            !matches(version, file.version, !record.directory)) return false;
+        struct stat st{};
+        return !lstat(absolute.c_str(), &st) && (record.directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+    }
 
     int encode();
 };
@@ -137,16 +151,16 @@ struct ExportPlan {
 inline int ExportPlan::encode() {
     if (files.empty() || files.size() > max_paths) return EINVAL;
     bytes.clear();
-    if (relative && (!positions || base.path().empty())) return EINVAL;
-    prefix = relative ? base.path().size() + (base.path() != "/") : 0;
+    if (relative && base.path().empty()) return EINVAL;
+    const auto offset = prefix();
     for (const auto &record : files) {
         const auto &file = record.file;
         if (!valid(file.path) || file.path.find('\0') != file.path.npos) return EINVAL;
         if (relative && (!base.contains(file.path) ||
-            !base.valid_record(std::string_view(file.path).substr(prefix)))) return EINVAL;
-        bytes.append(file.path, prefix).push_back('\0');
+            !base.valid_record(std::string_view(file.path).substr(offset)))) return EINVAL;
+        bytes.append(file.path, offset).push_back('\0');
         if (positions) {
-            if (!record.line || !record.column || record.line > LONG_MAX || record.column > LONG_MAX) return EINVAL;
+            if (record.directory || !record.line || !record.column || record.line > LONG_MAX || record.column > LONG_MAX) return EINVAL;
             bytes.append(std::to_string(record.line)).push_back('\0');
             bytes.append(std::to_string(record.column)).push_back('\0');
         }
@@ -157,9 +171,10 @@ inline int ExportPlan::encode() {
 
 // Publication and durability are separate outcomes: never retry a successful
 // rename just because the directory barrier failed.
-inline int save(const Target &target, const ExportPlan &plan, bool &published, std::atomic_flag &commit_gate) {
+inline int save(const Target &target, const ExportPlan &plan, bool &published, std::atomic_flag &commit_gate,
+                std::string &changed) {
     published = false;
-    const auto &[files, bytes, source, base, positions, relative, prefix] = plan;
+    const auto &[files, bytes, source, base, positions, relative] = plan;
     if (bytes.empty() || !valid(target.path) || positioned(target.path) != positions) return EINVAL;
     auto aliases = [&](const File &file) {
         return file.path == target.path || (target.version && matches(file.version, *target.version, false));
@@ -203,25 +218,24 @@ inline int save(const Target &target, const ExportPlan &plan, bool &published, s
                 // Staging may itself have changed the base directory version.
                 // Reopen it under the epoch, retaining the approved identity.
                 SzpontDesktop::OpenCollectionRoot checked;
-                if (positions && (!checked.prepare(base.path().c_str(), relative) ||
-                    !matches(checked.version(), base.version(), false))) return EAGAIN;
+                if (!checked.prepare(base.path().c_str(), relative) ||
+                    !matches(checked.version(), base.version(), false)) {
+                    changed = base.path();
+                    return EAGAIN;
+                }
                 // Repeat source checks inside each guarded namespace snapshot.
                 const File *last = nullptr;
                 for (const auto &record : files) {
                     const auto &file = record.file;
                     if (last && last->path == file.path && matches(last->version, file.version) &&
                         matches(last->parent, file.parent, false)) continue;
-                    if (relative) {
-                        std::string absolute;
-                        file_version_t dir{}, version{};
-                        if (!checked.snapshot(file.path.substr(prefix), absolute, dir, version) ||
-                            absolute != file.path || !matches(dir, file.parent, false) ||
-                            !matches(version, file.version)) return EAGAIN;
-                    } else if (!current(file)) return EAGAIN;
-                    if (access(file.path.c_str(), R_OK)) return errno;
+                    if (!plan.verify(record, checked) || access(file.path.c_str(), record.directory ? R_OK | X_OK : R_OK)) {
+                        changed = file.path;
+                        return EAGAIN;
+                    }
                     last = &file;
                 }
-                if (source && !current(*source)) return EAGAIN;
+                if (source && !current(*source)) { changed = source->path; return EAGAIN; }
                 if (int rc = check_export_destination(parent, dir, target.path, bool(target.version), 0)) return rc;
                 if (target.conflict()) return EAGAIN;
                 // Escape and the first publication attempt compete for this gate.

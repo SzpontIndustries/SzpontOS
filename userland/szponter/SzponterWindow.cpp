@@ -2219,11 +2219,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         }
         if (report_->pending.operation == Operation::RepairLinks) return publish_links();
         if (report_->pending.operation == Operation::FindLinks) return hard_link_action(false);
-        if (review_) {
-            auto job = std::move(review_);
-            report_->done->on_click();
-            return accept_collection(std::move(job));
-        }
+        if (review_) return confirm_manifest();
         if (report_->pending.comparison) return report_->toggle_change();
         if (report_->pending.operation == Operation::Synchronize) {
             report_->done->on_click();
@@ -2261,6 +2257,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     });
     report_->discard->on_click.connect([this] {
         if (open_report_) return retry_open(true);
+        if (review_) return confirm_manifest(true);
         if (report_->pending.usage) return usage_action(UsageAction::Trash);
         if (report_->reviewing) {
             auto &job = report_->pending;
@@ -3541,6 +3538,8 @@ struct SzponterWindow::Search {
     std::optional<FilePicker::OpenFile> source;
     std::optional<FilePicker::SaveTarget> destination;
     std::shared_ptr<const DocumentManifest::ExportPlan> plan;
+    std::shared_ptr<DocumentManifest::ExportPlan> draft;
+    std::vector<bool> included;
     bool exporting{}, exporting_positions{};
     int save_error{};
     std::vector<DocumentManifest::Record> paths;
@@ -3558,7 +3557,7 @@ struct SzponterWindow::Search {
         namespace M = DocumentManifest;
         if (destination) return publish_manifest();
         if (source) {
-            if (int rc = M::load(*source, paths, message, bool(transfer))) {
+            if (int rc = M::load(*source, paths, message)) {
                 if (message.empty()) message = std::string(tr("Cannot read document list: ", "Nie można odczytać listy dokumentów: ")) + error_text(rc);
                 return;
             }
@@ -3589,8 +3588,12 @@ struct SzponterWindow::Search {
             return;
         }
         const bool relative = source && paths.front().file.path.front() != '/';
-        if ((relative || exporting_positions) && (!base.prepare(root.c_str(), relative || relative_export) ||
-            !same_object(identity, base.version()))) {
+        const bool project = exporting && !exporting_positions;
+        const bool absolute_project = project && !relative_export;
+        prepared->positions = exporting_positions;
+        prepared->relative = relative_export;
+        if ((relative || exporting) && (!base.prepare(absolute_project ? "/" : root.c_str(), relative || relative_export) ||
+            (!absolute_project && (!same_object(identity, base.version()) || base.path() != root)))) {
             message = tr("Base folder changed or linked. Choose again.", "Katalog bazowy zmieniony lub dowiązany. Wybierz ponownie.");
             return;
         }
@@ -3614,12 +3617,20 @@ struct SzponterWindow::Search {
                 }
                 path = std::move(absolute);
             }
-            if (!M::valid(path) || path.rfind(trash + "/", 0) == 0 || FileOperations::reserved_trash_path(path)) {
+            if (!M::valid(path) || path == trash || path.rfind(trash + "/", 0) == 0 || FileOperations::reserved_trash_path(path)) {
                 reject(tr("Invalid or protected path", "Błędna lub chroniona ścieżka"));
                 continue;
             }
             if (relative_export && !base.contains(path)) {
                 reject(tr("Outside collection folder — use absolute paths", "Poza katalogiem kolekcji — użyj ścieżek bezwzględnych"));
+                continue;
+            }
+            if (project) {
+                if (!prepared->verify(record, base)) {
+                    reject(tr("Replaced, linked or unsupported entry", "Wpis podmieniony, dowiązany lub nieobsługiwany"));
+                } else if (access(path.c_str(), record.directory ? R_OK | X_OK : R_OK)) {
+                    reject(error_text(errno));
+                } else output.push_back(record);
                 continue;
             }
             // Consecutive marked hits share one immutable document snapshot.
@@ -3646,13 +3657,14 @@ struct SzponterWindow::Search {
             item.parent = file.parent;
             item.version = file.version;
             char resolved[PATH_MAX];
-            if (!S_ISREG(st.st_mode) || !realpath(path.c_str(), resolved) || path != resolved ||
+            const bool directory = !record.line && S_ISDIR(st.st_mode);
+            if ((!directory && !S_ISREG(st.st_mode)) || !realpath(path.c_str(), resolved) || path != resolved ||
                 !M::current(file)) {
                 reject(tr("Changed, linked or unsupported document", "Dokument zmieniony, dowiązany lub nieobsługiwany"));
                 continue;
             }
-            auto mime = document_mime(item);
-            if (mime.empty() || (record.line && !text_mime(mime)) || !M::current(file)) {
+            auto mime = directory ? std::string{} : document_mime(item);
+            if ((!directory && mime.empty()) || (record.line && !text_mime(mime)) || !M::current(file)) {
                 reject(tr("Changed, linked or unsupported document", "Dokument zmieniony, dowiązany lub nieobsługiwany"));
                 continue;
             }
@@ -3686,11 +3698,14 @@ struct SzponterWindow::Search {
         if (position_source && !exporting) validate_positions();
         if ((source && !M::current(*source)) || (position_source && !M::current(*position_source)) || !base.current())
             message = tr("Document list or base folder changed. Choose again.", "Lista lub baza zmieniona. Wybierz ponownie.");
-        if (!exporting || !failures.empty() || !message.empty() || cancelled) return;
+        if (!exporting || !message.empty() || cancelled) return;
         prepared->files = std::move(output);
         prepared->source = position_source;
-        prepared->positions = exporting_positions;
-        prepared->relative = relative_export;
+        if (project) {
+            draft = std::move(prepared);
+            return;
+        }
+        if (!failures.empty()) return;
         if (int rc = prepared->encode()) {
             message = rc == EFBIG ? tr("List exceeds 512 KiB. Select fewer matches.", "Lista przekracza 512 KiB. Wybierz mniej trafień.") :
                                     tr("Invalid document list.", "Nieprawidłowa lista dokumentów.");
@@ -3701,16 +3716,18 @@ struct SzponterWindow::Search {
 
     void publish_manifest() {
         bool published = false;
-        int rc = DocumentManifest::save(*destination, *plan, published, commit_gate);
+        std::string changed;
+        int rc = DocumentManifest::save(*destination, *plan, published, commit_gate, changed);
         save_error = rc;
         sync_failed = published && rc;
         if (sync_failed) message = tr("List published, but directory sync failed: ", "Lista opublikowana, błąd synchronizacji katalogu: ");
+        else if (!changed.empty()) message = tr("Source changed: ", "Źródło zmienione: ") + FileOperations::encode_path(changed) + "\n";
         else if (rc == EAGAIN || rc == EEXIST) message = tr("Document or destination changed. Choose again: ", "Dokument lub cel zmieniony. Wybierz ponownie: ");
         else if (rc == EFBIG) message = tr("List exceeds 512 KiB. Select fewer matches: ", "Lista przekracza 512 KiB. Wybierz mniej trafień: ");
         else if (rc) message = tr("Cannot save document list: ", "Nie można zapisać listy dokumentów: ");
         else message = message_text(plan->positions
             ? tr("Saved %1 positions to %2", "Zapisano pozycje (%1) w %2")
-            : tr("Saved %1 documents to %2", "Zapisano dokumenty (%1) w %2"),
+            : tr("Saved %1 entries to %2", "Zapisano wpisy (%1) w %2"),
             std::to_string(plan->files.size()), destination->path);
         if (rc) message += error_text(rc);
     }
@@ -3979,8 +3996,13 @@ struct SzponterWindow::Search {
             if (item.version.filesystem != identity.filesystem ||
                 (!identity.filesystem && item.version.generation != identity.generation)) continue;
             if (item.type == FileType::Directory) {
-                if (item.full_path != trash && !FileOperations::reserved_trash_path(item.full_path))
-                    walk(item.full_path, item.version, depth + 1, dirfd(scan.dir));
+                if (item.full_path == trash || FileOperations::reserved_trash_path(item.full_path)) continue;
+                if (!contents && name_matches(item.name)) {
+                    size_t index = published.load();
+                    hits[index] = item;
+                    published.store(index + 1);
+                }
+                if (published < limit) walk(item.full_path, item.version, depth + 1, dirfd(scan.dir));
             } else if (item.type != FileType::Executable && item.type != FileType::DesktopApp &&
                        (contents ? content_matches(dirfd(scan.dir), item) : name_matches(item.name))) {
                 if (item.type == FileType::Other) {
@@ -4200,11 +4222,12 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Oc
                 return paste_status(tr("Select current text matches to export.", "Wybierz aktualne trafienia do eksportu."));
             if (positions && item.occurrences) job->matches.emplace(item.full_path, item.occurrences);
             job->paths.push_back({{item.full_path, all ? item.version : it->second, item.parent},
-                                  positions ? item.match_line : 0, positions ? item.match_column : 0, item.record});
+                                  positions ? item.match_line : 0, positions ? item.match_column : 0, item.record,
+                                  S_ISDIR(item.mode) && !item.is_symlink});
         }
         if (job->paths.empty() || (!all && job->paths.size() != selected_.size()))
-            return paste_status(tr("Select documents to export.", "Wybierz dokumenty do eksportu."));
-        if (job->paths.size() > DocumentManifest::max_paths) return paste_status(tr("Select at most 4096 documents.", "Wybierz do 4096 dokumentów."));
+            return paste_status(tr("Select files or folders to export.", "Wybierz pliki lub katalogi do eksportu."));
+        if (job->paths.size() > DocumentManifest::max_paths) return paste_status(tr("Select at most 4096 entries.", "Wybierz do 4096 wpisów."));
     }
     if (positions) {
         bool partial = !collection_ && (search_incomplete_ || search_pending_ || job_ || scan_);
@@ -4216,8 +4239,96 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Oc
             tr("Relative paths use this folder (--base-directory):\n", "Baza ścieżek względnych (--base-directory):\n") + FileOperations::encode_path(job->root),
             tr("Absolute", "Bezwzględne"), [choose] { choose(false); }, tr("Relative", "Względne"), [choose] { choose(true); });
     }
-    if (save) return start_manifest(job);
+    if (save) return choose_project_paths(job);
     show_manifest_picker(job, all);
+}
+
+void SzponterWindow::choose_project_paths(std::shared_ptr<Search> job) {
+    dialog_->present(tr("Export project (.files0)", "Eksportuj projekt (.files0)"),
+        tr("Folders are listed without their contents. For portable paths, choose the project folder next.",
+           "Katalogi zostaną zapisane bez zawartości. Dla ścieżek względnych wybierz następnie katalog projektu."),
+        tr("Absolute", "Bezwzględne"), [this, job] { start_manifest(job); },
+        tr("Relative", "Względne"), [this, job] { pick_manifest_root(job, false); });
+}
+
+void SzponterWindow::review_project(std::shared_ptr<Search> job) {
+    const auto &draft = *job->draft;
+    FileOperations::Result report;
+    report.detail = tr("Ready: ", "Gotowe: ") + std::to_string(draft.files.size()) +
+                    tr(" · rejected: ", " · odrzucone: ") + std::to_string(job->failures.size());
+    report.report.push_back(draft.relative ? tr("Project base: ", "Baza projektu: ") + FileOperations::encode_path(draft.base.path())
+                                           : tr("Absolute paths", "Ścieżki bezwzględne"));
+    report.report.push_back(tr("Enter toggles an entry. Folders do not include their contents.",
+                               "Enter zmienia zaznaczenie. Katalogi nie obejmują zawartości."));
+    for (const auto &failure : job->failures) report.report.push_back("[!] " + failure);
+    const auto first = report.report.size();
+    const auto prefix = draft.prefix();
+    for (const auto &record : draft.files) {
+        std::string label = record.directory ? tr("[x] Folder: ", "[x] Katalog: ") : tr("[x] File: ", "[x] Plik: ");
+        report.report.push_back(label + FileOperations::encode_path(record.file.path.substr(prefix)));
+    }
+    job->included.assign(draft.files.size(), true);
+    show_report(std::move(report), {});
+    review_ = job;
+    report_->done->set_text(tr("Cancel", "Anuluj"));
+    report_->discard->set_text(tr("Change paths…", "Zmień ścieżki…"));
+    report_->discard->set_visible(true);
+    report_->retry->set_text(tr("Save selected…", "Zapisz wybrane…"));
+    report_->retry->set_visible(!draft.files.empty());
+    report_->toggle_open = [this, first](size_t line) {
+        if (!review_ || line < first || line - first >= review_->included.size()) return;
+        auto &marks = review_->included;
+        marks[line - first].flip();
+        report_->lines[line][1] = marks[line - first] ? 'x' : ' ';
+        const auto count = std::count(marks.begin(), marks.end(), true);
+        report_->summary = tr("Selected: ", "Wybrane: ") + std::to_string(count) + " / " + std::to_string(marks.size()) +
+                           tr(" · rejected: ", " · odrzucone: ") + std::to_string(review_->failures.size());
+        report_->retry->set_visible(count != 0);
+        report_->discard->set_enabled(count != 0 || !review_->failures.empty());
+        report_->arrange(report_->bounds());
+        report_->update();
+    };
+    report_->arrange(report_->bounds());
+    report_->rows->set_selected(0);
+    update();
+}
+
+void SzponterWindow::confirm_manifest(bool change_base) {
+    auto job = review_;
+    if (!job->draft) {
+        report_->done->on_click();
+        return accept_collection(std::move(job));
+    }
+    if (change_base) {
+        auto next = std::make_shared<Search>();
+        next->generation = job->generation;
+        next->trash = job->trash;
+        next->position_source = job->position_source;
+        // Reconsider rejected paths under the new base, retaining explicit exclusions.
+        std::set<std::string> excluded;
+        for (size_t i = 0; i < job->included.size(); ++i)
+            if (!job->included[i]) excluded.insert(job->draft->files[i].file.path);
+        for (auto &record : job->paths)
+            if (!excluded.count(record.file.path)) next->paths.push_back(std::move(record));
+        if (next->paths.empty()) return;
+        next->exporting = true;
+        report_->done->on_click();
+        return choose_project_paths(next);
+    }
+    auto &draft = *job->draft;
+    std::vector<DocumentManifest::Record> selected;
+    for (size_t i = 0; i < draft.files.size(); ++i)
+        if (job->included[i]) selected.push_back(draft.files[i]);
+    if (selected.empty()) return;
+    draft.files.swap(selected);
+    if (int rc = draft.encode()) {
+        draft.files.swap(selected);
+        report_->summary = rc == EFBIG ? tr("Over 512 KiB — deselect some entries", "Ponad 512 KiB — odznacz część wpisów") : error_text(rc);
+        return report_->update();
+    }
+    job->plan = std::move(job->draft);
+    report_->done->on_click();
+    show_manifest_picker(job);
 }
 
 void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool all) {
@@ -4225,7 +4336,8 @@ void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool all)
     const bool positions = save && job->plan->positions;
     if (closing_ || manifest_ || (!save && job->generation != navigation_)) return paste_status(tr("Folder changed. Choose again.", "Katalog zmieniony. Wybierz ponownie."));
     auto title = positions ? (job->plan->relative ? tr("Save relative matches", "Zapisz trafienia względne") : tr("Save absolute matches", "Zapisz trafienia bezwzględne")) :
-        save ? tr("Save document list", "Zapisz listę dokumentów") : all ? tr("Collect documents", "Zbierz dokumenty") : job->transfer ? tr("Transfer .files0", "Transfer .files0") : tr("Import .files0 or .positions0", "Importuj .files0 lub .positions0");
+        save ? (job->plan->relative ? tr("Save relative .files0", "Zapisz względny .files0") : tr("Save absolute .files0", "Zapisz bezwzględny .files0")) :
+        all ? tr("Collect documents", "Zbierz dokumenty") : job->transfer ? tr("Transfer .files0", "Transfer .files0") : tr("Import .files0 or .positions0", "Importuj .files0 lub .positions0");
     manifest_picker_ = std::make_shared<FilePicker>(title, save, positions ? "matches.positions0" : save ? "documents.files0" : "", this);
     if (save) {
         paste_status({});
@@ -4259,8 +4371,8 @@ void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool all)
                     tr("Copy", "Kopiuj"), [this, job] { pick_manifest_root(job, false); },
                     tr("Move", "Przenieś"), [this, job] { job->move_manifest = true; pick_manifest_root(job, false); });
             }
-            if (job->source && DocumentManifest::positioned(job->source->path))
-                return dialog_->present(tr("Review text positions?", "Przejrzeć pozycje tekstu?"), tr("Absolute paths are used directly. Relative paths must stay under:\n", "Ścieżki bezwzględne są używane wprost. Względne muszą pozostać w:\n") +
+            if (job->source)
+                return dialog_->present(tr("Review collection?", "Przejrzeć kolekcję?"), tr("Absolute paths are used directly. Relative paths must stay under:\n", "Ścieżki bezwzględne są używane wprost. Względne muszą pozostać w:\n") +
                     FileOperations::encode_path(job->root), tr("Review", "Przejrzyj"), [this, job] { start_manifest(job); });
             start_manifest(job);
         });
@@ -4275,6 +4387,12 @@ void SzponterWindow::pick_manifest_root(std::shared_ptr<Search> job, bool destin
                                                    false, current_path_, this);
     manifest_picker_->choose_directory().connect([this, job, destination](const std::string &path, file_version_t v) {
         if (protected_path(path) || !v.filesystem) return paste_status(tr("Choose an available, unprotected folder.", "Wybierz dostępny, niechroniony katalog."));
+        if (job->exporting) {
+            job->relative_export = true;
+            job->root = path;
+            job->identity = v;
+            return start_manifest(job);
+        }
         if (destination) {
             job->transfer->destination = {path, v};
             return start_manifest(job);
@@ -4323,6 +4441,7 @@ void SzponterWindow::finish_manifest() {
             tr("Retry", "Ponów"), [this, job] { start_manifest(job); },
             tr("Save as…", "Zapisz jako…"), [this, job] { show_manifest_picker(job); });
     }
+    if (job->draft) return review_project(job);
     if (job->plan && !job->destination) return show_manifest_picker(job);
     if (!job->message.empty()) return paste_status(job->message);
     if (job->transfer) {
@@ -8457,7 +8576,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
 
     if (report_->is_visible()) {
         if (key == XK_Escape) report_->done->on_click();
-        else if (open_report_ && key == XK_space) report_->rows->on_activated(report_->rows->selected());
+        else if (report_->toggle_open && key == XK_space) report_->rows->on_activated(report_->rows->selected());
         else if (!report_->groups.empty()) {
             if (key == XK_k || key == XK_K) report_->choose_keeper(0);
             else if (key == XK_j || key == XK_J) report_->choose_keeper(1);
