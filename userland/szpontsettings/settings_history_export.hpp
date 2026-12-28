@@ -6,13 +6,13 @@ namespace SettingsHistory {
 // Only the selection and version cross the file picker. Re-read that exact
 // point on Save rather than keeping an image or private paths in UI state.
 struct Export {
-    enum Part { Associations, StartupApps, ShellId, ViewerDefaults, EditorDefaults, Desktops, Display, Folders, Background, Places, Rules, Searches, Scope, FileSearches, TermSearches, Shortcuts, Collections, RegionalLibrary, LauncherPins, Count };
+    enum Part { Associations, StartupApps, ShellId, ViewerDefaults, EditorDefaults, Desktops, Display, Folders, Background, Places, Rules, Searches, Scope, FileSearches, TermSearches, Shortcuts, Collections, RegionalLibrary, LauncherPins, Positions, Formats, Count };
     static constexpr const char *labels[] = {
         "Export document associations", "Export startup apps", "Export shell preference",
         "Export SzpontView defaults", "Export SzpontEdit defaults", "Export workspaces", "Export display mode", "Export user folders", "Wallpaper",
         "Export directory bookmarks", "Export workspace rules", "Desktop searches", "Default launcher scope",
         "Szponter searches", "Szponterm searches", "Export keyboard shortcuts", "Export document sets", "Export regional profiles",
-        "Export pinned documents and folders"
+        "Export pinned documents and folders", "Include pin positions", "SzpontCalc exchange profiles"
     };
     Entry point;
     std::array<bool, Count> available{}, selected{};
@@ -58,7 +58,8 @@ struct Export {
         Regions::Section regions;
         Named::Section named;
         DocumentPins::Section documents;
-        if (!unpack(file.data, payload, apps, &screen, &dirs, &image, &startup, nullptr, &viewer, &workspaces, &editor, &bookmarks, &rules, nullptr, &searches, &catalogs, &keys, &sets, &regions, &named, &documents))
+        Calc::Section calc;
+        if (!unpack(file.data, payload, apps, &screen, &dirs, &image, &startup, nullptr, &viewer, &workspaces, &editor, &bookmarks, &rules, nullptr, &searches, &catalogs, &keys, &sets, &regions, &named, &documents, &calc))
             return SettingsHistory::invalid;
         if (auto error = core.decode(payload)) return error;
         local_wallpaper = !local.wallpaper.empty();
@@ -69,7 +70,7 @@ struct Export {
         available = {!apps.empty(), !startup.empty(), !Shell::id(local.shell).empty(), bool(viewer), bool(editor),
                      workspaces && !private_names, bool(screen), bool(dirs), !image.empty() || artwork(core.look.wallpaper), bool(bookmarks), bool(rules),
                       bool(searches.catalog), !searches.scope.empty(), bool(catalogs[AppSearch::Files]), bool(catalogs[AppSearch::Terminal]), bool(keys), sets && !sets->sets.empty(), regions && !regions->empty(),
-                      documents && !documents->empty()};
+                      documents && !documents->empty(), documents && DocumentPins::with_positions(*documents), bool(calc)};
         if (!output) {
             preset_names.clear();
             selected_presets.clear();
@@ -79,6 +80,7 @@ struct Export {
             selected[Collections] = false;
             selected[RegionalLibrary] = false;
             selected[LauncherPins] = false;
+            selected[Positions] = selected[Formats] = false;
             selected[FileSearches] = selected[TermSearches] = false;
             missing_types.clear();
             for (const auto &type : Mime::Registry::document_types())
@@ -104,6 +106,12 @@ struct Export {
         if (!selected[Collections]) sets.reset();
         if (!selected[RegionalLibrary]) regions.reset();
         if (!selected[LauncherPins]) documents.reset();
+        if (documents && !selected[Positions]) for (auto &r : *documents) {
+            r.has_positions = false;
+            r.line = r.column = 0;
+            r.encoding.clear();
+        }
+        if (!selected[Formats]) calc = {};
         if (selected_presets.empty()) named.reset();
         else {
             if (!named) return SettingsHistory::invalid;
@@ -118,7 +126,7 @@ struct Export {
             image = {};
         }
         if (selected[ShellId]) core.term.shell = local.shell;
-        *output = SettingsTransfer::encode(core, apps, screen, dirs, image, startup, selected[ShellId], viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, regions, named, documents);
+        *output = SettingsTransfer::encode(core, apps, screen, dirs, image, startup, selected[ShellId], viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, regions, named, documents, calc);
         return output->empty() ? SettingsHistory::invalid : nullptr;
     }
 };

@@ -21,6 +21,18 @@ inline size_t group(const SettingsPresets::Field &field) {
 }
 
 struct Comparison {
+    static Difference format(const SettingsTransfer::Calc::Snapshot &base,
+                             const SettingsTransfer::Calc::Section &incoming, size_t i) {
+        if (!incoming.contains(i)) return Difference::Absent;
+        if (base.values[i] == incoming.values[i]) return Difference::Same;
+        return base.values[i] ? Difference::Conflict : Difference::Changed;
+    }
+
+    static Difference pin(const SettingsTransfer::DocumentPins::Plan::Row &row) {
+        if (!row.target || row.verify) return Difference::Remap;
+        if (row.position_conflict || (row.previous && row.previous->label != row.target->label)) return Difference::Conflict;
+        return row.previous ? Difference::Same : Difference::Changed;
+    }
     Revisions revisions;
     Draft account, source;
     SettingsTransfer::Mime::Registry::Choices associations;

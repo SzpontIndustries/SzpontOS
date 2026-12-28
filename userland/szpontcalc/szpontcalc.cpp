@@ -6,6 +6,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include "szpontcalc_io.hpp"
+#include "szpontcalc_exchange.hpp"
 #include "szpontcalc_portable.hpp"
 #include "szpontcalc_export.hpp"
 #include "szpontcalc_draft_archive.hpp"
@@ -2656,7 +2657,8 @@ private:
     void source_format(size_t row) {
         const auto &source = batch_->sources[row];
         batch_->choosing_encoding = row;
-        choose_encoding(source.target, *source.encoding, false, source.csv, source.tsv_point);
+        choose_encoding(source.target, *source.encoding, false, source.csv, source.tsv_point,
+                        source.rows.empty() && source.issues.empty());
     }
 
     void sheet_action(int action) {
@@ -2675,6 +2677,7 @@ private:
                 source.csv = csv;
                 source.tsv_point = point;
                 auto error = source.read_text<Worksheet>(encoding);
+                if (error.empty()) remember_exchange(source, encoding);
                 return [this, row, error, source = std::move(source)]() mutable {
                     if (!error.empty()) return dialog_->present(Msg::cannot_preview, error, "OK", {});
                     update_source(row, std::move(source));
@@ -2741,17 +2744,49 @@ private:
         update();
     }
 
+    static auto exchange_slot(bool importing, bool csv, char point) {
+        using namespace CalcDocument::Exchange;
+        if (!importing) return csv ? CsvOut : TextOut;
+        return csv ? CsvIn : point ? TsvIn : TextIn;
+    }
+
+    template<class Transfer>
+    static void remember_exchange(const Transfer &data, Encoding encoding, std::optional<bool> export_bom = {}) {
+        auto slot = exchange_slot(!export_bom.has_value(), bool(data.csv), data.tsv_point);
+        CalcDocument::Exchange::Format choice{encoding, export_bom.value_or(false), data.csv ? data.csv->column : char{},
+                                              data.csv ? data.csv->point : data.tsv_point};
+        CalcDocument::Exchange::update([&](auto &profiles) {
+            if (profiles[slot] == choice) return false;
+            profiles[slot] = choice;
+            return true;
+        });
+    }
+
+    static void exchange_defaults(CalcDocument::TextTransfer &data) {
+        CalcDocument::Exchange::Profiles profiles{};
+        if (!CalcDocument::Exchange::capture(profiles)) return;
+        if (auto f = profiles[exchange_slot(!data.source.path.empty(), bool(data.csv), data.tsv_point)]) {
+            data.encoding = f->encoding;
+            data.utf8_bom = f->bom;
+            if (data.csv) data.csv = CalcDocument::CsvFormat{f->column, f->point};
+            if (data.tsv_point) data.tsv_point = f->point;
+        }
+    }
+
     void choose_encoding(CalcDocument::Target source = {}, Encoding previous = Encoding::Auto, bool bom = false,
-                         std::optional<CalcDocument::CsvFormat> csv = {}, char tsv_point = 0) {
+                         std::optional<CalcDocument::CsvFormat> csv = {}, char tsv_point = 0, bool defaults = false) {
         if (review_->exporting_rows()) remember_export_marks();
         auto &data = review_->transfer.emplace();
         data.source = std::move(source);
         data.csv = csv;
         if (!data.csv && CalcDocument::import_suffix(data.source.path, ".csv")) data.csv.emplace();
-        if (!data.csv && (review_->launched_import || (batch_ && CalcDocument::import_suffix(data.source.path, ".tsv"))))
+        if (!data.csv && (review_->launched_import || CalcDocument::import_suffix(data.source.path, ".tsv")))
             data.tsv_point = tsv_point ? tsv_point : CalcDocument::polish_numbers() ? ',' : '.';
+        data.encoding = previous;
+        data.utf8_bom = bom;
+        if (defaults || (!csv && !tsv_point && previous == Encoding::Auto)) exchange_defaults(data);
         review_->set_multiple(false);
-        encoding_view(false, previous, bom);
+        encoding_view(false, data.encoding, data.utf8_bom);
     }
 
     void encoding_view(bool relabel, Encoding previous = Encoding::Auto, bool bom = false) {
@@ -2811,6 +2846,7 @@ private:
         data.encoding = formats[index].encoding;
         data.utf8_bom = data.encoding == Encoding::Utf8 && formats[index].bom;
         if (!review_->importing()) {
+            remember_exchange(data, data.encoding, data.utf8_bom);
             return show_export(std::move(data));
         }
         command([this, data = std::move(data), launched = review_->launched_import](CalcDocument::Draft &) mutable -> Action {
@@ -2824,6 +2860,7 @@ private:
                 open_sheet(source);
             };
             if (!error.empty()) return [this, error] { dialog_->present(Msg::cannot_preview, error, "OK", {}); };
+            remember_exchange(data, requested);
             return [this, data = std::move(data)]() mutable { show_transfer(std::move(data)); };
         }, true);
     }
@@ -3155,6 +3192,7 @@ private:
         if (sheet_.records.empty()) return report(Msg::no_calculations_to_export());
         CalcDocument::TextTransfer data;
         data.encoding = Encoding::Utf8;
+        exchange_defaults(data);
         auto &marks = review_->export_marks;
         marks.clear();
         for (auto index : history_->selected_indices())
@@ -3418,7 +3456,7 @@ private:
         if (review_->launched_import && index == 1) return end_review();
         const auto &data = *review_->transfer;
         if (!review_->importing()) {
-            if (!data.csv && index == 2) return choose_encoding({}, data.encoding, data.utf8_bom, CalcDocument::CsvFormat{});
+            if (!data.csv && index == 2) return choose_encoding({}, data.encoding, data.utf8_bom, CalcDocument::CsvFormat{}, 0, true);
             if (data.csv && index == 1) {
                 remember_export_marks();
                 CalcDocument::TextTransfer plain;

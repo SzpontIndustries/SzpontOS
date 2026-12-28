@@ -35,12 +35,22 @@ public:
         bool same_revision(const Entry &other) const {
             return matches(other) && file.version.changes == other.file.version.changes && size == other.size;
         }
-        bool operator==(const Entry &other) const { return label == other.label && matches(other); }
+        bool same_position(const Entry &other) const {
+            return file.line == other.file.line && file.column == other.file.column && file.encoding == other.file.encoding &&
+                   (!file.line || file.version.changes == other.file.version.changes);
+        }
+        bool operator==(const Entry &other) const { return label == other.label && matches(other) && same_position(other); }
     };
     using List = std::vector<Entry>;
     using Save = SzpontUI::ProfileSave;
     static constexpr size_t limit = 64;
     List entries;
+
+    static bool valid_position(bool folder, size_t line, size_t column, std::string_view encoding) {
+        if (!line) return !column && encoding.empty();
+        return !folder && line <= INT64_MAX && column && column <= INT64_MAX &&
+               (encoding.empty() || DocumentLaunch::position_encoding(encoding));
+    }
 
     static bool valid_label(const std::string &s) {
         return text(s) && s.find_first_not_of(' ') != s.npos;
@@ -103,9 +113,10 @@ public:
                 return Save::Failed;
             }
             if (!attached()) return Save::Failed;
-            data = "pins-v1\n";
+            bool positioned = std::any_of(replacement->begin(), replacement->end(), [](const auto &e) { return e.file.line; });
+            data = positioned ? "pins-v2\n" : "pins-v1\n";
             for (const auto &e : *replacement) {
-                if (!valid_label(e.label)) return Save::Failed;
+                if (!valid_label(e.label) || !valid_position(e.folder, e.file.line, e.file.column, e.file.encoding)) return Save::Failed;
                 if (std::none_of(current.begin(), current.end(), [&](const Entry &old) { return old.matches(e); })) {
                     auto now = inspect(e.file.path);
                     if (!now || !now->matches(e)) return Save::Conflict;
@@ -113,6 +124,8 @@ public:
                 data += e.folder ? "d\t" : "f\t";
                 for (auto v : {e.file.version, e.file.parent})
                     for (auto n : {v.filesystem, v.inode, v.generation}) data += std::to_string(n) + '\t';
+                if (positioned) data += std::to_string(e.file.line) + '\t' + std::to_string(e.file.column) + '\t' +
+                    std::to_string(e.file.line ? e.file.version.changes : 0) + '\t' + e.file.encoding + '\t';
                 data += e.label + '\t' + e.file.path + '\n';
             }
             return Save::Saved;
@@ -157,7 +170,8 @@ private:
             if (count <= 0) return false;
             pos += count;
         }
-        if (data.compare(0, 8, "pins-v1\n")) return false;
+        bool positioned = !data.compare(0, 8, "pins-v2\n");
+        if (!positioned && data.compare(0, 8, "pins-v1\n")) return false;
         std::string_view rest(data);
         rest.remove_prefix(8);
         while (!rest.empty()) {
@@ -176,6 +190,20 @@ private:
                     row.remove_prefix(p - row.data() + 1);
                 }
                 if (!v->filesystem) return false;
+            }
+            if (positioned) {
+                for (auto n : {&e.file.line, &e.file.column, &e.file.version.changes}) {
+                    auto [p, ec] = std::from_chars(row.data(), row.data() + row.size(), *n);
+                    if (ec != std::errc{} || p == row.data() + row.size() || *p != '\t') return false;
+                    row.remove_prefix(p - row.data() + 1);
+                }
+                auto end = row.find('\t');
+                if (end == row.npos) return false;
+                e.file.encoding = row.substr(0, end);
+                row.remove_prefix(end + 1);
+                if (!valid_position(e.folder, e.file.line, e.file.column, e.file.encoding) ||
+                    (!e.file.line && e.file.version.changes)) return false;
+                e.file.versioned_position = e.file.line != 0;
             }
             auto tab = row.find('\t');
             if (tab == row.npos) return false;

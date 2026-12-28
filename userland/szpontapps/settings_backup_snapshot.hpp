@@ -9,6 +9,8 @@ struct Selection {
     bool mime{}, screen{}, dirs{}, wallpaper{}, startup{}, shell{}, editor{}, viewer{}, workspaces{}, bookmarks{}, rules{};
     bool snippets{}, queries{}, scope{}, files{}, terminal{}, keys{}, sets{}, regions{}, named{}, documents{};
     std::vector<bool> snippet_marks, query_marks, document_marks;
+    bool positions{};
+    uint64_t calc_mask{};
     std::set<std::string> file_marks, set_marks, region_marks, named_marks;
     std::map<std::string, bool> skipped_rules;
 };
@@ -48,7 +50,7 @@ struct Snapshot : Revisions {
             auto current = SettingsTransfer::DocumentPins::Pins::inspect(entry.file.path);
             if (current && current->matches(entry) && !observe(entry.file.path)) return false;
         }
-        out = reviewed.portable(&marks);
+        out = reviewed.portable(&marks, selected.positions);
         return !out->empty() && reviewed.matches();
     }
 

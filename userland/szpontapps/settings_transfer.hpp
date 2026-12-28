@@ -15,6 +15,7 @@
 #include "settings_regional_transfer.hpp"
 #include "settings_presets_transfer.hpp"
 #include "settings_document_pins_transfer.hpp"
+#include "settings_calc_transfer.hpp"
 #include "settings_bookmarks_transfer.hpp"
 #include "settings_placement_transfer.hpp"
 #include "settings_clipboard_transfer.hpp"
@@ -61,7 +62,7 @@ inline constexpr const char *invalid = "Invalid or unsupported settings backup."
 // entire section at a file boundary cannot look like an intentional omission.
 inline constexpr std::string_view with_snippets = "ContainsClipboardPins\n";
 inline constexpr std::string_view with_launcher = "ContainsLauncherSearches\n";
-inline constexpr size_t limit = DocumentPins::limit + Named::limit + Regions::limit + Picker::limit + AppSearch::limit + Launcher::limit + with_launcher.size() + header.size() + SettingsPresets::limit + Screen::limit + Directories::limit +
+inline constexpr size_t limit = Calc::limit + DocumentPins::limit + Named::limit + Regions::limit + Picker::limit + AppSearch::limit + Launcher::limit + with_launcher.size() + header.size() + SettingsPresets::limit + Screen::limit + Directories::limit +
                                 Startup::limit + Shell::limit + Mime::limit + Wallpaper::limit + Viewer::limit + Bindings::limit + Bindings::marker.size() +
                                 Workspaces::limit + Editor::limit + Bookmarks::limit + Placement::limit + Snippets::limit + with_snippets.size();
 
@@ -82,7 +83,7 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
                           const Launcher::Section &launcher = {}, const AppSearch::Sections &catalogs = {},
                           const Bindings::Section &bindings = {}, const Picker::Section &sets = {},
                           const Regions::Section &regions = {}, const Named::Section &named = {},
-                          const DocumentPins::Section &documents = {}) {
+                          const DocumentPins::Section &documents = {}, const Calc::Section &calc = {}) {
     if (image.size() > Wallpaper::max_bytes) return {};
     auto shell = include_shell ? Shell::encode(draft.term.shell) : std::string{};
     draft.term.shell = "/bin/sh";
@@ -106,7 +107,8 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
     if (sets) bytes += Picker::marker;
     if (regions) bytes += Regions::marker;
     if (named) bytes += Named::marker;
-    if (documents) bytes += DocumentPins::marker;
+    if (documents) bytes += DocumentPins::with_positions(*documents) ? DocumentPins::positioned : DocumentPins::marker;
+    if (calc) bytes += Calc::marker;
     bytes += draft.encode();
     bytes.reserve(bytes.size() + image.size() + 64 + display.size() + locations.size() + apps.size() + shell.size() + section.size());
     if (!image.empty() && !Wallpaper::append(bytes, image)) return {};
@@ -153,6 +155,7 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
     if (regions && !Regions::append(bytes, *regions)) return {};
     if (named && !Named::append(bytes, *named)) return {};
     if (documents && !DocumentPins::append(bytes, *documents)) return {};
+    if (calc && !Calc::append(bytes, calc)) return {};
     bytes += display + locations + apps + shell + section;
     return bytes;
 }
@@ -166,7 +169,7 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
                    Placement::Section *rules = nullptr, Snippets::Section *snippets = nullptr, Launcher::Section *launcher = nullptr,
                    AppSearch::Sections *catalogs = nullptr, Bindings::Section *bindings = nullptr, Picker::Section *sets = nullptr,
                    Regions::Section *regions = nullptr, Named::Section *named = nullptr,
-                   DocumentPins::Section *documents = nullptr) {
+                   DocumentPins::Section *documents = nullptr, Calc::Section *calc = nullptr) {
     if (bytes.size() > limit || bytes.compare(0, header.size(), header)) return false;
     size_t pos = header.size();
     bool declared = !bytes.compare(pos, with_snippets.size(), with_snippets);
@@ -189,8 +192,12 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
     if (has_regions) pos += Regions::marker.size();
     bool has_named = !bytes.compare(pos, Named::marker.size(), Named::marker);
     if (has_named) pos += Named::marker.size();
-    bool has_documents = !bytes.compare(pos, DocumentPins::marker.size(), DocumentPins::marker);
-    if (has_documents) pos += DocumentPins::marker.size();
+    bool positions = !bytes.compare(pos, DocumentPins::positioned.size(), DocumentPins::positioned);
+    bool has_documents = positions || !bytes.compare(pos, DocumentPins::marker.size(), DocumentPins::marker);
+    if (has_documents) pos += positions ? DocumentPins::positioned.size() : DocumentPins::marker.size();
+    bool has_calc = !bytes.compare(pos, Calc::marker.size(), Calc::marker);
+    if (has_calc) pos += Calc::marker.size();
+    Calc::Section formats;
     DocumentPins::Section pins;
     Named::Section presets;
     Regions::Section library;
@@ -230,7 +237,8 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
         (has_sets && !Picker::consume(tail, collections)) ||
         (has_regions && !Regions::consume(tail, library)) ||
         (has_named && !Named::consume(tail, presets)) ||
-        (has_documents && !DocumentPins::consume(tail, pins)) ||
+        (has_documents && !DocumentPins::consume(tail, pins, positions)) ||
+        (has_calc && !Calc::consume(tail, formats)) ||
         !Screen::consume(tail, mode) || !Directories::consume(tail, locations) ||
         !Startup::consume(tail, apps) || !Shell::consume(tail, name) || !Mime::decode(tail, choices)) return false;
     if (bindings) *bindings = std::move(keys);
@@ -238,6 +246,7 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
     if (regions) *regions = std::move(library);
     if (named) *named = std::move(presets);
     if (documents) *documents = std::move(pins);
+    if (calc) *calc = formats;
     if (launcher) *launcher = std::move(queries);
     if (catalogs) *catalogs = std::move(records);
     if (snippets) *snippets = std::move(texts);
@@ -263,11 +272,11 @@ inline const char *decode(const std::string &bytes, const Draft &local, Draft &o
                           Placement::Section *rules = nullptr, Snippets::Section *snippets = nullptr, Launcher::Section *launcher = nullptr,
                           AppSearch::Sections *catalogs = nullptr, Bindings::Section *bindings = nullptr, Picker::Section *sets = nullptr,
                           Regions::Section *regions = nullptr, Named::Section *named = nullptr,
-                          DocumentPins::Section *documents = nullptr, bool review = false) {
+                          DocumentPins::Section *documents = nullptr, bool review = false, Calc::Section *calc = nullptr) {
     std::string payload;
     Mime::Registry::Choices choices;
     std::string_view data;
-    if (!unpack(bytes, payload, choices, screen, dirs, &data, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, launcher, catalogs, bindings, sets, regions, named, documents)) return invalid;
+    if (!unpack(bytes, payload, choices, screen, dirs, &data, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, launcher, catalogs, bindings, sets, regions, named, documents, calc)) return invalid;
     // Review validates the wire format independently of installed resources.
     // Retain the omitted wallpaper marker until the account snapshot is known.
     if (auto error = review ? out.decode_record(payload) : out.decode(payload))

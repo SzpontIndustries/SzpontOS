@@ -76,6 +76,7 @@ namespace Sets = SettingsTransfer::Picker;
 namespace Regions = SettingsTransfer::Regions;
 namespace Named = SettingsTransfer::Named;
 namespace DocPins = SettingsTransfer::DocumentPins;
+namespace Calc = SettingsTransfer::Calc;
 namespace Trial = SettingsMimeTrial;
 
 using namespace SzpontUI;
@@ -2355,6 +2356,10 @@ private:
         if (backup_state_) backup_state_->set_text(tr(backup_message_));
         if (export_backup_ && (prepared_ || relocatable_bytes_)) export_backup_->set_text(tr("Choose destination"));
         if (point_export_) show_point_parts(point_parts_->selected());
+        show_calc_export(calc_exports_->selected(), false);
+        show_calc_import(calc_rows_->selected());
+        show_document_export(document_exports_->selected());
+        show_document_import(document_rows_->selected());
         update_actions(active_tab_);
         accent_seg_->set_options({"Auto", tr("Turq"), tr("Emerald"), tr("Cyan"), tr("Teal")});
         wall_preset_seg_->set_options({tr("Theme Auto"), tr("Szpont Dark"), tr("Szpont Light"), tr("Classic")});
@@ -6644,8 +6649,8 @@ private:
                               RuleSection *rules = nullptr, Clips::Section *snippets = nullptr,
                               Launcher::Section *queries = nullptr, Searches::Sections *catalogs = nullptr,
                               Bindings::Section *keys = nullptr, Sets::Section *sets = nullptr, Regions::Section *regions = nullptr,
-                              Named::Section *named = nullptr, DocPins::Section *documents = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named, documents, true) : draft.decode(bytes))
+                              Named::Section *named = nullptr, DocPins::Section *documents = nullptr, Calc::Section *calc = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named, documents, true, calc) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -6867,7 +6872,8 @@ private:
         Regions::Section regions;
         Named::Section named;
         DocPins::Section documents;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys, &sets, &regions, &named, &documents))
+        Calc::Section calc;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys, &sets, &regions, &named, &documents, &calc))
             return set_status(tr(error), true);
         SettingsBackup::Comparison review;
         review.associations = std::move(choices);
@@ -6961,12 +6967,14 @@ private:
         cancel_import_->set_enabled(true);
         preset_file_ = std::move(file);
         conflicts_only_->set_checked(false, false);
-        show_comparison(true, false);
         reset_sets(std::move(sets));
         backup_regions_ = std::move(regions);
         backup_named_ = std::move(named);
         backup_documents_ = std::move(documents);
+        backup_calc_ = calc;
+        refresh_calc_import();
         refresh_document_import();
+        show_comparison(true, false);
         refresh_named_import();
         refresh_region_import();
         if (active_tab_ != presets_tab_ || browse_index_ >= 0) select_tab(presets_tab_);
@@ -7019,6 +7027,7 @@ private:
         Regions::Snapshot region_export_;
         Named::Snapshot named_export_;
         DocPins::Snapshot document_export_;
+        Calc::Snapshot calc_export_;
 
         const char *run(SettingsBackup::Snapshot &out, const std::set<std::string> &themes,
                         const std::string &configuration = {}) const {
@@ -7156,8 +7165,14 @@ private:
             if (s.documents && !out.capture_documents(document_export_, documents)) {
                 return document_export_.matches() ? "Select launcher pins first." : DocPins::changed;
             }
+            Calc::Section formats;
+            if (s.calc_mask) {
+                if (!calc_export_.matches()) return Calc::changed;
+                formats = {calc_export_.values, s.calc_mask};
+                out.versions[calc_export_.path] = calc_export_.version;
+            }
             out.bytes = SettingsTransfer::encode(core, choices, screen, dirs, image, startup, s.shell, viewer,
-                workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named, documents);
+                workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named, documents, formats);
             std::string().swap(image);
             if (auto error = validate_backup(out.bytes, themes)) return error;
 
@@ -7289,6 +7304,14 @@ private:
             auto &s = job.selection;
             s.mime = s.screen = s.dirs = s.wallpaper = s.startup = true;
             s.editor = s.viewer = s.workspaces = s.bookmarks = s.rules = s.keys = s.scope = true;
+            s.calc_mask = calc_marks_;
+            if (s.calc_mask) job.capture->calc_export_ = calc_export_;
+            if (export_documents_->is_checked()) {
+                s.documents = true;
+                s.positions = export_positions_->is_checked();
+                s.document_marks = document_marks_;
+                job.capture->document_export_ = document_export_;
+            }
         }
         submit_backup(std::move(job));
     }
@@ -7402,6 +7425,8 @@ private:
         s.regions = export_regions_->is_checked();
         s.named = export_named_->is_checked();
         s.documents = export_documents_->is_checked();
+        s.positions = export_positions_->is_checked();
+        s.calc_mask = calc_marks_;
         job.capture = std::make_shared<Capture>();
         auto &c = *job.capture;
         if (s.screen) c.modes = X11Backend::instance().display_modes();
@@ -7413,6 +7438,7 @@ private:
         if (s.regions) { c.region_export_ = region_export_; s.region_marks = region_marks_; }
         if (s.named) { c.named_export_ = named_export_; s.named_marks = named_marks_; }
         if (s.documents) { c.document_export_ = document_export_; s.document_marks = document_marks_; }
+        if (s.calc_mask) c.calc_export_ = calc_export_;
         submit_backup(std::move(job));
     }
 
@@ -7928,6 +7954,8 @@ private:
             shell_target_->set_selected(int(i + 1), false);
             include_shell_->set_checked(keep, false);
         }
+        refresh_calc_import();
+        refresh_document_import();
         preview_preset();
         set_status(tr("Preview changed. Review the differences again."));
     }
@@ -8026,6 +8054,11 @@ private:
             add(tr("Default apps") + " · " + row.mime, state, row.selected,
                 (row.current.empty() ? tr("Inherited") : row.current) + " → " + (row.target.empty() ? tr("Inherited") : row.target));
         }
+        if (document_import_) for (auto &row : document_import_->rows)
+            add(tr("Restore launcher pins") + " · " + row.path, SettingsBackup::Comparison::pin(row), row.include, tr(row.status));
+        if (calc_import_) for (size_t i = 0; i < Calc::Native::Count; ++i) if (backup_calc_.contains(i))
+            add(tr(Calc::labels[i]), SettingsBackup::Comparison::format(*calc_import_, backup_calc_, i),
+                calc_accept_ & (1ULL << i), calc_difference(i));
         if (!comparison_.revisions.stable()) rows.insert(rows.begin(), ListEntry{tr(stale_comparison), {}, {}});
         if (rows.empty()) rows.push_back({tr("No conflicts"), {}, {}});
         overview_->set_entries(std::move(rows));
@@ -8145,6 +8178,8 @@ private:
         backup_regions_.reset();
         backup_named_.reset();
         backup_documents_.reset();
+        backup_calc_ = {};
+        refresh_calc_import();
         refresh_document_import();
         refresh_named_import();
         refresh_region_import();
@@ -8666,11 +8701,104 @@ private:
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
     }
 
+    Calc::Snapshot calc_export_;
+    Calc::Section backup_calc_;
+    std::optional<Calc::Snapshot> calc_import_;
+    uint64_t calc_marks_{}, calc_accept_{};
+    std::shared_ptr<ListBox> calc_exports_{std::make_shared<ListBox>()}, calc_rows_{std::make_shared<ListBox>()};
+
+    static std::string calc_description(const std::optional<Calc::Native::Format> &format) {
+        if (!format) return tr("Default");
+        std::string text = format->encoding == CalcDocument::TextEncoding::Auto ? tr("Automatic") :
+                           CalcDocument::encoding_name(format->encoding);
+        if (format->bom) text += " + BOM";
+        if (format->column) text += std::string(" · [") + format->column + "]";
+        if (format->point) text += std::string(" · 1") + format->point + "25";
+        return text;
+    }
+
+    std::string calc_difference(size_t i) const {
+        return calc_description(calc_import_->values[i]) + " → " + calc_description(backup_calc_.values[i]);
+    }
+
+    void show_calc_export(int index, bool reload) {
+        if (reload) {
+            calc_marks_ = 0;
+            if (!calc_export_.capture()) calc_export_ = {};
+        }
+        std::vector<ListEntry> rows;
+        for (size_t i = 0; i < Calc::Native::Count; ++i)
+            rows.push_back({tr(calc_marks_ & (1ULL << i) ? "Included" : "Excluded") + " · " + tr(Calc::labels[i]),
+                            calc_description(calc_export_.values[i]), {}});
+        calc_exports_->set_entries(std::move(rows));
+        calc_exports_->set_selected(index, false);
+    }
+
+    void show_calc_import(int index) {
+        std::vector<ListEntry> rows;
+        if (calc_import_) for (size_t i = 0; i < Calc::Native::Count; ++i) {
+            auto state = SettingsBackup::Comparison::format(*calc_import_, backup_calc_, i);
+            auto status = state == SettingsBackup::Difference::Conflict ? "Profile conflict" : SettingsBackup::states[size_t(state)];
+            rows.push_back({tr(calc_accept_ & (1ULL << i) ? "Included" : "Keep local") + " · " + tr(Calc::labels[i]) + " · " + tr(status),
+                            backup_calc_.contains(i) ? calc_difference(i) : "", {}});
+        }
+        if (rows.empty()) rows.push_back({tr(backup_calc_ ? Calc::changed : "No SzpontCalc profiles in backup."), {}, {}});
+        calc_rows_->set_entries(std::move(rows));
+        calc_rows_->set_selected(index, false);
+    }
+
+    void refresh_calc_import() {
+        calc_accept_ = 0;
+        calc_import_.reset();
+        if (backup_calc_ && preset_file_.matches(preset_file_.base) && !calc_import_.emplace().capture()) calc_import_.reset();
+        show_calc_import(0);
+    }
+
+    void apply_calc_import() {
+        if (!calc_accept_ || !calc_import_ || !portable_ || saving_ || recovering() || pending_mode_) return;
+        auto &base = *calc_import_;
+        auto current = [&] { return base.matches() && preset_file_.matches(preset_file_.base); };
+        if (!current()) return set_status(tr(Calc::changed), true);
+        SettingsPresets::Draft prior{saved_region_, displayed_app_, saved_terminal_}, checked;
+        SettingsHistory::Local local;
+        local.shell = prior.term.shell;
+        if (!SettingsTransfer::artwork(prior.look.wallpaper)) local.wallpaper = prior.look.wallpaper;
+        // Only touched slots belong in this undo point, including absent ones.
+        auto bytes = SettingsTransfer::encode(prior, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                                              {base.values, calc_accept_});
+        SettingsHistory::Store history;
+        auto result = Calc::Native::update([&](auto &profiles) {
+            if (!current() || profiles != base.values || (calc_accept_ & ~backup_calc_.mask)) return false;
+            for (size_t i = 0; i < Calc::Native::Count; ++i)
+                if (calc_accept_ & (1ULL << i)) profiles[i] = backup_calc_.values[i];
+            return true;
+        }, [&](const std::string &path, int) {
+            bool ready = path == base.path && current() && !SettingsTransfer::decode(bytes, prior, checked) &&
+                history.stage(local, bytes, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &preset_file_) &&
+                history.ready() && current();
+            return history.finish(ready) && ready && current();
+        });
+        refresh_history();
+        refresh_calc_import();
+        show_calc_export(0, true);
+        show_comparison();
+        set_status(tr(result == ProfileSave::Saved ? "SzpontCalc profiles saved. Use Restore points to undo." :
+                      result == ProfileSave::Conflict ? Calc::changed : Regions::failed), result != ProfileSave::Saved);
+    }
+
+    template<class Item>
+    static std::string position_text(const Item &item) {
+        if (!item.line) return {};
+        return " · " + std::to_string(item.line) + ":" + std::to_string(item.column) + " " +
+               (item.encoding.empty() ? tr("Automatic") : item.encoding);
+    }
+
     DocPins::Snapshot document_export_;
     std::vector<bool> document_marks_;
     DocPins::Section backup_documents_;
     std::optional<DocPins::Plan> document_import_;
     std::shared_ptr<Switch> export_documents_{std::make_shared<Switch>("", false)},
+                            export_positions_{std::make_shared<Switch>("", true)},
                             replace_documents_{std::make_shared<Switch>("", false)};
     std::shared_ptr<ListBox> document_exports_{std::make_shared<ListBox>()}, document_rows_{std::make_shared<ListBox>()},
                              document_result_{std::make_shared<ListBox>()};
@@ -8679,7 +8807,8 @@ private:
         std::vector<ListEntry> rows;
         for (size_t i = 0; i < document_marks_.size(); ++i) {
             auto &e = document_export_.pins.entries[i];
-            rows.push_back({tr(document_marks_[i] ? "Included" : "Excluded") + " · " + e.label, e.file.path, {}});
+            rows.push_back({tr(document_marks_[i] ? "Included" : "Excluded") + " · " + e.label +
+                (export_positions_->is_checked() ? position_text(e.file) : ""), e.file.path, {}});
         }
         document_exports_->set_entries(std::move(rows));
         document_exports_->set_selected(index, false);
@@ -8696,6 +8825,37 @@ private:
         show_document_export(enabled ? 0 : -1);
     }
 
+    // Picker sets may have several hits for one file. Cycle only through
+    // positions approved for the same local revision, never by path alone.
+    void choose_pin_position() {
+        size_t i = document_exports_->selected();
+        if (i >= document_marks_.size()) return;
+        auto &pin = document_export_.pins.entries[i];
+        auto now = DocPins::Pins::inspect(pin.file.path);
+        Sets::Snapshot sets;
+        if (!now || pin.folder || !now->matches(pin) || !document_export_.matches() || !sets.capture())
+            return set_status(tr(DocPins::changed), true);
+        std::vector<FilePicker::OpenPosition> options;
+        for (auto &[name, docs] : sets.profile.sets) for (auto &doc : docs) {
+            if (doc.path != pin.file.path || !session_same_version(&doc.approved.file.object, &now->file.version)) continue;
+            for (auto &hit : doc.positions) options.push_back(hit);
+        }
+        if (options.empty()) return set_status(tr("No verified positions in document sets."), true);
+        auto &file = pin.file;
+        auto it = std::find_if(options.begin(), options.end(), [&](auto &hit) {
+            return file.line == hit.line && file.column == hit.column && file.encoding == (hit.automatic ? "" : hit.encoding);
+        });
+        if (it == options.end() || ++it == options.end()) it = options.begin();
+        file = now->file;
+        file.line = it->line;
+        file.column = it->column;
+        file.encoding = it->automatic ? "" : it->encoding;
+        file.versioned_position = true;
+        export_positions_->set_checked(true, false);
+        document_marks_[i] = true;
+        show_document_export(i);
+    }
+
     void show_document_import(int index) {
         std::vector<ListEntry> rows, result;
         if (document_import_) {
@@ -8704,10 +8864,14 @@ private:
                 const auto &r = (*backup_documents_)[i];
                 auto label = tr(row.include ? "Included" : "Excluded") + " · " + tr(row.status) + " · " +
                     tr(r.folder ? "Folder" : "Document") + " #" + std::to_string(i + 1) + " " + r.label;
-                rows.push_back({label, row.local.empty() ? row.path : row.path + " · " + row.local, {}});
+                label += position_text(r);
+                if (row.keep_label) label = tr("Keep local label") + " · " + label;
+                if (r.has_positions && row.target && (r.line || row.position_conflict))
+                    label = tr(row.use_position ? "Use backup position" : "Keep local position") + " · " + label;
+                rows.push_back({label, row.local.empty() ? row.path : row.path + " · " + row.local + position_text(row.previous->file), {}});
             }
             for (auto &e : document_import_->result(replace_documents_->is_checked()))
-                result.push_back({"#" + std::to_string(result.size() + 1) + " " + e.label, e.file.path, {}});
+                result.push_back({"#" + std::to_string(result.size() + 1) + " " + e.label + position_text(e.file), e.file.path, {}});
         }
         if (rows.empty()) rows.push_back({tr(!backup_documents_ ? "No launcher pins in backup." :
             !document_import_ ? DocPins::changed : "Empty pin list"), {}, {}});
@@ -8755,6 +8919,7 @@ private:
         reset_document_export(false);
         refresh_history();
         refresh_document_import();
+        show_comparison();
         if (checkpoint_failed) return set_status(tr("Cannot create a verified restore point. Settings not saved."), true);
         if (saved == ProfileSave::PublishedUnsynced || saved == ProfileSave::Indeterminate)
             return set_status(tr("Check launcher pins and restore history. Sync not confirmed."), true);
@@ -9231,6 +9396,8 @@ private:
             }
             if (!point_export_ || i < 0 || i >= PointExport::Count || !point_export_->available[i]) return;
             point_export_->selected[i] = checked;
+            if (i == PointExport::Positions && checked) point_export_->selected[PointExport::LauncherPins] = true;
+            if (i == PointExport::LauncherPins && !checked) point_export_->selected[PointExport::Positions] = false;
             show_point_parts(i);
         });
         history->add_row("Include selected section", "Always included: region, input, appearance, desktop and terminal", point_include_);
@@ -9284,6 +9451,24 @@ private:
             show_document_export(i);
         });
         backup->add_full_widget(mark_document, 38);
+        backup->add_row("Include pin positions", "Line, column and encoding only", export_positions_);
+        export_positions_->on_toggled.connect([this](bool) { show_document_export(document_exports_->selected()); });
+        auto position = button("Next position from document sets");
+        position->on_click.connect([this] { choose_pin_position(); });
+        backup->add_full_widget(position, 38);
+        backup->add_full_widget(calc_exports_, 150);
+        auto mark_format = button("Include / exclude SzpontCalc profile"), reload_format = button("Refresh");
+        mark_format->on_click.connect([this] {
+            size_t i = calc_exports_->selected();
+            if (i >= Calc::Native::Count) return;
+            if (!calc_export_.matches()) return set_status(tr(Calc::changed), true);
+            if (!calc_export_.values[i]) return set_status(tr("Choose a format in SzpontCalc first."), true);
+            calc_marks_ ^= 1ULL << i;
+            show_calc_export(i, false);
+        });
+        reload_format->on_click.connect([this] { show_calc_export(0, true); });
+        backup->add_full_widget(dir_actions({mark_format, reload_format}), 38);
+        show_calc_export(0, true);
         backup->add_row("Export document sets", "Selected names and paths are saved unencrypted.", export_sets_);
         export_sets_->on_toggled.connect([this](bool enabled) { reset_set_export(enabled); });
         backup->add_full_widget(export_set_list_, 132);
@@ -9374,16 +9559,53 @@ private:
             if (!row.target) return set_status(tr(row.status), true);
             row.include = !row.include;
             show_document_import(i);
+            show_comparison();
         });
-        reload_documents->on_click.connect([this] { refresh_document_import(); });
+        reload_documents->on_click.connect([this] { refresh_document_import(); show_comparison(); });
         save_documents->on_click.connect([this] { apply_document_import(false); });
         documents->add_full_widget(dir_actions({toggle_document, reload_documents}), 38);
+        auto choose_position = button("Use backup position / keep local");
+        choose_position->on_click.connect([this] {
+            size_t i = document_rows_->selected();
+            if (!document_import_ || i >= document_import_->rows.size()) return;
+            auto &row = document_import_->rows[i];
+            if (!row.target || !(*backup_documents_)[i].has_positions || row.target->folder) return;
+            row.use_position = !row.use_position;
+            show_document_import(i);
+        });
+        auto choose_label = button("Use backup label / keep local");
+        choose_label->on_click.connect([this] {
+            size_t i = document_rows_->selected();
+            if (!document_import_ || i >= document_import_->rows.size()) return;
+            auto &row = document_import_->rows[i];
+            if (!row.target || !row.previous || row.previous->label == row.target->label) return;
+            row.keep_label = !row.keep_label;
+            show_document_import(i);
+        });
+        documents->add_full_widget(dir_actions({choose_position, choose_label}), 38);
         documents->add_row("Replace", "Off: merge accepted pins first. On: remove all other pins.", replace_documents_);
         replace_documents_->on_toggled.connect([this](bool) { show_document_import(document_rows_->selected()); });
         documents->add_full_widget(document_result_, 132);
         documents->add_full_widget(save_documents, 38);
         page->add_card(documents);
         refresh_document_import();
+        auto formats = std::make_shared<SectionCard>("SzpontCalc exchange profiles", "Choose each format separately. Excluded profiles stay local.");
+        formats->add_full_widget(calc_rows_, 164);
+        auto toggle_format = button("Use backup / keep local"), refresh_formats = button("Refresh"), save_formats = button("Restore selected profiles");
+        toggle_format->on_click.connect([this] {
+            size_t i = calc_rows_->selected();
+            if (!calc_import_ || i >= Calc::Native::Count || !backup_calc_.contains(i) ||
+                backup_calc_.values[i] == calc_import_->values[i]) return;
+            calc_accept_ ^= 1ULL << i;
+            show_calc_import(i);
+            show_comparison();
+        });
+        refresh_formats->on_click.connect([this] { refresh_calc_import(); show_comparison(); });
+        save_formats->on_click.connect([this] { apply_calc_import(); });
+        formats->add_full_widget(dir_actions({toggle_format, refresh_formats}), 38);
+        formats->add_full_widget(save_formats, 38);
+        page->add_card(formats);
+        refresh_calc_import();
         auto named = std::make_shared<SectionCard>("Restore session presets", "Account → backup. Active settings stay unchanged.");
         named->add_full_widget(named_rows_, 156);
         named_rows_->on_selected.connect([this](int i) { select_named_import(i); });
@@ -11912,7 +12134,13 @@ private:
                 documents = pins.portable();
                 history_versions[pins.path] = pins.version;
             }
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, library, named, documents);
+            Calc::Snapshot formats;
+            Calc::Section calc;
+            if (formats.capture()) {
+                calc = {formats.values, Calc::all};
+                history_versions[formats.path] = formats.version;
+            }
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, library, named, documents, calc);
             std::string().swap(image);
             SettingsPresets::Draft checked;
             if (cancelled || SettingsTransfer::decode(data, prior, checked) ||

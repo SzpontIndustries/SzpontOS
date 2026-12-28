@@ -17,10 +17,19 @@ class Journal {
     size_t slot{};
     bool ready = false, valid_record = false;
 
-    bool valid_payload() const {
+    bool valid_payload(const Selection *selection = nullptr) const {
         std::string preset;
         SettingsTransfer::Mime::Registry::Choices choices;
-        return SettingsTransfer::unpack(bytes, preset, choices);
+        SettingsTransfer::DocumentPins::Section pins;
+        SettingsTransfer::Calc::Section formats;
+        if (!SettingsTransfer::unpack(bytes, preset, choices, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, &pins, &formats)) return false;
+        // Verify consent at handoff. Recovery uses only the checksummed image,
+        // never a fresh profile or a later selection made in the picker.
+        return !selection || (selection->calc_mask == formats.mask && selection->documents == bool(pins) &&
+            (!pins || (selection->positions == SettingsTransfer::DocumentPins::with_positions(*pins) &&
+             pins->size() == size_t(std::count(selection->document_marks.begin(), selection->document_marks.end(), true)))));
     }
 
     bool paths() {
@@ -187,7 +196,7 @@ public:
     }
 
     State begin(const SzpontUI::FilePicker::SaveTarget &target, const Snapshot &image) {
-        return begin(target.path, image.bytes, target.version.value_or(file_version_t{}), target.parent);
+        return begin(target.path, image.bytes, target.version.value_or(file_version_t{}), target.parent, nullptr, &image.selected);
     }
 
     bool relocatable() const { return valid_record && !source.filesystem; }
@@ -219,7 +228,7 @@ public:
     }
 
     State begin(const std::string &name, const std::string &data, file_version_t base, file_version_t folder,
-                const SettingsHistory::Entry *point = nullptr) {
+                const SettingsHistory::Entry *point = nullptr, const Selection *selection = nullptr) {
         if (point) {
             if (!point->version.filesystem || point->slot >= SettingsHistory::slot_count) return State::PointChanged;
             source = point->version;
@@ -229,7 +238,7 @@ public:
         bytes = data;
         expected = base;
         directory = folder;
-        if (version.filesystem || !paths() || !valid_payload()) return State::Failed;
+        if (version.filesystem || !paths() || !valid_payload(selection)) return State::Failed;
         auto state = inspect();
         if (state != State::Pending) return state;
         if (!persist()) return State::Failed;
