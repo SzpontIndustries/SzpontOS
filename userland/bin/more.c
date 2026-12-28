@@ -91,6 +91,7 @@ static int leave(void) {
  * Regular files use only a single aligned block and can be revisited freely. */
 static struct {
     int fd, error;
+    result_t snapshot;
     bool file, eof, pending;
     enum { UNKNOWN, UTF8, UTF16LE, UTF16BE, WINDOWS1250, LATIN2 } encoding;
     const char *problem;
@@ -442,7 +443,7 @@ static off_t locate(position_t pos, bool exact) {
         last = p;
         p = s.next;
     }
-    if (exact) return pos.line || pos.column ? -1 : p;
+    if (exact) return pos.line || pos.column || p >= src.end ? -1 : p;
     return p == src.end ? last : p;
 }
 
@@ -498,6 +499,8 @@ static void exec_editor(const char *name, position_t pos, bool positioned, bool 
     _exit(127);
 }
 
+enum { LIST = 0, NEXT, PREVIOUS, OUT_OF_RANGE, CHANGED, REREAD };
+
 static int run_editor(const char *name, position_t pos, results_t *list, bool graphical, const char **message) {
     if (leave()) return -1;
     /* Both the child taking the tty and the parent reclaiming it may be
@@ -508,7 +511,7 @@ static int run_editor(const char *name, position_t pos, results_t *list, bool gr
     if (sigaction(SIGTTOU, &ignore, &old)) return -1;
     pid_t child = fork();
     if (!child) {
-        if (list && !result_current(list, &list->items[list->current], src.fd)) _exit(125);
+        if (!result_current(list, &src.snapshot, src.fd)) _exit(125);
         exec_editor(name, pos, list != NULL, graphical);
     }
     if (child < 0) *message = "Cannot start editor";
@@ -523,6 +526,7 @@ static int run_editor(const char *name, position_t pos, results_t *list, bool gr
         }
         if (!WIFSTOPPED(status)) {
             if (WIFSIGNALED(status)) *message = "Editor terminated by signal";
+            else if (WEXITSTATUS(status) == 125) rc = CHANGED;
             else if (WEXITSTATUS(status) == 127) *message = "Cannot execute editor";
             else if (WEXITSTATUS(status)) *message = "Editor failed";
             break;
@@ -540,48 +544,47 @@ static int run_editor(const char *name, position_t pos, results_t *list, bool gr
     return rc;
 }
 
-enum { LIST = 0, NEXT, PREVIOUS, OUT_OF_RANGE, CHANGED };
-
-static int reload(const char *name, off_t *top, results_t *list, bool graphical, const char **message) {
+static int reload(const char *name, off_t *top, results_t *list, int key, int encoding, const char **message) {
     result_t *item = list ? &list->items[list->current] : NULL;
-    position_t pos = position(!item && match >= *top ? match : *top);
-    if (src.error || exiting || suspend_job) return 0;
-    struct stat before, after;
-    if (fstat(src.fd, &before)) return -1;
-    if (item && !result_current(list, item, src.fd)) return CHANGED;
-    if (run_editor(name, item ? item->pos : pos, list, graphical, message)) return -1;
-    if (exiting) return 0;
+    position_t pos = {0};
+    if (key != 'R') {
+        if (!result_current(list, &src.snapshot, src.fd)) return CHANGED;
+        pos = position(!item && match >= *top ? match : *top);
+        if (src.error || exiting || suspend_job) return 0;
+        int rc = run_editor(name, item ? item->pos : pos, list, key == 'o', message);
+        if (rc || exiting) return rc;
+    }
 
     /* A save can replace the inode, truncate it, or rewrite it at equal size.
      * Never reuse cached bytes, even after an unsuccessful editor exit. */
     char resolved[PATH_MAX];
-    int fd = item ? open_result(list, item, resolved, false, false) : open(name, O_RDONLY | O_NONBLOCK | O_NOCTTY);
-    if (item && fd < 0) return CHANGED;
-    if (fd < 0) return -1;
-    if (fstat(fd, &after)) goto fail;
-    if (!S_ISREG(after.st_mode) || after.st_size < 0) { errno = EINVAL; goto fail; }
+    result_t fresh = src.snapshot;
+    int fd = open_result(list, &fresh, resolved, false, !item);
+    if (fd < 0) return CHANGED;
     if (!*message) {
-        if (before.st_dev != after.st_dev || before.st_ino != after.st_ino)
+        if (!same_node(&src.snapshot.document, &fresh.document))
             *message = "File replaced; marks cleared";
-        else if (after.st_size < src.end) *message = "File shortened; marks cleared";
+        else if (!same_document(&src.snapshot.document, &fresh.document))
+            *message = "File changed; marks cleared";
         else *message = "File reloaded; marks cleared";
     }
     if (dup2(fd, src.fd) < 0) goto fail;
     close(fd);
     src.first = src.count = 0;
     src.block = -1;
-    src.end = after.st_size;
+    src.snapshot = fresh;
+    src.end = fresh.document.st.st_size;
     src.pending = false;
-    match = -1;
-    if (enter()) return -1;
+    match = match_end = target = -1;
+    if (!active && enter()) return -1;
     if (item) document_encoding(src.encoding);
-    else { src.encoding = UNKNOWN; detect_encoding(); }
+    else { src.encoding = encoding; if (encoding == UNKNOWN) detect_encoding(); }
     *top = locate(pos, false);
     if (item) {
         target = locate(item->pos, true);
-        if (!result_current(list, item, src.fd)) return CHANGED;
-        if (target < 0) *message = "Position no longer available; ] next  l list";
+        if (target < 0) return OUT_OF_RANGE;
     }
+    if (!result_current(list, &src.snapshot, src.fd)) return CHANGED;
     return 0;
 fail: {
         int error = errno;
@@ -610,7 +613,19 @@ static int page(int fd, const char *name, int encoding, results_t *list, int act
         }
     }
     if (item && !src.file) { errno = EINVAL; return -1; }
-    if (item) document_encoding(encoding);
+    if (item) {
+        src.snapshot = *item;
+        document_encoding(encoding);
+    } else if (name && src.file) {
+        int parent = named_parent(name, &src.snapshot.parent);
+        if (parent >= 0) {
+            close(parent);
+            if (stamp(fd, &src.snapshot.document)) {
+                src.snapshot.path = name;
+                src.end = src.snapshot.document.st.st_size;
+            }
+        }
+    }
     off_t top = src.first, scan = 0;
     off_t origins[QUERY];
     size_t cursor = 0;
@@ -701,7 +716,7 @@ static int page(int fd, const char *name, int encoding, results_t *list, int act
             waiting = (bottom >= src.end || src.pending) && !src.eof;
             dirty = false;
             char info[PATH_MAX + 160];
-            if (item) snprintf(info, sizeof info, "%d/%d +%lld:%lld  [/] prev/next  l list  r jump  v edit  o GUI  q quit  %s",
+            if (item) snprintf(info, sizeof info, "%d/%d +%lld:%lld  [/] prev/next  l list  r jump  R reread  v edit  o GUI  q quit  %s",
                                list->current + 1, list->count, (long long)item->pos.line + 1,
                                (long long)item->pos.column + 1, name);
             status(editing ? prompt : message ? message : item ? info : waiting ? "Reading...  q quit" :
@@ -779,6 +794,7 @@ static int page(int fd, const char *name, int encoding, results_t *list, int act
             if (key == 'l') return LIST;
             if (key == ']') return NEXT;
             if (key == '[') return PREVIOUS;
+            if (key == 'R') return REREAD;
             if (key == 'r') { jump = true; match = -1; continue; }
         }
         switch (key) {
@@ -812,11 +828,17 @@ static int page(int fd, const char *name, int encoding, results_t *list, int act
             mark_command = key;
             message = key == 'm' ? "Set mark (a-z)" : "Go to mark (a-z)";
             break;
-        case 'o': case 'v': {
+        case 'R': case 'o': case 'v': {
             if (key == 'o' && !item) { dirty = false; break; }
             if (!src.file || !name) { message = "Editing requires a named regular file"; break; }
+            if (!src.snapshot.path) { message = "Cannot verify document identity"; break; }
             if (item && target < 0) { message = "Position no longer available; ] next  l list"; break; }
-            int rc = reload(name, &top, list, key == 'o', &message);
+            int rc = reload(name, &top, list, key, encoding, &message);
+            if (rc == CHANGED && !item) {
+                if (!active && enter()) return -1;
+                message = "Document changed or unavailable  R reread  q quit";
+                break;
+            }
             if (rc) return rc;
             memset(marked, 0, sizeof marked);
             break;
@@ -929,8 +951,10 @@ static int browse(results_t *list, int encoding) {
 
         char path[PATH_MAX];
         result_t *item = &list->items[list->current];
-        int fd = open_result(list, item, path, false, action == 'R');
+        result_t fresh = *item;
+        int fd = open_result(list, &fresh, path, false, action == 'R');
         int open_error = fd < 0 ? errno : 0;
+        if (fd >= 0 && action == 'R') accept_version(list, &fresh);
         int rc = fd < 0 ? CHANGED : page(fd, path, encoding, list, action == 'v' || action == 'o' ? action : 0);
         if (fd >= 0) close(fd);
         action = 0;
@@ -938,6 +962,7 @@ static int browse(results_t *list, int encoding) {
         /* Reopening after a save may fail while still in the editor's tty mode. */
         if (!active && enter()) return -1;
         src.error = 0;
+        if (rc == REREAD) { action = 'R'; continue; }
         if (rc == NEXT && list->current + 1 < list->count) { ++list->current; continue; }
         if (rc == PREVIOUS && list->current) { --list->current; continue; }
         if (open_error == ENOTDIR || open_error == ELOOP)
@@ -959,19 +984,25 @@ int main(int argc, char **argv) {
         const char option[] = "--positions0-from=";
         const char directory[] = "--base-directory=";
         if (!strncmp(argv[first], directory, sizeof directory - 1) || !strcmp(argv[first], "--base-directory")) {
-            if (base || !strchr(argv[first], '=') || !argv[first][sizeof directory - 1]) {
+            const char *arg = argv[first++];
+            const char *value = strchr(arg, '=');
+            value = value ? value + 1 : first < argc ? argv[first++] : "";
+            if (base || !*value) {
                 fprintf(stderr, "more: expected one --base-directory=DIR\n");
                 return 2;
             }
-            base = argv[first++] + sizeof directory - 1;
+            base = value;
             continue;
         }
-        if (!strncmp(argv[first], option, sizeof option - 1)) {
-            if (positions || !argv[first][sizeof option - 1]) {
+        if (!strncmp(argv[first], option, sizeof option - 1) || !strcmp(argv[first], "--positions0-from")) {
+            const char *arg = argv[first++];
+            const char *value = strchr(arg, '=');
+            value = value ? value + 1 : first < argc ? argv[first++] : "";
+            if (positions || !*value) {
                 fprintf(stderr, "more: expected one --positions0-from=FILE\n");
                 return 2;
             }
-            positions = argv[first++] + sizeof option - 1;
+            positions = value;
             continue;
         }
         if (!strcmp(argv[first], "--encoding") && first + 1 < argc) {

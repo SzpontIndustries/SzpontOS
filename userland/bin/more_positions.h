@@ -107,17 +107,49 @@ static bool portable_name(const char *p) {
     }
 }
 
+/* Ordinary operands may follow links, but replacing their containing directory
+ * must invalidate the snapshot even if the same file is linked back into it. */
+static int named_parent(const char *path, stamp_t *identity) {
+    char dir[PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    size_t len = slash ? (size_t)(slash - path) + 1 : 0;
+    if (len >= sizeof dir) { errno = ENAMETOOLONG; return -1; }
+    memcpy(dir, path, len);
+    dir[len] = 0;
+    int fd = open(len ? dir : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0 && !stamp(fd, identity)) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return -1;
+    }
+    return fd;
+}
+
 /* The editor needs a pathname. Check its base against the pinned directory,
  * then resolve the actual input from that descriptor, never from the cwd. */
 static int open_result(const results_t *list, result_t *item, char *name, bool initial, bool refresh) {
     int flags = O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC;
     int fd;
-    if (list->root < 0) {
+    if (!list || list->root < 0) {
+        if (strlen(item->path) >= PATH_MAX) { errno = ENAMETOOLONG; return -1; }
         strcpy(name, item->path);
+        stamp_t dir;
+        int parent = named_parent(name, &dir);
+        if (parent < 0) return -1;
+        const char *leaf = strrchr(name, '/');
+        leaf = leaf ? leaf + 1 : name;
         struct stat st;
-        if (stat(name, &st)) return -1;
-        if (!S_ISREG(st.st_mode)) { errno = EINVAL; return -1; }
-        fd = open(name, flags);
+        fd = -1;
+        if (!initial && !same_node(&dir, &item->parent)) errno = ENOTDIR;
+        else if (!fstatat(parent, leaf, &st, 0)) {
+            if (!S_ISREG(st.st_mode)) errno = EINVAL;
+            else fd = openat(parent, leaf, flags);
+        }
+        int error = errno;
+        close(parent);
+        if (fd < 0) errno = error;
+        if (initial) item->parent = dir;
     } else {
         int n = snprintf(name, PATH_MAX, "%s/%s", list->base[1] ? list->base : "", item->path);
         if (n < 0 || n >= PATH_MAX) { errno = ENAMETOOLONG; return -1; }
@@ -170,6 +202,16 @@ static bool result_current(const results_t *list, result_t *item, int fd) {
     close(check);
     stamp_t current;
     return stamp(fd, &current) && same_document(&current, &item->document);
+}
+
+/* R accepts one new document version, not a new directory. Every hit still
+ * goes through exact coordinate lookup when selected, including duplicates. */
+static void accept_version(results_t *list, const result_t *fresh) {
+    for (int i = 0; i < list->count; ++i) {
+        result_t *item = &list->items[i];
+        if (!strcmp(item->path, fresh->path) && same_node(&item->parent, &fresh->parent))
+            item->document = fresh->document;
+    }
 }
 
 static bool coordinate(const char *s, off_t *out) {
