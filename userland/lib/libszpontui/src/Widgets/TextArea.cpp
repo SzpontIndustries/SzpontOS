@@ -331,8 +331,8 @@ void TextArea::move(size_t position, bool extend, bool upstream, bool pointer) {
     on_cursor();
 }
 
-// Only line prefixes change. Translate a byte boundary by matching logical
-// lines, clamping positions inside a removed prefix to the new line start.
+// Match logical lines and clamp positions inside a removed prefix to the new
+// line start. For equal-width case edits this preserves every byte offset.
 static size_t indent_offset(size_t pos, size_t from, std::string_view before,
                             std::string_view after, bool left_bias) {
     if (pos < from) return pos;
@@ -526,14 +526,52 @@ bool TextArea::find_next(std::string_view query) {
     return navigate_match(false);
 }
 
+static constexpr struct { uint32_t base, mark, upper, lower; } polish_letters[] = {
+    {'a', 0x0328, U'Ą', U'ą'}, {'c', 0x0301, U'Ć', U'ć'},
+    {'e', 0x0328, U'Ę', U'ę'}, {'n', 0x0301, U'Ń', U'ń'},
+    {'o', 0x0301, U'Ó', U'ó'}, {'s', 0x0301, U'Ś', U'ś'},
+    {'z', 0x0301, U'Ź', U'ź'}, {'z', 0x0307, U'Ż', U'ż'},
+    {0, 0, U'Ł', U'ł'}, // No canonical decomposition.
+};
+
+static uint32_t map_case(uint32_t cp, TextArea::CaseAction action) {
+    using Action = TextArea::CaseAction;
+    if (cp < 128) {
+        if (action != Action::Lower && cp >= 'a' && cp <= 'z') return cp - ('a' - 'A');
+        if (action != Action::Upper && cp >= 'A' && cp <= 'Z') return cp + ('a' - 'A');
+    } else {
+        for (const auto &letter : polish_letters) {
+            if (action != Action::Lower && cp == letter.lower) return letter.upper;
+            if (action != Action::Upper && cp == letter.upper) return letter.lower;
+        }
+    }
+    return cp;
+}
+
+bool TextArea::change_case(CaseAction action) {
+    if (!is_enabled() || anchor_ == cursor_) return false;
+    const size_t from = std::min(anchor_, cursor_), to = std::max(anchor_, cursor_);
+    const auto source = std::string_view(text_).substr(from, to - from);
+    // All pairs have equal UTF-8 width. Change only the base of decomposed
+    // letters, leaving even alternative spellings of combining marks intact.
+    std::string result;
+    for (size_t pos = 0; pos < source.size();) {
+        const size_t start = pos;
+        const auto cp = StringUtils::decode_utf8(source, pos);
+        const auto mapped = map_case(cp, action);
+        if (mapped == cp) continue;
+        if (result.empty()) result.assign(source);
+        if (mapped < 128) result[start] = static_cast<char>(mapped);
+        else result.replace(start, pos - start, Utf8::encode(mapped));
+    }
+    if (result.empty()) return false;
+    const Selection selection{anchor_, cursor_, upstream_};
+    record({from, std::string(source), std::move(result), selection, selection, true});
+    return true;
+}
+
 // Consume one comparison unit, advancing by its original UTF-8 byte length.
 static uint32_t search_unit(std::string_view text, size_t &pos, bool match_case) {
-    static constexpr struct { uint32_t base, mark, upper, lower; } letters[] = {
-        {'a', 0x0328, U'Ą', U'ą'}, {'c', 0x0301, U'Ć', U'ć'},
-        {'e', 0x0328, U'Ę', U'ę'}, {'n', 0x0301, U'Ń', U'ń'},
-        {'o', 0x0301, U'Ó', U'ó'}, {'s', 0x0301, U'Ś', U'ś'},
-        {'z', 0x0301, U'Ź', U'ź'}, {'z', 0x0307, U'Ż', U'ż'},
-    };
     const auto cp = StringUtils::decode_utf8(text, pos);
     if (cp < 128) {
         const bool upper = cp >= 'A' && cp <= 'Z';
@@ -542,7 +580,7 @@ static uint32_t search_unit(std::string_view text, size_t &pos, bool match_case)
             size_t next = pos;
             auto mark = StringUtils::decode_utf8(text, next);
             if (mark == 0x0341) mark = 0x0301; // Canonical equivalent of acute.
-            for (auto &letter : letters) {
+            for (const auto &letter : polish_letters) {
                 if (base != letter.base || mark != letter.mark) continue;
                 pos = next;
                 return match_case && upper ? letter.upper : letter.lower;
@@ -550,12 +588,7 @@ static uint32_t search_unit(std::string_view text, size_t &pos, bool match_case)
         }
         return match_case ? cp : base;
     }
-    if (!match_case) {
-        if (cp == U'Ł') return U'ł'; // No canonical decomposition.
-        for (auto &letter : letters)
-            if (cp == letter.upper) return letter.lower;
-    }
-    return cp;
+    return match_case ? cp : map_case(cp, TextArea::CaseAction::Lower);
 }
 
 void TextArea::set_search(std::string_view query, bool match_case) {
@@ -1298,8 +1331,10 @@ void TextArea::on_key_down(KeyEvent &event) {
         else edit_lines(key == XK_Up ? LineAction::MoveUp : LineAction::MoveDown);
     } else if (ctrl && !alt && !meta && (key == XK_d || key == XK_D)) {
         edit_lines(shift ? LineAction::RemoveDuplicates : LineAction::Duplicate);
-    } else if (ctrl && !alt && !meta && shift && (key == XK_k || key == XK_K)) {
-        edit_lines(LineAction::Delete);
+    } else if (ctrl && !meta && (key == XK_k || key == XK_K)) {
+        if (alt) change_case(shift ? CaseAction::Upper : CaseAction::Lower);
+        else if (shift) edit_lines(LineAction::Delete);
+        else change_case(CaseAction::Toggle);
     } else if (key == XK_Tab || key == XK_ISO_Left_Tab || key == XK_KP_Tab) {
         if (event.modifiers().alt || event.modifiers().meta) return;
         const bool reverse = shift || key == XK_ISO_Left_Tab;

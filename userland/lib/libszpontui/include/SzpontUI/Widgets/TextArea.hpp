@@ -51,6 +51,9 @@ public:
         SortAscending, SortDescending, RemoveDuplicates
     };
     void edit_lines(LineAction action);
+    // Ctrl+K toggles each letter; Ctrl+Alt+K lowers, add Shift to uppercase.
+    enum class CaseAction { Upper, Lower, Toggle };
+    bool change_case(CaseAction action);
     bool copy();
     void cut();
     void paste();
@@ -87,7 +90,7 @@ public:
         size_t position, line;
         std::string_view removed, inserted;
         Metadata &metadata; // Filled on commit; retained with the bounded history entry.
-        bool metadata_only, line_indent;
+        bool metadata_only, line_indent; // Indent and case edits preserve line separators.
         // Original input and disjoint source ranges are valid during commit only.
         std::string_view input;
         const Match *matches;
