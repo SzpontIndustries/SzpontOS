@@ -369,7 +369,7 @@ struct ConfigDocument : ConfigBase {
     }
 };
 
-bool valid_config_field(int key, const std::string &value) {
+bool valid_config_field(int key, const std::string &value, bool check_directory = true) {
     if (std::any_of(value.begin(), value.end(), [](unsigned char c) { return c < 32 || c == 127; })) return false;
     if (key == Primary || key == Secondary) {
         struct in_addr address{};
@@ -382,6 +382,7 @@ bool valid_config_field(int key, const std::string &value) {
         if (path.size() <= 1 || path.front() != '/' || path.size() >= 256 ||
             path.find_first_of("$`\"\\") != path.npos || path.find("//") != path.npos ||
             path.find("/.") != path.npos || (path + '/').find("/Trash/") != path.npos) return false;
+        if (!check_directory) return true;
         struct stat st{};
         return !stat(path.c_str(), &st) ? S_ISDIR(st.st_mode) : errno == ENOENT;
     }
@@ -422,14 +423,15 @@ std::string format_uptime(uint32_t sec) {
     return buf;
 }
 
-void spawn_detached(const char *program) {
+pid_t spawn_detached(const char *program, const char *argument = nullptr) {
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
-        const char *argv[] = {program, nullptr};
+        const char *argv[] = {program, argument, nullptr};
         execvp(program, const_cast<char *const *>(argv));
         _exit(127);
     }
+    return pid;
 }
 
 struct NetIfInfo {
@@ -444,11 +446,69 @@ struct StorageRow {
     std::string label, detail, extra{};
 };
 
+struct StorageProbe {
+    struct stat directory{};
+    struct statvfs fs{};
+    file_version_t version{};
+    int error{}, write_error{};
+    bool counters{}, browse{}, linked{};
+
+    bool blocks_known() const {
+        return counters && fs.f_blocks && fs.f_blocks != UINT64_MAX &&
+               fs.f_bfree <= fs.f_blocks && fs.f_bavail <= fs.f_bfree;
+    }
+    bool inodes_known() const {
+        return counters && fs.f_files && fs.f_files != UINT64_MAX &&
+               fs.f_ffree <= fs.f_files && fs.f_favail <= fs.f_ffree;
+    }
+    bool readonly() const { return write_error == EROFS || (counters && (fs.f_flag & ST_RDONLY)); }
+
+    bool matches(const StorageProbe &now, bool root = false) const {
+        if (error || now.error) return error == now.error;
+        return directory.st_dev == now.directory.st_dev && directory.st_ino == now.directory.st_ino &&
+               directory.st_uid == now.directory.st_uid && directory.st_mode == now.directory.st_mode &&
+               directory.st_gid == now.directory.st_gid && counters == now.counters &&
+               (!counters || (fs.f_fsid == now.fs.f_fsid && fs.f_flag == now.fs.f_flag)) &&
+               write_error == now.write_error && browse == now.browse && linked == now.linked &&
+               (root && version.filesystem ? session_same_object(&version, &now.version)
+                                           : session_same_version(&version, &now.version));
+    }
+};
+
+StorageProbe probe_storage(const std::string &path) {
+    StorageProbe p;
+    if (path.empty() || path.front() != '/') { p.error = EINVAL; return p; }
+    const char *name = path.c_str();
+    int fd = open(name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (fstat(fd, &p.directory)) p.error = errno;
+        else {
+            if (fversion(fd, &p.version)) p.version = {};
+            p.counters = !fstatvfs(fd, &p.fs);
+        }
+        close(fd);
+    } else {
+        // Write + search can be granted without permission to list names.
+        if (stat(name, &p.directory)) p.error = errno;
+        else if (!S_ISDIR(p.directory.st_mode)) p.error = ENOTDIR;
+        else {
+            struct stat entry{};
+            if (!lstat(name, &entry) && S_ISDIR(entry.st_mode) && szpont_lversion(name, &p.version)) p.version = {};
+            p.counters = !statvfs(name, &p.fs);
+        }
+    }
+    if (!p.error) {
+        struct stat entry{};
+        p.linked = lstat(name, &entry) || !S_ISDIR(entry.st_mode);
+        if (faccessat(AT_FDCWD, name, W_OK | X_OK, AT_EACCESS)) p.write_error = errno;
+        p.browse = !faccessat(AT_FDCWD, name, R_OK | X_OK, AT_EACCESS);
+    }
+    return p;
+}
+
 struct Volume {
-    std::string source, path, type;
-    std::optional<dev_t> device;
-    std::string available;
-    bool read_only{};
+    std::string source, path, type, options;
+    StorageProbe probe{};
 };
 
 bool read_mounts(std::vector<Volume> &mounts) {
@@ -464,16 +524,17 @@ bool read_mounts(std::vector<Volume> &mounts) {
         char *path = strchr(line, ' ');
         if (!path || path == line || path[1] != '/') { valid = false; break; }
         *path++ = 0;
-        char *field = nullptr;
+        char *field = nullptr, *options = nullptr;
         for (int i = 0; i < 4; ++i) {
             field = strrchr(path, ' ');
             if (!field || !field[1]) { valid = false; break; }
             *field++ = 0;
+            if (i == 2) options = field;
         }
         if (!valid) break;
         size_t n = strlen(path);
         while (n > 1 && path[n - 1] == '/') path[--n] = 0;
-        mounts.push_back({line, path, field, {}, {}});
+        mounts.push_back({line, path, field, options});
     }
     free(line);
     valid = valid && feof(file) && !ferror(file) && !mounts.empty();
@@ -496,20 +557,19 @@ std::string storage_size(uint64_t blocks, uint64_t unit) {
     return value + " " + *suffix + (*suffix == 'B' ? "" : "iB");
 }
 
-StorageRow measure_volume(Volume &volume) {
+StorageRow measure_volume(const Volume &volume) {
     StorageRow row{volume.path + "  (" + volume.source + ", " + volume.type + ")", {}};
-    struct stat root{};
-    struct statvfs s{};
-    if (stat(volume.path.c_str(), &root) == 0) volume.device = root.st_dev;
-    if (!volume.device || statvfs(volume.path.c_str(), &s)) {
-        row.detail = volume.available = tr("Cannot read volume");
+    const auto &probe = volume.probe;
+    const auto &s = probe.fs;
+    if (probe.readonly() || volume.options == "ro") row.label += " · " + tr("Read-only");
+    if (!probe.counters) {
+        row.detail = tr("Cannot read volume");
         return row;
     }
-    volume.read_only = s.f_flag & ST_RDONLY;
-    if (volume.read_only) row.label += " · " + tr("Read-only");
+    row.extra = tr("Free inodes: ") + (probe.inodes_known() ? std::to_string(s.f_favail) : tr("No data"));
     uint64_t unit = s.f_frsize ? s.f_frsize : s.f_bsize;
     if (!unit || unit == UINT64_MAX || !s.f_blocks || s.f_blocks == UINT64_MAX) {
-        row.detail = volume.available = tr("Space counters unavailable");
+        row.detail = tr("Space counters unavailable");
         return row;
     }
     row.detail = tr("Capacity: ") + storage_size(s.f_blocks, unit);
@@ -529,16 +589,15 @@ StorageRow measure_volume(Volume &volume) {
         }
     }
     row.detail += "   ·   " + tr("Used: ") + used;
-    volume.available = tr("Available: ") + available;
-    row.extra = volume.available + "   ·   " + tr("Reserved: ") + reserved;
+    row.extra += "   ·   " + tr("Available: ") + available + "   ·   " + tr("Reserved: ") + reserved;
     return row;
 }
 
-ConfigBase storage_folders(const std::string &dirs, const std::string &selector) {
+ConfigBase storage_folders(const std::string &dirs, const std::string &selector, std::string &config) {
     // Read committed settings independently of the editable form and its merge baseline.
     const char *home = getenv("HOME");
     FileSnapshot account, file;
-    if (!home || *home != '/' || !account.capture(selector, 220)) return {};
+    if (!home || *home != '/' || dirs.empty() || !account.capture(selector, 220)) return {};
     std::string root = dirs.substr(0, dirs.rfind('/'));
     if (account.base.filesystem) {
         if (account.original.st_uid != geteuid() || (account.original.st_mode & 0022) ||
@@ -546,52 +605,54 @@ ConfigBase storage_folders(const std::string &dirs, const std::string &selector)
             !settings_config_root(home, account.data.c_str(), SETTINGS_EXISTING)) return {};
         root = account.data;
     } else if (!settings_config_root(home, root.c_str(), SETTINGS_OPTIONAL)) return {};
+    config = root;
     if (!file.capture(root + "/user-dirs.dirs", 65536) || !account.matches(account.base) ||
         (file.base.filesystem && (file.original.st_uid != geteuid() || (file.original.st_mode & 0022)))) return {};
     return ConfigDocument(DirsFile, file.data, file.base, dir_defaults());
 }
 
-std::vector<StorageRow> storage_rows(const std::string &dirs, const std::string &selector) {
-    std::vector<Volume> mounts;
-    if (!read_mounts(mounts)) return {{"/proc/mounts", tr("Cannot read mount table")}};
-    std::vector<StorageRow> rows;
-    for (auto &volume : mounts) rows.push_back(measure_volume(volume));
+struct SaveLocation {
+    std::string label, path, mount, open_path;
+    StorageProbe probe{}, target{};
+    int folder{-1};
+    bool unsafe{}, disabled{}, mount_ro{}, supported{};
 
-    auto location = [&](std::string label, const std::string &path) {
-        if (!path.empty()) label += "  ·  " + path;
-        struct stat st{};
-        if (path.empty() || path.front() != '/' || stat(path.c_str(), &st) || !S_ISDIR(st.st_mode) ||
-            access(path.c_str(), X_OK)) {
-            rows.push_back({label, tr("Location unavailable")});
-            return;
-        }
-        // st_dev identifies the mount slot after kernel symlink traversal, as in df FILE.
-        for (const auto &volume : mounts) {
-            if (volume.device != st.st_dev) continue;
-            auto detail = volume.available;
-            if (volume.read_only) detail += " · " + tr("Read-only");
-            rows.push_back({label, detail + "  ·  " + volume.path + " (" + volume.type + ")"});
-            return;
-        }
-        rows.push_back({label, tr("No matching mount")});
-    };
-    location(tr("Home folder"), expand_dir("$HOME/"));
-    auto folders = storage_folders(dirs, selector);
-    if (!folders.readable) rows.push_back({tr("User Folders"), tr("Cannot read folder settings")});
-    else for (int key = DocumentsDir; key < FieldCount; ++key) {
-        auto value = folders.displayed(key);
-        if (value == "$HOME/") rows.push_back({tr(field_names[key]), tr("Location disabled")});
-        else location(tr(field_names[key]), valid_config_field(key, value) ? expand_dir(value) : "");
+    bool restricted() const {
+        return (probe.directory.st_mode & S_ISVTX) && geteuid() && geteuid() != probe.directory.st_uid;
     }
-    // An unmount can expose a different filesystem at the same path, or reuse a slot.
-    std::vector<Volume> current;
-    if (!read_mounts(current)) return {{"/proc/mounts", tr("Cannot read mount table")}};
-    if (!std::equal(mounts.begin(), mounts.end(), current.begin(), current.end(),
-                    [](const Volume &a, const Volume &b) {
-                        return a.path == b.path && a.source == b.source && a.type == b.type;
-                    })) return {{"/proc/mounts", tr("Mounts changed. Refreshing…")}};
-    return rows;
-}
+
+    bool problem() const {
+        return !disabled && (probe.error || mount_ro || probe.readonly() || probe.write_error ||
+               (probe.blocks_known() && !probe.fs.f_bavail) || (probe.inodes_known() && !probe.fs.f_favail) ||
+               unsafe || probe.linked || !probe.browse || restricted() || !supported);
+    }
+
+    std::string status() const {
+        if (disabled) return tr("Location disabled");
+        if (path.empty() && label == "User Folders") return tr("Cannot read folder settings");
+        if (probe.error) return tr(probe.error == EACCES || probe.error == EPERM ? "Permission denied" :
+            probe.error == ENOENT || probe.error == ENOTDIR || probe.error == ELOOP ? "Location unavailable" : "No data");
+        std::string issues;
+        auto add = [&](const char *key) {
+            if (!issues.empty()) issues += " · ";
+            issues += tr(key);
+        };
+        if (mount_ro || probe.readonly()) add("Read-only");
+        if (probe.blocks_known() && !probe.fs.f_bavail) add("No space for user");
+        if (probe.inodes_known() && !probe.fs.f_favail) add("No free inodes");
+        if (probe.write_error == EACCES || probe.write_error == EPERM) add("Permission denied");
+        else if (probe.write_error && probe.write_error != EROFS) add("Access unknown");
+        if (unsafe) add("Unsafe profile permissions");
+        if (probe.linked) add("Linked folder");
+        if (!probe.browse) add("Cannot list folder");
+        if (restricted()) add("Replacement restricted");
+        if (mount.empty()) add("No matching mount");
+        else if (!supported) add("Document writes unsupported");
+        if (!probe.version.filesystem) add("Version unknown");
+        if (issues.empty() && (!probe.blocks_known() || !probe.inodes_known())) add("Incomplete counters");
+        return issues.empty() ? tr("No detected obstacles") : issues;
+    }
+};
 
 struct SystemSnapshot {
     std::string os_name{"SzpontOS"};
@@ -608,10 +669,93 @@ struct SystemSnapshot {
     bool httpd_running{false};
     bool sshd_running{false};
     std::vector<NetIfInfo> interfaces;
-    std::vector<StorageRow> storage;
+    std::vector<Volume> storage;
+    std::vector<SaveLocation> locations;
+    const char *storage_error{};
 };
 
-SystemSnapshot collect_snapshot(const std::string &dirs = {}, const std::string &selector = {}) {
+bool storage_rows(SystemSnapshot &snap, const std::string &dirs, const std::string &selector) {
+    auto &mounts = snap.storage;
+    if (!read_mounts(mounts)) {
+        mounts.clear();
+        snap.storage_error = "Cannot read mount table";
+    }
+    for (auto &volume : mounts) volume.probe = probe_storage(volume.path);
+    const auto home = expand_dir("$HOME/");
+    std::string config;
+    auto folders = storage_folders(dirs, selector, config);
+    enum Policy { Ordinary, Profile, Drafts, Private, Calculator };
+    auto location = [&](std::string label, std::string path, Policy policy = Ordinary, int index = -1) {
+        auto &row = snap.locations.emplace_back();
+        row.label = std::move(label);
+        row.folder = index;
+        if (path == "$HOME/") { row.disabled = true; return; }
+        row.path = path;
+        auto &p = row.probe;
+        p = probe_storage(path);
+        if (!p.error) {
+            // Match the resolved directory, including paths crossing a symlink or nested mount.
+            for (const auto &v : mounts) {
+                if (v.probe.error || v.probe.directory.st_dev != p.directory.st_dev) continue;
+                if (p.counters && v.probe.counters && p.fs.f_fsid != v.probe.fs.f_fsid) continue;
+                if (p.version.filesystem && v.probe.version.filesystem &&
+                    p.version.filesystem != v.probe.version.filesystem) continue;
+                row.mount = v.path + " (" + v.type + ")";
+                row.mount_ro = v.options == "ro";
+                row.supported = v.type == "ramfs" || v.type == "tmpfs" || v.type == "ext2";
+                break;
+            }
+            if (policy != Ordinary) {
+                row.unsafe = p.linked ||
+                    p.directory.st_uid != geteuid() || (p.directory.st_mode & (policy == Profile ? 0022 : 0077)) ||
+                    (policy == Calculator && (p.directory.st_mode & 07777) != 0700) ||
+                    ((policy == Profile || policy == Drafts) &&
+                     !settings_config_root(home.c_str(), path.c_str(), SETTINGS_EXISTING));
+            }
+        }
+        // A missing directory can still be inspected from its nearest accessible parent.
+        row.target = p;
+        while (!path.empty() && path.front() == '/') {
+            if (row.target.browse && row.target.version.filesystem) { row.open_path = path; break; }
+            if (path == "/") break;
+            path.resize(std::max<size_t>(1, path.rfind('/')));
+            row.target = probe_storage(path);
+        }
+    };
+    location("Home folder", home);
+    if (!folders.readable) location("User Folders", {});
+    else for (int key = DocumentsDir; key < FieldCount; ++key) {
+        auto value = folders.displayed(key);
+        location(field_names[key], value == "$HOME/" ? value : valid_config_field(key, value, false) ? expand_dir(value) : "",
+                 Ordinary, key - DocumentsDir);
+    }
+    location("Account configuration", config, Profile);
+    if (!config.empty()) location("Application settings", config + "/szpontos", Profile);
+    auto session = expand_dir("$HOME/.config/szpontos");
+    if (config.empty() || session != config + "/szpontos") location("Session configuration", session, Profile);
+    location("Settings drafts", expand_dir("$HOME/.config/szpontos/drafts"), Drafts);
+    location("SzpontEdit history", expand_dir("$HOME/.szpontedit"), Private);
+    location("SzpontEdit recovery", expand_dir("$HOME/.szpontedit-recovery"), Private);
+    location("SzpontCalc recovery", expand_dir("$HOME/.szpontcalc-recovery"), Calculator);
+
+    std::string latest;
+    auto check = storage_folders(dirs, selector, latest);
+    if (config != latest || folders.readable != check.readable || folders.values != check.values ||
+        !session_same_version(&folders.version, &check.version)) return false;
+    for (const auto &row : snap.locations) {
+        if (!row.disabled && !row.probe.matches(probe_storage(row.path))) return false;
+        if (!row.open_path.empty() && row.open_path != row.path && !row.target.matches(probe_storage(row.open_path))) return false;
+    }
+    for (const auto &volume : mounts)
+        if (!volume.probe.matches(probe_storage(volume.path), true)) return false;
+    std::vector<Volume> current;
+    if (!read_mounts(current)) return mounts.empty();
+    return std::equal(mounts.begin(), mounts.end(), current.begin(), current.end(), [](const Volume &a, const Volume &b) {
+        return a.path == b.path && a.source == b.source && a.type == b.type && a.options == b.options;
+    });
+}
+
+SystemSnapshot collect_snapshot() {
     SystemSnapshot snap;
 
     struct utsname uts {};
@@ -726,10 +870,25 @@ SystemSnapshot collect_snapshot(const std::string &dirs = {}, const std::string 
         freeifaddrs(ifap);
     }
 
-    if (!dirs.empty()) snap.storage = storage_rows(dirs, selector);
-
     return snap;
 }
+
+struct StorageRequest {
+    uint64_t id{};
+    std::string dirs, selector;
+    struct Result { uint64_t id{}; SystemSnapshot snapshot; };
+    Result run() const {
+        auto snap = collect_snapshot();
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (storage_rows(snap, dirs, selector)) return {id, std::move(snap)};
+            snap.storage.clear();
+            snap.locations.clear();
+            snap.storage_error = nullptr;
+        }
+        snap.storage_error = "Mounts changed. Refreshing…";
+        return {id, std::move(snap)};
+    }
+};
 
 class SectionCard final : public Widget {
 public:
@@ -1792,6 +1951,7 @@ public:
     }
 
     ~SettingsCenter() override {
+        if (storage_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(storage_worker_.fd());
         if (backup_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(backup_worker_.fd());
         X11Backend::instance().set_raw_event_filter({});
         if (shortcut_timer_ && Application::instance()) Application::instance()->cancel_timer(shortcut_timer_);
@@ -1838,9 +1998,85 @@ public:
             return;
         }
         if (active_tab_ != system_tab_) return;
-        snapshot_ = collect_snapshot(dirs_path_, selector_path_);
-        memory_card_->replace_storage(snapshot_.storage);
-        scroll_->set_content_height(pages_[system_tab_]->layout_cards(scroll_->viewport_width()));
+        request_storage();
+    }
+
+    LatestWorker<StorageRequest> storage_worker_;
+    uint64_t storage_id_{};
+    bool measuring_{};
+    std::shared_ptr<SectionCard> save_card_;
+    std::shared_ptr<ListBox> save_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> storage_refresh_, storage_open_, storage_move_;
+
+    const SaveLocation *selected_location() const {
+        int i = save_list_->selected();
+        return i >= 0 && size_t(i) < snapshot_.locations.size() ? &snapshot_.locations[i] : nullptr;
+    }
+
+    void request_storage() {
+        if (saving_ || measuring_ || storage_worker_.fd() < 0) return;
+        measuring_ = true;
+        storage_refresh_->set_enabled(false);
+        storage_worker_.submit({++storage_id_, dirs_path_, selector_path_});
+    }
+
+    void show_location() {
+        auto row = selected_location();
+        storage_open_->set_enabled(row && !row->open_path.empty());
+        storage_open_->set_text(tr(row && !row->open_path.empty() && row->open_path != row->path ? "Open parent" : "Open folder"));
+        storage_move_->set_enabled(row && row->folder >= 0 && !row->disabled && !row->probe.error &&
+                                   row->probe.version.filesystem && !row->probe.linked);
+        std::vector<StorageRow> details;
+        if (row) {
+            auto extra = row->mount;
+            if (!row->open_path.empty() && row->open_path != row->path) extra = tr("Open parent") + ": " + row->open_path;
+            details.push_back({row->path.empty() ? tr(row->label) : row->path, row->status(), extra});
+            const auto &p = row->probe;
+            if (!row->disabled && !p.error) {
+                auto blocks = p.blocks_known() ? std::to_string(p.fs.f_bavail) : tr("No data");
+                auto nodes = p.inodes_known() ? std::to_string(p.fs.f_favail) : tr("No data");
+                auto create = tr(p.write_error == EACCES || p.write_error == EPERM || row->unsafe ? "Permission denied" :
+                    p.readonly() || row->mount_ro ? "Read-only" :
+                    p.write_error || !row->supported || !p.counters ? "Access unknown" : "Permitted");
+                auto replace = create;
+                if (!p.write_error && !row->mount_ro && !p.readonly() && !row->unsafe && row->supported && p.counters) {
+                    if (p.linked) replace = tr("Linked folder");
+                    else if (!p.version.filesystem || !p.browse) replace = tr("Access unknown");
+                    else if (row->restricted()) replace = tr("Only own files");
+                }
+                details.push_back({tr("User blocks: ") + blocks + "   ·   " + tr("Free inodes: ") + nodes,
+                                   tr("Create: ") + create, tr("Atomic replacement: ") + replace});
+            }
+        }
+        save_card_->replace_storage(details);
+        if (active_tab_ == system_tab_)
+            scroll_->set_content_height(pages_[system_tab_]->layout_cards(scroll_->viewport_width()));
+    }
+
+    void storage_ready() {
+        auto result = storage_worker_.take();
+        if (!result.id || result.id != storage_id_) return;
+        measuring_ = false;
+        storage_refresh_->set_enabled(true);
+        if (saving_ || active_tab_ != system_tab_) return;
+        std::string prior = selected_location() ? selected_location()->label : "";
+        snapshot_ = std::move(result.snapshot);
+        std::vector<StorageRow> volumes;
+        if (snapshot_.storage_error) volumes.push_back({"/proc/mounts", tr(snapshot_.storage_error)});
+        for (const auto &volume : snapshot_.storage) volumes.push_back(measure_volume(volume));
+        memory_card_->replace_storage(volumes);
+        std::vector<ListEntry> entries;
+        int selected = -1, first_issue = -1;
+        for (const auto &row : snapshot_.locations) {
+            if (first_issue < 0 && row.problem()) first_issue = int(entries.size());
+            if (prior == row.label) selected = int(entries.size());
+            entries.push_back({tr(row.label), row.status(), {}});
+        }
+        if (entries.empty()) entries.push_back({tr("Write diagnostics"), tr("Mounts changed. Refreshing…"), {}});
+        save_list_->set_entries(std::move(entries), true);
+        if (selected < 0) selected = std::max(0, first_issue);
+        if (save_list_->selected() != selected) save_list_->set_selected(selected, false);
+        show_location();
         if (mem_bar_ && snapshot_.mem_total_kb > 0) {
             mem_bar_->set_value(static_cast<float>(snapshot_.mem_used_kb) /
                                 static_cast<float>(snapshot_.mem_total_kb));
@@ -2906,6 +3142,46 @@ private:
         uptime_label_->set_font(current_theme().default_font());
         about_card->add_row("System Uptime", "Time elapsed since boot", uptime_label_);
         page->add_card(about_card);
+
+        save_card_ = std::make_shared<SectionCard>("Write diagnostics", "Folder permissions only. No test files are created.");
+        storage_refresh_ = button("Refresh");
+        storage_open_ = button("Open folder");
+        storage_move_ = button("Move…");
+        auto folders = button("User Folders");
+        storage_refresh_->on_click.connect([this] { request_storage(); });
+        storage_open_->on_click.connect([this] {
+            auto row = selected_location();
+            if (!row || row->open_path.empty()) return;
+            if (!row->target.matches(probe_storage(row->open_path))) {
+                request_storage();
+                return set_status(tr("Folder changed. Refreshing…"), true);
+            }
+            auto pid = spawn_detached("/usr/bin/szponter", row->open_path.c_str());
+            if (pid > 0) trial_children_.push_back(pid);
+            else set_status(tr("Cannot start Szponter"), true);
+        });
+        folders->on_click.connect([this] { select_tab(dirs_tab_); });
+        storage_move_->on_click.connect([this] {
+            auto row = selected_location();
+            if (!row || row->folder < 0) return;
+            select_tab(dirs_tab_);
+            if (active_tab_ != dirs_tab_) return;
+            if (expand_dir(dir_boxes_[row->folder]->text()) != row->path ||
+                !row->probe.matches(probe_storage(row->path)))
+                return set_status(tr("Folder profile changed. Check status and reload folders."), true);
+            browse_folder(row->folder, true);
+        });
+        save_list_->on_selected.connect([this](int) { show_location(); });
+        bool running = storage_worker_.fd() >= 0;
+        if (running) Application::instance()->watch_fd(storage_worker_.fd(), [this] { storage_ready(); });
+        storage_refresh_->set_enabled(running);
+        storage_open_->set_enabled(false);
+        storage_move_->set_enabled(false);
+        save_list_->set_entries({{tr(running ? "Checking folders…" : "Cannot start settings worker. Retry Apply."), {}, {}}});
+        save_card_->add_full_widget(save_list_, 164);
+        save_card_->add_full_widget(dir_actions({storage_refresh_, storage_open_}), 36);
+        save_card_->add_full_widget(dir_actions({folders, storage_move_}), 36);
+        page->add_card(save_card_);
 
         auto mem_card = memory_card_ = std::make_shared<SectionCard>("Memory & Storage", "Live kernel memory and mounted filesystems");
         mem_bar_ = std::make_shared<ProgressBar>(
@@ -12605,11 +12881,14 @@ private:
         }
 
         CatalogWorker *catalog_worker{};
-        bool start(CatalogWorker *worker_to_drain) {
+        LatestWorker<StorageRequest> *storage_worker{};
+        bool start(CatalogWorker *worker_to_drain, LatestWorker<StorageRequest> &storage) {
+            storage_worker = &storage;
             catalog_worker = worker_to_drain;
             started = !pthread_create(&worker, nullptr, [](void *p) -> void * {
                 auto &tx = *static_cast<Transaction *>(p);
                 if (tx.catalog_worker) tx.catalog_worker->wait_idle();
+                tx.storage_worker->wait_idle();
                 tx.run();
                 return nullptr;
             }, this);
@@ -13408,7 +13687,7 @@ private:
         transaction_->session_choices_ = session_choices_;
         transaction_->terminal_merge_ = terminal_merge_;
         transaction_->appearance_merge_ = appearance_merge_;
-        if (!transaction_->start(catalog_worker_.get())) {
+        if (!transaction_->start(catalog_worker_.get(), storage_worker_)) {
             transaction_.reset();
             set_status(tr("Cannot start settings worker. Retry Apply."), true);
             return;
