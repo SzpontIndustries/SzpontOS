@@ -324,6 +324,9 @@ environment_var(const char *s)
 }
 
 static const char *const region_names[] = { "LANG", "TZ", "XKB_DEFAULT_LAYOUT" };
+#define REGION_COUNT (sizeof(region_names) / sizeof(region_names[0]))
+static const char *region_inherited[REGION_COUNT];
+static int region_desktop;
 static file_version_t region_version, region_parent;
 static const char *region_status = "disabled";
 static int region_cached;
@@ -383,11 +386,48 @@ region_read(session_settings_t *settings, int force, int *unchanged)
 
 enum region_mode { REGION_INIT, REGION_AUTO, REGION_RELOAD, REGION_RESET };
 
+static void
+region_apply(enum region_mode mode, const char *const entries[], int flags,
+    int claim_only)
+{
+	for (size_t i = 0; i < REGION_COUNT; i++) {
+		const char *name = region_names[i];
+		struct var *v = find_var(name, NULL, NULL);
+		if (v && (v->flags & VREADONLY))
+			continue;
+		if (mode == REGION_INIT) {
+			if (!v)
+				setvar(name, NULL, flags);
+			else if (!strcmp(v->text, entries[i]))
+				v->flags |= flags;
+			v = find_var(name, NULL, NULL);
+		}
+		/* Ordinary assignments drop VPROFILE, including same-value writes.
+		 * Function locals save and restore it with the other variable flags. */
+		if (claim_only || (mode != REGION_RESET && (!v || !(v->flags & VPROFILE))))
+			continue;
+		if (!v || !(v->flags & VPROFILE) || strcmp(v->text, entries[i]))
+			setvar(name, strchr(entries[i], '=') + 1, VEXPORT | flags);
+		else
+			v->flags = (v->flags & ~VINHERITED) | flags;
+	}
+}
+
 static int
 region_update(enum region_mode mode)
 {
 	session_settings_t settings;
 	int unchanged = 0;
+
+	/* An explicit reload is a one-shot import, never a change of base. */
+	if (region_desktop && !region_inherited[0])
+		return 1;
+	if (region_desktop && mode != REGION_RELOAD) {
+		region_apply(mode, region_inherited, VPROFILE | VINHERITED, 0);
+		region_status = "inherited desktop profile";
+		return 0;
+	}
+
 	const char *failure = region_read(&settings, mode != REGION_AUTO, &unchanged);
 	if (unchanged)
 		return 0;
@@ -401,25 +441,7 @@ region_update(enum region_mode mode)
 		settings = session_system_settings();
 	}
 	const char *entries[] = { settings.lang, settings.zone, settings.layout };
-	for (size_t i = 0; i < sizeof(region_names) / sizeof(region_names[0]); i++) {
-		const char *name = region_names[i];
-		struct var *v = find_var(name, NULL, NULL);
-		if (v && (v->flags & VREADONLY))
-			continue;
-		if (mode == REGION_INIT) {
-			if (!v)
-				setvar(name, NULL, VPROFILE);
-			else if (!strcmp(v->text, entries[i]))
-				v->flags |= VPROFILE;
-			v = find_var(name, NULL, NULL);
-		}
-		/* Ordinary assignments drop VPROFILE, including same-value writes.
-		 * Function locals save and restore it with the other variable flags. */
-		if (failure || (mode != REGION_RESET && (!v || !(v->flags & VPROFILE))))
-			continue;
-		if (!v || !(v->flags & VPROFILE) || strcmp(v->text, entries[i]))
-			setvar(name, strchr(entries[i], '=') + 1, VEXPORT | VPROFILE);
-	}
+	region_apply(mode, entries, VPROFILE, failure != NULL);
 	if (failure)
 		return 1;
 	region_status = "account profile loaded";
@@ -439,13 +461,30 @@ region_init(void)
 	    getuid() != geteuid() || getgid() != getegid())
 		return;
 	strcpy(region_home, home);
+	const char *desktop = lookupvar("SZPONT_DESKTOP_SESSION");
+	region_desktop = desktop && *desktop;
+	if (region_desktop) {
+		/* Copy the whole PTY snapshot before user startup files can replace
+		 * its strings. Do not revalidate TZ against a newer zone database. */
+		const char *entries[REGION_COUNT];
+		for (size_t i = 0; i < REGION_COUNT; i++) {
+			struct var *v = find_var(region_names[i], NULL, NULL);
+			if (!v || (v->flags & VUNSET) || !v->text[v->name_len + 1]) {
+				region_status = "incomplete inherited desktop profile";
+				return;
+			}
+			entries[i] = v->text;
+		}
+		for (size_t i = 0; i < REGION_COUNT; i++)
+			region_inherited[i] = savestr(entries[i]);
+	}
 	region_update(REGION_INIT);
 }
 
 void
 region_refresh(void)
 {
-	if (*region_home && rootshell && !privileged) {
+	if (*region_home && !region_desktop && rootshell && !privileged) {
 		INTOFF;
 		region_update(REGION_AUTO);
 		INTON;
@@ -471,13 +510,15 @@ regioncmd(int argc, char **argv)
 		rc = region_update(!strcmp(action, "reset") ? REGION_RESET : REGION_RELOAD);
 		INTON;
 	}
-	out1fmt("region: %s\n", region_status);
-	for (size_t i = 0; i < sizeof(region_names) / sizeof(region_names[0]); i++) {
+	out1fmt("region: %s (base: %s)\n", region_status,
+	    region_desktop ? "inherited desktop" : *region_home ? "account" : "disabled");
+	for (size_t i = 0; i < REGION_COUNT; i++) {
 		const char *name = region_names[i], *value = lookupvar(name);
 		struct var *v = find_var(name, NULL, NULL);
-		out1fmt("%s=%s (%s)\n", name, value ? value : "<unset>",
-		    v && (v->flags & VREADONLY) ? "readonly" :
-		    v && (v->flags & VPROFILE) ? "profile" : "manual");
+		const char *source = !v || !(v->flags & VPROFILE) ? "manual" :
+		    (v->flags & VINHERITED) ? "inherited" : "account";
+		out1fmt("%s=%s (%s%s)\n", name, value ? value : "<unset>", source,
+		    v && (v->flags & VREADONLY) ? ", readonly" : "");
 	}
 	return rc;
 }
@@ -520,7 +561,7 @@ setvareq(char *s, int flags)
 		if ((vp->flags & (VTEXTFIXED|VSTACK)) == 0)
 			ckfree(vp->text);
 
-		vp->flags &= ~(VTEXTFIXED|VSTACK|VUNSET|VPROFILE);
+		vp->flags &= ~(VTEXTFIXED|VSTACK|VUNSET|VPROFILE|VINHERITED);
 		vp->flags |= flags;
 		vp->text = s;
 

@@ -46,7 +46,8 @@
 #define VNOFUNC		0x40	/* don't call the callback function */
 #define VNOSET		0x80	/* do not set variable - just readonly test */
 #define VNOLOCAL	0x100	/* ignore forcelocal */
-#define VPROFILE	0x200	/* follows the account's regional settings */
+#define VPROFILE	0x200	/* managed by the region builtin */
+#define VINHERITED	0x400	/* VPROFILE value came from the desktop PTY */
 
 
 struct var {
