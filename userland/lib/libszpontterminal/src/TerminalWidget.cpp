@@ -250,8 +250,17 @@ struct TerminalWidget::ExportJob {
         return transcript || session.lock() == widget.state_.session;
     }
     bool append{}, alternate{}, copy_only{};
+    bool reprepare{};
     AppendDocument document;
     std::string snapshot;
+    std::shared_ptr<ExportJob> new_append() const {
+        auto next = std::make_shared<ExportJob>();
+        next->session = session;
+        next->kind = kind;
+        next->append = true;
+        next->snapshot = snapshot;
+        return next;
+    }
     FilePicker::SaveTarget target;
     using Outcome = ExportJournal::Outcome;
     using Kind = ExportJournal::Kind;
@@ -608,9 +617,11 @@ struct TerminalWidget::ExportJob {
         if (tail < 0) return errno;
         if (tail || fversion(fd, &current) || !matches(*target.version, current)) return EAGAIN;
         int rc = document.prepare(bytes, snapshot, format, alternate, unsupported, cancelled);
+        if (!rc && reprepare && encoded && bytes != text) return EAGAIN;
         if (!rc) {
             text.swap(bytes);
             encoded = true;
+            reprepare = false;
         }
         if (int cause = check_destination(directory, leaf)) return cause;
         return rc;
@@ -641,7 +652,7 @@ struct TerminalWidget::ExportJob {
         if (fversion(directory, &current)) return errno;
         if (!same_object(target.parent, current)) return EAGAIN;
         if (int cause = check_destination(directory, leaf)) return cause;
-        if (append && !encoded) {
+        if (append && (!encoded || reprepare)) {
             if (int rc = prepare_append(directory, leaf)) return rc;
         }
         if (int rc = ExportRecovery::capacity(folder, text.size())) return rc;
@@ -702,9 +713,10 @@ struct TerminalWidget::ExportJob {
                 result = inspect(directory);
                 if (!result && outcome == Outcome::SyncPending) return synchronize(directory, journal);
                 if (!result) result = publish(directory, journal, allow_split);
-                // Retire only a provably uncommitted append, while still
-                // holding the journal lock. Never rebase a possible rename.
-                if (!append || result != EAGAIN || outcome != Outcome::Unpublished ||
+                // The lock excludes recovery by another instance. Only a
+                // rejected publication with its exact staging file intact
+                // can give ownership back to the frozen in-memory export.
+                if (outcome != Outcome::Unpublished || !ExportRecovery::destination_error(result) ||
                     journal.verify(id, manifest) || szpont_lversion(temp.c_str(), &current) ||
                     !matches(staged, current) || journal.erase(id, manifest)) return result;
                 manifest = {};
@@ -978,7 +990,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
                 // The Replace callback runs after dismissal.
                 Application::instance()->set_timeout(0, [weak = weak_from_this(), job] {
                     auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
-                    if (self && !self->unresolved_export_ && !job->confirmed && !job->copy_only) self->notify_transcript_cancelled();
+                    if (self && !self->export_needs_review() && !job->confirmed && !job->copy_only) self->notify_transcript_cancelled();
                 });
             }
         });
@@ -1004,7 +1016,7 @@ TerminalWidget::~TerminalWidget() {
 }
 
 void TerminalWidget::request_close(TerminalSession::Activity reviewed) {
-    if (unresolved_export_) return review_export();
+    if (export_needs_review()) return review_export();
     if (export_pending()) return show_notice("Finish or cancel export before closing");
     auto session = state_.session;
     if (reviewed.leader <= 1 || session->closing() || reviewed.leader != session->child_pid()) return;
@@ -1241,7 +1253,7 @@ std::string TerminalWidget::exit_label() const {
 
 void TerminalWidget::restart() {
     if (!finished() || closing() || starting_) return;
-    if (unresolved_export_) return review_export();
+    if (export_needs_review()) return review_export();
     start_async(command_, custom_title_, {}, [this](bool ok) {
         if (!ok) show_toast("Restart failed: " + start_error_);
     });
@@ -1264,7 +1276,7 @@ bool TerminalWidget::launch(const std::vector<std::string> &exec_args, const std
     auto *app = Application::instance();
     if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive() || starting_ || export_pending()) {
         int code = state_.session->alive() || starting_ || export_pending() ? EBUSY : EINVAL;
-        if (unresolved_export_) review_export();
+        if (export_needs_review()) review_export();
         start_error_ = std::strerror(code);
         error(code);
         errno = code;
@@ -2022,7 +2034,8 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) {
 
 const char *TerminalWidget::append_transcript(std::string &document, bool history) const {
     const auto &session = *state_.session;
-    if (!transcript_source()) return "Terminal ended; select the panes again";
+    // A selected pane keeps its final screen and scrollback after PTY exit.
+    if (closing() || starting_) return "Terminal changed; select the panes again";
     if (session.frame_) return "Screen updating; retry export";
     if (document.size() > max_text_bytes) return "Transcript exceeds 2 MiB";
     const int first = session.visible_first_line();
@@ -2036,6 +2049,7 @@ const char *TerminalWidget::append_transcript(std::string &document, bool histor
 }
 
 void TerminalWidget::export_transcript(std::string document) try {
+    if (export_needs_review()) return review_export();
     if (!window() || closing() || starting_ || export_pending() || state_.review || links_ || bookmarks_)
         return show_notice("Finish the current operation before exporting");
     if (document.size() > max_text_bytes || !Utf8::valid(document)) return show_notice("Invalid or oversized transcript");
@@ -2054,7 +2068,7 @@ void TerminalWidget::export_transcript(std::string document) try {
 void TerminalWidget::begin_export(std::optional<TerminalSession::ExportRange> range) try {
     if (links_ || bookmarks_) return;
     if (!window() || mode_ != Mode::Interactive || closing() || starting_ || state_.review) return;
-    if (unresolved_export_) return review_export();
+    if (export_needs_review()) return review_export();
     if (export_pending())
         return show_notice("Export already in progress");
     menu_open_ = false;
@@ -2261,7 +2275,7 @@ void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job) try {
         export_picker_->set_multiple(true);
         export_picker_->on_paths.connect([weak = weak_from_this(), job](const std::vector<FilePicker::OpenFile> &files) {
             auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
-            if (!self || self->closing() || self->exporting_ || self->state_.session != job->session.lock()) return;
+            if (!self || self->closing() || self->exporting_ || !job->belongs_to(*self)) return;
             if (files.size() != 1) return self->show_notice("Select one document to append to");
             const auto &file = files.front();
             job->target = {file.path, file.parent, file.version};
@@ -2291,7 +2305,7 @@ void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job) try {
         Application::instance()->set_timeout(0, [weak, job] {
             auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
             if (self && self->export_picker_ && !self->export_picker_->is_visible()) self->export_picker_.reset();
-            if (self && !self->unresolved_export_ && job->transcript && job->target.path.empty()) self->notify_transcript_cancelled();
+            if (self && !self->export_needs_review() && job->transcript && job->target.path.empty()) self->notify_transcript_cancelled();
         });
     });
     export_picker_->show();
@@ -2300,14 +2314,7 @@ void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job) try {
 }
 
 void TerminalWidget::review_append(std::shared_ptr<ExportJob> job) {
-    auto retry = [this, job] {
-        auto next = std::make_shared<ExportJob>();
-        next->session = job->session;
-        next->kind = job->kind;
-        next->append = true;
-        next->snapshot = std::move(job->snapshot);
-        pick_destination(next);
-    };
+    auto retry = [this, job] { pick_destination(job->new_append()); };
     auto copy = [this, job] {
         auto next = std::make_shared<ExportJob>();
         next->session = job->session;
@@ -2464,7 +2471,7 @@ void TerminalWidget::confirm_export() {
 
 void TerminalWidget::find_export(bool startup) try {
     if (mode_ != Mode::Interactive || closing() || starting_) return;
-    if (unresolved_export_) return review_export();
+    if (export_needs_review()) return review_export();
     if (export_pending()) return show_notice("Export already in progress");
     auto job = std::make_shared<ExportJob>();
     job->action = startup ? ExportJob::Action::Discover : ExportJob::Action::Review;
@@ -2478,59 +2485,79 @@ void TerminalWidget::find_export(bool startup) try {
 // picker or a replacement prompt must not lose the only copy of the bytes.
 void TerminalWidget::retry_export(const std::shared_ptr<ExportJob> &job, bool relocate) try {
     if (exporting_ || closing() || !job->belongs_to(*this)) return;
+    if (job != failed_export_ && !(relocate && job == unresolved_export_ && !job->error &&
+                                   job->outcome == ExportJob::Outcome::Unpublished)) return;
     auto next = std::make_shared<ExportJob>();
     next->session = job->session;
     next->kind = job->kind;
     next->format = job->format;
     next->text = job->text;
-    next->encoded = true;
+    next->encoded = job->encoded;
     next->transcript = job->transcript;
     next->positions = job->positions;
     next->searches = job->searches;
     next->copy_only = job->copy_only || (relocate && (job->append || job->split() || job->manifest.filesystem));
-    if (relocate) return pick_destination(next);
+    if (relocate) {
+        if (next->encoded) return pick_destination(next);
+        // The original could not even be read. Only the captured UTF-8
+        // fragment exists; encode it before requesting picker capacity.
+        next->text = job->snapshot;
+        next->format = {};
+        if (next->text.compare(0, 3, "\xef\xbb\xbf") == 0) next->format.encoding = ExportFormat::Utf8Bom;
+        return start_export(next);
+    }
     // Retry the approved revision, never a freshly sampled replacement.
     next->target = job->target;
     next->selected = job->selected;
     next->append = job->append;
-    // A prepared append may still require confirmation. Its encoding is
-    // frozen; do not offer to reinterpret it from the live terminal.
-    next->document.separator = job->document.separator;
+    // Read the pinned prefix again, never use the combined image as a
+    // suffix. An already encoded image must reproduce byte for byte.
+    if (next->append) {
+        next->snapshot = job->snapshot;
+        next->alternate = job->alternate;
+        next->reprepare = true;
+    }
     // Cleaning up a failed staging file advances the directory revision.
     // Recheck the original inode and show a fresh split approval first.
-    next->confirmed = job->confirmed && !next->split();
+    next->confirmed = job->confirmed && !next->split() && !next->append;
     start_export(next);
 } catch (const std::bad_alloc &) {
     show_notice("Not enough memory; export retained");
 }
 
 void TerminalWidget::review_export() {
-    if (!unresolved_export_ || !is_visible() || !window() || replace_dialog_->is_visible()) return;
+    if (!export_needs_review() || !is_visible() || !window() || replace_dialog_->is_visible()) return;
     if (export_picker_ && export_picker_->is_visible()) return;
     menu_open_ = false;
     if (exporting_) return show_notice("Checking export…");
     cancel_paste();
-    if (!unresolved_export_->manifest.filesystem) {
-        auto job = unresolved_export_;
-        auto detail = job->label() + " · " + std::to_string(job->text.size()) + " bytes\n" + job->target.path;
+    if (auto job = failed_export_) {
+        auto detail = (job->encoded ? job->label() : "UTF-8 fragment") + " · " +
+            std::to_string(job->encoded ? job->text.size() : job->snapshot.size()) + " bytes\n" + job->target.path;
         replace_dialog_->present(ExportRecovery::reason(job->error), detail,
-            "Save elsewhere…", [this, job] { retry_export(job, true); },
+            !job->encoded ? "Save fragment…" : job->append ? "Save full copy…" : "Save elsewhere…",
+            [this, job] { retry_export(job, true); },
             "Retry / discard…", [this, job, detail] {
                 replace_dialog_->present("Unsaved export", detail,
-                    "Retry", [this, job] { retry_export(job, false); },
+                    "Retry", [this, job] {
+                        if (!job->append) return retry_export(job, false);
+                        replace_dialog_->present("Prepare append again?", "Retry checks the original version.\nPick another to append only the captured fragment.",
+                            "Retry", [this, job] { retry_export(job, false); },
+                            "Pick another…", [this, job] { pick_destination(job->new_append()); });
+                    },
                     "Discard export", [this, job] {
-                        if (unresolved_export_ == job) unresolved_export_.reset();
+                        if (failed_export_ == job) failed_export_.reset();
                         show_notice("Export discarded");
                     });
             });
         return;
     }
     auto job = unresolved_export_;
-    bool prepared = job->outcome == ExportJob::Outcome::Unpublished;
-    // A journal scan restores metadata only. Keep a live prepared image
-    // available across Cancel so Save copy remains possible without a read.
-    if (!prepared || !job->encoded) unresolved_export_.reset();
-    bool split = !job->error && prepared && job->split();
+    // A prepared manifest alone is not proof that rename didn't happen.
+    // Offer a copy only after inspection verified the original pair.
+    bool prepared = !job->error && job->outcome == ExportJob::Outcome::Unpublished;
+    if (!job->encoded) unresolved_export_.reset();
+    bool split = prepared && job->split();
     std::string detail = job->error ? ExportRecovery::reason(job->error) :
         prepared ? (job->append ? "Resume the prepared append" : job->target.version ? "Resume replaces the approved document" : "Resume saves the prepared document") :
                    "Confirm the saved document without rewriting it";
@@ -2567,7 +2594,14 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         job.done.store(true);
         return nullptr;
     }, job.get());
-    if (rc) return show_notice("Cannot start export worker");
+    if (rc) {
+        if (job->action == ExportJob::Action::Save && !job->target.path.empty() && !export_needs_review()) {
+            job->error = rc;
+            failed_export_ = std::move(job);
+            return review_export();
+        }
+        return show_notice("Cannot start export worker");
+    }
     if (unresolved_export_ == job) unresolved_export_.reset();
     job->running = true;
     exporting_ = std::move(job);
@@ -2597,7 +2631,10 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
             return;
         }
         if (job->action == Action::Forget) {
-            if (job->error) return self->show_notice("Cannot forget export; review again");
+            if (job->error) {
+                if (job->encoded && job->manifest.filesystem) self->unresolved_export_ = job;
+                return self->show_notice("Cannot forget export; review again");
+            }
             return self->show_notice(job->outcome == ExportJob::Outcome::SyncPending ? "Record forgotten; document kept" :
                                      "Record forgotten; files untouched. Staging path: " + job->temp);
         }
@@ -2606,6 +2643,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
             return self->show_notice(job->error == ENOENT ? "No unfinished exports" : "Cannot read export journal; retry");
         }
         if (job->synced) {
+            self->failed_export_.reset();
             self->unresolved_export_.reset();
             self->menu_open_ = false;
             if (job->transcript) {
@@ -2617,6 +2655,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
                 (job->append ? "Appended " : "Exported ") + job->label() + ": ") + job->target.path);
         }
         if (job->manifest.filesystem) {
+            self->failed_export_.reset();
             self->export_cursor_ = job->id;
             self->unresolved_export_ = std::move(job);
             self->show_notice({});
@@ -2627,9 +2666,15 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
             if (job->transcript) return self->notify_transcript_cancelled();
             return self->show_notice("Export cancelled");
         }
-        if (job->encoded && job->error && job->error != ECANCELED &&
+        bool append_io = job->append && job->error != EILSEQ && job->error != EINVAL && job->error != EFBIG;
+        if ((job->encoded || append_io) && job->error && job->error != ECANCELED &&
             job->outcome == ExportJob::Outcome::Unpublished && job->id.empty()) {
-            self->unresolved_export_ = std::move(job);
+            // A different append target may fail before its prefix is read.
+            // Keep the previous full image available for Save full copy.
+            if (!job->encoded && self->failed_export_ && self->failed_export_->encoded)
+                return self->show_notice(ExportRecovery::reason(job->error) + "; original export retained");
+            self->unresolved_export_.reset();
+            self->failed_export_ = std::move(job);
             self->show_notice({});
             return self->review_export();
         }
@@ -3299,16 +3344,16 @@ void TerminalWidget::on_paint(Painter &painter) {
         painter.draw_text(bar, (link->path.empty() || link->line ? link->address : link->path) + "  ·  " + hint, current_theme().caption_font(), pal.accent,
                           TextAlignment::Left, VerticalAlignment::Center);
     } else if (profile_.status_bar) paint_status_bar(painter, pal);
-    if (!state_.notice_message.empty() || unresolved_export_) {
+    if (!state_.notice_message.empty() || export_needs_review()) {
         const auto &theme = current_theme();
         Rect bar{0, height() - ui_px(28), width(), ui_px(28)};
         painter.fill_rect(bar, theme.surface());
-        auto message = state_.notice_message.empty() ? "Unresolved export — Ctrl+Shift+H to review"
-                                                     : state_.notice_message.c_str();
+        auto message = !state_.notice_message.empty() ? state_.notice_message.c_str() :
+            failed_export_ ? "Unsaved export — Ctrl+Shift+H to retry" : "Unresolved export — Ctrl+Shift+H to review";
         painter.draw_text(bar, message, theme.caption_font(), theme.text_primary(),
                           TextAlignment::Center, VerticalAlignment::Center);
         // Start the notice lifetime only when its own tab is painted.
-        if (!state_.notice_timer && !state_.notice_message.empty() && !(unresolved_export_ && exporting_)) {
+        if (!state_.notice_timer && !state_.notice_message.empty() && !(export_needs_review() && exporting_)) {
             state_.notice_timer = Application::instance()->set_timeout(5000, [weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
                 auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
                 if (!self || self->state_.session != session.lock()) return;
@@ -5119,7 +5164,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
 }
 
 void TerminalWidget::restore_input_focus() {
-    if (unresolved_export_) review_export();
+    if (export_needs_review()) review_export();
     confirm_export();
     if (replace_dialog_ && replace_dialog_->is_visible()) return;
     focus_input();

@@ -8,6 +8,25 @@
 
 namespace SzpontTerminal::ExportRecovery {
 
+#ifdef EDQUOT
+inline constexpr int quota_exceeded = EDQUOT;
+#else
+inline constexpr int quota_exceeded = 122; // Linux quota errno on older SzpontOS SDKs
+#endif
+
+// A publication rejected for these reasons can be restaged only after
+// verifying and retiring its still-unpublished checkpoint under lock.
+inline bool destination_error(int error) {
+    switch (error) {
+    case ENOSPC: case EROFS: case EACCES: case EPERM:
+    case quota_exceeded:
+    case EAGAIN: case EEXIST: case ENOENT: case ENOTDIR: case EISDIR: case ELOOP:
+    case ENODEV: case ENXIO:
+        return true;
+    default: return false;
+    }
+}
+
 // The temporary sibling must fit while the original still exists. Unknown
 // capacity is not a refusal: the write and sync results remain authoritative.
 inline int capacity(const std::string &folder, size_t bytes) {
@@ -22,14 +41,10 @@ inline int capacity(const std::string &folder, size_t bytes) {
 inline std::string reason(int error) {
     switch (error) {
     case ENOSPC: return "Not enough free space";
-#ifdef EDQUOT
-    case EDQUOT:
-#else
-    case 122: // Linux quota errno on older SzpontOS SDKs
-#endif
-        return "Disk quota exceeded";
+    case quota_exceeded: return "Disk quota exceeded";
     case EROFS: return "Read-only file system";
     case EACCES: case EPERM: return "Access denied";
+    case ENODEV: case ENXIO: return "Destination device unavailable";
     case EAGAIN: case EEXIST: case ENOENT: case ENOTDIR: case EISDIR: case ELOOP:
         return "File or folder changed";
     default: return std::strerror(error);

@@ -58,7 +58,7 @@ public:
     void export_transcript(std::string document);
     void notify_transcript_cancelled() { show_notice("Transcript export cancelled"); }
     bool export_pending() const {
-        return search_review_ || exporting_ || unresolved_export_ || (replace_dialog_ && replace_dialog_->is_visible()) ||
+        return search_review_ || exporting_ || export_needs_review() || (replace_dialog_ && replace_dialog_->is_visible()) ||
                (export_picker_ && export_picker_->is_visible());
     }
     void paste_clipboard();
@@ -128,7 +128,10 @@ private:
     std::shared_ptr<SzpontUI::DialogPanel> replace_dialog_;
     std::shared_ptr<ExportJob> exporting_;
     std::shared_ptr<ExportJob> transcript_replace_;
+    // Only attempts known not to have published can start a new save.
+    std::shared_ptr<ExportJob> failed_export_;
     std::shared_ptr<ExportJob> unresolved_export_;
+    bool export_needs_review() const { return failed_export_ || unresolved_export_; }
     std::shared_ptr<ExportJob> recent_menu_;
     void recent_exports();
     void present_recent(std::shared_ptr<ExportJob> job);
