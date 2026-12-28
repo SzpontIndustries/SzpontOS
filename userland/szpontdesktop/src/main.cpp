@@ -25,6 +25,7 @@
 #include <SzpontSession/desktop_ready.h>
 #include <SzpontSession/login_session.h>
 #include <SzpontSession/session_settings.h>
+#include <SzpontSession/session_override.h>
 #include <SzpontSession/active_profile.h>
 #include "DisplayRecoveryStatus.hpp"
 #include <X11/extensions/dpms.h>
@@ -51,6 +52,7 @@ namespace {
 
 using namespace SzpontUI;
 using namespace SzpontDesktop;
+using SzpontSession::SessionOverride;
 
 // Keep the shared lock through X11 verification: a writer may already have
 // installed a new keymap while its session.conf is still being staged.
@@ -562,8 +564,10 @@ struct CatalogScan {
 
 class DesktopSession {
 public:
-    DesktopSession(Application &app, X11Backend &backend, const session_settings_t &baseline, int ready_fd)
-        : app_(app), active_(baseline), ready_fd_(ready_fd), backend_(backend), clipboard_(app, backend), size_(backend.screen_size()),
+    DesktopSession(Application &app, X11Backend &backend, const session_settings_t &baseline, int ready_fd,
+                   SessionOverride selection)
+        : app_(app), active_(baseline), selection_(selection), ready_fd_(ready_fd), backend_(backend),
+          clipboard_(app, backend), size_(backend.screen_size()),
           wm_(backend.display(), backend.screen(), backend.root_window()),
           wallpaper_(backend.display(), backend.root_window(), backend.screen()),
           panel_(wm_), launcher_(apps_), session_(clipboard_), remaining_(wm_) {}
@@ -617,6 +621,10 @@ public:
         backend_.on_display_change = [this] { display_changed(); };
         region_atom_ = XInternAtom(backend_.display(), X11Backend::session_settings_atom, False);
         open_activation();
+        // Subscribe the desktop's own widgets to the same live profile as
+        // clients. Starting this monitor before the nonce would follow disk.
+        if (selection_ && !system_only_ && !activation_.owner) return false;
+        ThemeManager::instance().enable_profile();
         recovery_atom_ = XInternAtom(backend_.display(), DisplayRecoveryStatus::name, False);
         confirm_atom_ = XInternAtom(backend_.display(), DisplayRecoveryStatus::confirm, False);
         publish_recovery(backend_.display_modes());
@@ -1443,10 +1451,10 @@ private:
     bool apply_input(const session_settings_t &profile) {
         // Changing the keymap may reset both the repeat switch and XKB timings.
         const char *layout = session_layout(&profile);
-        bool mapped = backend_.keyboard_layout() == layout || backend_.set_keyboard_layout(layout);
+        if (backend_.keyboard_layout() != layout && !backend_.set_keyboard_layout(layout)) return false;
         const auto &input = profile.input;
         return backend_.set_input_controls({input.repeat != 0, input.acceleration, 1, input.threshold,
-                                            input.delay_ms, session_repeat_interval(input)}) && mapped;
+                                            input.delay_ms, session_repeat_interval(input)});
     }
 
     void close_ready() {
@@ -1545,8 +1553,6 @@ private:
         });
         refresh_pending_ = job->busy;
         if (refresh_pending_) return;
-        session_apply_overrides(&job->settings);
-
         // A missing account record is not a committed reset. At login the
         // baseline environment still needs its first X11 activation.
         bool same = activation_.sequence && (activation_.matches(job->parent, job->version) ||
@@ -1558,8 +1564,18 @@ private:
         if (rejected && session_applied_) {
             if (!same || activation_.result != Activation::Rejected) publish_activation(*job, Activation::Rejected);
         } else if (retry || !same || (!rejected && activation_.result == Activation::Rejected) ||
-                   (!job->account && activation_.applied() && session_difference(&active_, &job->settings))) {
-            auto result = apply_session(*job);
+                   (!job->account && activation_.applied() && session_difference(&saved_, &job->settings))) {
+            // A notification also accompanies unrelated input and startup
+            // changes. Compare committed values, never the overlaid snapshot.
+            bool replace = selection_ && session_applied_ && job->account &&
+                (retry || (session_difference(&saved_, &job->settings) & (SESSION_LANG | SESSION_LAYOUT)));
+            auto effective = replace ? job->settings : selection_.effective(job->settings);
+            auto result = apply_session(*job, effective);
+            if (selection_ && !session_applied_) {
+                close_ready();
+                return app_.quit(1);
+            }
+            if (replace && (result == Activation::Applied || result == Activation::NoDPMS)) selection_ = {};
             publish_activation(*job, result);
         }
         // Only this event-loop callback can acknowledge the initial activation.
@@ -1568,7 +1584,8 @@ private:
         if (ready_fd_ >= 0) {
             if (job->directory >= 0) close(std::exchange(job->directory, -1));
             if (logout_ == Logout::Idle && session_applied_ && account_active_ && job->account &&
-                !job->rejected && !system_only_ && !session_difference(&active_, &job->settings)) {
+                !job->rejected && !system_only_ && !selection_ && activation_.applied() &&
+                !session_difference(&active_, &job->settings)) {
                 desktop_ready_t message{getpid(), geteuid(), job->parent, job->version};
                 while (send(ready_fd_, &message, sizeof(message), MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && errno == EINTR) {}
             }
@@ -1578,9 +1595,8 @@ private:
         if (!scan_timer_ && (!menu_ready_ || retry_scan_)) start_scan();
     }
 
-    Activation apply_session(const SessionProfile &candidate) {
+    Activation apply_session(const SessionProfile &candidate, const session_settings_t &profile) {
         stop_startup();
-        const auto &profile = candidate.settings;
         bool input = apply_input(profile);
         bool region = input && !activate_session_settings(&profile);
         using Result = ScreenPower::Result;
@@ -1589,7 +1605,7 @@ private:
             // Settings can install the candidate before notifying us. The live
             // server is therefore not a snapshot of our last committed profile.
             bool restored = apply_input(active_);
-            if (input && activate_session_settings(&active_)) restored = false;
+            if (activate_session_settings(&active_)) restored = false;
             active_known_ = active_known_ && restored && power != Result::RestoreFailed;
             if (!active_known_)
                 panel_.report("Cannot restore session settings. Sign in again.",
@@ -1607,6 +1623,7 @@ private:
         }
 
         bool language_changed = strcmp(active_.lang, profile.lang) != 0;
+        saved_ = candidate.settings;
         active_ = profile;
         active_known_ = true;
         session_applied_ = true;
@@ -3459,7 +3476,8 @@ private:
     }
 
     Application &app_;
-    session_settings_t active_;
+    session_settings_t active_, saved_{};
+    SessionOverride selection_;
     int ready_fd_;
     std::vector<pid_t> openers_;
     ScreenPower power_;
@@ -3610,7 +3628,8 @@ int main(int argc, char **argv) {
             return 2;
         }
         // This entry point has no event loop to retry a concurrent save.
-        for (int attempt = 0; ; ++attempt) {
+        // XdgApp resolves a live desktop snapshot itself, including rollback.
+        for (int attempt = 0; !getenv(SzpontSession::activation_env); ++attempt) {
             if (attempt) usleep(20000);
             SessionProfile profile(0);
             profile.load();
@@ -3630,12 +3649,6 @@ int main(int argc, char **argv) {
         perror(argv[2]);
         return 1;
     }
-    // Start from a known account-independent environment. The desktop applies
-    // the account profile through refresh_session once X11 is available.
-    auto baseline = session_system_settings();
-    session_apply_overrides(&baseline);
-    if (activate_session_settings(&baseline)) return 1;
-    SzpontDesktop::set_shell_language(getenv("LANG"));
     setpgid(0, 0);
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
@@ -3643,22 +3656,37 @@ int main(int argc, char **argv) {
     signal(SIGCHLD, SIG_DFL);
     // The greeter appends one-shot options after any positional X display.
     bool safe_display = false, skip_autostart = false;
+    SessionOverride selection;
     while (argc > 1) {
         if (!strcmp(argv[argc - 1], "--safe-display")) safe_display = true;
         else if (!strcmp(argv[argc - 1], "--skip-autostart")) skip_autostart = true;
-        else break;
+        else if (!strncmp(argv[argc - 1], SessionOverride::prefix, sizeof(SessionOverride::prefix) - 1)) {
+            if (selection) return 2;
+            selection = SessionOverride::parse(argv[argc - 1]);
+            if (!selection) return 2;
+        } else break;
         argv[--argc] = nullptr;
     }
+    // Fixed overrides inherited by a long-lived launcher would eclipse future
+    // X11 publications. Only the isolated system session needs those variables.
+    if (unsetenv(SESSION_LANG_ENV) || unsetenv(SESSION_LAYOUT_ENV)) return 1;
+    auto baseline = session_system_settings();
+    if (selection && session_system_only() && !selection.export_fixed()) return 1;
+    // Seed widgets before construction, including accounts with no profile
+    // directory to monitor. Keep the system baseline intact for rollback.
+    auto initial = selection.effective(baseline);
+    if (activate_session_settings(&initial)) return 1;
+    SzpontDesktop::set_shell_language(getenv("LANG"));
     const char *display = argc > 1 ? argv[1] : getenv("DISPLAY");
     if (!display || !*display) display = ":0";
     setenv("DISPLAY", display, 1);
     setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 0);
     setenv("XDG_SESSION_TYPE", "x11", 0);
 
-    SzpontUI::Application app(argc, argv);
+    SzpontUI::Application app(argc, argv, false);
     auto &backend = SzpontUI::X11Backend::instance();
     if (!backend.display()) return 1;
-    DesktopSession session(app, backend, baseline, ready_fd);
+    DesktopSession session(app, backend, baseline, ready_fd, selection);
     if (!session.initialize(safe_display, skip_autostart)) {
         fputs("[szpontdesktop] Could not claim the X11 root window.\n", stderr);
         return 1;

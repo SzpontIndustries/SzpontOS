@@ -7,6 +7,7 @@
 #include <SzpontSession/install_session.h>
 #include <SzpontSession/login_session.h>
 #include <SzpontSession/session_clock.hpp>
+#include <SzpontSession/session_override.h>
 #include <SzpontAccounts/account_lock.h>
 #include <cstdio>
 #include <cstdlib>
@@ -212,16 +213,16 @@ enum { RetryProfile = 10, SystemProfile = 11, RepairedProfile = 12, ProfileLangu
 #include "ConflictReview.hpp"
 
 // The helper returns only a validated pair of indices, never arbitrary environment text.
-static constexpr std::array<const char *, 3> languages{"en_US.UTF-8", "pl_PL.UTF-8", "C.UTF-8"};
-static constexpr std::array<const char *, 2> layouts{"us", "pl"};
-static constexpr int RegionChoice = 64;
+using SzpontSession::SessionOverride;
+static constexpr auto &languages = SessionOverride::languages;
+static constexpr auto &layouts = SessionOverride::layouts;
 
 class RegionPanel final : public Widget {
     LoginLanguage tr;
     int &choice;
     size_t language{}, layout{};
     std::string defaults;
-    bool failed{};
+    bool failed{}, finished{};
     Rect card{};
     std::shared_ptr<Button> lang = std::make_shared<Button>(), keys = std::make_shared<Button>(),
                             cancel = std::make_shared<Button>(), start = std::make_shared<Button>();
@@ -237,11 +238,15 @@ class RegionPanel final : public Widget {
 
     void accept() {
         auto &backend = X11Backend::instance();
-        if (backend.keyboard_layout() != layouts[layout] && !backend.set_keyboard_layout(layouts[layout])) {
+        auto previous = backend.keyboard_layout();
+        if (previous != layouts[layout] && !backend.set_keyboard_layout(layouts[layout])) {
+            if (previous.empty() || (backend.keyboard_layout() != previous && !backend.set_keyboard_layout(previous)))
+                return dismiss();
             failed = true;
             return update();
         }
-        choice = RegionChoice + language * layouts.size() + layout;
+        finished = true;
+        choice = SessionOverride::first + language * layouts.size() + layout;
         Application::instance()->quit();
     }
 
@@ -263,13 +268,19 @@ public:
             failed = false;
             refresh();
         });
-        cancel->on_click.connect([] { Application::instance()->quit(); });
+        cancel->on_click.connect([this] { dismiss(); });
         start->set_style(ButtonStyle::Primary);
         start->on_click.connect([this] { accept(); });
         refresh();
     }
 
     void focus_start() { start->set_focus(); }
+    bool done() const { return finished; }
+    void dismiss() {
+        finished = true;
+        choice = 0;
+        Application::instance()->quit();
+    }
 
     bool shortcut(const XKeyEvent &key) {
         if (key.send_event) return true;
@@ -379,7 +390,16 @@ static int profile_choice(int argc, char **argv) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     backend.set_raw_event_filter([&](const void *native) {
         const auto &event = *static_cast<const XEvent *>(native);
-        if (region) return event.type == KeyPress && region->shortcut(event.xkey);
+        if (region) {
+            if (region->done()) return true;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                region->dismiss();
+                return true;
+            }
+            if (event.xany.send_event && (event.type == KeyPress || event.type == KeyRelease ||
+                event.type == ButtonPress || event.type == ButtonRelease)) return true;
+            return event.type == KeyPress && region->shortcut(event.xkey);
+        }
         if (conflict) {
             // X events are drained before timers, including queued clicks after quit().
             if (conflict->finished()) return true;
@@ -417,23 +437,6 @@ static int ask_profile(LoginLanguage language, const char *reason = nullptr) {
     int status;
     while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
-static bool choose_region(LoginLanguage language, session_update_t &activated) {
-    int result = ask_profile(language);
-    if (result < RegionChoice) return false;
-    size_t index = result - RegionChoice;
-    if (index >= languages.size() * layouts.size()) return false;
-    auto region = session_settings(1);
-    const char *lang = languages[index / layouts.size()], *layout = layouts[index % layouts.size()];
-    // Leave unchanged fields live for subsequent Settings updates.
-    if (strcmp(region.lang + 5, lang) && setenv(SESSION_LANG_ENV, lang, 1)) return false;
-    if (strcmp(session_layout(&region), layout) && setenv(SESSION_LAYOUT_ENV, layout, 1)) return false;
-    auto original = region;
-    session_apply_overrides(&region);
-    // A temporary activation cannot certify the saved profile as last good.
-    if (session_difference(&original, &region)) activated = {};
-    return !activate_session_settings(&region);
 }
 
 static int recover_profile(const std::string &home, session_update_t &activated, LoginLanguage &language) {
@@ -956,9 +959,19 @@ private:
         session_update_t activated{};
         if (!home || *home != '/' || (mode == SessionMode::System ? settings_system_session() : recover_profile(home, activated, tr)))
             fail(Reply::Failed);
-        if (regional && !choose_region(tr, activated)) fail(Reply::Failed);
-
         const bool desktop = desktop_native_client(session_args_.front().c_str());
+        if (regional) {
+            const auto selection = SessionOverride::decode(ask_profile(tr));
+            if (!selection) fail(Reply::Failed);
+            const auto saved = session_settings(1);
+            const auto effective = selection.effective(saved);
+            if (session_difference(&saved, &effective)) {
+                // Never start a checkpoint observer for an untested account pair.
+                activated = {};
+                if (desktop) session_args_.push_back(selection.argument());
+                else if (!selection.export_fixed() || activate_session_settings(&effective)) fail(Reply::Failed);
+            }
+        }
         if (desktop && mode == SessionMode::SafeDisplay) session_args_.push_back("--safe-display");
         if (desktop && skip_autostart) session_args_.push_back("--skip-autostart");
         std::vector<char *> argv;
