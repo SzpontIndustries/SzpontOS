@@ -20,6 +20,7 @@
 #include "settings_backup_journal.hpp"
 #include "settings_history_export.hpp"
 #include "settings_draft_recovery.hpp"
+#include "settings_backup_comparison.hpp"
 #include "settings_shortcut_draft.hpp"
 #include "settings_regional_profiles.hpp"
 #include "settings_pins_transfer.hpp"
@@ -5779,6 +5780,12 @@ private:
     FileSnapshot preset_file_;
     file_version_t preset_generation_{};
     std::string compared_draft_, compared_result_;
+    SettingsBackup::Comparison comparison_;
+    std::shared_ptr<SectionCard> comparison_card_;
+    std::shared_ptr<ListBox> overview_{std::make_shared<ListBox>()};
+    std::shared_ptr<Switch> conflicts_only_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Button> differences_only_, refresh_comparison_;
+    static constexpr auto stale_comparison = "Account changed. Refresh the comparison before loading.";
 
     SettingsPresets::Draft current_preset() const {
         return {pending_region_, pending_app_, terminal_.draft()};
@@ -5802,7 +5809,7 @@ private:
                               Launcher::Section *queries = nullptr, Searches::Sections *catalogs = nullptr,
                               Bindings::Section *keys = nullptr, Sets::Section *sets = nullptr, Regions::Section *regions = nullptr,
                               Named::Section *named = nullptr, DocPins::Section *documents = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named, documents) : draft.decode(bytes))
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named, documents, true) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -5815,6 +5822,7 @@ private:
                 for (const auto &id : parsed.pinned_apps) preview->rows.push_back({id, id});
                 preview->scan();
             }
+            return nullptr;
         }
         for (const auto &theme : themes_list_) if (theme.id == draft.look.theme) return nullptr;
         return "This theme could not be loaded.";
@@ -5929,6 +5937,74 @@ private:
         preview_backup(std::move(file), std::move(local));
     }
 
+    bool capture_comparison(const FileSnapshot &file, SettingsBackup::Comparison &review,
+                            SettingsTransfer::Mime::Preview &mime, const std::optional<SettingsTransfer::Screen::Mode> &display, FileSnapshot &desktop,
+                            TerminalChoice &emulator, bool local, const SettingsTransfer::Wallpaper::Snapshot &image) {
+        auto &versions = review.revisions;
+        auto home = getenv("HOME");
+        if (!home || *home != '/' || !file.matches(file.base)) return false;
+        for (const auto &profile : backup_profiles_) if (!versions.observe(profile.path)) return false;
+        if (!versions.observe(desktop_path_) || !versions.observe("/etc/szpontdesktop.conf") ||
+            (!review.associations.empty() && !versions.observe(XdgRegistry::defaults_path()))) return false;
+        if (display) {
+            SzpontDesktop::DisplayProfile profile;
+            auto modes = X11Backend::instance().display_modes();
+            auto active = display->current(modes);
+            if (active && profile.capture() == DisplayReply::Kept &&
+                versions.observe(std::string(home) + "/.szpontos-display") && profile.unchanged()) {
+                review.display_readable = true;
+                if (auto preferred = profile.preferred(modes, *active)) review.saved_mode = *preferred;
+            }
+        }
+        ProfileRead status;
+        auto &disk = review.account;
+        disk.term = TerminalProfiles::instance().read(&status);
+        if (status != ProfileRead::Loaded && status != ProfileRead::Missing) return false;
+        auto raw = ThemeManager::snapshot_appearance(status);
+        if (status != ProfileRead::Loaded && status != ProfileRead::Missing) return false;
+        disk.look = raw;
+        SzpontDesktop::DesktopConfig config;
+        if (!raw.has_pinned_apps && !SzpontDesktop::ConfigSources().read(config)) return false;
+        load_desktop_defaults(disk.look, &config);
+        normalize_appearance(disk.look);
+        review.compare_image(image);
+        disk.session = session_settings(1);
+        if ((session_read_profile(home, &disk.session) && errno != ENOENT) || !mime.read(review.associations)) return false;
+        if (local && (!desktop.capture(desktop_path_, TerminalChoice::limit) || !emulator.parse(desktop.data) ||
+            (desktop.base.filesystem && (desktop.original.st_uid != geteuid() || (desktop.original.st_mode & 0022))))) return false;
+        desktop.data.clear();
+        auto pending = current_preset();
+        SettingsPresets::Draft base{saved_region_, displayed_app_, saved_terminal_};
+        bool look_changed = !(disk.look == displayed_app_) || !(raw == saved_app_);
+        bool changed = session_difference(&saved_region_, &disk.session) || look_changed || !(disk.term == saved_terminal_);
+        if (changed && !review.rebase(base, pending)) return false;
+        if (!versions.stable() || !file.matches(file.base)) return false;
+        for (auto &profile : backup_profiles_) profile.base = versions.versions.at(profile.path);
+        if (changed) {
+            saved_region_ = disk.session;
+            pending_region_ = pending.session;
+            saved_app_ = raw;
+            displayed_app_ = disk.look;
+            pending_app_ = pending.look;
+            saved_terminal_ = disk.term;
+            terminal_.load(pending.term);
+            sync_region();
+            region_dirty_ = session_difference(&saved_region_, &pending_region_) & (SESSION_LANG | SESSION_LAYOUT | SESSION_ZONE);
+            sync_display_input();
+            if (look_changed) {
+                bool copy = wall_copy_->is_checked(), edited = wallpaper_edited_;
+                sync_appearance();
+                if (edited) {
+                    wall_copy_->set_checked(copy, false);
+                    wallpaper_edited_ = true;
+                }
+            }
+            preview_terminal();
+            mark_dirty();
+        }
+        return true;
+    }
+
     void preview_backup(FileSnapshot file, std::optional<SettingsHistory::Local> local) {
         SettingsPresets::Draft check;
         XdgRegistry::Choices choices;
@@ -5954,31 +6030,23 @@ private:
         DocPins::Section documents;
         if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys, &sets, &regions, &named, &documents))
             return set_status(tr(error), true);
-        if (!preview.read(choices)) return set_status(tr(profile_changed), true);
-        auto profiles = backup_profiles_;
-        for (auto &profile : profiles)
-            if (session_probe_name(profile.path.c_str(), &profile.base)) return set_status(tr(profile_changed), true);
-        auto region = session_settings(1);
-        if ((session_read_profile(getenv("HOME"), &region) && errno != ENOENT) ||
-            session_difference(&region, &saved_region_) || !(ThemeManager::instance().read_appearance() == saved_app_) ||
-            !(TerminalProfiles::instance().read() == saved_terminal_)) return set_status(tr(profile_changed), true);
+        SettingsBackup::Comparison review;
+        review.associations = std::move(choices);
+        FileSnapshot desktop;
+        TerminalChoice emulator;
+        if (!capture_comparison(file, review, preview, screen, desktop, emulator, bool(local), source.embedded))
+            return set_status(tr("Resolve pending edits or refresh the account comparison."), true);
         if (source.embedded) {
             source.selected.st_size = source.embedded->bytes.size();
             source.choose_destination(source.embedded->bytes.front());
             check.look.wallpaper = "/-";
         }
-        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1] || keys || sets || regions || named || documents) {
-            // Keep only the portable fields for repeated comparisons. Optional
-            // sections have their own immutable snapshots and file.base still
-            // guards the complete original backup through Apply.
-            file.data = SettingsTransfer::encode(check, {}, {}, {}, {}, {}, false);
-        }
-        FileSnapshot desktop;
-        TerminalChoice emulator;
-        if (local && (!desktop.capture(desktop_path_, TerminalChoice::limit) || !emulator.parse(desktop.data) ||
-            (desktop.base.filesystem && (desktop.original.st_uid != geteuid() || (desktop.original.st_mode & 0022)))))
-            return set_status(tr(profile_changed), true);
-        desktop.data.clear();
+        if (local) local->overlay(check);
+        review.source = check;
+        comparison_ = std::move(review);
+        // Optional sections now own their decoded data. Keep the original
+        // file version as the source guard through Apply.
+        std::string{}.swap(file.data);
         history_desktop_ = std::move(desktop);
         history_emulator_ = std::move(emulator);
         history_local_ = std::move(local);
@@ -6017,9 +6085,8 @@ private:
         include_viewer_->set_checked(false, false);
         include_emulator_->set_checked(false, false);
         reset_shell_preview(history_local_ ? history_local_->shell : std::move(shell));
-        include_wallpaper_->set_checked(!source.destination.empty(), false);
+        include_wallpaper_->set_checked(!source.destination.empty() && !comparison_.identical_image, false);
         backup_preview_->set_embedded(source);
-        backup_profiles_ = std::move(profiles);
         backup_dirs_ = std::move(dirs);
         folder_rows_ = {};
         folder_profile_ = {};
@@ -6058,6 +6125,8 @@ private:
         portable_ = true;
         cancel_import_->set_enabled(true);
         preset_file_ = std::move(file);
+        conflicts_only_->set_checked(false, false);
+        show_comparison(true, false);
         reset_sets(std::move(sets));
         backup_regions_ = std::move(regions);
         backup_named_ = std::move(named);
@@ -6067,6 +6136,7 @@ private:
         refresh_region_import();
         if (active_tab_ != presets_tab_ || browse_index_ >= 0) select_tab(presets_tab_);
         else preview_preset();
+        scroll_->set_scroll_y(comparison_card_->pos().y);
         set_status(tr("Review the backup below. No changes staged."));
     }
 
@@ -6530,17 +6600,22 @@ private:
             next = current_preset();
             return next.decode_associations(preset_file_.data);
         }
-        if (auto error = decode_preset(preset_file_.data, next, portable_)) return error;
+        if (portable_) {
+            next = comparison_.source;
+            next.term.shell = terminal_.draft().shell;
+            if (next.look.wallpaper == "/-") next.look.wallpaper = pending_app_.wallpaper;
+            if (sections_[SettingsPresets::Zone]->is_checked() && !zone_available()) return "Time zone unavailable";
+            if (sections_[SettingsPresets::Look]->is_checked() && !look_available()) return "This theme could not be loaded.";
+        } else if (auto error = decode_preset(preset_file_.data, next)) return error;
         if (portable_ && !sections_[SettingsPresets::Terminal]->is_checked()) next.term = terminal_.draft();
         if (auto program = selected_shell()) {
             ImportField guard{{}, {}, {}, {}, *program, bool(history_local_)};
             if (!guard.shell_matches()) return shell_changed;
             next.term.shell = program->path;
         }
-        if (history_local_ && !history_local_->wallpaper.empty()) next.look.wallpaper = history_local_->wallpaper;
         auto look = sections_[SettingsPresets::Look]->is_checked() ? next.look : pending_app_;
         const auto &source = backup_preview_->source();
-        if (source.embedded && include_wallpaper_->is_checked() && sections_[SettingsPresets::Look]->is_checked())
+        if (source.embedded && !comparison_.identical_image && include_wallpaper_->is_checked() && sections_[SettingsPresets::Look]->is_checked())
             look.wallpaper = source.destination;
         SettingsTransfer::copy_desktop(look, desktop_section_->is_checked() ? next.look : pending_app_);
         // Show an explicit override when the target inherits different pins.
@@ -6568,6 +6643,7 @@ private:
         } else if (desktop_section_->is_checked() && !look.has_pinned_apps &&
             look.pinned_apps != join_csv(SzpontDesktop::DesktopConfig::load().pinned_apps)) look.has_pinned_apps = true;
         next.look = std::move(look);
+        if (portable_ && !comparison_.preserve(current_preset(), next)) return SettingsTransfer::invalid;
         return nullptr;
     }
 
@@ -6719,7 +6795,8 @@ private:
         reviewed_screen_.reset();
         auto current = backup_screen_ ? backup_screen_->current(modes_) : nullptr;
         auto target = screen_target(modes_);
-        bool ready = target && mode_key_.empty() && !screen_profile_.path.empty();
+        bool ready = target && current && mode_key_.empty() && !screen_profile_.path.empty() &&
+                     (!portable_ || comparison_.display_readable);
         include_screen_->set_enabled(ready);
         if (!ready) include_screen_->set_checked(false, false);
         if (backup_screen_) {
@@ -6861,8 +6938,157 @@ private:
         preview_preset();
     }
 
+    bool zone_available() const {
+        auto session = comparison_.source.session;
+        return session_setting(&session, "TZ", comparison_.source.session.zone + 3);
+    }
+
+    bool look_available() const {
+        const auto &look = comparison_.source.look;
+        return std::any_of(themes_list_.begin(), themes_list_.end(), [&](const auto &t) { return t.id == look.theme; }) &&
+               (look.wallpaper == "/-" || look.wallpaper == "auto" || !access(look.wallpaper.c_str(), R_OK));
+    }
+
+    void refresh_comparison() {
+        if (!portable_ || saving_ || recovering()) return;
+        if (!preset_file_.matches(preset_file_.base)) return set_status(tr(backup_changed), true);
+        SettingsBackup::Comparison fresh;
+        fresh.source = comparison_.source;
+        fresh.associations = comparison_.associations;
+        SettingsTransfer::Mime::Preview mime;
+        FileSnapshot desktop;
+        TerminalChoice emulator;
+        if (!capture_comparison(preset_file_, fresh, mime, backup_screen_, desktop, emulator, bool(history_local_),
+                                backup_preview_->source().embedded))
+            return set_status(tr("Resolve pending edits or refresh the account comparison."), true);
+        comparison_ = std::move(fresh);
+        history_desktop_ = std::move(desktop);
+        history_emulator_ = std::move(emulator);
+        // Preserve decisions by identity, never by catalog position. Recheck
+        // existing approvals rather than silently trusting a replaced binary.
+        for (auto &row : mime.rows) {
+            auto guard = reviewed_handlers_.find(row.mime);
+            for (const auto &old : mime_preview_.rows)
+                if (old.mime == row.mime && old.selected && row.changed && row.available &&
+                    guard != reviewed_handlers_.end() && !guard->second.inspect(row, false)) row.selected = true;
+        }
+        mime_preview_ = std::move(mime);
+        pin_preview_.scan();
+        if (backup_screen_) {
+            bool keep = include_screen_->is_checked();
+            auto prior = reviewed_screen_;
+            set_screen_source(backup_screen_);
+            auto target = screen_target(modes_);
+            include_screen_->set_checked(keep && prior && target && same_mode(prior->target, *target), false);
+        }
+        int index = shell_target_->selected();
+        auto program = index > 0 && size_t(index) <= local_shells_.size() ? local_shells_[index - 1].path : std::string{};
+        bool keep = include_shell_->is_checked();
+        reset_shell_preview(backup_shell_);
+        if (!index) shell_target_->set_selected(0, false);
+        for (size_t i = 0; i < local_shells_.size(); ++i) if (program == local_shells_[i].path) {
+            shell_target_->set_selected(int(i + 1), false);
+            include_shell_->set_checked(keep, false);
+        }
+        preview_preset();
+        set_status(tr("Preview changed. Review the differences again."));
+    }
+
+    void show_comparison(bool select = false, bool extras = true) {
+        using State = SettingsBackup::Difference;
+        differences_only_->set_enabled(portable_);
+        refresh_comparison_->set_enabled(portable_);
+        conflicts_only_->set_enabled(portable_);
+        if (!portable_) {
+            overview_->set_entries({});
+            return;
+        }
+        auto target = comparison_.source;
+        const auto &disk = comparison_.account;
+        if (target.look.wallpaper == "/-") target.look.wallpaper = disk.look.wallpaper;
+        const auto &image = backup_preview_->source();
+        if (image.embedded && !comparison_.identical_image) target.look.wallpaper = image.destination;
+        int index = shell_target_->selected();
+        bool mapped = index > 0 && size_t(index) <= local_shells_.size();
+        target.term.shell = mapped ? local_shells_[index - 1].path : disk.term.shell;
+        bool missing = false;
+        if (pin_mode_->selected() == RestorePins) {
+            std::vector<std::string> ids;
+            for (const auto &row : pin_preview_.rows) if (!row.target.empty()) {
+                if (!pin_preview_.available.count(row.target)) missing = true;
+                ids.push_back(row.target);
+            }
+            target.look.has_pinned_apps = true;
+            target.look.pinned_apps = join_csv(ids);
+        } else if (pin_mode_->selected() == LocalPins) {
+            target.look.has_pinned_apps = disk.look.has_pinned_apps;
+            target.look.pinned_apps = disk.look.pinned_apps;
+        }
+        auto states = comparison_.classify(current_preset(), target);
+        if (!zone_available()) states[SettingsPresets::Zone] = State::Absent;
+        if (!look_available()) states[SettingsPresets::Look] = State::Remap;
+        if (missing) states[SettingsBackup::desktop] = State::Remap;
+        if (!mapped) states[SettingsBackup::shell] = backup_shell_.empty() ? State::Absent : State::Remap;
+        std::vector<ListEntry> rows;
+        auto add = [&](std::string title, State state, bool checked, std::string detail = {}) {
+            if (conflicts_only_->is_checked() && (state == State::Same || state == State::Changed)) return;
+            if (checked) title = "✓ " + title;
+            rows.push_back({title, tr(SettingsBackup::states[size_t(state)]) + (detail.empty() ? "" : " · " + detail), {}});
+        };
+        auto section = [&](const char *title, State state, const std::shared_ptr<Switch> &toggle, bool optional = false,
+                           std::string detail = {}) {
+            if (select && (!optional || extras)) toggle->set_checked(state == State::Changed, false);
+            add(tr(title), state, toggle->is_checked(), std::move(detail));
+        };
+        auto before = disk.fields(), after = target.fields();
+        std::array<std::string, SettingsBackup::shell + 1> details;
+        for (size_t i = 0; i < before.size(); ++i) {
+            auto group = SettingsBackup::group(before[i]);
+            if (before[i].value == after[i].value) continue;
+            auto &text = details[group];
+            if (!text.empty()) text += ", ";
+            if (group <= SettingsPresets::Zone || group == SettingsBackup::shell)
+                text += before[i].value + " → " + after[i].value;
+            else text += tr(before[i].label);
+        }
+        for (size_t i = 0; i < sections_.size(); ++i)
+            section(SettingsPresets::sections[i], states[i], sections_[i], false, details[i]);
+        section("Desktop", states[SettingsBackup::desktop], desktop_section_, false, details[SettingsBackup::desktop]);
+        section("Shell (new tabs)", states[SettingsBackup::shell], include_shell_, true,
+                mapped ? details[SettingsBackup::shell] : backup_shell_);
+        auto screen = screen_target(modes_);
+        auto active = backup_screen_ ? backup_screen_->current(modes_) : nullptr;
+        State display = !backup_screen_ ? State::Absent : !screen || !active || screen->name != backup_screen_->connector ? State::Remap :
+            !mode_key_.empty() ? State::Conflict : screen_profile_.path.empty() || !comparison_.display_readable ? State::Absent :
+            same_mode(*screen, comparison_.saved_mode ? *comparison_.saved_mode : *active) ? State::Same : State::Changed;
+        section("Resolution", display, include_screen_, true, backup_screen_ ? backup_screen_->connector + " " +
+            std::to_string(backup_screen_->width) + "×" + std::to_string(backup_screen_->height) : std::string{});
+        auto current = history_emulator_.records.empty() ? std::string{} : history_emulator_.records.back();
+        section("Default terminal", !history_local_ ? State::Absent : emulator_draft_ ? State::Conflict :
+            current == history_local_->emulator ? State::Same : !history_local_->emulator.empty() &&
+            !TerminalChoice::available(history_local_->emulator) ? State::Remap : State::Changed, include_emulator_, true);
+        if (mime_preview_.rows.empty()) add(tr("Default apps"), State::Absent, false);
+        for (auto &row : mime_preview_.rows) {
+            State state = !row.available ? State::Remap : !row.valid ? State::Absent : app_drafts_.count(row.mime) ?
+                State::Conflict : row.changed ? State::Changed : State::Same;
+            if (select && extras) {
+                row.selected = state == State::Changed;
+                if (row.selected && reviewed_handlers_[row.mime].inspect(row, true)) {
+                    row.selected = false;
+                    state = State::Remap;
+                }
+            }
+            add(tr("Default apps") + " · " + row.mime, state, row.selected,
+                (row.current.empty() ? tr("Inherited") : row.current) + " → " + (row.target.empty() ? tr("Inherited") : row.target));
+        }
+        if (!comparison_.revisions.stable()) rows.insert(rows.begin(), ListEntry{tr(stale_comparison), {}, {}});
+        if (rows.empty()) rows.push_back({tr("No conflicts"), {}, {}});
+        overview_->set_entries(std::move(rows));
+    }
+
     void preview_preset() {
         stage_preset_->set_enabled(false);
+        show_comparison();
         update_shell_preview(shell_target_->selected());
         bool selectable_editor = backup_editor_ && editor_readable_ && !editor_draft_ && *backup_editor_ != editor_base_.values;
         include_editor_->set_enabled(selectable_editor);
@@ -6875,7 +7101,8 @@ private:
             !backup_viewer_ ? tr("No SzpontView defaults in backup.") : !viewer_readable_ ? tr(viewer_error) :
             viewer_label(viewer_base_.values) + " → " + viewer_label(*backup_viewer_));
         preview_pins();
-        include_wallpaper_->set_enabled(!backup_preview_->source().destination.empty() &&
+        if (comparison_.identical_image) include_wallpaper_->set_checked(false, false);
+        include_wallpaper_->set_enabled(!comparison_.identical_image && !backup_preview_->source().destination.empty() &&
                                         sections_[SettingsPresets::Look]->is_checked());
         std::vector<ListEntry> rows;
         for (unsigned i = 0; i <= Desks::count; ++i) {
@@ -6965,6 +7192,7 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        comparison_ = {};
         clear_import_review();
         backup_keys_.reset();
         reset_sets({});
@@ -7235,8 +7463,7 @@ private:
                 stage_preset_->set_enabled(false);
                 return set_status(tr(backup_changed), true);
             }
-            for (const auto &profile : backup_profiles_)
-                if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
+            if (!comparison_.revisions.stable()) return set_status(tr(stale_comparison), true);
             if (!validate_startup_preview()) return;
             if (!selected_rules_.empty()) {
                 PlacementStore::RuleSnapshot now;
@@ -7322,6 +7549,8 @@ private:
                 return set_status(row.mime + ": " + tr(error), true);
             }
         }
+        if (portable_ && (!comparison_.revisions.stable() || !preset_file_.matches(preset_file_.base)))
+            return set_status(tr(stale_comparison), true);
         auto before = current_preset().fields();
         // Only change the form. Retain the original baselines for three-way
         // merges and let Apply perform validation, journal and activation.
@@ -8379,6 +8608,14 @@ private:
         });
         files->add_full_widget(dir_actions({create, rename_preset_, delete_preset_}), 38);
         auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → selection. Apply saves all pending changes.");
+        comparison_card_ = compare;
+        differences_only_ = button("Select differences only");
+        refresh_comparison_ = button("Refresh comparison");
+        compare->add_full_widget(overview_, 280);
+        compare->add_row("Conflicts only", "Missing resources and draft conflicts", conflicts_only_);
+        compare->add_full_widget(dir_actions({differences_only_, refresh_comparison_}), 38);
+        conflicts_only_->on_toggled.connect([this](bool) { show_comparison(); });
+        refresh_comparison_->on_click.connect([this] { refresh_comparison(); });
         auto regional_only = button("Select only regional settings");
         auto types_only = button("Keep only selected associations");
         auto narrow_selection = [this](bool regional) {
@@ -8398,6 +8635,14 @@ private:
         };
         regional_only->on_click.connect([narrow_selection] { narrow_selection(true); });
         types_only->on_click.connect([narrow_selection] { narrow_selection(false); });
+        differences_only_->on_click.connect([this, narrow_selection] {
+            if (!portable_ || saving_) return;
+            if (!comparison_.revisions.stable()) return set_status(tr(stale_comparison), true);
+            narrow_selection(false);
+            include_wallpaper_->set_checked(backup_preview_->source().embedded && !comparison_.identical_image, false);
+            show_comparison(true);
+            preview_preset();
+        });
         preview_types_->on_click.connect([this, narrow_selection] {
             if (preview_preset_types()) narrow_selection(false);
         });

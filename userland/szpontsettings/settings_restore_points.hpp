@@ -15,6 +15,11 @@ constexpr auto invalid = "Restore point damaged or changed. Refresh and retry.";
 struct Local {
     std::string wallpaper, shell, emulator;
 
+    void overlay(SettingsPresets::Draft &draft) const {
+        if (!wallpaper.empty()) draft.look.wallpaper = wallpaper;
+        draft.term.shell = shell;
+    }
+
     bool valid() const {
         for (auto value : {&wallpaper, &shell, &emulator}) {
             if (value->size() > 1024 || value->find_first_of("\r\n\0", 0, 3) != value->npos) return false;

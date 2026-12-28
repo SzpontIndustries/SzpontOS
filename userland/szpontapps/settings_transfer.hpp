@@ -264,16 +264,19 @@ inline const char *decode(const std::string &bytes, const Draft &local, Draft &o
                           Placement::Section *rules = nullptr, Snippets::Section *snippets = nullptr, Launcher::Section *launcher = nullptr,
                           AppSearch::Sections *catalogs = nullptr, Bindings::Section *bindings = nullptr, Picker::Section *sets = nullptr,
                           Regions::Section *regions = nullptr, Named::Section *named = nullptr,
-                          DocumentPins::Section *documents = nullptr) {
+                          DocumentPins::Section *documents = nullptr, bool review = false) {
     std::string payload;
     Mime::Registry::Choices choices;
     std::string_view data;
     if (!unpack(bytes, payload, choices, screen, dirs, &data, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, launcher, catalogs, bindings, sets, regions, named, documents)) return invalid;
-    if (auto error = out.decode(payload)) return error == SettingsPresets::invalid ? invalid : error;
+    // Review validates the wire format independently of installed resources.
+    // Retain the omitted wallpaper marker until the account snapshot is known.
+    if (auto error = review ? out.decode_record(payload) : out.decode(payload))
+        return error == SettingsPresets::invalid ? invalid : error;
     out.term.shell = local.term.shell;
     if (image) image->reset();
     if (!data.empty() && !Wallpaper::decode(data, image)) return invalid;
-    if (out.look.wallpaper == "/-" || !data.empty()) out.look.wallpaper = local.look.wallpaper;
+    if (!review && (out.look.wallpaper == "/-" || !data.empty())) out.look.wallpaper = local.look.wallpaper;
     if (mime) *mime = std::move(choices);
     return nullptr;
 }

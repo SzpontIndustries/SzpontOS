@@ -13,11 +13,27 @@ struct Selection {
     std::map<std::string, bool> skipped_rules;
 };
 
+struct Revisions {
+    std::map<std::string, file_version_t> versions;
+
+    bool observe(const std::string &path) {
+        if (path.empty()) return false;
+        auto [it, inserted] = versions.try_emplace(path);
+        return inserted ? !session_probe_name(path.c_str(), &it->second) : settings_matches(path.c_str(), &it->second);
+    }
+
+    bool stable() const {
+        auto epoch = szpont_tree_epoch();
+        for (const auto &[path, version] : versions)
+            if (!settings_matches(path.c_str(), &version)) return false;
+        return epoch == szpont_tree_epoch();
+    }
+};
+
 // Only the capture worker builds this object. After handoff, publication
 // consumes the wire image, never the sources (which may since have changed).
-struct Snapshot {
+struct Snapshot : Revisions {
     Selection selected;
-    std::map<std::string, file_version_t> versions;
     file_version_t wallpaper_version{}; // Opened image, possibly reached through a symlink.
     std::string bytes;
     SzpontUI::FilePicker::SaveRequirements requirements;
@@ -118,19 +134,6 @@ struct Snapshot {
         if (!saved.capture()) return false;
         section = saved.values();
         return true;
-    }
-
-    bool observe(const std::string &path) {
-        if (path.empty()) return false;
-        auto [it, inserted] = versions.try_emplace(path);
-        return inserted ? !session_probe_name(path.c_str(), &it->second) : settings_matches(path.c_str(), &it->second);
-    }
-
-    bool stable() const {
-        auto epoch = szpont_tree_epoch();
-        for (const auto &[path, version] : versions)
-            if (!settings_matches(path.c_str(), &version)) return false;
-        return epoch == szpont_tree_epoch();
     }
 
     bool observe_startup() {
