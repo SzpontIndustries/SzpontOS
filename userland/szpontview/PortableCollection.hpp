@@ -48,6 +48,30 @@ public:
 
     const std::string &root() const { return root_; }
 
+    // Recovery also requires the user-supplied directory spelling to be link-free.
+    bool direct_directory() const {
+        if (directory_ < 0) return false;
+        auto path = requested_;
+        constexpr int flags = O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
+        int dir = open(path.front() == '/' ? "/" : ".", flags);
+        for (size_t at = 0; dir >= 0 && at < path.size();) {
+            auto end = path.find('/', at);
+            if (end != path.npos) path[end] = '\0';
+            if (at != end) {
+                int next = openat(dir, path.c_str() + at, flags);
+                close(dir);
+                dir = next;
+            }
+            if (end == path.npos) break;
+            at = end + 1;
+        }
+        if (dir < 0) return false;
+        file_version_t named{};
+        bool valid = !fversion(dir, &named) && same(identity_, named);
+        close(dir);
+        return valid;
+    }
+
     bool resolve(const std::string &record, std::string &path) const {
         path = prefix_;
         for (size_t at = 0;;) {

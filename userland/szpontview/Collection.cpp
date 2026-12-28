@@ -1490,11 +1490,15 @@ struct ImageViewerWindow::LibraryWindow : Window {
             close();
             viewer.export_project(rows[i]);
         });
-        place(pack, 12, 442, 174);
-        for (bool import : {false, true}) {
-            auto control = std::make_shared<Button>(import ? "Import project…" : "Open project…");
-            control->on_click.connect([this, import] { close(); viewer.choose_project(import); });
-            place(control, import ? 362 : 194, 442, import ? 166 : 160);
+        place(pack, 12, 442, 144);
+        int x = 164;
+        for (auto mode : {ProjectMode::Open, ProjectMode::Import, ProjectMode::Recover}) {
+            auto control = std::make_shared<Button>(mode == ProjectMode::Open ? "Open project…" :
+                mode == ProjectMode::Import ? "Import…" : "Recover…");
+            control->on_click.connect([this, mode] { close(); viewer.choose_project(mode); });
+            int width = mode == ProjectMode::Open ? 136 : 106;
+            place(control, x, 442, width);
+            x += width + 8;
         }
         set_focused_widget(name.get());
     }
@@ -1999,7 +2003,20 @@ struct ImageViewerWindow::Project {
     NamedList row;
     FilePicker::SaveTarget target;
     Base base;
-    bool importing{};
+    ProjectMode mode{ProjectMode::Open};
+    struct Original {
+        size_t first, references;
+        off_t size;
+        uint32_t digest;
+        std::string issue;
+        Entry verified;
+    };
+    std::vector<Original> originals;
+    std::vector<size_t> original_for;
+    Base replacement_root;
+    std::shared_ptr<Project> review;
+    std::optional<FilePicker::OpenFile> replacement;
+    size_t selected{};
     uint64_t ticket{};
     std::atomic<ListExport::Phase> phase{ListExport::Reviewing};
     std::shared_ptr<Session> session = std::make_shared<Session>();
@@ -2055,8 +2072,68 @@ struct ImageViewerWindow::Project {
         return base->current();
     }
 
-    // Use the same strict reader for a moved project and for stage readback.
+    int verify(Original &original, Entry candidate) {
+        Handle file{candidate.base->open_image(candidate.path)};
+        if (!candidate.pinned.capture(file.fd)) {
+            struct stat st{};
+            original.issue = "Unreadable or unsafe";
+            if (lstat(candidate.path.c_str(), &st)) {
+                if (errno == ENOENT) original.issue = "Missing";
+            } else if (S_ISLNK(st.st_mode)) original.issue = "Link blocked";
+            return EINVAL;
+        }
+        if (replacement && !candidate.pinned.matches_choice(candidate)) {
+            original.issue = "Selection changed";
+            return EAGAIN;
+        }
+        if (candidate.pinned.info.st_size != original.size) {
+            original.issue = "Wrong size";
+            return EINVAL;
+        }
+        uint32_t digest;
+        if (int error = stream(file.fd, -1, original.size, digest)) {
+            original.issue = "Read error";
+            return error;
+        }
+        if (digest != original.digest) {
+            original.issue = "Checksum mismatch";
+            return EIO;
+        }
+        if (!candidate.base->matches(candidate.path, candidate.pinned.version)) {
+            original.issue = "Changed during review";
+            return EAGAIN;
+        }
+        candidate.version = candidate.pinned.token();
+        original.verified = std::move(candidate);
+        original.issue.clear();
+        return 0;
+    }
+
+    int check_replacement() {
+        auto &original = review->originals[selected];
+        Original checked = original;
+        Entry candidate{*replacement};
+        // Walk every component of the picker path without following links.
+        if (!review->replacement_root) {
+            auto root = std::make_shared<PortableCollection>();
+            if (!root->pin("/")) return EAGAIN;
+            review->replacement_root = std::move(root);
+        }
+        candidate.base = review->replacement_root;
+        if (int error = verify(checked, std::move(candidate))) {
+            message = "Replacement rejected: " + checked.issue;
+            return error;
+        }
+        original = std::move(checked);
+        return 0;
+    }
+
+    // Validate the complete manifest, including duplicate stamps, before any image I/O.
     int load(const std::string *expected = nullptr) {
+        if (mode == ProjectMode::Recover && !base->direct_directory()) {
+            message = "Choose the project folder without symbolic links";
+            return EINVAL;
+        }
         message = "Missing or invalid project manifest";
         if (!base->resolve(manifest, manifest_path)) return EINVAL;
         Handle input{base->open_image(manifest_path)};
@@ -2087,25 +2164,55 @@ struct ImageViewerWindow::Project {
             auto &entry = list.files[i];
             auto leaf = entry.path;
             if (leaf == manifest || !base->resolve(leaf, entry.path)) return EINVAL;
-            message = "Missing, linked or damaged original: " + leaf;
             off_t size = entry.pinned.info.st_size;
-            auto [it, first] = seen.emplace(leaf, i);
-            if (first) {
-                Handle file{base->open_image(entry.path)};
-                if (!entry.pinned.capture(file.fd) || size != entry.pinned.info.st_size) return EINVAL;
-                uint32_t digest;
-                if (int error = stream(file.fd, -1, size, digest)) return error;
-                if (digest != digests[i]) return EIO;
-            } else {
-                entry.pinned = list.files[it->second].pinned;
-                if (size != entry.pinned.info.st_size || digests[i] != digests[it->second]) return EINVAL;
-            }
-            entry.version = entry.pinned.token();
+            auto [it, first] = seen.emplace(leaf, originals.size());
+            if (first) originals.push_back({i, 0, size, digests[i], {}, {}});
+            auto &original = originals[it->second];
+            if (original.size != size || original.digest != digests[i]) return EINVAL;
+            ++original.references;
+            original_for.push_back(it->second);
             entry.parent = folder.token();
             entry.base = base;
         }
         message.clear();
+        if (!base->matches(manifest_path, manifest_version)) return EAGAIN;
+        for (auto &original : originals) {
+            if (phase == ListExport::Cancelled) return ECANCELED;
+            const auto &entry = list.files[original.first];
+            if (int error = verify(original, entry)) {
+                if (mode == ProjectMode::Recover && error != ECANCELED) continue;
+                message = original.issue + ": " + base->relative(entry.path);
+                return error;
+            }
+        }
+        if (mode == ProjectMode::Recover) return base->matches(manifest_path, manifest_version) ? 0 : EAGAIN;
+        for (size_t i = 0; i < list.files.size(); ++i) {
+            auto &entry = list.files[i];
+            entry.pinned = originals[original_for[i]].verified.pinned;
+            entry.version = entry.pinned.token();
+        }
         return current(list) ? 0 : EAGAIN;
+    }
+
+    int recover() {
+        if (!review->base->matches(review->manifest_path, review->manifest_version)) return EAGAIN;
+        const auto &list = *review->session;
+        row.name = list.named.name;
+        Session source;
+        std::vector<uint32_t> expected;
+        for (size_t i = 0; i < list.files.size(); ++i) {
+            if (phase == ListExport::Cancelled) return ECANCELED;
+            const auto &original = review->originals[review->original_for[i]];
+            if (!original.issue.empty()) continue;
+            if (i < list.active) ++source.active;
+            if (i == list.active) source.view = list.view;
+            source.files.push_back(original.verified);
+            source.files.back().edit = list.files[i].edit;
+            expected.push_back(original.digest);
+        }
+        if (source.files.empty()) return EINVAL;
+        source.active = std::min(source.active, source.files.size() - 1);
+        return publish(source, &expected);
     }
 
     int save() {
@@ -2117,6 +2224,10 @@ struct ImageViewerWindow::Project {
         auto &source = *read.session;
         if (source.damaged_edits) return EINVAL;
         message.clear();
+        return publish(source);
+    }
+
+    int publish(const Session &source, const std::vector<uint32_t> *checks = nullptr) {
         if (target.version) return EEXIST;
         if (target.conflict()) return EAGAIN;
         auto folder = folder_of(target.path);
@@ -2181,13 +2292,15 @@ struct ImageViewerWindow::Project {
             if (phase == ListExport::Cancelled) return ECANCELED;
             if (owners[i] != i) { digests[i] = digests[owners[i]]; continue; }
             const auto &entry = source.files[i];
-            Handle in{open(entry.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY)};
+            Handle in{entry.base ? entry.base->open_image(entry.path) :
+                      open(entry.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY)};
             Snapshot before, after;
             if (!before.capture(in.fd) || !records[i].pinned.matches(before)) return EAGAIN;
             int error = stage.add(records[i].path, [&](int fd) { return stream(in.fd, fd, before.info.st_size, digests[i]); });
             if (error) return error;
             if (!after.capture(in.fd) || !before.matches(after)) return EAGAIN;
         }
+        if (checks && digests != *checks) return EAGAIN;
         if (!source.encode(bytes, &records, &digests)) return EINVAL;
         bytes.insert(0, "SVJ1" + std::string(1, char(row.name.size())) + row.name);
         auto crc = checksum(bytes, bytes.size());
@@ -2200,6 +2313,8 @@ struct ImageViewerWindow::Project {
 
         // Bind the short final identity sweep to a no-replace directory rename.
         auto epoch = szpont_tree_epoch();
+        if (review && (!review->base->direct_directory() ||
+                       !review->base->matches(review->manifest_path, review->manifest_version))) return EAGAIN;
         if (fversion(parent.fd, &parent_stamp) || !same(parent_stamp, target.parent) ||
             fversion(stage.directory.fd, &directory) || !same(directory, stage.identity)) return EAGAIN;
         for (const auto &entry : source.files) {
@@ -2239,39 +2354,128 @@ void ImageViewerWindow::export_project(const NamedList &row) {
     picker_->show();
 }
 
-void ImageViewerWindow::choose_project(bool import) {
+void ImageViewerWindow::choose_project(ProjectMode mode) {
     stop_slides();
     if (!worker_available() || profile_busy_ || refresh_blocked()) return;
-    picker_ = std::make_shared<FilePicker>(import ? "Import project folder into Collections" : "Open project folder",
+    picker_ = std::make_shared<FilePicker>(mode == ProjectMode::Import ? "Import project folder into Collections" :
+                                           mode == ProjectMode::Recover ? "Recover project folder" : "Open project folder",
                                            false, directory_, this);
-    picker_->choose_directory().connect([this, import](const std::string &path, file_version_t token) {
+    picker_->choose_directory().connect([this, mode](const std::string &path, file_version_t token) {
         auto job = std::make_shared<Project>();
         job->base = std::make_shared<PortableCollection>();
         if (!job->base->pin(path, &token)) return (void)fail(path, PortableCollection::changed);
-        job->importing = import;
+        job->mode = mode;
         run_project(job);
     });
     picker_->show();
 }
 
-void ImageViewerWindow::open_project(const std::string &directory, bool import) {
+void ImageViewerWindow::open_project(const std::string &directory, ProjectMode mode) {
     read_profile(false, true);
     auto job = std::make_shared<Project>();
     job->base = std::make_shared<PortableCollection>();
     if (!job->base->pin(directory)) return (void)fail(directory, PortableCollection::changed);
-    job->importing = import;
+    job->mode = mode;
     run_project(job);
 }
+
+void ImageViewerWindow::review_project(const std::shared_ptr<Project> &job, const std::string &hint) try {
+    struct Preview : Window {
+        explicit Preview(const std::string &name) : Window({ui_px(680), ui_px(448)}, "Recover project · " + name) {
+            set_app_id("szpontview");
+        }
+        void on_key_down(KeyEvent &event) override {
+            if (event.keysym() == XK_Escape) close();
+        }
+    };
+    auto window = std::make_shared<Preview>(job->session->named.name);
+    auto place = [&](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
+        window->add_child(widget);
+        widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
+    };
+    auto list = std::make_shared<ListBox>();
+    std::vector<ListEntry> rows;
+    size_t available = 0;
+    const auto &files = job->session->files;
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto &original = job->originals[job->original_for[i]];
+        std::string detail = original.issue;
+        if (detail.empty()) {
+            ++available;
+            detail = original.verified.base == job->base ? "Available" : "Replacement";
+        }
+        if (original.references > 1) detail += " · " + std::to_string(original.references) + " uses (#" +
+            std::to_string(original.first + 1) + ")";
+        if (files[i].edit) detail += " · Edited";
+        rows.push_back({std::to_string(i + 1) + ". " + job->base->relative(files[i].path), detail, {}});
+    }
+    place(std::make_shared<Label>(std::to_string(available) + " of " + std::to_string(files.size()) +
+        " positions ready · " + std::to_string(job->originals.size()) + " originals · Unavailable positions will be skipped"),
+        12, 8, 656);
+    list->set_entries(std::move(rows));
+    list->set_selected(int(job->selected));
+    place(list, 12, 44, 656, 310);
+    auto status = std::make_shared<Label>(hint.empty() ? "Select a failed position to locate an exact copy for all its uses." : hint);
+    place(status, 12, 360, 656);
+    auto locate = std::make_shared<Button>("Locate replacement…");
+    auto save = std::make_shared<Button>("Save available as new project…");
+    auto cancel = std::make_shared<Button>("Cancel");
+    place(locate, 12, 402, 208);
+    place(save, 228, 402, 304);
+    place(cancel, 540, 402, 128);
+    save->set_enabled(available != 0);
+    auto weak = std::weak_ptr<Preview>(window);
+    cancel->on_click.connect([weak] { if (auto ui = weak.lock()) ui->close(); });
+    locate->on_click.connect([this, weak, list, status, job] {
+        int i = list->selected();
+        if (i < 0 || size_t(i) >= job->original_for.size() || job->originals[job->original_for[i]].issue.empty())
+            return status->set_text("Select an unavailable position first.");
+        job->selected = i;
+        picker_ = std::make_shared<FilePicker>("Choose matching original", false, job->base->root(), this);
+        picker_->set_multiple(true);
+        picker_->on_paths.connect([this, weak, job, status, index = job->original_for[i]](const Collection &choices) {
+            auto ui = weak.lock();
+            if (!ui || !ui->is_visible()) return;
+            if (choices.size() != 1) return status->set_text("Choose exactly one replacement.");
+            auto check = std::make_shared<Project>();
+            check->review = job;
+            check->replacement = choices.front();
+            check->selected = index;
+            ui->close();
+            run_project(check);
+        });
+        picker_->show();
+    });
+    save->on_click.connect([this, weak, job, status] {
+        picker_ = std::make_shared<FilePicker>("Recover into a new folder", true, "Recovered.svproject", this);
+        picker_->on_save().connect([this, weak, job, status](const FilePicker::SaveTarget &target) {
+            auto ui = weak.lock();
+            if (!ui || !ui->is_visible()) return;
+            if (target.version || same(target.parent, job->session->files.front().parent))
+                return status->set_text("Choose a new folder outside the original project.");
+            auto output = std::make_shared<Project>();
+            output->review = job;
+            output->target = target;
+            ui->close();
+            run_project(output);
+        });
+        picker_->show();
+    });
+    transfer_window_ = window;
+    window->show();
+} catch (const std::bad_alloc &) { fail("Project", "Not enough memory for recovery preview"); }
 
 void ImageViewerWindow::run_project(const std::shared_ptr<Project> &job) try {
     if (closing_ || profile_busy_ || project_ || !worker_available()) return (void)fail("Project", "Viewer busy");
     if (pending_profile_) return resolve_profile(false);
     job->ticket = worker_ticket();
-    const bool exporting = job->row.slot >= 0;
+    const bool exporting = job->row.slot >= 0 || (job->review && !job->replacement);
     dispatch([job, exporting] {
+        if (job->replacement) return job->check_replacement();
+        if (job->review) return job->recover();
         if (exporting) return job->save();
         if (int error = job->load()) return error;
-        if (job->importing) {
+        if (job->mode == ProjectMode::Import) {
             std::string bytes;
             if (!job->session->encode(bytes)) return E2BIG;
         }
@@ -2280,6 +2484,8 @@ void ImageViewerWindow::run_project(const std::shared_ptr<Project> &job) try {
         project_.reset();
         update();
         if (job->phase == ListExport::Cancelled) { notice_ = "Project operation cancelled"; return; }
+        if (job->replacement) return review_project(job->review, error ?
+            (job->message.empty() ? strerror(error) : job->message) : "Replacement verified for all uses.");
         if (error) {
             fail(exporting ? job->target.path : job->base->root(), job->phase == ListExport::Published ?
                  "Project published; folder sync failed" : !job->message.empty() ? job->message :
@@ -2288,11 +2494,15 @@ void ImageViewerWindow::run_project(const std::shared_ptr<Project> &job) try {
                  error == E2BIG ? "Project exceeds collection limits" : strerror(error));
             return;
         }
-        if (exporting) { notice_ = "Project exported: " + job->target.path; return; }
+        if (exporting) {
+            notice_ = (job->review ? "Project recovered: " : "Project exported: ") + job->target.path;
+            return;
+        }
+        if (job->mode == ProjectMode::Recover) return review_project(job);
         if (!session_current(job->ticket) || refresh_blocked() || profile_busy_ || pending_profile_)
             return (void)fail("Project", "View changed; retry");
         auto list = job->session;
-        if (job->importing) {
+        if (job->mode == ProjectMode::Import) {
             auto task = std::make_shared<ProfileTask>();
             task->action = ProfileTask::Action::Save;
             task->operation = Library::Create;

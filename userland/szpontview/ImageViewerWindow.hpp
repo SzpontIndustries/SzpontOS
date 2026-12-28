@@ -29,7 +29,8 @@ public:
     bool open_approved(const Collection &files);
     bool open_comparison(const Collection &files);
     bool open_files0(CollectionInput input);
-    void open_project(const std::string &directory, bool import);
+    enum class ProjectMode { Open, Import, Recover };
+    void open_project(const std::string &directory, ProjectMode mode);
     // Explicit launches keep their document; create a recovery window only
     // when the worker actually finds an abandoned image.
     using RecoveryWindow = std::function<ImageViewerWindow *()>;
@@ -246,7 +247,8 @@ private:
     struct Project;
     std::shared_ptr<Project> project_;
     void cancel_project();
-    void choose_project(bool import);
+    void choose_project(ProjectMode mode);
+    void review_project(const std::shared_ptr<Project> &job, const std::string &hint = {});
     void export_project(const NamedList &row);
     void run_project(const std::shared_ptr<Project> &job);
     struct MergePlan;

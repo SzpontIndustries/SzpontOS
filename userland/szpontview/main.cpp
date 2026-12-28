@@ -22,10 +22,11 @@ int main(int argc, char *argv[]) {
     std::vector<std::string> documents;
     const bool direct_compare = !guarded && argc > 1 && std::string_view(argv[1]) == "--compare";
     const bool import = !guarded && argc > 1 && std::string_view(argv[1]) == "--import-project";
-    const bool project = import || (!guarded && argc > 1 && std::string_view(argv[1]) == "--open-project");
+    const bool recover = !guarded && argc > 1 && std::string_view(argv[1]) == "--recover-project";
+    const bool project = recover || import || (!guarded && argc > 1 && std::string_view(argv[1]) == "--open-project");
     if (project) {
         if (argc != 3 || !*argv[2]) {
-            std::fprintf(stderr, "Usage: szpontview (--open-project | --import-project) DIRECTORY\n");
+            std::fprintf(stderr, "Usage: szpontview (--open-project | --import-project | --recover-project) DIRECTORY\n");
             return 2;
         }
     } else if (direct_compare) {
@@ -91,7 +92,8 @@ int main(int argc, char *argv[]) {
     // Explicit launches keep their verified selection even if the user
     // decides to recover a different document in the first window.
     std::shared_ptr<ImageViewerWindow> recovery;
-    if (project) window->open_project(argv[2], import);
+    using Mode = ImageViewerWindow::ProjectMode;
+    if (project) window->open_project(argv[2], recover ? Mode::Recover : import ? Mode::Import : Mode::Open);
     else if (input || !selection.empty() || !documents.empty()) {
         if (compare || direct_compare) window->open_comparison(selection);
         else if (input) window->open_files0(std::move(*input));
