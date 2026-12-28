@@ -75,8 +75,7 @@ inline BindingResult commit_import(Draft &draft, const Snapshot &next, const std
 // Called on the ordered worker. Resolve against the immutable plan so the
 // user can revisit decisions without realigning or re-reading the file.
 template<class Calculate>
-bool render_merge(const Merge &plan, const std::string &decisions, Snapshot &out, Calculate calculate) {
-    size_t index = 0;
+bool render_merge(const Merge &plan, const std::vector<Decision> &decisions, Snapshot &out, Calculate calculate) {
     auto append = [&](const Expressions &rows) {
         for (const auto &expression : rows) {
             std::string result;
@@ -85,12 +84,18 @@ bool render_merge(const Merge &plan, const std::string &decisions, Snapshot &out
         return true;
     };
     for (const auto &part : plan) {
-        if (part.conflict && index >= decisions.size()) return false;
-        char choice = part.conflict ? decisions[index++] : 'L';
+        auto index = part.conflict ? decision_index(decisions, part.identity) : decisions.size();
+        if (part.conflict && index == decisions.size()) return false;
+        char choice = part.conflict ? decisions[index].choice : 'L';
         if (choice != 'D' && !append(part.local)) return false;
         if (choice != 'L' && !append(part.disk)) return false;
     }
-    return index == decisions.size();
+    size_t conflicts = 0;
+    for (const auto &part : plan) if (part.conflict) {
+        if (decision_index(decisions, part.identity) == decisions.size()) return false;
+        ++conflicts;
+    }
+    return decisions.size() == conflicts;
 }
 
 // Only the worker touches the active lease. Completions run on the UI thread,

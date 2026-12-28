@@ -55,7 +55,7 @@ struct Snapshot {
     // paths or partially typed text. Never serialize optional or object padding.
     std::string encode() const {
         if (input.size() > max_bytes || target.path.size() > 4096) return {};
-        std::string bytes = "SZCALC05";
+        std::string bytes = "SZCALC06";
         auto put = [&](unsigned long n) { bytes.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         auto text = [&](const std::string &s) { put(s.size()); bytes += s; };
         auto version = [&](file_version_t v) { put(v.filesystem); put(v.inode); put(v.generation); put(v.changes); };
@@ -86,7 +86,18 @@ struct Snapshot {
             version(review->version);
             put(review->disk.size());
             for (const auto &expression : review->disk) text(expression);
-            text(review->decisions);
+            auto expressions = [&](const Expressions &rows) {
+                put(rows.size());
+                for (const auto &row : rows) text(row);
+            };
+            put(review->decisions.size());
+            for (const auto &decision : review->decisions) {
+                const auto &key = decision.identity;
+                put(key.first); put(key.end);
+                expressions(key.base); expressions(key.local); expressions(key.disk);
+                expressions(key.before); expressions(key.after);
+                put(static_cast<unsigned char>(decision.choice));
+            }
         }
         auto start = bytes.size();
         put(records.empty() ? 0 : std::min(selection, records.size() - 1));
@@ -98,8 +109,9 @@ struct Snapshot {
     bool decode(const std::string &bytes) {
         if (bytes.size() > max_snapshot_bytes || bytes.size() < 8) return false;
         *this = Snapshot{};
-        bool modern = bytes.compare(0, 8, "SZCALC05") == 0;
-        size_t allowed = modern ? 63 : bytes.compare(0, 8, "SZCALC01") == 0 ? 3 :
+        bool modern = bytes.compare(0, 8, "SZCALC06") == 0;
+        bool positional = bytes.compare(0, 8, "SZCALC05") == 0;
+        size_t allowed = (modern || positional) ? 63 : bytes.compare(0, 8, "SZCALC01") == 0 ? 3 :
                          bytes.compare(0, 8, "SZCALC02") == 0 ? 7 :
                          bytes.compare(0, 8, "SZCALC03") == 0 ? 15 : 31;
         if (allowed == 31 && bytes.compare(0, 8, "SZCALC04")) return false;
@@ -162,11 +174,40 @@ struct Snapshot {
         if (flags & 8) {
             auto &state = review.emplace();
             if (!base || !version(state.parent) || !version(state.version) ||
-                !state.parent.filesystem || !state.version.filesystem || !rows(state.disk) ||
-                !text(state.decisions) || state.decisions.size() > 2 * max_rows ||
-                state.decisions.find_first_not_of("LDB") != std::string::npos) return false;
+                !state.parent.filesystem || !state.version.filesystem || !rows(state.disk)) return false;
+            if (modern) {
+                size_t decisions;
+                auto expressions = [&](Expressions &out) {
+                    size_t n;
+                    if (!get(n) || n > max_rows) return false;
+                    for (size_t i = 0; i < n; ++i) {
+                        std::string expression;
+                        if (!text(expression) || expression.empty() ||
+                            expression.find_first_of("\r\n=") != std::string::npos) return false;
+                        out.push_back(std::move(expression));
+                    }
+                    return true;
+                };
+                if (!get(decisions) || decisions > max_rows) return false;
+                for (size_t i = 0; i < decisions; ++i) {
+                    Decision d;
+                    unsigned long choice;
+                    if (!get(d.identity.first) || !get(d.identity.end) || d.identity.first > d.identity.end ||
+                        d.identity.end > base->size() || !expressions(d.identity.base) ||
+                        !expressions(d.identity.local) || !expressions(d.identity.disk) ||
+                        !expressions(d.identity.before) || !expressions(d.identity.after) || !get(choice) ||
+                        (choice != 'L' && choice != 'D' && choice != 'B')) return false;
+                    d.choice = static_cast<char>(choice);
+                    if (d.identity.base.size() != d.identity.end - d.identity.first ||
+                        d.identity.before.size() > 1 || d.identity.after.size() > 1) return false;
+                    state.decisions.push_back(std::move(d));
+                }
+            } else {
+                if (!text(state.legacy_decisions) || state.legacy_decisions.size() > 2 * max_rows ||
+                    state.legacy_decisions.find_first_not_of("LDB") != std::string::npos) return false;
+            }
         }
-        if (!modern) {
+        if (!modern && !positional) {
             history.reset(true); // legacy drafts did not distinguish row dirtiness
             return pos == bytes.size();
         }

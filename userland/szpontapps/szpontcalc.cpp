@@ -1187,9 +1187,21 @@ private:
             if (copy) snapshot.review.reset();
             if (snapshot.review) {
                 plan = CalcDocument::merge(*snapshot.base, snapshot.expressions(), snapshot.review->disk);
-                auto count = std::count_if(plan.begin(), plan.end(), [](const auto &p) { return p.conflict; });
-                if (snapshot.review->decisions.size() > static_cast<size_t>(count))
-                    return [this] { report("Invalid merge decisions. Use Save copy."); };
+                if (!snapshot.review->legacy_decisions.empty()) {
+                    size_t n = 0;
+                    for (const auto &part : plan) if (part.conflict && n < snapshot.review->legacy_decisions.size())
+                        snapshot.review->decisions.push_back({part.identity, snapshot.review->legacy_decisions[n++]});
+                    snapshot.review->legacy_decisions.clear();
+                }
+                std::vector<CalcDocument::Decision> valid;
+                for (const auto &decision : snapshot.review->decisions) {
+                    size_t matches = 0;
+                    for (const auto &part : plan)
+                        if (part.conflict && part.identity == decision.identity) ++matches;
+                    if (matches == 1 && (decision.choice == 'L' || decision.choice == 'D' || decision.choice == 'B'))
+                        valid.push_back(decision);
+                }
+                snapshot.review->decisions = std::move(valid);
             }
             if (!draft.discard()) return [this] { removal_failed(); };
             draft = std::move(lease);
@@ -1200,8 +1212,9 @@ private:
                     changed_ = true;
                     plan_ = std::move(plan);
                     part_ = 0;
-                    for (size_t skip = sheet_.review->decisions.size(); skip; ++part_)
-                        if (plan_[part_].conflict) --skip;
+                    while (part_ < plan_.size() && (!plan_[part_].conflict ||
+                           CalcDocument::decision_index(sheet_.review->decisions, plan_[part_].identity) <
+                           sheet_.review->decisions.size())) ++part_;
                     return next_conflict();
                 }
                 if (copy) save(true, {}, true);
@@ -1430,22 +1443,15 @@ private:
     }
 
     void resume_merge(Worksheet external, CalcDocument::Merge plan) {
-        // Decisions are positional. Reuse only the unchanged prefix of
-        // conflicts, never an approval of the old rendered preview.
         auto &review = *sheet_.review;
-        size_t old = 0, kept = 0;
-        part_ = 0;
-        while (kept < review.decisions.size()) {
-            while (old < plan_.size() && !plan_[old].conflict) ++old;
-            while (part_ < plan.size() && !plan[part_].conflict) ++part_;
-            if (old == plan_.size() || part_ == plan.size()) break;
-            const auto &a = plan_[old], &b = plan[part_];
-            if (a.first != b.first || a.end != b.end || a.local != b.local || a.disk != b.disk) break;
-            ++old;
-            ++part_;
-            ++kept;
+        std::vector<CalcDocument::Decision> kept;
+        for (const auto &decision : review.decisions) {
+            size_t matches = 0;
+            for (const auto &part : plan)
+                if (part.conflict && part.identity == decision.identity) ++matches;
+            if (matches == 1) kept.push_back(decision);
         }
-        review.decisions.resize(kept);
+        review.decisions = std::move(kept);
         review.parent = external.target.parent;
         review.version = *external.target.version;
         review.disk = std::move(*external.base);
@@ -1457,7 +1463,9 @@ private:
     void next_conflict() {
         checkpoint();
         compared_generation_ = generation_;
-        while (part_ < plan_.size() && !plan_[part_].conflict) ++part_;
+        while (part_ < plan_.size() && (!plan_[part_].conflict ||
+               CalcDocument::decision_index(sheet_.review->decisions, plan_[part_].identity) <
+               sheet_.review->decisions.size())) ++part_;
         if (part_ == plan_.size()) return preview_merge();
         const auto &part = plan_[part_];
         std::vector<ListEntry> entries;
@@ -1567,7 +1575,7 @@ private:
         // cancelled. Only the rendered merge adopts the new disk version.
         next.target.path = approved.path;
         next.target.parent = approved.parent;
-        next.review = CalcDocument::MergeReview{approved.parent, *approved.version, *external_.base, {}};
+        next.review = CalcDocument::MergeReview{approved.parent, *approved.version, *external_.base, {}, {}};
         command([this, next = std::move(next), approved](CalcDocument::Draft &draft) mutable -> Action {
             auto result = CalcDocument::commit_binding(draft, next, approved);
             return [this, next = std::move(next), result]() mutable {
@@ -1874,7 +1882,7 @@ private:
             return next_conflict();
         }
         if (sheet_.review) {
-            sheet_.review->decisions += "LDB"[index];
+            sheet_.review->decisions.push_back({plan_[part_].identity, "LDB"[index]});
             ++part_;
             return next_conflict();
         }
@@ -1915,7 +1923,7 @@ private:
                 return dialog_->present("Merge at new location?", "Use this path for the draft and merge?\n" + external_.target.path,
                                         "Merge", [this] { merge_at_location(); });
             sheet_.review = CalcDocument::MergeReview{external_.target.parent, *external_.target.version,
-                                                       std::move(*external_.base), {}};
+                                                       std::move(*external_.base), {}, {}};
             part_ = 0;
             next_conflict();
         }

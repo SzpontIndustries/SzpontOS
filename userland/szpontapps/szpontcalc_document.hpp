@@ -23,7 +23,8 @@ constexpr char header[] = "SzpontCalc 1";
 struct MergeReview {
     file_version_t parent, version;
     Expressions disk;
-    std::string decisions; // one L(ocal), D(isk) or B(oth) per resolved conflict
+    std::vector<Decision> decisions;
+    std::string legacy_decisions; // SZCALC01–05 positional choices, migrated on recovery
 };
 
 struct Descriptor {

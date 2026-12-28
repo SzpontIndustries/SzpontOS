@@ -62,8 +62,34 @@ struct Fragment {
     bool conflict;
     // How many source rows this fragment consumed, before any resolution.
     size_t local_count, disk_count;
+    struct Identity {
+        size_t first{}, end{};
+        Expressions base, local, disk, before, after;
+        bool operator==(const Identity &o) const {
+            return first == o.first && end == o.end && base == o.base && local == o.local &&
+                   disk == o.disk && before == o.before && after == o.after;
+        }
+    } identity;
 };
 using Merge = std::vector<Fragment>;
+struct Decision { Fragment::Identity identity; char choice{}; };
+
+inline Fragment::Identity identity(const Expressions &base, const Fragment &part) {
+    Fragment::Identity key{part.first, part.end, {}, part.local, part.disk, {}, {}};
+    if (part.first) key.before.push_back(base[part.first - 1]);
+    if (part.end > part.first) key.base.assign(base.begin() + part.first, base.begin() + part.end);
+    if (part.end < base.size()) key.after.push_back(base[part.end]);
+    return key;
+}
+
+inline size_t decision_index(const std::vector<Decision> &decisions, const Fragment::Identity &key) {
+    size_t found = decisions.size();
+    for (size_t i = 0; i < decisions.size(); ++i) if (decisions[i].identity == key) {
+        if (found != decisions.size()) return decisions.size();
+        found = i;
+    }
+    return found;
+}
 
 inline Merge merge(const Expressions &base, const Expressions &local, const Expressions &disk) {
     auto left = edits(base, local), right = edits(base, disk);
@@ -72,7 +98,7 @@ inline Merge merge(const Expressions &base, const Expressions &local, const Expr
     auto unchanged = [&](size_t end) {
         if (cursor < end)
             plan.push_back({cursor, end, Expressions(base.begin() + cursor, base.begin() + end), {}, false,
-                            end - cursor, end - cursor});
+                            end - cursor, end - cursor, {}});
         cursor = end;
     };
     while (l < left.size() || r < right.size()) {
@@ -86,7 +112,7 @@ inline Merge merge(const Expressions &base, const Expressions &local, const Expr
         bool mine = l < left.size() && left[l].first == first && left[l].end == end;
         bool theirs = r < right.size() && right[r].first == first && right[r].end == end;
         Fragment part{first, end, {}, {}, false, mine ? left[l].replacement.size() : end - first,
-                      theirs ? right[r].replacement.size() : end - first};
+                      theirs ? right[r].replacement.size() : end - first, {}};
         if (mine) part.local = std::move(left[l++].replacement);
         if (theirs) {
             auto &rows = right[r++].replacement;
@@ -99,6 +125,7 @@ inline Merge merge(const Expressions &base, const Expressions &local, const Expr
                 part.conflict = true;
             }
         }
+        if (part.conflict) part.identity = identity(base, part);
         plan.push_back(std::move(part));
         cursor = end;
     }
