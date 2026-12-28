@@ -999,6 +999,24 @@ private:
     }
 };
 
+static void reap_dispatcher(pid_t pid);
+
+static bool open_save_folder(const std::string &path) {
+    if (path.empty() || path.front() != '/') return false;
+    auto pid = fork();
+    if (!pid) {
+        execl("/usr/bin/szponter", "szponter", path.c_str(), (char *)nullptr);
+        _exit(127);
+    }
+    if (pid > 0) reap_dispatcher(pid);
+    return pid > 0;
+}
+
+static std::string save_folder(const std::string &path) {
+    auto slash = path.rfind('/');
+    return slash == std::string::npos ? "" : path.substr(0, slash ? slash : 1);
+}
+
 class BatchReview final : public Widget {
     using Choice = SaveBatch::Choice;
     using State = SaveBatch::State;
@@ -1007,6 +1025,7 @@ class BatchReview final : public Widget {
     std::shared_ptr<Button> copy{std::make_shared<Button>("Save as copy…")};
     std::shared_ptr<Button> skip{std::make_shared<Button>("Skip")};
     std::shared_ptr<Button> folder{std::make_shared<Button>("Rescue to folder…")};
+    std::shared_ptr<Button> browse{std::make_shared<Button>("Open folder")};
     std::shared_ptr<TextBox> name{std::make_shared<TextBox>()};
     std::shared_ptr<FilePicker> picker;
     bool editing{};
@@ -1099,6 +1118,14 @@ public:
     BatchReview() : Widget("BatchReview") {
         add_child(list);
         add_child(folder);
+        add_child(browse);
+        browse->on_click.connect([this]() {
+            if (picking() || !plan || size_t(selected()) >= plan->entries.size()) return;
+            auto &e = plan->entries[selected()];
+            auto path = e.selection ? e.selection->path : e.base && e.base->unresolved ? e.base->unresolved->target.path :
+                        e.destination.empty() ? e.path : e.destination;
+            open_save_folder(save_folder(path));
+        });
         add_child(name);
         folder->on_click.connect([this]() { pick_folder(); });
         list->on_selected.connect([this](int) { load_name(); });
@@ -1123,8 +1150,9 @@ public:
         const bool only = plan->rescue_only && !rescuing;
         toggle->set_visible(!only);
         copy->set_visible(!only && !(rescuing && plan->portable));
-        apply->set_visible(!only);
+        apply->set_visible(!only || (live && plan->issue.exhausted() && !plan->portable));
         folder->set_visible(!rescuing);
+        browse->set_visible(!rescuing);
         name->set_visible(rescuing);
         skip->set_visible(!rescuing && !only);
         compare->set_visible(!rescuing && !only);
@@ -1134,7 +1162,7 @@ public:
         skip->set_text(live ? "Skip" : "Keep in tab");
         cancel->set_visible(true);
         toggle->set_text(live ? "Original / Name…" : "Resume / review");
-        apply->set_text(live ? "Recheck & save" : "Apply choices");
+        apply->set_text(only ? "Retry queue" : live ? "Recheck & save" : "Apply choices");
         if (rescuing) {
             toggle->set_text("Include / exclude");
             apply->set_text(plan->ready_to_copy ? "Publish copies" : "Check plan");
@@ -1192,7 +1220,8 @@ public:
         int y = height() - 3 * (gap + row);
         int top = rescuing ? 3 * row : row;
         list->set_bounds({gap, top, width() - 2 * gap, std::max(1, y - top - gap)});
-        folder->set_bounds({gap, y, width() - 2 * gap, row});
+        browse->set_bounds({gap, y, w, row});
+        folder->set_bounds({2 * gap + w, y, width() - 3 * gap - w, row});
         name->set_bounds({gap, y, width() - 2 * gap, row});
         y += gap + row;
         int x = gap;
@@ -1398,6 +1427,7 @@ public:
     void closed(Editor &editor);
     void closing_tab(unsigned long owner);
     bool bind_save(FileJob &job);
+    bool resume_space(FileJob &job);
     bool reviewing_batch() const { return batch_review_->is_visible() || selection_->is_visible(); }
     bool reviewing_disk() const { return disk_->is_visible(); }
     void show_disk();
@@ -1489,7 +1519,7 @@ private:
         size_t index{};
         bool copy{};
     };
-    enum class Batch { Idle, Preparing, Ready, Running, Attention, Paused, Ending };
+    enum class Batch { Idle, Preparing, Ready, Running, Attention, Paused, Manifest, Ending };
     std::shared_ptr<SaveSelection> selection_{std::make_shared<SaveSelection>()};
     std::deque<SaveItem> waiting_;
     void propose_saves(bool first);
@@ -1566,7 +1596,7 @@ private:
 class Editor final : public Widget {
     friend class EditorTabs;
     enum class Transition { Idle, Close, Window, Batch, Nano };
-    enum class PickerMode { Open, Insert, Save, Move, Copy, Compare, Patch, Locate, LocateRecent };
+    enum class PickerMode { Open, Insert, Save, Move, Copy, SpaceCopy, Compare, Patch, Locate, LocateRecent };
     struct PendingTransition {
         Transition action{Transition::Idle};
         unsigned long revision{0};
@@ -1579,7 +1609,18 @@ public:
                  new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, recreate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_host_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
+                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_,
+                 space_folder_, space_check_, space_resume_, space_copy_, space_hide_, text_host_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
+        for (auto &button : {space_folder_, space_check_, space_resume_, space_copy_, space_hide_}) {
+            button->set_visible(false);
+        }
+        space_folder_->on_click.connect([this]() {
+            if (paused_save_ && !open_save_folder(save_folder(paused_save_->path))) status("Cannot open destination folder.", true);
+        });
+        space_check_->on_click.connect([this]() { check_space(); });
+        space_resume_->on_click.connect([this]() { retry_save(); });
+        space_copy_->on_click.connect([this]() { choose_file(PickerMode::SpaceCopy); });
+        space_hide_->on_click.connect([this]() { clear_space(); });
         text_host_->add_child(text_);
         const auto &prefs = tabs_.preferences();
         auto blank = std::make_shared<Document>();
@@ -2168,6 +2209,18 @@ public:
             left += w + gap;
         }
         int y = top + row + gap;
+        if (paused_save_) {
+            space_rect_ = {pad, y, width() - 2 * pad, row};
+            y += row;
+            int x = pad;
+            for (auto &button : {space_folder_, space_check_, space_resume_, space_copy_, space_hide_}) {
+                int w = ui_px(button == space_copy_ ? 160 : button == space_hide_ ? 66 : 116);
+                if (x + w > width() - pad && x > pad) { x = pad; y += row + gap; }
+                button->set_bounds({x, y, w, row});
+                x += w + gap;
+            }
+            y += row + gap;
+        }
         if (default_wrap_->is_visible()) {
             int x = pad;
             for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, autosave_, reset_defaults_}) {
@@ -2268,6 +2321,7 @@ protected:
                               invalid ? theme.danger() : theme.text_secondary(), TextAlignment::Right);
         }
         if (!notice_.empty()) painter.draw_text(notice_rect_, notice_, theme.caption_font(), theme.danger());
+        if (paused_save_) painter.draw_text(space_rect_, space_message_, theme.caption_font(), theme.danger());
         const bool automatic = tabs_.preferences().idle_seconds() != 0;
         const int hint_width = positions_.empty() ? 0 : ui_px(152);
         painter.draw_text({status_rect_.x, status_rect_.y, std::max(0, status_rect_.width - hint_width - ui_px(automatic ? 230 : 110)), status_rect_.height},
@@ -2383,6 +2437,7 @@ private:
         }
         history_.observe(buffer_);
         ++revision_;
+        if (paused_save_) clear_space();
         tabs_.invalidate_source(id_);
         tabs_.refresh_disk();
         reconcile_format();
@@ -2850,6 +2905,7 @@ private:
             recents_->show_rows(std::move(rows), false, false, std::move(job));
             break;
         }
+        case Operation::RetryManifest:
         case Operation::PrepareBatch:
         case Operation::CheckRescue:
         case Operation::PublishRescue:
@@ -3052,6 +3108,12 @@ private:
             if (job->recent_source) remember_recent(*job, std::move(job->reviewed));
             break;
         }
+        case Operation::CheckSpace:
+            if (paused_save_ && current(*job) && job->watch_serial == space_serial_) {
+                space_message_ = space_title() + job->error + " · " + display_path(job->issue.directory);
+                update();
+            }
+            break;
         case Operation::Save:
             saved(std::move(job));
             break;
@@ -3919,13 +3981,15 @@ private:
         if (mode == PickerMode::Insert && document_->unresolved) return pending_notice();
         cancel_page();
         ++generation_;
-        const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || mode == PickerMode::Move || copy;
+        const bool copy = mode == PickerMode::Copy || mode == PickerMode::SpaceCopy;
+        const bool save = mode == PickerMode::Save || mode == PickerMode::Move || copy;
         const char *caption = mode == PickerMode::LocateRecent ? "Locate recent document" :
                               mode == PickerMode::Move ? "Rename / Move — choose a new name" :
                               mode == PickerMode::Insert ? "Insert document at selection" :
                               mode == PickerMode::Locate ? "Locate moved document" :
                               mode == PickerMode::Patch ? "Review unified diff" :
                               mode == PickerMode::Compare ? "Compare with one document" :
+                              mode == PickerMode::SpaceCopy ? "Independent copy — new name on another volume" :
                               copy && after == Transition::Nano ? "New UTF-8 copy for nano" :
                               copy && document_->preview ? "Export text range" :
                               copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
@@ -3964,6 +4028,13 @@ private:
             picker_->on_save().connect([this, mode, after, copy, range, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
                 if (revision != revision_ || generation != generation_)
                     return status("Document changed. Choose the file again.", true);
+                if (mode == PickerMode::SpaceCopy) {
+                    if (!paused_save_ || paused_save_->base != document_ || selected.version || !selected.parent.filesystem ||
+                        selected.parent.filesystem == paused_save_->issue.volume.filesystem ||
+                        selected.parent.filesystem == paused_save_->target->parent.filesystem)
+                        return status("Choose an unused name on another volume.", true);
+                    return save_to(selected.path, Transition::Idle, true, &selected);
+                }
                 if (mode == PickerMode::Move) {
                     if (selected.version || selected.path == document_->path)
                         return status("Move requires an unused name. No file replaced.", true);
@@ -4088,8 +4159,90 @@ private:
         std::printf("[SzpontEdit] Document opened\n");
     }
 
+    std::string space_title() const {
+        auto &issue = paused_save_->issue;
+        std::string title = issue.cause == ENOSPC ? "Disk full" : "Quota exceeded";
+        switch (issue.phase) {
+        case SavePhase::Recovery: title += " · recovery"; break;
+        case SavePhase::Archive: title += " · version history"; break;
+        case SavePhase::Batch: title += " · save queue"; break;
+        case SavePhase::FolderSync: title += " · published, sync only"; break;
+        case SavePhase::PrepareSync: case SavePhase::Publish: title += " · prepared"; break;
+        default: title += " · staging"; break;
+        }
+        return title + " · ";
+    }
+
+    void clear_space() {
+        paused_save_.reset();
+        space_after_ = {};
+        for (auto &button : {space_folder_, space_check_, space_resume_, space_copy_, space_hide_}) button->set_visible(false);
+        arrange(bounds());
+        update();
+    }
+
+    void check_space() {
+        if (!paused_save_ || saving_ || closing_) return;
+        auto check = request(Operation::CheckSpace);
+        check->issue = paused_save_->issue;
+        check->watch_serial = ++space_serial_;
+        space_message_ = space_title() + "Checking…";
+        update();
+        io_.submit(std::move(check));
+    }
+
+    void pause_save(std::shared_ptr<FileJob> job, PendingTransition pending) {
+        if (pending.action == Transition::Batch) tabs_.save_result(*job);
+        if (job->automatic) tabs_.autosave_result(*job, {});
+        cancel_autosave();
+        autosave_paused_ = true;
+        if (!job->rescue && (job->document.unresolved || job->result == StoreResult::SyncPending)) {
+            auto live = std::make_shared<Document>(*document_);
+            live->unresolved = job->document.unresolved;
+            live->sync_pending = job->document.sync_pending;
+            document_ = std::move(live);
+            title();
+        }
+        if (dirty()) schedule_recovery();
+        if (job->revision != revision_ || (job->rescue && paused_save_))
+            return status(job->error + " · Local changes kept.", true);
+        job->base = document_;
+        job->document = {};
+        job->batch.reset(); // Only the live queue can grant a new batch token.
+        paused_save_ = std::move(job);
+        space_after_ = pending;
+        for (auto &button : {space_folder_, space_check_, space_resume_, space_copy_, space_hide_}) button->set_visible(true);
+        arrange(bounds());
+        status("Save paused · " + display_path(paused_save_->path), true);
+        check_space();
+    }
+
+    void retry_save() {
+        if (!paused_save_ || saving_ || closing_ || modal() || window_.editor != this) return;
+        auto &job = *paused_save_;
+        if (job.base != document_ || job.revision != revision_ || job.store != recovery_) {
+            clear_space();
+            return status("Document changed. Save again to review the current revision.", true);
+        }
+        job.generation = ++generation_;
+        if (space_after_.action == Transition::Batch && !tabs_.resume_space(job))
+            return status("Queue changed. Resume from Save All.", true);
+        job.automatic = false;
+        job.resuming = true;
+        job.batch_error.clear();
+        pending_ = space_after_;
+        auto retry = std::make_unique<FileJob>(std::move(job));
+        clear_space();
+        saving_ = true;
+        cancel_autosave();
+        status("Checking destination and publication…");
+        io_.submit(std::move(retry));
+    }
+
     void save_document(bool choose, Transition after = Transition::Idle) {
         if (closing_ || modal()) return;
+        if (!choose && !saving_ && paused_save_ && after == Transition::Idle && !paused_save_->rescue &&
+            (space_after_.action == Transition::Idle || space_after_.action == Transition::Batch)) return retry_save();
         if (document_->preview) {
             if (!choose) return status("Read-only preview. Use Export (Ctrl+Shift+S) for a range.");
             if (saving_) return;
@@ -4158,9 +4311,17 @@ private:
         auto pending = std::exchange(pending_, PendingTransition{});
         auto again = std::move(repeat_save_);
         if (job->generation != generation_ || job->base != document_) return;
+        if (!job->rescue && paused_save_) clear_space();
+        if (job->target && job->issue.exhausted() && job->result != StoreResult::Saved)
+            return pause_save(std::move(job), pending);
+        if (job->detached_intent) {
+            document_ = std::make_shared<Document>(std::move(job->document));
+            title();
+        }
         if (job->rescue) {
             if (pending.action == Transition::Batch) tabs_.save_result(*job);
             if (dirty()) schedule_recovery();
+            if (!job->batch_error.empty()) return status("Copy saved · " + job->batch_error + " · Retry queue", true);
             if (job->result == StoreResult::Saved) return status("Independent copy saved. Original tab kept.");
             return status(job->error, true);
         }
@@ -4275,6 +4436,8 @@ private:
                 else if (job->path == document_->path) notice("Save conflict. Review changes (F7).");
                 else notice("Destination changed. Choose another name.", false);
                 status("Save conflict: " + job->error, true);
+                if (job->resuming && job->path == document_->path && !document_->unresolved && is_visible()) compare();
+                else if (job->resuming && job->compare_source && is_visible()) compare_document(0, &*job->compare_source);
             } else status(job->error, true);
             if (dirty() && job->result != StoreResult::InspectPending && job->result != StoreResult::NotPublished)
                 schedule_recovery();
@@ -4631,6 +4794,16 @@ private:
     // Hold queued session prompts until the recovered tab's review is ready.
     unsigned long recovery_review_{};
     std::unique_ptr<FileJob> repeat_save_;
+    std::shared_ptr<FileJob> paused_save_;
+    PendingTransition space_after_;
+    unsigned long space_serial_{};
+    Rect space_rect_{};
+    std::string space_message_;
+    std::shared_ptr<Button> space_folder_{std::make_shared<Button>("Open folder")};
+    std::shared_ptr<Button> space_check_{std::make_shared<Button>("Check space")};
+    std::shared_ptr<Button> space_resume_{std::make_shared<Button>("Resume save")};
+    std::shared_ptr<Button> space_copy_{std::make_shared<Button>("Copy to other disk…")};
+    std::shared_ptr<Button> space_hide_{std::make_shared<Button>("Hide")};
     PendingTransition pending_;
     unsigned long selected_check_{};
     TimerId position_timer_{};
@@ -5153,8 +5326,22 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
                 panel.refresh();
                 continue;
             }
+            if (job->op == Operation::RetryManifest) {
+                if (job->batch != plan_) continue;
+                progress_error_ = job->batch_error;
+                batch_ = progress_error_.empty() || stopping_ ? Batch::Ready : Batch::Manifest;
+                if (!progress_error_.empty()) window_.editor->status(progress_error_ + " · Retry queue", true);
+                save_controls();
+                continue;
+            }
             if (job->op == Operation::PrepareBatch || job->op == Operation::SelectBatch) {
                 if (job->batch != plan_) continue;
+                if (!job->error.empty() && plan_->issue.exhausted() && !stopping_) {
+                    for (auto &entry : plan_->entries) entry.problem = job->error;
+                    plan_->needs_review = true;
+                    batch_ = Batch::Ready;
+                    continue;
+                }
                 if (!job->error.empty()) {
                     plan_.reset();
                     stopping_ = true;
@@ -6794,12 +6981,18 @@ void EditorTabs::save_controls() {
     rescue_->set_visible(batch_ == Batch::Paused && plan_);
     stop_->set_visible(batch_ != Batch::Idle && !stopping_);
     save_all_->set_text(batch_ == Batch::Idle ? "Save All (Ctrl+Alt+S)" : stopping_ ? "Stopping…" :
+                        batch_ == Batch::Manifest ? "Retry queue" :
                         batch_ == Batch::Preparing ? "Preparing…" : batch_ == Batch::Paused ? "Resume" : "Saving…");
     arrange(bounds());
     update();
 }
 
 void EditorTabs::save_all() {
+    if (batch_ == Batch::Manifest && !blocked()) {
+        batch_ = Batch::Preparing;
+        save_controls();
+        return batch_job(Operation::RetryManifest);
+    }
     if (batch_ == Batch::Paused) return resume_saves(false);
     if (batch_ != Batch::Idle || blocked()) return;
     for (auto &tab : tabs_) if (tab->dirty())
@@ -7011,7 +7204,7 @@ void EditorTabs::apply_batch() {
         batch_ = Batch::Preparing;
         window_.editor->focus_editor();
         save_controls();
-        return batch_job(Operation::SelectBatch);
+        return batch_job(plan_->rescue_only ? Operation::PrepareBatch : Operation::SelectBatch);
     }
     save_results_ = {};
     original_ = window_.editor->id_;
@@ -7057,6 +7250,16 @@ void EditorTabs::apply_batch() {
     retry_dispatch();
 }
 
+bool EditorTabs::resume_space(FileJob &job) {
+    if (batch_ != Batch::Paused || stopping_ || saves_.empty() || blocked()) return false;
+    auto &item = saves_.front();
+    if (item.owner != job.owner || item.revision != job.revision || item.index != job.batch_index) return false;
+    item = {job.owner, job.generation, job.revision, job.base, 0, false, item.index, item.copy};
+    batch_ = Batch::Running;
+    save_controls();
+    return bind_save(job);
+}
+
 bool EditorTabs::bind_save(FileJob &job) {
     if (batch_ != Batch::Running) return false;
     auto &item = saves_.front();
@@ -7096,10 +7299,11 @@ void EditorTabs::save_result(const FileJob &job) {
     save_results_.published(job.rescue);
     if (!job.batch_error.empty()) {
         progress_error_ = job.batch_error;
-        stopping_ = true;
+        if (!job.issue.exhausted()) stopping_ = true;
     }
     saves_.pop_front();
-    batch_ = Batch::Ready;
+    batch_ = !progress_error_.empty() && !stopping_ ? Batch::Manifest : Batch::Ready;
+    if (batch_ == Batch::Manifest) save_controls();
 }
 
 void EditorTabs::closing_tab(unsigned long owner) {
@@ -7141,6 +7345,7 @@ void EditorTabs::finish_saves(bool closing) {
         auto found = std::find_if(tabs_.begin(), tabs_.end(), [owner](auto &tab) { return tab->id_ == owner; });
         if (found == tabs_.end()) continue;
         auto &tab = **found;
+        if (tab.space_after_.action == Editor::Transition::Batch) tab.clear_space();
         if (closing && tab.pending_.action == Editor::Transition::Batch) tab.pending_ = {};
         if (tab.dirty()) {
             if (!unsaved) target = found - tabs_.begin();
@@ -7181,6 +7386,10 @@ void EditorTabs::resume_saves(bool skip) {
         if (tab.id_ != item.owner) continue;
         if (i != active_) return activate(i);
         if (tab.saving_) return tab.status("Wait for the save before resuming.");
+        if (tab.space_after_.action == Editor::Transition::Batch) {
+            if (!skip) return tab.retry_save();
+            tab.clear_space();
+        }
         // Only explicit Resume on the affected tab may adopt a merged
         // revision or a new destination selected during resolution.
         if (!skip) item = {tab.id_, tab.generation_, tab.revision_, tab.document_, 0, false, item.index, item.copy};
@@ -7204,7 +7413,7 @@ void EditorTabs::retry_dispatch() {
 
 void EditorTabs::advance_saves() {
     if (reviewing_batch() || batch_ == Batch::Idle || batch_ == Batch::Preparing || batch_ == Batch::Ending ||
-        batch_ == Batch::Paused || tabs_.empty()) return;
+        batch_ == Batch::Paused || batch_ == Batch::Manifest || tabs_.empty()) return;
     // Even the last completion may arrive behind another tab's modal or
     // asynchronous close. Do not change the active index underneath it.
     if (blocked()) return retry_dispatch();

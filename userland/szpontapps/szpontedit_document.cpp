@@ -135,6 +135,45 @@ struct Directory {
     }
 };
 
+// SzpontOS uses Linux errno numbers; older SDKs omit the quota constant.
+#ifdef EDQUOT
+static constexpr int quota_error = EDQUOT;
+#else
+static constexpr int quota_error = 122;
+#endif
+
+bool SaveIssue::exhausted() const { return cause == ENOSPC || cause == quota_error; }
+
+void SaveIssue::account(SavePhase step, int code, size_t bytes) {
+    phase = step;
+    cause = code;
+    needed = bytes;
+    const char *home = std::getenv("HOME");
+    if (!home || *home != '/') return;
+    directory = std::string(home) + (step == SavePhase::Recovery ? "/.szpontedit-recovery" : "/.szpontedit");
+    Directory dir(directory);
+    volume = dir.id;
+    if (!volume.filesystem) {
+        directory = home;
+        volume = Directory(directory).id;
+    }
+}
+
+std::string SaveIssue::capacity() const {
+    Directory dir(directory);
+    struct statfs fs{};
+    if (!same_generation(dir.id, volume) || !dir.valid()) return "Folder changed · review destination";
+    if (fstatfs(dir.fd, &fs) || (!fs.f_frsize && !fs.f_bsize) || !dir.valid()) return "Space unknown";
+    if (fs.f_flags & ST_RDONLY) return "Read-only volume";
+    if (!fs.f_blocks && !fs.f_files) return "No fixed disk limit";
+    auto unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
+    auto blocks = needed / unit + (needed % unit != 0);
+    std::string summary = std::to_string(fs.f_bavail) + " blocks free · ~" + std::to_string(blocks) + " needed";
+    if (fs.f_files && !fs.f_ffree) summary += " · no free inodes";
+    if (cause == quota_error) summary += " · quota unknown";
+    return summary;
+}
+
 static bool same_metadata(const struct stat &a, const struct stat &b) {
     return same_ownership(a, b) && a.st_mode == b.st_mode && a.st_nlink == b.st_nlink;
 }
@@ -352,8 +391,12 @@ bool report_conflict(Conflict conflict, Phase phase, std::string &error) {
     return true;
 }
 
-StoreResult sync_document(const Directory &dir, std::string &error) {
-    if (!fsync(dir.fd) && dir.valid()) return StoreResult::Saved;
+StoreResult sync_document(const Directory &dir, std::string &error, SaveIssue &issue) {
+    issue.phase = SavePhase::FolderSync;
+    issue.needed = 0;
+    if (fsync(dir.fd)) issue.cause = errno;
+    else if (dir.valid()) return StoreResult::Saved;
+    else issue.cause = EAGAIN;
     error = "File replaced; folder sync failed. Save again to retry.";
     return StoreResult::SyncPending;
 }
@@ -361,6 +404,9 @@ StoreResult sync_document(const Directory &dir, std::string &error) {
 bool report_save_error(int cause, const char *operation, std::string &error) {
     error = operation;
     switch (cause) {
+    case quota_error:
+        error += ": disk quota exceeded. Free space or save on another volume.";
+        break;
     case ENOSPC:
         error += ": no space left. Free up space or use Save as elsewhere.";
         break;
@@ -390,7 +436,7 @@ static bool live_submission(const Publication &attempt) {
 
 // Never infer publication from errno or matching text alone. Bracket both
 // names with the pinned directory's change counter, then recheck the leaf.
-StoreResult reconcile(const Directory &dir, const Publication &attempt, std::string &error) {
+StoreResult reconcile(const Directory &dir, const Publication &attempt, std::string &error, bool *changed = nullptr) {
     const auto &target = attempt.target;
     error = "Save outcome unknown. Save again to inspect, or save a copy.";
     file_version_t start{}, end{}, leaf{};
@@ -427,6 +473,7 @@ StoreResult reconcile(const Directory &dir, const Publication &attempt, std::str
          same_file(disk.expected, target.expected) && same_metadata(disk.expected, target.expected) &&
          disk.before == target.before));
     if (!original) {
+        if (changed) *changed = true;
         error = "Destination changed during publication. Review it or save a copy.";
         return StoreResult::InspectPending;
     }
@@ -440,13 +487,18 @@ std::string profile_error(const char *name, RecoveryState state, int cause) {
                state == RecoveryState::InspectPending ? ": publication uncertain" :
                state == RecoveryState::SyncPending ? ": folder sync pending" : ": not saved";
     if (cause == ENOSPC) message += " (ENOSPC: disk full)";
+    if (cause == quota_error) message += " (EDQUOT: quota exceeded)";
     if (cause == EACCES || cause == EPERM) message += " (EACCES: permission denied)";
     if (cause == EIO) message += " (EIO: I/O error)";
     return message;
 }
 
 StoreResult prepare_file(const Directory &dir, const Destination &target, const std::string &contents,
-                       const Buffer &buffer, Publication &attempt, std::string &error) {
+                       const Buffer &buffer, Publication &attempt, std::string &error, SaveIssue *issue = nullptr) {
+    auto failure = [&](int code, const char *what) {
+        if (issue) issue->cause = code;
+        return report_save_error(code, what, error);
+    };
     const auto &path = target.path;
     const auto &expected = target.expected;
     const bool exists = target.state == FileResult::Ok;
@@ -462,27 +514,27 @@ StoreResult prepare_file(const Directory &dir, const Destination &target, const 
             error = "No write permission in this folder. Use Save as in another folder.";
             std::printf("[SzpontEdit] Save rejected: temporary file permission denied\n");
         } else {
-            report_save_error(cause, "File creation failed", error);
+            failure(cause, "File creation failed");
         }
         return StoreResult::Rejected;
     }
     file_version_t staged {};
     bool conflict = false;
     bool ok = fversion(fd, &staged) == 0;
-    if (!ok) report_save_error(errno, "File version unavailable", error);
+    if (!ok) failure(errno, "File version unavailable");
     for (size_t offset = 0; ok && offset < contents.size();) {
         auto size = write(fd, contents.data() + offset, contents.size() - offset);
         if (size <= 0) {
             const int cause = size < 0 ? errno : EIO;
             if (cause == EINTR) continue;
-            ok = report_save_error(cause, "Write failed", error);
+            ok = failure(cause, "Write failed");
             break;
         }
         offset += static_cast<size_t>(size);
     }
     struct stat written {};
     auto inspect_temporary = [&]() {
-        if (fstat(fd, &written) != 0) return report_save_error(errno, "File check failed", error);
+        if (fstat(fd, &written) != 0) return failure(errno, "File check failed");
         if (!exists || same_ownership(written, expected)) return true;
         error = "Saving would change file ownership. Use Save as to keep your edits.";
         std::printf("[SzpontEdit] Save rejected: temporary file ownership mismatch\n");
@@ -493,12 +545,13 @@ StoreResult prepare_file(const Directory &dir, const Destination &target, const 
     if (ok && exists) {
         ok = inspect_temporary();
         if (ok && fchmod(fd, permissions) != 0)
-            ok = report_save_error(errno, "Setting permissions failed", error);
+            ok = failure(errno, "Setting permissions failed");
     }
     // Bind the version to the bytes and metadata we actually intend to publish.
     // Even a write through another descriptor during staging must not slip in.
-    if (ok && fversion(fd, &staged) != 0) ok = report_save_error(errno, "File version failed", error);
-    if (ok && fsync(fd) != 0) ok = report_save_error(errno, "File sync failed", error);
+    if (ok && fversion(fd, &staged) != 0) ok = failure(errno, "File version failed");
+    if (ok && issue) issue->phase = SavePhase::FileSync;
+    if (ok && fsync(fd) != 0) ok = failure(errno, "File sync failed");
     if (ok) ok = inspect_temporary();
     if (ok && (written.st_size != static_cast<off_t>(contents.size()) || written.st_nlink != 1)) {
         conflict = true;
@@ -509,7 +562,7 @@ StoreResult prepare_file(const Directory &dir, const Destination &target, const 
         auto n = pread(fd, bytes, sizeof(bytes), offset);
         if (n < 0) {
             if (errno == EINTR) continue;
-            ok = report_save_error(errno, "File verification failed", error);
+            ok = failure(errno, "File verification failed");
         } else if (!n || contents.compare(offset, n, bytes, n) != 0) {
             conflict = true;
             ok = false;
@@ -521,7 +574,7 @@ StoreResult prepare_file(const Directory &dir, const Destination &target, const 
         ok = false;
     }
     if (!ok && !conflict) fversion(fd, &staged);
-    if (close(fd) != 0 && ok) ok = report_save_error(errno, "File close failed", error);
+    if (close(fd) != 0 && ok) ok = failure(errno, "File close failed");
     if (!ok) {
         if (staged.filesystem) dir.publish(temporary, nullptr, staged);
         if (conflict) {
@@ -992,13 +1045,24 @@ bool Document::dirty(const Buffer &buffer) const {
 // The durable snapshot contains both the submitted revision and the live
 // editor buffer. A retry never serializes newer edits as the old submission.
 static StoreResult finish_publication(Document &doc, const Directory &dir, std::shared_ptr<Publication> attempt,
-                                      const Buffer &live, RecoveryStore &store, std::string &error) {
+                                      const Buffer &live, RecoveryStore &store, std::string &error, SaveIssue &issue,
+                                      bool sync_only = false) {
     doc.unresolved = attempt;
+    issue.needed = 0;
+    issue.phase = SavePhase::Publish;
+    auto checkpoint = [&]() {
+        if (store.publish(doc, live, error)) return true;
+        issue.account(SavePhase::Recovery, errno, SaveBatch::recovery_cost(doc, live));
+        return false;
+    };
     auto state = reconcile(dir, *attempt, error);
+    if (sync_only && state != StoreResult::SyncPending) return StoreResult::InspectPending;
     const auto &target = attempt->target;
     if (state == StoreResult::NotPublished) {
-        if (!store.publish(doc, live, error)) return StoreResult::InspectPending;
+        if (!checkpoint()) return StoreResult::InspectPending;
         if (fsync(dir.fd)) {
+            issue.phase = SavePhase::PrepareSync;
+            issue.cause = errno;
             error = profile_error("Prepared file", RecoveryState::SyncPending, errno) + ". Retry Save or save a copy.";
             return StoreResult::InspectPending;
         }
@@ -1012,12 +1076,13 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
             next.saved = attempt->contents;
             if (!attempt->archive) attempt->archive.emplace();
             if (!RecoveryStore::stage_version(target, next, attempt->previous, *attempt->archive)) {
-                error = profile_error("Versions", attempt->archive->state, errno) + ". Retry Save or save a copy.";
+                issue.account(SavePhase::Archive, errno, std::max(target.before.size(), attempt->archive->bytes.size()));
+                error = profile_error("Versions", attempt->archive->state, issue.cause) + ". Retry Save or save a copy.";
                 return StoreResult::InspectPending;
             }
             attempt->archive.reset();
             attempt->archived = true;
-            if (!store.publish(doc, live, error)) return StoreResult::InspectPending;
+            if (!checkpoint()) return StoreResult::InspectPending;
         }
         if (reconcile(dir, *attempt, error) != StoreResult::NotPublished) return StoreResult::InspectPending;
         bool renamed = dir.publish(attempt->temporary, target.path.c_str(), attempt->staged,
@@ -1025,13 +1090,14 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
                                    nullptr, attempt->guarded_parent ? &*attempt->guarded_parent : nullptr);
         int cause = errno;
         state = reconcile(dir, *attempt, error);
+        if (!renamed && state != StoreResult::SyncPending) issue.cause = cause;
         if (!renamed && state == StoreResult::NotPublished)
             error = profile_error("Prepared file", RecoveryState::Unpublished, cause) + ". Retry Save or save a copy.";
     }
     if (state != StoreResult::SyncPending || !attempt->archived) return StoreResult::InspectPending;
     // A missing stage and the exact successor at the destination require only
     // a barrier, even if the original rename reported an error.
-    if (sync_document(dir, error) != StoreResult::Saved ||
+    if (sync_document(dir, error, issue) != StoreResult::Saved ||
         reconcile(dir, *attempt, error) != StoreResult::SyncPending) return StoreResult::InspectPending;
     doc.path = target.path;
     doc.parent = target.parent;
@@ -1051,14 +1117,17 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
 }
 
 StoreResult Document::save(const Destination &target, const Buffer &buffer, std::string &error,
-                           RecoveryStore &store, bool rescue, bool split_link, FileJob *batch_job, bool recreate) {
+                           RecoveryStore &store, bool rescue, bool split_link, FileJob &job, bool recreate) {
     error.clear();
+    auto &issue = job.issue;
+    const bool sync_only_retry = job.resuming && issue.phase == SavePhase::FolderSync;
+    issue = {0, SavePhase::Stage, folder(target.path), target.parent};
     if (preview) {
         error = "Read-only preview. Export a selection to a new file.";
         return StoreResult::Rejected;
     }
     Directory dir(folder(target.path));
-    if (recreate && (rescue || split_link || batch_job || unresolved || sync_pending || path.empty() ||
+    if (recreate && (rescue || split_link || job.batch || unresolved || sync_pending || path.empty() ||
         path != target.path || target.state != FileResult::Missing || !same_generation(parent, target.parent) ||
         inspect().change != DiskChange::Deleted || access(dir.path.c_str(), W_OK | X_OK))) {
         error = "Name no longer free, folder changed or access denied. Buffer kept.";
@@ -1077,7 +1146,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
             error = "Finish the pending save or choose a new filename for a copy.";
             return StoreResult::Rejected;
         }
-        return finish_publication(*this, dir, std::make_shared<Publication>(*unresolved), buffer, store, error);
+        return finish_publication(*this, dir, std::make_shared<Publication>(*unresolved), buffer, store, error, issue, sync_only_retry);
     }
     std::string text;
     bool unsupported;
@@ -1100,7 +1169,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
             return StoreResult::Conflict;
         }
         if (sync_only) {
-            auto result = sync_document(dir, error);
+            auto result = sync_document(dir, error, issue);
             if (inspect().change != DiskChange::Unchanged) {
                 error = "File changed during folder sync. Review before saving.";
                 return StoreResult::Conflict;
@@ -1120,24 +1189,30 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         return StoreResult::Conflict;
     }
     auto attempt = std::make_shared<Publication>();
-    auto result = prepare_file(dir, target, text, buffer, *attempt, error);
+    issue.needed = text.size();
+    auto result = prepare_file(dir, target, text, buffer, *attempt, error, &issue);
     if (result != StoreResult::NotPublished) return result;
     if (split_link || recreate) attempt->guarded_parent = parent_info.identity;
     if (rescue) {
-        if (batch_job && !batch_job->batch->stage_copy(*batch_job, *attempt, error)) {
+        if (job.batch && !job.batch->stage_copy(job, *attempt, error)) {
+            issue.account(SavePhase::Batch, errno, job.batch->pending.bytes.size());
             dir.publish(attempt->temporary, nullptr, attempt->staged);
             return StoreResult::Rejected;
         }
         // Emergency export remains possible even when HOME is full/read-only.
         // It can only create a new name and never consumes the pending save.
+        job.copy_intent = attempt;
+        issue.phase = SavePhase::Publish;
+        issue.needed = 0;
         if (target.state != FileResult::Missing || !dir.publish(attempt->temporary, target.path.c_str(), attempt->staged)) {
+            issue.cause = errno;
             error = "Copy not confirmed. Check the destination or choose another name.";
             return StoreResult::Rejected;
         }
-        return sync_document(dir, error);
+        return sync_document(dir, error, issue);
     }
     if (target.path == path) attempt->previous = baseline.encoding;
-    return finish_publication(*this, dir, std::move(attempt), buffer, store, error);
+    return finish_publication(*this, dir, std::move(attempt), buffer, store, error, issue);
 }
 
 namespace {
@@ -1206,6 +1281,7 @@ unsigned long checksum(const RecoveryHeader &header, const Document &doc, const 
 
 bool recovery_error(std::string &error, const char *operation, int cause = errno) {
     error = std::string("Recovery ") + operation + " failed: " + std::strerror(cause);
+    errno = cause;
     return false;
 }
 
@@ -3592,7 +3668,11 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
         if (pending_) {
             state_ = RecoveryState::SyncPending;
             pending_->needs_file_sync = true;
-        } else if (staged.filesystem) directory_->publish(stage, nullptr, staged, nullptr, &file_, &lease_);
+        } else if (staged.filesystem) {
+            int cause = errno;
+            directory_->publish(stage, nullptr, staged, nullptr, &file_, &lease_);
+            errno = cause;
+        }
         return false;
     }
     return reconcile(error);
@@ -5073,6 +5153,8 @@ bool SaveBatch::write(std::string &error, bool clear) {
 }
 
 void SaveBatch::prepare(std::string &error) {
+    rescue_only = needs_review = false;
+    issue = {};
     // Freeze before touching HOME: even the first checkpoint may fail on
     // the same exhausted volume as the originals.
     for (auto &e : entries) {
@@ -5087,18 +5169,26 @@ void SaveBatch::prepare(std::string &error) {
         e.image = BatchJournal::freeze(*e.base, buffer);
         e.choice = Choice::Resume;
     }
-    auto emergency = [&]() {
+    auto emergency = [&](SavePhase phase = SavePhase::Batch) {
+        size_t bytes = 0;
+        for (auto &e : entries) bytes += e.image.size();
+        issue.account(phase, errno, bytes);
         rescue_only = needs_review = true;
         for (auto &e : entries) e.problem = error + " · Rescue to another folder";
         error.clear();
     };
-    if (!acquire(false, error)) return emergency();
+    if (!acquired) {
+        if (lock >= 0) close(std::exchange(lock, -1));
+        if (!acquire(false, error)) return emergency();
+        acquired = true;
+    }
     for (auto &e : entries) {
+        if (!e.store) continue; // A previous attempt already checkpointed this revision.
         const auto &buffer = e.draft->buffer;
         auto &r = e.record;
         if (!e.store->checkpoint(*e.base, buffer, error)) {
             error = (e.base->path.empty() ? "Untitled" : e.base->path) + ": " + error;
-            return emergency();
+            return emergency(SavePhase::Recovery);
         }
         auto name = e.store->session_name();
         if (name.size() != sizeof(r.session)) {
@@ -5405,7 +5495,7 @@ void SaveBatch::rescue(FileJob &job) {
             e.copy_problem = "Destination changed. Recheck before retrying.";
             break;
         }
-        if (pin.document.save(target, pin.buffer, e.copy_problem, store, true, false, &job) != StoreResult::Saved) break;
+        if (pin.document.save(target, pin.buffer, e.copy_problem, store, true, false, job) != StoreResult::Saved) break;
         complete(job);
         if (!job.batch_error.empty()) { job.error = job.batch_error; break; }
     }
@@ -5545,6 +5635,7 @@ void SaveBatch::inspect() {
 }
 
 void SaveBatch::select(std::string &error) {
+    issue = {};
     for (auto &e : entries) {
         if (e.record.saved || !e.base || !e.draft || e.choice == Choice::Skip ||
             (!e.fork_draft && e.choice != Choice::Review && e.choice != Choice::Keep)) continue;
@@ -5645,7 +5736,7 @@ void SaveBatch::complete(FileJob &job) {
         entry.state = State::Saved;
     }
     entry.image.clear();
-    write(job.batch_error);
+    if (!write(job.batch_error)) job.issue.account(SavePhase::Batch, errno, pending.bytes.size());
 }
 
 namespace {
@@ -5920,8 +6011,93 @@ void RevealRequest::prepare(std::string &error) {
     if (fcntl(input, F_ADD_SEALS, seals) < 0 || lseek(input, 0, SEEK_SET) < 0) fail();
 }
 
+// Reuse a picker approval only for the exact snapshot it described. Once an
+// intent exists, the two names in that intent supersede the picker token.
+static bool resume_save(FileJob &job) {
+    auto &issue = job.issue;
+    auto previous = issue.phase;
+    issue.cause = 0;
+    job.result = StoreResult::Conflict;
+    job.error = "Destination changed. Review before saving again.";
+    auto &expected = *job.target;
+    Directory dir(folder(job.path));
+    if (!dir.valid() || !same_generation(dir.id, expected.parent)) return false;
+    if (job.batch) {
+        auto &entry = job.batch->entries.at(job.batch_index);
+        if (entry.record.saved || entry.record.skipped) return false;
+    }
+    const auto intent = job.rescue ? job.copy_intent : job.base->unresolved;
+    if (intent) {
+        bool changed = false;
+        auto state = reconcile(dir, *intent, job.error, &changed);
+        if (state == StoreResult::InspectPending) {
+            if (job.rescue) return false;
+            // Retire a superseded intent only after persisting the live draft.
+            // Never treat an unreadable stage or a missing mount as a conflict.
+            if (!changed && previous == SavePhase::FolderSync && !fsync(dir.fd)) {
+                Destination now(job.path), stage(intent->temporary);
+                changed = stage.state == FileResult::Missing && same_generation(now.parent, dir.id) &&
+                    (now.state == FileResult::Missing || (now.state == FileResult::Ok && !same_version(now.version, intent->staged)));
+            }
+            if (!changed) return false;
+            Document draft = *job.base;
+            draft.unresolved.reset();
+            draft.recovered = true;
+            if (!job.store->publish(draft, job.buffer, job.error)) {
+                issue.account(SavePhase::Recovery, errno, SaveBatch::recovery_cost(draft, job.buffer));
+                return false;
+            }
+            if (dir.publish(intent->temporary, nullptr, intent->staged)) fsync(dir.fd);
+            if (intent->archive) discard_stage("versions", *intent->archive);
+            job.detached_intent = true;
+            job.document = std::move(draft);
+            job.error = "Destination changed. Local draft kept.";
+            return false;
+        }
+        if (previous == SavePhase::FolderSync && state != StoreResult::SyncPending) return false;
+        if (job.rescue) {
+            issue = {0, SavePhase::Publish, dir.path, dir.id};
+            if (state == StoreResult::NotPublished && !dir.publish(intent->temporary, job.path.c_str(), intent->staged)) {
+                issue.cause = errno;
+                job.result = StoreResult::Rejected;
+                return false;
+            }
+            if (reconcile(dir, *intent, job.error) != StoreResult::SyncPending) return false;
+            job.result = sync_document(dir, job.error, issue);
+            if (job.result == StoreResult::Saved) {
+                if (reconcile(dir, *intent, job.error) != StoreResult::SyncPending) job.result = StoreResult::Conflict;
+                else if (job.batch) job.batch->complete(job);
+            }
+            return false;
+        }
+        job.selection.reset();
+        job.reviewed.reset();
+        job.split_link = job.recreate = false;
+        job.external.reset();
+    } else {
+        Destination now(job.path);
+        if (!job.rescue && job.path != job.base->path && now.state == FileResult::Ok && same_generation(now.parent, expected.parent))
+            job.compare_source = SzpontUI::FilePicker::OpenFile{job.path, now.version, now.parent};
+        if (!same_generation(now.parent, expected.parent) || now.state != expected.state ||
+            (now.state != FileResult::Missing && (now.state != FileResult::Ok || !same_version(now.version, expected.version) ||
+             !same_file(now.expected, expected.expected) || !same_metadata(now.expected, expected.expected) || now.before != expected.before)))
+            return false;
+        if (job.path == job.base->path && !same_folder_metadata(dir.path, job.base->parent_info.identity)) return false;
+        job.compare_source.reset();
+        // Our own failed sibling creation changes the directory counter.
+        // Refresh only that counter after checking identity and permissions.
+        if (job.split_link && job.reviewed && same_generation(job.reviewed->parent, dir.id)) job.reviewed->parent = dir.id;
+        if (job.recreate || job.split_link) job.target.reset(); // Re-run the guarded operation's own checks.
+    }
+    job.result = StoreResult::Rejected;
+    job.error.clear();
+    return true;
+}
+
 void FileJob::run() {
+    if (op == Operation::Save && resuming && !resume_save(*this)) return;
     if (external && !(base->inspect() == *external)) {
+        if (op == Operation::Save) result = StoreResult::Conflict;
         error = "Disk changed again. Review disk changes again.";
         return;
     }
@@ -5948,6 +6124,13 @@ void FileJob::run() {
         }
     };
     switch (op) {
+    case Operation::CheckSpace:
+        error = issue.capacity();
+        break;
+    case Operation::RetryManifest:
+        // The file is already durable. Only advance the manifest barrier.
+        if (!batch->write(batch_error)) issue.account(SavePhase::Batch, errno, batch->pending.bytes.size());
+        break;
     case Operation::CheckMove:
     case Operation::Move:
         return move_document(*this);
@@ -5964,9 +6147,11 @@ void FileJob::run() {
         break;
     case Operation::PrepareBatch:
         batch->prepare(error);
+        if (!error.empty()) batch->issue.account(SavePhase::Batch, errno, batch->pending.bytes.size());
         break;
     case Operation::SelectBatch:
         batch->select(error);
+        if (!error.empty()) batch->issue.account(SavePhase::Batch, errno, batch->pending.bytes.size());
         break;
     case Operation::SkipBatch:
         batch->complete(*this);
@@ -6472,14 +6657,20 @@ void FileJob::run() {
                 error = "Disk changed again. Review before replacing.";
                 break;
             }
-            document = std::move(*reviewed);
+            document = *reviewed;
             if (base->sync_pending && same_version(base->version, document.version)) {
                 document.sync_pending = true;
                 document.publication_barrier = base->publication_barrier;
             }
         } else document = *base;
-        if (batch && !batch->bind_revision(*this)) break;
-        result = document.save(*target, buffer, error, *store, rescue, split_link, batch ? this : nullptr, recreate);
+        if (batch) {
+            errno = 0;
+            if (!batch->bind_revision(*this)) {
+                issue.account(SavePhase::Batch, errno, batch->pending.bytes.size());
+                break;
+            }
+        }
+        result = document.save(*target, buffer, error, *store, rescue, split_link, *this, recreate);
         if (batch) {
             if (result == StoreResult::Saved) batch->complete(*this);
             else if (!rescue && (result == StoreResult::SyncPending || result == StoreResult::InspectPending)) {

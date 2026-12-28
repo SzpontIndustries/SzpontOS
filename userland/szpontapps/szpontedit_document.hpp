@@ -18,6 +18,17 @@ inline constexpr size_t session_limit = 512;
 
 enum class FileResult { Ok, Missing, Unavailable, TooLarge, Changed };
 enum class StoreResult { Rejected, Unrepresentable, NotPublished, Conflict, MultipleLinks, InspectPending, SyncPending, SyncedEarlier, Saved };
+enum class SavePhase { Stage, FileSync, Recovery, Archive, Batch, PrepareSync, Publish, FolderSync };
+struct SaveIssue {
+    int cause{};
+    SavePhase phase{SavePhase::Stage};
+    std::string directory;
+    file_version_t volume{}; // Directory token includes the filesystem and mount generation.
+    size_t needed{};
+    bool exhausted() const;
+    void account(SavePhase step, int code, size_t bytes);
+    std::string capacity() const;
+};
 enum class DiskChange { Unchanged, Contents, Replaced, Deleted, Unavailable, Metadata, Folder };
 
 struct Inspection {
@@ -201,7 +212,7 @@ struct Document {
     Inspection follow_move(const Document &source, const file_version_t &destination_parent,
                            const SzpontUI::FilePicker::OpenFile *picked, std::string &error);
     StoreResult save(const Destination &target, const Buffer &buffer, std::string &error,
-                     RecoveryStore &store, bool rescue, bool split_link, FileJob *batch_job = nullptr,
+                     RecoveryStore &store, bool rescue, bool split_link, FileJob &job,
                      bool recreate = false);
 };
 
@@ -488,7 +499,7 @@ struct MoveRequest {
     bool keep{};
     std::shared_ptr<Document> rebound;
 };
-enum class Operation { StageNano, ReadNano, CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, CheckRescue, PublishRescue,
+enum class Operation { CheckSpace, RetryManifest, StageNano, ReadNano, CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, CheckRescue, PublishRescue,
                        Page, EditRange, Export, Collection, Reveal, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument,
@@ -552,6 +563,9 @@ struct FileJob {
     std::optional<Inspection> external; // Exact observation approved in the disk changes panel.
     bool merge_requested{};
     StoreResult result{StoreResult::Rejected};
+    SaveIssue issue;
+    bool resuming{}, detached_intent{};
+    std::shared_ptr<Publication> copy_intent;
     std::unique_ptr<Recovery> snapshot;
     std::string recovery_error;
     RecoveryState recovery_state{RecoveryState::Ready};

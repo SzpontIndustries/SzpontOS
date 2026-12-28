@@ -62,6 +62,8 @@ struct SaveBatch {
     std::shared_ptr<Directory> directory;
     file_version_t lease{}, expected{};
     ProfileWrite pending;
+    SaveIssue issue;
+    bool acquired{};
     std::string rescue_folder, capacity;
     file_version_t rescue_parent{};
     bool ready_to_copy{}, rescue_only{}, portable{};
