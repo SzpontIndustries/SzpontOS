@@ -275,7 +275,8 @@ public:
     LoginView(SzpontUI::Window &window, LoginConfig config, LoginLanguage language, const char *system_layout)
         : Widget("Login"), window_(window), config_(std::move(config)), tr(language), system_layout_(system_layout) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 theme_, power_, installer_, accounts_, password_, layout_, system_only_, safe_display_, sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
+                 theme_, power_, installer_, accounts_, password_, layout_, system_only_, safe_display_, skip_autostart_,
+                 sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
             add_child(item);
         }
 
@@ -358,7 +359,7 @@ public:
         const int gutter = std::clamp(width() / 22, 18, 68);
         const bool wide = width() >= 980 && height() >= 500;
         const int card_width = std::min(width() - gutter * 2, 418);
-        const int extra = safe_display_->is_visible() ? 26 : 0;
+        const int extra = safe_display_->is_visible() ? 52 : 0;
         const int card_height = std::min(height() - 150, 457 + extra);
         int card_x = wide ? std::min(width() - card_width - gutter, width() * 7 / 10 - card_width / 2)
                           : (width() - card_width) / 2;
@@ -374,6 +375,7 @@ public:
         layout_->set_bounds({inner_x + inner_width - 84, form_y, 84, input_height});
         system_only_->set_bounds({inner_x, form_y + input_height + 10, inner_width, 24});
         safe_display_->set_bounds({inner_x, form_y + input_height + 36, inner_width, 24});
+        skip_autostart_->set_bounds({inner_x, form_y + input_height + 62, inner_width, 24});
         sign_in_->set_bounds({inner_x, form_y + input_height + 44 + extra, inner_width, input_height});
         console_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
         theme_->set_bounds({gutter, height() - 55, 140, 35});
@@ -454,6 +456,7 @@ public:
     void reset_session_options() {
         system_only_->set_checked(false);
         safe_display_->set_checked(false);
+        skip_autostart_->set_checked(false);
     }
 
     void install() {
@@ -530,7 +533,7 @@ protected:
                           config_.title, theme.title_font(), theme.text_primary());
         painter.draw_text({avatar.right() + 12, avatar.y + 26, card_.right() - avatar.right() - 34, 22},
                           config_.session_name, theme.caption_font(), theme.text_secondary());
-        if (!users_.empty() && (users_.size() == 1 || card_.height >= (safe_display_->is_visible() ? 416 : 390))) {
+        if (!users_.empty() && (users_.size() == 1 || card_.height >= (safe_display_->is_visible() ? 442 : 390))) {
             painter.draw_text({card_.x + 24, card_.y + 83, card_.width - 48, 30},
                               users_[selected_].display_name, theme.title_font(), theme.text_primary());
             painter.draw_text({card_.x + 24, card_.y + 113, card_.width - 48, 20},
@@ -612,6 +615,7 @@ private:
         reset_session_options();
         system_only_->set_visible(!users_.empty());
         safe_display_->set_visible(!users_.empty() && desktop_native_client(session_args_.front().c_str()));
+        skip_autostart_->set_visible(safe_display_->is_visible());
         password_->set_visible(!users_.empty());
         sign_in_->set_visible(!users_.empty());
         console_->set_visible(users_.empty());
@@ -647,6 +651,7 @@ private:
         // Consume the choice for this attempt, including pipe/fork failures.
         const auto mode = system_only_->is_checked() ? SessionMode::System :
                           safe_display_->is_checked() ? SessionMode::SafeDisplay : SessionMode::Personal;
+        const bool skip_autostart = skip_autostart_->is_checked();
         reset_session_options();
         int reply[2];
         if (pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) return restore_form(Phase::Failed);
@@ -655,7 +660,7 @@ private:
         if (session_ == 0) {
             close(reply[0]);
             close(connection);
-            start_session(reply[1], mode);
+            start_session(reply[1], mode, skip_autostart);
         }
         close(reply[1]);
         if (session_ < 0) {
@@ -676,7 +681,7 @@ private:
         if (n != sizeof(message)) _exit(125);
     }
 
-    [[noreturn]] void start_session(int reply, SessionMode mode) {
+    [[noreturn]] void start_session(int reply, SessionMode mode, bool skip_autostart) {
         auto fail = [reply](Reply reason) {
             send_reply(reply, reason);
             _exit(125);
@@ -710,6 +715,7 @@ private:
 
         const bool desktop = desktop_native_client(session_args_.front().c_str());
         if (desktop && mode == SessionMode::SafeDisplay) session_args_.push_back("--safe-display");
+        if (desktop && skip_autostart) session_args_.push_back("--skip-autostart");
         std::vector<char *> argv;
         for (auto &argument : session_args_) argv.push_back(argument.data());
         argv.push_back(nullptr);
@@ -853,6 +859,8 @@ private:
         tr("Use system settings for this session only", "Ustawienia systemowe tylko na tę sesję"))};
     std::shared_ptr<CheckBox> safe_display_{std::make_shared<CheckBox>(
         tr("Skip saved display modes this session", "Pomiń zapisane tryby ekranów w tej sesji"))};
+    std::shared_ptr<CheckBox> skip_autostart_{std::make_shared<CheckBox>(
+        tr("Skip startup apps this session", "Pomiń autostart w tej sesji"))};
     std::shared_ptr<Button> sign_in_{std::make_shared<Button>(tr("Sign in", "Zaloguj się"))};
     std::shared_ptr<Button> restart_{std::make_shared<Button>(tr("Restart", "Uruchom ponownie"))};
     std::shared_ptr<Button> power_off_{std::make_shared<Button>(tr("Power off", "Wyłącz"))};

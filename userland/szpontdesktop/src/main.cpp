@@ -600,8 +600,12 @@ public:
         theme.appearance_changed.disconnect(profile_connection_);
     }
 
-    bool initialize(bool safe_display) {
+    bool initialize(bool safe_display, bool skip_autostart) {
         safe_display_ = safe_display;
+        // Finish the automatic phase immediately. Only F8 can request a
+        // startup snapshot in this session; normal menu scans stay independent.
+        manual_startup_ = skip_autostart;
+        autostarted_ = skip_autostart;
         if (!wm_.initialize()) return false;
         clipboard_.initialize();
         display_atom_ = XInternAtom(backend_.display(), X11Backend::display_atom, False);
@@ -644,7 +648,9 @@ public:
                 if (publication_session_current() && retry_recovery_) recover_export();
                 session_.open(workarea_, panel_.panel_right_x());
                 panel_.set_session_active(true);
-                if (autostarted_ && !startup_failures_.empty())
+                if (manual_startup_ && autostarted_)
+                    panel_.report("F8: Review skipped apps", "F8: Pominięte aplikacje");
+                else if (autostarted_ && !startup_failures_.empty())
                     panel_.report("F8: Startup problems", "F8: Problemy z autostartem");
             }
         };
@@ -891,11 +897,15 @@ public:
                     panel_.set_session_active(false);
                 }
             }
-            if (event.type == KeyPress && session_.is_visible() && autostarted_ && !startup_failures_.empty() &&
+            if (event.type == KeyPress && session_.is_visible() && autostarted_ && (manual_startup_ || !startup_failures_.empty()) &&
                 XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0) == XK_F8) {
                 session_.dismiss();
                 panel_.set_session_active(false);
-                show_startup_review();
+                if (manual_startup_ && !disable_job_) {
+                    restore_focus();
+                    startup_failures_.clear();
+                    request_startup({});
+                } else show_startup_review();
                 return true;
             }
             if (event.type == KeyPress && XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0) == 0xff1b &&
@@ -925,6 +935,7 @@ public:
         apply_appearance();
         panel_.show();
         refresh_panel();
+        if (manual_startup_) panel_.report("Startup skipped · Session menu: F8", "Pominięto autostart · Menu sesji: F8");
         if (!session_system_only()) {
             pins_pending_ = true;
             poll_pins(); // Resume the account journal even without a new click.
@@ -1134,6 +1145,13 @@ private:
         else panel_.report("F8: Startup save results", "F8: Wyniki zapisu autostartu");
     }
 
+    void request_startup(std::set<std::string> ids) {
+        requested_ids_ = std::move(ids);
+        autostarted_ = false;
+        startup_retry_ = {};
+        invalidate_catalog();
+    }
+
     void show_startup_review() {
         if (logout_ != Logout::Idle || !autostarted_ || startup_failures_.empty()) return;
         Size size{std::min(workarea_.width, ui_px(820)), std::min(workarea_.height, ui_px(360))};
@@ -1201,19 +1219,14 @@ private:
                 }
                 startup_prompt_->hide();
                 restore_focus();
-                if (choice == Choice::Retry) {
-                    requested_ids_ = std::move(ids);
-                    autostarted_ = false;
-                    startup_retry_ = {};
-                    invalidate_catalog();
-                }
+                if (choice == Choice::Retry) request_startup(std::move(ids));
             };
         }
-        startup_prompt_->set_title(shell_text("Startup problems", "Problemy z autostartem"));
+        startup_prompt_->set_title(StartupReview::title(manual_startup_));
         if (startup_prompt_->size() != size) startup_prompt_->resize(size);
         startup_prompt_->set_position({workarea_.x + (workarea_.width - size.width) / 2,
                                        workarea_.y + (workarea_.height - size.height) / 2});
-        startup_dialog_->present(startup_failures_, !!disable_job_);
+        startup_dialog_->present(startup_failures_, !!disable_job_, manual_startup_);
         if (!startup_prompt_->is_visible()) startup_prompt_->show();
         startup_dialog_->focus_list();
         focus_popup(*startup_prompt_);
@@ -1224,7 +1237,7 @@ private:
         // The empty key represents discovery itself. Retrying it must not
         // implicitly retry other applications already awaiting a decision.
         if (error) {
-            if (discover_pending_ && !skipped_ids_.count(""))
+            if (manual_startup_ || (discover_pending_ && !skipped_ids_.count("")))
                 startup_failures_[""] = {StartupFailure::Catalog, {}, error};
             // A failed manual rescan belongs to the selected rows. It never
             // grants a later retry permission to launch unrelated new IDs.
@@ -1239,13 +1252,15 @@ private:
             startup_failures_.erase("");
         }
         attempted_ids_.clear();
-        if (!startup_failures_.empty() && requested_ids_.empty() && startup_retries_ < 2) {
+        if (!manual_startup_ && !startup_failures_.empty() && requested_ids_.empty() && startup_retries_ < 2) {
             startup_retry_ = std::chrono::steady_clock::now() + std::chrono::seconds(1 << startup_retries_++);
             panel_.report("Autostart incomplete, retrying…", "Niepełny autostart, ponawiam…");
             return;
         }
         requested_ids_.clear();
         autostarted_ = true;
+        if (manual_startup_ && startup_failures_.empty())
+            return panel_.report("No pending startup apps", "Brak oczekujących aplikacji autostartu");
         show_startup_review();
     }
 
@@ -1269,7 +1284,7 @@ private:
                 startup_failures_.erase(app.id);
                 continue;
             }
-            if (!requested_ids_.empty() && !requested_ids_.count(app.id) &&
+            if (!manual_startup_ && !requested_ids_.empty() && !requested_ids_.count(app.id) &&
                 !(discover_pending_ && requested_ids_.count("") && !startup_failures_.count(app.id))) continue;
             if (!entry.active()) {
                 attempted_ids_.insert(app.id);
@@ -1279,9 +1294,26 @@ private:
                                              0, std::make_shared<XdgRegistry::AutostartEntry>(entry)};
                 continue;
             }
+            if (manual_startup_) {
+                // Discovery (including a catalog retry) never authorizes exec.
+                // A selected ID must still describe the command shown to the user.
+                auto &row = startup_failures_[app.id];
+                const auto *shown = row.reviewed.get();
+                bool selected = !app.id.empty() && requested_ids_.count(app.id);
+                if (!selected || !shown || !shown->active() || shown->app.exec != app.exec ||
+                    shown->app.desktop_file != app.desktop_file || shown->app.path != app.path ||
+                    shown->app.name != app.name || shown->app.icon != app.icon ||
+                    shown->app.try_exec != app.try_exec || shown->app.terminal != app.terminal ||
+                    !(shown->schedule == entry.schedule)) {
+                    if (selected) attempted_ids_.insert(app.id);
+                    row = {selected ? StartupFailure::Revised : StartupFailure::Deferred, app.name,
+                           0, std::make_shared<XdgRegistry::AutostartEntry>(entry)};
+                    continue;
+                }
+            }
             // Delays are minimum offsets, not cumulative sleeps. Keep the
             // original epoch across directory rescans and F8 retries.
-            if (int wait = timeline_.remaining(entry.schedule)) {
+            if (int wait = manual_startup_ ? 0 : timeline_.remaining(entry.schedule)) {
                 --timeline_.cursor;
                 return arm_startup(wait);
             }
@@ -3421,7 +3453,7 @@ private:
     unsigned fallback_ticks_{};
     int notify_fd_{-1};
     TimerId maintenance_{}, scan_timer_{};
-    bool retry_scan_{}, menu_ready_{}, autostarted_{};
+    bool retry_scan_{}, menu_ready_{}, autostarted_{}, manual_startup_{};
     std::shared_ptr<CatalogScan> pending_startup_;
     std::set<std::string> started_ids_, skipped_ids_, requested_ids_, attempted_ids_;
     bool discover_pending_{true};
@@ -3545,9 +3577,14 @@ int main(int argc, char **argv) {
     signal(SIGQUIT, SIG_IGN);
     signal(SIGTSTP, SIG_IGN);
     signal(SIGCHLD, SIG_DFL);
-    // The greeter appends this one-shot option after any positional X display.
-    const bool safe_display = argc > 1 && !strcmp(argv[argc - 1], "--safe-display");
-    if (safe_display) argv[--argc] = nullptr;
+    // The greeter appends one-shot options after any positional X display.
+    bool safe_display = false, skip_autostart = false;
+    while (argc > 1) {
+        if (!strcmp(argv[argc - 1], "--safe-display")) safe_display = true;
+        else if (!strcmp(argv[argc - 1], "--skip-autostart")) skip_autostart = true;
+        else break;
+        argv[--argc] = nullptr;
+    }
     const char *display = argc > 1 ? argv[1] : getenv("DISPLAY");
     if (!display || !*display) display = ":0";
     setenv("DISPLAY", display, 1);
@@ -3558,7 +3595,7 @@ int main(int argc, char **argv) {
     auto &backend = SzpontUI::X11Backend::instance();
     if (!backend.display()) return 1;
     DesktopSession session(app, backend, baseline, ready_fd);
-    if (!session.initialize(safe_display)) {
+    if (!session.initialize(safe_display, skip_autostart)) {
         fputs("[szpontdesktop] Could not claim the X11 root window.\n", stderr);
         return 1;
     }

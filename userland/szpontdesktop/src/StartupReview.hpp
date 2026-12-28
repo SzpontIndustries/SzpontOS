@@ -11,13 +11,15 @@ namespace SzpontDesktop {
 
 struct StartupFailure {
     enum Kind { Catalog, Invalid, Missing, Directory, Terminal, Exec, Disabled, Uneditable,
-                Changed, SaveFailed, Busy, Recovery, Unsynced, VerifyFailed, WorkerFailed } kind;
+                Changed, SaveFailed, Busy, Recovery, Unsynced, VerifyFailed, WorkerFailed, Deferred, Revised } kind;
     std::string name;
     int error{};
     std::shared_ptr<const XdgRegistry::AutostartEntry> reviewed{};
 
     std::string reason() const {
         switch (kind) {
+        case Deferred: return shell_text("Skipped at login", "Pominięto przy logowaniu");
+        case Revised: return shell_text("Changed — review before starting", "Zmieniono — sprawdź przed uruchomieniem");
         case Disabled: return shell_text("Disabled for this account", "Wyłączono dla tego konta");
         case Uneditable: return shell_text("Cannot disable: invalid, protected or non-XDG entry", "Nie można wyłączyć: wpis błędny, chroniony lub spoza XDG");
         case Changed: return shell_text("Entry or schedule changed — review in Settings", "Wpis lub harmonogram zmieniony — sprawdź w Ustawieniach");
@@ -85,19 +87,27 @@ public:
         buttons_[0]->set_style(SzpontUI::ButtonStyle::Primary);
     }
 
-    void present(const std::map<std::string, StartupFailure> &failures, bool saving) {
+    static std::string title(bool manual) {
+        return manual ? shell_text("Skipped startup apps", "Pominięte aplikacje autostartu") :
+                        shell_text("Startup problems", "Problemy z autostartem");
+    }
+
+    void present(const std::map<std::string, StartupFailure> &failures, bool saving, bool manual) {
         std::vector<SzpontUI::ListEntry> rows;
         int index = list_->selected();
         std::string previous = index >= 0 ? ids_[index] : "";
         ids_.clear();
         disabled_.clear();
         saving_ = saving;
+        manual_ = manual;
         for (const auto &[id, failure] : failures) {
             if (failure.kind == StartupFailure::Disabled) disabled_.insert(id);
             ids_.push_back(id);
             std::string title = id.empty() ? shell_text("Startup catalog", "Katalog autostartu") :
                 failure.name.empty() || failure.name == id ? id : failure.name + "  (" + id + ")";
             auto detail = failure.reason();
+            if (manual && failure.reviewed && failure.reviewed->active())
+                detail += " · " + failure.reviewed->app.exec;
             if (failure.error) detail += " · errno " + std::to_string(failure.error);
             rows.push_back({std::move(title), std::move(detail), {}});
         }
@@ -113,7 +123,8 @@ public:
         confirm_.clear();
         list_->set_enabled(true);
         for (int i = 0; i < 3; ++i) buttons_[i]->set_enabled(!saving_ && ids_.size() > disabled_.size());
-        buttons_[0]->set_text(shell_text("Retry", "Ponów"));
+        buttons_[0]->set_text(manual_ && !(ids_.size() == 1 && ids_.front().empty()) ?
+                              shell_text("Run now", "Uruchom teraz") : shell_text("Retry", "Ponów"));
         buttons_[1]->set_text(shell_text("Skip for session", "Pomiń w tej sesji"));
         buttons_[2]->set_text(shell_text("Disable always…", "Wyłącz trwale…"));
         buttons_[3]->set_text(shell_text("Repair…", "Napraw…"));
@@ -148,9 +159,11 @@ protected:
         const auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
         p.draw_text({ui_px(12), ui_px(4), width() - ui_px(24), ui_px(32)},
-            shell_text("Startup problems", "Problemy z autostartem"), theme.title_font(), theme.text_primary());
+            title(manual_), theme.title_font(), theme.text_primary());
         std::string hint = shell_text("Repair: select one app · Ctrl/Shift: batch actions · Reopen: F8",
                                       "Naprawa: wybierz jedną aplikację · Ctrl/Shift: wiele · Ponownie: F8");
+        if (manual_) hint = shell_text("Select apps with Ctrl/Shift · Refresh: Session menu → F8",
+                                      "Zaznacz aplikacje klawiszami Ctrl/Shift · Odśwież: menu sesji → F8");
         if (saving_) hint = shell_text("Saving startup preferences…", "Zapisywanie ustawień autostartu…");
         if (!confirm_.empty()) hint = shell_text("Disable at future logins for this account? Selected: ",
                                                  "Wyłączyć przy kolejnych logowaniach na to konto? Zaznaczono: ") + std::to_string(confirm_.size());
@@ -167,7 +180,7 @@ private:
     std::shared_ptr<SzpontUI::ListBox> list_{std::make_shared<SzpontUI::ListBox>()};
     std::shared_ptr<SzpontUI::Button> buttons_[5];
     std::set<std::string> confirm_, disabled_;
-    bool saving_{};
+    bool saving_{}, manual_{};
     std::vector<std::string> ids_;
 };
 
