@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <limits.h>
+#include "unicode_tables.h"
 
 static int scalar(unsigned int c) {
     return c <= 0x10ffff && !(c >= 0xd800 && c <= 0xdfff);
@@ -202,14 +203,6 @@ size_t wcstombs(char *dest, const wchar_t *src, size_t n) {
 /* The low two bits encode columns + 1, with zero reserved for nonprintables.
    Ranges partition Unicode: each starts immediately after the previous end. */
 enum { U_WIDTH = 3, U_CONTROL = 4, U_ALPHA = 8, U_LOWER = 16, U_UPPER = 32 };
-struct unicode_range {
-    unsigned int last;
-    unsigned short flags, mapping;
-};
-struct case_delta {
-    int upper, lower;
-};
-#include "unicode.inc"
 
 static struct unicode_range unicode_lookup(wint_t wc) {
     if (!scalar(wc) || (wc >= 128 && MB_CUR_MAX == 1))

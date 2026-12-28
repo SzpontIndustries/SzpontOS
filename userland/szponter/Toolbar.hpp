@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ToolbarIcons.hpp"
 #include <SzpontUI/SzpontUI.hpp>
 #include <X11/keysym.h>
 #include <algorithm>
@@ -7,9 +8,6 @@
 
 namespace Szponter {
 using namespace SzpontUI;
-
-struct Segment { float x, y, end_x, end_y; };
-#include "ToolbarIcons.inc"
 
 class ToolHint : public Widget {
     std::string label_;

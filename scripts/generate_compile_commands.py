@@ -198,8 +198,10 @@ def args_for(rel_file, cc, cxx):
         return base + extra, comp
     if rel_file.startswith(("userland/lib/libszpontinstall/src/", "userland/lib/libszpontaccounts/")):
         return base, comp
-    if rel_file.startswith("userland/szpontdesktop/"):
+    if rel_file.startswith(("userland/szpontdesktop/", "userland/szponter/")):
         extra = ["-I" + os.path.join(ROOT_DIR, "userland/szpontdesktop/include")]
+        if rel_file.startswith("userland/szponter/"):
+            extra.append("-I" + os.path.join(ROOT_DIR, "build/userland/szponter"))
         return base + extra + X11_SYSROOT_ISYSTEM + X11_SYSROOT_I, comp
     if rel_file.startswith("userland/test/"):
         if rel_file.endswith(("/drmtest.c", "/mesadrmtest.c")):

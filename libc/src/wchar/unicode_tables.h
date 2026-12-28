@@ -39,6 +39,16 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 */
+#pragma once
+
+struct unicode_range {
+    unsigned int last;
+    unsigned short flags, mapping;
+};
+struct case_delta {
+    int upper, lower;
+};
+
 static const struct case_delta case_deltas[] = {
     {0, 0},
     {0, 32},

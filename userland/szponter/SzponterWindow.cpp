@@ -2566,7 +2566,314 @@ Session::Location SzponterWindow::location() const {
     return result;
 }
 
-#include "BookmarkRepair.inc"
+void SzponterWindow::Repair::survey(const DirectoryBookmarks::Bookmarks &marks) {
+    auto add = [&](Session::Directory old, bool bookmark, size_t window, size_t index) {
+        Row row;
+        row.old = std::move(old);
+        row.bookmark = bookmark;
+        row.window = window;
+        row.index = index;
+        row.label = bookmark ? tr("Bookmark", "Zakładka") : tr("Window ", "Okno ") + std::to_string(window + 1) +
+            tr(" · history ", " · historia ") + std::to_string(index + 1) +
+            (profile.workspace.windows[window].index == index ? tr(" (current)", " (bieżący)") : "");
+        file_version_t now{};
+        if (!Session::inspect(row.old.path, now, true)) row.status = tr("Unavailable", "Niedostępne");
+        else if (!Session::usable(row.old.identity)) row.status = tr("Unverified", "Niezweryfikowane");
+        else row.status = (row.available = row.old.matches(now)) ? tr("Available", "Dostępne") : tr("Replaced", "Podmienione");
+        rows.push_back(std::move(row));
+    };
+    for (size_t i = 0; i < marks.size(); ++i) add({marks[i].path, marks[i].identity}, true, 0, i);
+    for (size_t i = 0; i < profile.workspace.windows.size(); ++i) {
+        auto &history = profile.workspace.windows[i].history;
+        for (size_t j = 0; j < history.size(); ++j) add(history[j], false, i, j);
+    }
+    std::stable_partition(rows.begin(), rows.end(), [](const Row &r) { return !r.available; });
+}
+
+void SzponterWindow::Repair::map() {
+    // Match components, not prefixes: /work must never include /work-old.
+    const auto prefix = root == "/" ? root : root + "/";
+    rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const Row &row) {
+        return row.old.path != root && row.old.path.compare(0, prefix.size(), prefix);
+    }), rows.end());
+    for (auto &row : rows) {
+        auto &target = row.target;
+        target.path = destination.path;
+        if (row.old.path != root) {
+            if (target.path != "/") target.path += '/';
+            target.path += row.old.path.substr(prefix.size());
+        }
+        if (!Session::valid(target.path) || (row.bookmark && !valid_bookmark(target.path)) ||
+            !Session::inspect(target.path, target.identity, true) ||
+            (row.bookmark && !target.identity.filesystem)) {
+            row.status = tr("Cannot verify target", "Nie można sprawdzić celu");
+            continue;
+        }
+        bool same = row.old.matches(target.identity);
+        if (same && target.path == row.old.path) {
+            row.status = tr("Unchanged", "Bez zmian");
+            continue;
+        }
+        row.enabled = true;
+        row.checked = same && target.identity.filesystem;
+        row.status = row.checked ? tr("Moved · same object", "Przeniesiono · ten sam obiekt") : tr("Rebind · new or unverified identity", "Powiąż · nowa lub niezweryfikowana tożsamość");
+    }
+}
+
+void SzponterWindow::Repair::execute(DirectoryBookmarks::Job &job) {
+    auto &error = job.error;
+    if (job.account != geteuid()) { error = tr("Account changed.", "Konto zmienione."); return; }
+    if (stage == Map) {
+        if (!Session::confirm(destination, true)) { error = tr("Destination changed or unavailable.", "Cel zmieniony lub niedostępny."); return; }
+        return map();
+    }
+    transfer(job);
+    if (!job.loaded) return;
+    // Probing offline volumes must not block other profile writers.
+    for (auto &entry : job.entries) entry.state = DirectoryBookmarks::inspect(entry.path, entry.identity);
+    if (stage == Survey) survey(job.entries);
+}
+
+void SzponterWindow::Repair::transfer(DirectoryBookmarks::Job &job) {
+    auto &error = job.error;
+    // Hold both locks in a fixed order from snapshot through publication. A
+    // pending session intent belongs to normal recovery, never supersede it.
+    ProfileIO::ProfileFile session(Session::name()), marks("bookmarks-" + std::to_string(job.account));
+    Session::SessionJournal journal(revision, Session::name());
+    auto pending = ProfileIO::profile_directory() + "/" + Session::name() + ".conf.pending";
+    auto clear = [&] {
+        struct stat info{};
+        return journal.check_parent() == ProfileSave::Saved && lstat(pending.c_str(), &info) && errno == ENOENT;
+    };
+    error = tr("Cannot lock or verify saved places and session. Retry after saving.", "Nie można zablokować lub sprawdzić miejsc i sesji. Ponów po zapisie.");
+    if (session.open_locked(true) != ProfileRead::Loaded || !journal.pin() || !clear() ||
+        marks.open_locked(true) != ProfileRead::Loaded) return;
+    file_version_t current{}, pins{};
+    Session::Profile disk;
+    DirectoryBookmarks::Bookmarks original;
+    auto ok = [](ProfileRead state) { return state == ProfileRead::Loaded || state == ProfileRead::Missing; };
+    if (!ok(session.snapshot([&](int fd, const std::string &) {
+            return !fversion(fd, &current) && Session::load(fd, disk);
+        })) || !ok(marks.snapshot([&](int fd, const std::string &) {
+            return !fversion(fd, &pins) && DirectoryBookmarks::load(fd, original);
+        }))) return;
+    if (stage == Survey) {
+        revision.seen = current;
+        revision.observed = true;
+        marks_version = pins;
+        profile = std::move(disk);
+        job.entries = std::move(original);
+        error.clear();
+    } else {
+        error = tr("Bookmarks or session changed. Review again.", "Zakładki lub sesja zmienione. Przejrzyj ponownie.");
+        if (!Session::same(current, revision.seen) || !Session::same(pins, marks_version) ||
+            Session::encode(profile) != Session::encode(disk)) return;
+        job.entries = original;
+        bool write_marks = false, write_session = false;
+        for (auto &row : rows) if (row.checked) {
+            if (row.bookmark) {
+                job.entries[row.index] = {row.target.path, row.target.identity};
+                write_marks = true;
+            } else {
+                auto &entry = profile.workspace.windows[row.window].history[row.index];
+                if (!entry.matches(row.target.identity) || !row.target.identity.filesystem) entry.selection.clear();
+                static_cast<Session::Directory &>(entry) = row.target;
+                entry.deferred = false;
+                write_session = true;
+            }
+        }
+        std::set<std::string> paths;
+        for (auto &mark : job.entries) if (!paths.insert(mark.path).second) {
+            error = tr("Destination already bookmarked. No changes saved.", "Cel już w zakładkach. Nie zapisano zmian.");
+            return;
+        }
+        auto valid = [&] {
+            if (!clear() || !Session::confirm(destination, true)) return false;
+            for (auto &row : rows) if (row.checked && !Session::confirm(row.target, true)) return false;
+            return true;
+        };
+        if (!valid()) { error = tr("A selected directory changed or became unavailable.", "Wybrany katalog zmieniony lub niedostępny."); return; }
+        file_version_t installed{}, staged{};
+        bool published_marks = false;
+        std::string mark_error;
+        auto publish_marks = [&](const std::string &, int) {
+            if (!write_marks) return valid();
+            auto result = marks.publish([&](FILE *out) { return DirectoryBookmarks::write_profile(out, job.entries); },
+                [&](const std::string &, int fd) { return !fversion(fd, &installed) && valid(); }, mark_error,
+                [&](int fd, const std::string &) {
+                    DirectoryBookmarks::Bookmarks check;
+                    return DirectoryBookmarks::load(fd, check) && check == job.entries;
+                });
+            published_marks = result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced;
+            return published_marks;
+        };
+        if (write_session) {
+            // Stage and decode the session first, then publish bookmarks just
+            // before the guarded session rename. Compensate only our own revision.
+            auto data = Session::encode(profile);
+            auto result = session.publish([&](FILE *out) { return fwrite(data.data(), 1, data.size(), out) == data.size(); },
+                publish_marks, error, [&](int fd, const std::string &) {
+                    Session::Profile check;
+                    return !fversion(fd, &staged) && Session::load(fd, check) && Session::encode(check) == data;
+                });
+            if (result != ProfileSave::Saved && result != ProfileSave::PublishedUnsynced) {
+                if (published_marks && result != ProfileSave::Indeterminate) {
+                    auto state = marks.snapshot([&](int fd, const std::string &) {
+                        file_version_t now{};
+                        return !fversion(fd, &now) && Session::same(now, installed);
+                    });
+                    std::string rollback;
+                    if (state != ProfileRead::Loaded || marks.publish([&](FILE *out) {
+                            return DirectoryBookmarks::write_profile(out, original);
+                        }, {}, rollback) != ProfileSave::Saved) error += tr(" Check bookmark changes.", " Sprawdź zmiany zakładek.");
+                }
+                return;
+            }
+            revision.seen = staged;
+            if (result == ProfileSave::PublishedUnsynced) {
+                revision.outstanding = true;
+                revision.pending = staged;
+            }
+            saved_session = true;
+        } else {
+            if (!publish_marks({}, -1)) { error = mark_error; return; }
+            error.clear();
+        }
+        if (!mark_error.empty()) error = mark_error;
+    }
+    job.loaded = true;
+}
+
+void SzponterWindow::review_places(const std::string &preferred) {
+    if (bookmark_edit_ || !repair_ready() || waiting_ || locations_panel_->is_visible())
+        return paste_status(tr("Finish the current operation and retry with Ctrl+Shift+B.", "Zakończ bieżącą operację i ponów przez Ctrl+Shift+B."));
+    auto edit = std::make_unique<BookmarkEdit>();
+    edit->repair = std::make_shared<Repair>();
+    edit->repair->preferred = preferred;
+    start_bookmarks(std::move(edit));
+}
+
+void SzponterWindow::render_repair(size_t index) {
+    auto &panel = *locations_panel_;
+    if (repair_->rows.empty()) {
+        repair_.reset();
+        return paste_status(tr("No bookmarks or saved session locations.", "Brak zakładek lub zapisanych lokalizacji sesji."));
+    }
+    bool preview = repair_->stage == Repair::Map;
+    std::vector<ListEntry> entries;
+    size_t count = 0;
+    for (auto &row : repair_->rows) {
+        auto title = FileOperations::encode_path(row.old.path);
+        if (preview) {
+            if (row.checked) ++count;
+            title = (row.checked ? "[x] " : row.enabled ? "[ ] " : "— ") + title + " → " +
+                    FileOperations::encode_path(row.target.path);
+        }
+        entries.push_back({title, row.label + " · " + row.status, ":folder"});
+    }
+    panel.title = preview ? tr("Review changes · ", "Przejrzyj zmiany · ") + std::to_string(count) + tr(" selected", " zazn.") :
+        tr("Repair places · select a folder or its parent tree", "Napraw miejsca · wybierz katalog lub drzewo nadrzędne");
+    panel.retry->set_text(preview ? tr("Toggle", "Przełącz") : tr("Parent tree ↑", "Drzewo wyżej ↑"));
+    panel.replace->set_text(preview ? tr("Apply…", "Zastosuj…") : tr("Choose folder…", "Wybierz katalog…"));
+    panel.forget->set_text(preview ? tr("Back", "Wstecz") : tr("Reload", "Wczytaj ponownie"));
+    panel.rows->set_entries(std::move(entries));
+    panel.rows->set_selected(static_cast<int>(index), false);
+    panel.set_visible(true);
+    set_focus_scope(&panel);
+    panel.rows->set_focus();
+    panel.update();
+}
+
+void SzponterWindow::repair_action(int action) {
+    auto plan = repair_;
+    auto &panel = *locations_panel_;
+    size_t index = panel.rows->selected();
+    if (index >= plan->rows.size() || bookmark_edit_ || closing_) return;
+    auto &row = plan->rows[index];
+    if (action == 2) {
+        panel.done->on_click();
+        return review_places(row.old.path);
+    }
+    if (plan->stage == Repair::Survey) {
+        if (action == 0) {
+            auto parent = row.old.path.substr(0, row.old.path.find_last_of('/'));
+            if (parent.empty()) parent = "/";
+            if (parent == row.old.path) return;
+            Repair::Row tree;
+            tree.tree = true;
+            tree.old.path = parent;
+            tree.label = tr("Tree", "Drzewo");
+            tree.status = tr("Map all saved descendants", "Mapuj wszystkie zapisane podkatalogi");
+            if (plan->rows.front().tree) plan->rows.front() = std::move(tree);
+            else plan->rows.insert(plan->rows.begin(), std::move(tree));
+            return render_repair(0);
+        }
+        plan->root = plan->preferred = row.old.path;
+        if (plan->rows.front().tree) plan->rows.erase(plan->rows.begin());
+        panel.done->on_click();
+        manifest_picker_ = std::make_shared<FilePicker>(tr("New root for ", "Nowa baza dla ") + FileOperations::encode_path(plan->root),
+                                                       false, unavailable_ ? home_dir_ : current_path_, this);
+        manifest_picker_->choose_directory().connect([this, plan](const std::string &path, file_version_t id) {
+            if (closing_ || bookmark_edit_ || plan->stage != Repair::Survey || !Session::valid(path) || !Session::usable(id))
+                return paste_status(tr("Cannot review this directory. Retry with Ctrl+Shift+B.", "Nie można sprawdzić katalogu. Ponów przez Ctrl+Shift+B."));
+            plan->destination = {path, id};
+            plan->stage = Repair::Map;
+            auto edit = std::make_unique<BookmarkEdit>();
+            edit->repair = plan;
+            start_bookmarks(std::move(edit));
+        });
+        manifest_picker_->show();
+        return;
+    }
+    if (action == 0) {
+        if (row.enabled) row.checked = !row.checked;
+        return render_repair(index);
+    }
+    size_t count = 0, replacements = 0;
+    for (auto &item : plan->rows) if (item.checked) {
+        ++count;
+        if (!item.old.matches(item.target.identity) || !item.target.identity.filesystem) ++replacements;
+    }
+    if (!count) { panel.title = tr("Toggle at least one available target", "Zaznacz przynajmniej jeden dostępny cel"); panel.update(); return; }
+    panel.done->on_click();
+    auto message = std::to_string(count) + tr(" selected. ", " zazn. ") + std::to_string(replacements) +
+        tr(" new or unverified identities will lose saved child selections.", " nowych lub niezweryfikowanych lokalizacji utraci zapisane zaznaczenia.");
+    dialog_->present(replacements ? tr("Accept different directory identities?", "Zaakceptować inne tożsamości katalogów?") : tr("Update moved directories?", "Zaktualizować przeniesione katalogi?"),
+                     message, replacements ? tr("Accept and apply", "Akceptuj i zastosuj") : tr("Apply", "Zastosuj"), [this, plan] {
+        if (closing_ || bookmark_edit_ || !reserve_repair(plan->revision))
+            return paste_status(tr("Session busy or changed. Review again with Ctrl+Shift+B.", "Sesja zajęta lub zmieniona. Ponów przez Ctrl+Shift+B."));
+        plan->stage = Repair::Apply;
+        auto edit = std::make_unique<BookmarkEdit>();
+        edit->repair = plan;
+        start_bookmarks(std::move(edit));
+    });
+}
+
+void SzponterWindow::apply_repair(const Session::Location &before, const Session::Location &after) {
+    auto live = location();
+    bool changed = false, reopen = false;
+    for (size_t i = 0; i < before.history.size() && i < live.history.size(); ++i) {
+        auto &old = before.history[i];
+        auto &now = after.history[i];
+        auto &entry = live.history[i];
+        if ((old.path == now.path && old.matches(now.identity)) || entry.path != old.path ||
+            !entry.matches(old.identity)) continue;
+        if (!old.matches(now.identity) || !now.identity.filesystem) entry.selection.clear();
+        static_cast<Session::Directory &>(entry) = now;
+        entry.deferred = false;
+        changed = true;
+        if (i == live.index) reopen = true;
+    }
+    if (!changed) return;
+    if (detached_ || reopen) detached_ = live;
+    else {
+        history_ = live.history;
+        history_index_ = static_cast<int>(live.index);
+    }
+    navigated();
+    if (reopen && !closing_) restore_window(std::move(live), true);
+    update();
+}
 
 void SzponterWindow::show_locations() {
     if (closing_ || request_ || executor_.active() || waiting_ || editing_name()) return;
@@ -5580,7 +5887,160 @@ void SzponterWindow::finish_open() {
     report_open(std::move(job), std::move(preference));
 }
 
-#include "OpenRecovery.inc"
+// The worker owns the outcomes until join. The report retains the whole set,
+// including unchecked failures, across successive selective retries.
+void SzponterWindow::report_open(std::shared_ptr<OpenJob> job, std::string preference) {
+    using State = OpenJob::State;
+    FileOperations::Result report;
+    if (job->compare) {
+        report.detail = job->opened ? tr("Comparison requested", "Zlecono porównanie") : tr("Cannot compare the selected files", "Nie można porównać wybranych plików");
+    } else {
+        size_t delivered = 0, rejected = 0, cancelled = 0;
+        job->report_rows.clear();
+        for (size_t i = 0; i < job->outcomes.size(); ++i) {
+            auto &row = job->outcomes[i];
+            if (row.state == State::Delivered) { ++delivered; continue; }
+            if (row.state == State::Pending) {
+                if (job->cancelled) row.state = State::Cancelled;
+                else row.reject(job->stopped.empty() ? tr("Not launched", "Nie uruchomiono") : job->stopped);
+            }
+            if (row.state == State::Cancelled) ++cancelled;
+            else ++rejected;
+            job->report_rows.push_back(i);
+        }
+        // Grouped execution can append hits out of order. Equal source indices
+        // stay in decoder order, including identical imported coordinates.
+        auto &rows = job->report_rows;
+        std::stable_sort(rows.begin(), rows.end(), [&](size_t a, size_t b) {
+            return job->outcomes[a].original < job->outcomes[b].original;
+        });
+        report.detail = tr("Opened: ", "Otwarto: ") + std::to_string(delivered) + tr(" · failed: ", " · błędy: ") + std::to_string(rejected) +
+                        tr(" · cancelled: ", " · anulowano: ") + std::to_string(cancelled);
+        if (job->step == OpenJob::Step::Save && preference.empty()) report.detail += tr(" · defaults saved", " · zapisano domyślne");
+        if (rows.size() == 1) job->outcomes[rows.front()].marked = true;
+        for (auto index : rows) report.report.push_back(job->outcomes[index].label());
+    }
+    report.report.insert(report.report.end(), job->failures.begin(), job->failures.end());
+    if (!preference.empty()) report.report.push_back(tr("Preferences: ", "Preferencje: ") + preference);
+    paste_status(report.detail + (preference.empty() ? "" : ". " + preference));
+    if (report.report.empty() || editing_name() || dialog_->is_visible() || documents_->is_visible() ||
+        report_->is_visible() || closing_) return;
+    show_report(std::move(report));
+    if (job->compare) return;
+    open_report_ = job;
+    if (job->step == OpenJob::Step::Save && job->result.status == OpenJob::Registry::UpdateStatus::Conflict &&
+        job->result.current.valid()) {
+        report_->undo_confirmed->set_text(tr("Replace default", "Zastąp domyślną"));
+        report_->undo_confirmed->set_visible(true);
+    }
+    if (!job->report_rows.empty()) {
+        report_->toggle_open = [this](size_t line) {
+            if (!open_report_ || line >= open_report_->report_rows.size()) return;
+            auto &row = open_report_->outcomes[open_report_->report_rows[line]];
+            row.marked = !row.marked;
+            report_->lines[line][1] = row.marked ? 'x' : ' ';
+            report_->arrange(report_->bounds());
+            report_->update();
+        };
+        report_->retry->set_text(tr("Retry selected", "Ponów wybrane"));
+        report_->retry->set_visible(true);
+        report_->discard->set_text(tr("Open selected with…", "Otwórz wybrane w…"));
+        report_->discard->set_visible(true);
+        report_->redirect->set_text(tr("Locate current file…", "Znajdź bieżący plik…"));
+        report_->redirect->set_visible(true);
+        report_->summary += tr(" · Enter to mark", " · Enter zaznacza");
+    }
+    report_->arrange(report_->bounds());
+    report_->rows->set_selected(0);
+    update();
+}
+
+void SzponterWindow::retry_open(bool choose) {
+    auto previous = open_report_;
+    if (!previous || closing_ || opening_ || waiting_ || executor_.active() ||
+        (manifest_picker_ && manifest_picker_->is_visible())) return;
+    if (!valid_open(*previous)) {
+        report_->summary = tr("Folder changed. Refresh and select again.", "Katalog zmieniony. Odśwież i wybierz ponownie.");
+        return update();
+    }
+    auto job = std::make_shared<OpenJob>();
+    for (auto index : previous->report_rows) {
+        auto &row = previous->outcomes[index];
+        if (!row.marked || row.state == OpenJob::State::Delivered) continue;
+        row.item = job->items.size();
+        job->active.push_back(index);
+        job->items.push_back(*row.source);
+        auto &item = job->items.back();
+        item.occurrences.reset(); // Never expand a single failed point back to the whole search.
+        item.match_line = row.line;
+        item.match_column = row.column;
+        item.nano_column = row.nano;
+        row.state = OpenJob::State::Pending;
+        row.reason.clear();
+        row.application.clear();
+    }
+    if (job->items.empty()) {
+        report_->summary = tr("Press Enter or double-click to mark records first.", "Najpierw zaznacz wpisy klawiszem Enter lub dwuklikiem.");
+        return update();
+    }
+    job->outcomes = std::move(previous->outcomes);
+    job->position_source = previous->position_source;
+    job->directory = previous->directory;
+    job->cwd = previous->cwd;
+    job->navigation = previous->navigation;
+    job->retrying = true;
+    job->choose = choose;
+    report_->done->on_click();
+    cancel_open();
+    job->id = open_id_;
+    queue_open(std::move(job));
+}
+
+void SzponterWindow::locate_open() {
+    int selected = report_->rows->selected();
+    if (!open_report_ || closing_ || selected < 0 || size_t(selected) >= report_->line_numbers.size() ||
+        (manifest_picker_ && manifest_picker_->is_visible())) return;
+    auto line = report_->line_numbers[selected];
+    if (line >= open_report_->report_rows.size()) return;
+    manifest_picker_ = std::make_shared<FilePicker>(tr("Locate moved document", "Znajdź przeniesiony dokument"), false, "", this);
+    manifest_picker_->set_multiple(true); // on_paths includes both approved versions.
+    std::weak_ptr<OpenJob> owner = open_report_;
+    manifest_picker_->on_paths.connect([this, owner, line](const std::vector<FilePicker::OpenFile> &files) {
+        auto job = owner.lock();
+        if (!job || job != open_report_ || !valid_open(*job)) return;
+        auto reject = [this] {
+            report_->summary = tr("Choose one readable, unlinked document outside Trash.", "Wybierz jeden czytelny dokument bez dowiązań poza koszem.");
+            update();
+        };
+        if (files.size() != 1) return reject();
+        const auto &file = files.front();
+        struct stat st{};
+        char resolved[PATH_MAX];
+        if (!DocumentManifest::valid(file.path) || protected_path(file.path) || !realpath(file.path.c_str(), resolved) ||
+            file.path != resolved || lstat(resolved, &st) || !S_ISREG(st.st_mode) || access(resolved, R_OK) ||
+            !DocumentManifest::current(file)) return reject();
+        auto &row = job->outcomes[job->report_rows[line]];
+        auto name = file.path.substr(file.path.rfind('/') + 1);
+        auto type = file_type(name, st.st_mode);
+        if (type == FileType::DesktopApp || type == FileType::Executable) return reject();
+        FileItem item{name, file.path, type, st.st_mode, size_t(st.st_size)};
+        item.version = file.version;
+        item.parent = file.parent;
+        item.modified = st.st_mtim;
+        item.record = row.source->record;
+        row.source = std::make_shared<FileItem>(std::move(item));
+        row.target.reset();
+        row.relocated = row.marked = true;
+        row.nano = 0;
+        row.application.clear();
+        row.reason = tr("Verify on retry", "Sprawdź przy ponowieniu");
+        report_->lines[line] = row.label();
+        report_->summary = tr("Location selected. Retry to verify and open marked records.", "Wybrano lokalizację. Ponów, aby sprawdzić i otworzyć zaznaczone wpisy.");
+        report_->arrange(report_->bounds());
+        update();
+    });
+    manifest_picker_->show();
+}
 
 void SzponterWindow::show_apps(std::shared_ptr<OpenJob> job) {
     auto &choice = *chooser_;
@@ -5604,7 +6064,153 @@ void SzponterWindow::show_apps(std::shared_ptr<OpenJob> job) {
     update();
 }
 
-#include "TerminalLocations.inc"
+// Keep the reviewed paths independent of
+// the live list: a refresh can reorder or remove rows while the report is open.
+struct SzponterWindow::TerminalPlan {
+    // XdgApp accepts 128 arguments, including argv[0] and --no-restore.
+    static constexpr size_t max_tabs = 126;
+    struct Location {
+        std::string path;
+        file_version_t identity{};
+        file_version_t link{};
+        dev_t device{};
+        ino_t inode{};
+    };
+
+    std::string program = SzpontDesktop::DesktopConfig::load().terminal;
+    bool native = program == "/usr/bin/szponterm" || program == "/bin/szponterm";
+    std::vector<Location> locations; // Include aliases in the final availability check.
+    std::vector<std::string> tabs;
+
+    static std::string display(const std::string &path) {
+        return Utf8::valid(path) && path.find_first_of("\r\n\t%") == path.npos
+            ? path : FileOperations::encode_path(path);
+    }
+
+    std::string check(const SzponterWindow &window, Location &location) const {
+        const char *path = location.path.c_str();
+        char resolved[PATH_MAX];
+        if (!realpath(path, resolved)) return error_text(errno);
+        if (window.protected_path(resolved)) return tr("Location in Trash", "Lokalizacja w Koszu");
+        // Szponterm stores the resolved cwd in a 256-byte buffer.
+        if (native && std::strlen(resolved) > 255) return tr("Path too long for Szponterm", "Zbyt długa ścieżka dla Szponterm");
+        if (access(path, X_OK)) return error_text(errno);
+        file_version_t now{};
+        if (!directory_version(location.path, now)) return error_text(errno);
+        if (!now.filesystem || !now.generation) return tr("Cannot confirm folder identity", "Nie można potwierdzić tożsamości katalogu");
+        file_version_t entry{};
+        if (szpont_lversion(path, &entry)) return error_text(errno);
+        if (location.link.filesystem) {
+            struct stat target{};
+            if (stat(path, &target)) return error_text(errno);
+            if (!same_object(entry, location.link) || target.st_dev != location.device ||
+                target.st_ino != location.inode) return tr("Link or target changed", "Zmienione dowiązanie lub cel");
+            // The scan records the link itself. Pin the followed directory at preview time.
+            if (!location.identity.filesystem) location.identity = now;
+        } else if (!same_object(entry, now)) return tr("Folder replaced by link", "Katalog zastąpiono dowiązaniem");
+        if (!same_object(location.identity, now)) return tr("Folder replaced", "Podmieniony katalog");
+        return {};
+    }
+};
+
+void SzponterWindow::open_terminal(bool selection) {
+    if (!current_directory()) return unavailable();
+    error_.clear();
+    auto plan = std::make_shared<TerminalPlan>();
+    if (!selection) {
+        plan->tabs.push_back(current_path_);
+        return launch_terminal(std::move(plan));
+    }
+    if (closing_ || request_ || editing_name() || executor_.active() || waiting_ || report_->is_visible()) return;
+    if (in_trash()) return paste_status(tr("Restore items from Trash first.", "Najpierw przywróć elementy z Kosza."));
+    if (selected_.empty()) return paste_status(tr("Select folders or documents.", "Zaznacz katalogi lub dokumenty."));
+
+    FileOperations::Result preview;
+    std::map<std::string, file_version_t> parents;
+    std::set<std::tuple<uint64_t, uint64_t, uint64_t>> identities;
+    bool failed = false;
+    auto fail = [&](const std::string &path, const std::string &reason) {
+        failed = true;
+        preview.report.push_back(reason + ": " + TerminalPlan::display(path));
+    };
+    size_t found = 0;
+    for (auto row : visible_) {
+        const auto &item = files_[row];
+        auto it = selected_.find(item.row_key());
+        if (it == selected_.end()) continue;
+        ++found;
+        if (!same_object(it->second, item.version) || !still_present(item) || item.broken_symlink ||
+            (item.type != FileType::Directory && !S_ISREG(item.mode))) {
+            fail(item.full_path, tr("Unavailable, replaced or unsupported item", "Niedostępny, podmieniony lub nieobsługiwany element"));
+            continue;
+        }
+        TerminalPlan::Location location;
+        if (item.type == FileType::Directory) {
+            location.path = item.full_path;
+            if (item.is_symlink) {
+                location.link = item.version;
+                location.device = item.target_device;
+                location.inode = item.target_inode;
+            } else location.identity = item.version;
+        } else {
+            location.path = DocumentManifest::folder(item.full_path);
+            location.identity = item.parent;
+            auto [parent, inserted] = parents.emplace(location.path, item.parent);
+            if (!inserted) {
+                if (!same_object(parent->second, item.parent)) fail(location.path, tr("Folder replaced", "Podmieniony katalog"));
+                continue;
+            }
+        }
+        auto problem = plan->check(*this, location);
+        if (!problem.empty()) {
+            fail(location.path, problem);
+            continue;
+        }
+        const auto &id = location.identity;
+        if (identities.emplace(id.filesystem, id.inode, id.generation).second) {
+            if (plan->tabs.size() == TerminalPlan::max_tabs)
+                return paste_status(tr("Too many locations — select up to ", "Za dużo lokalizacji — wybierz maksymalnie ") + std::to_string(TerminalPlan::max_tabs));
+            plan->tabs.push_back(location.path);
+            preview.report.push_back(std::to_string(plan->tabs.size()) + ". " + TerminalPlan::display(location.path));
+        }
+        plan->locations.push_back(std::move(location));
+    }
+    if (found != selected_.size()) return paste_status(tr("Selection changed. Select items again.", "Zaznaczenie uległo zmianie. Zaznacz elementy ponownie."));
+    const bool unsupported = !plan->native && plan->tabs.size() > 1;
+    if (failed) preview.detail = tr("Cannot open set — check locations", "Nie można otworzyć zestawu — sprawdź lokalizacje");
+    else if (unsupported)
+        preview.detail = tr("Multiple tabs require Szponterm. Select one location.", "Wiele kart wymaga Szponterm. Wybierz jedną lokalizację.");
+    else preview.detail = plan->native ? tr("Szponterm — tabs: ", "Szponterm — liczba kart: ") + std::to_string(plan->tabs.size())
+                                       : "Terminal: " + TerminalPlan::display(plan->program);
+    show_report(std::move(preview), {});
+    if (failed || unsupported) return;
+    terminal_plan_ = std::move(plan);
+    report_->done->set_text(tr("Cancel", "Anuluj"));
+    report_->retry->set_text(tr("Open", "Otwórz"));
+    report_->retry->set_visible(true);
+}
+
+void SzponterWindow::launch_terminal(std::shared_ptr<TerminalPlan> plan) {
+    if (closing_ || plan->tabs.empty()) return;
+    FileOperations::Result failures;
+    for (auto &location : plan->locations) {
+        auto problem = plan->check(*this, location);
+        if (!problem.empty()) failures.report.push_back(problem + ": " + TerminalPlan::display(location.path));
+    }
+    if (!failures.report.empty()) {
+        failures.detail = tr("Terminal not launched — locations changed after preview", "Nie uruchomiono terminala — lokalizacje zmieniły się po podglądzie");
+        return show_report(std::move(failures), {});
+    }
+    std::vector<std::string> args{plan->program};
+    if (plan->native) {
+        args.push_back("--no-restore");
+        for (const auto &path : plan->tabs) args.push_back("--working-directory=" + path);
+    }
+    if (SzpontDesktop::XdgApp::launch_command(std::move(args), plan->tabs.front()) < 0) {
+        error_ = std::string(tr("Could not launch terminal: ", "Nie można uruchomić terminala: ")) + error_text(errno);
+        update();
+    }
+}
 
 void SzponterWindow::toggle_hidden() {
     if (collection_) return;

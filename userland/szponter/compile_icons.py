@@ -5,7 +5,11 @@ import sys
 import xml.etree.ElementTree as ET
 
 namespace = '{http://www.w3.org/2000/svg}'
-print('namespace icons {')
+print('''#pragma once
+
+namespace Szponter {
+struct Segment { float x, y, end_x, end_y; };
+namespace icons {''')
 for source in sorted(Path(sys.argv[1]).glob('*.svg')):
     svg = ET.parse(source).getroot()
     if svg.tag != namespace + 'svg' or svg.attrib != {
@@ -13,7 +17,7 @@ for source in sorted(Path(sys.argv[1]).glob('*.svg')):
         'stroke-width': '1.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round'
     } or not len(svg):
         raise ValueError(f'{source}: unsupported SVG style or viewport')
-    print(f'constexpr Segment {source.stem}[] = {{')
+    print(f'inline constexpr Segment {source.stem}[] = {{')
     for path in svg:
         if path.tag != namespace + 'path' or set(path.attrib) != {'d'} or len(path):
             raise ValueError(f'{source}: expected a plain path')
@@ -29,4 +33,5 @@ for source in sorted(Path(sys.argv[1]).glob('*.svg')):
             for i in range(0, len(coords) - 2, 2):
                 print('    {' + ', '.join(coords[i:i + 4]) + '},')
     print('};')
-print('}')
+print('} // namespace icons')
+print('} // namespace Szponter')

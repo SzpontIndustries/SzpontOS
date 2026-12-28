@@ -5,6 +5,7 @@
  */
 
 #include <drivers/pty.h>
+#include "../../../libc/src/wchar/unicode_tables.h"
 #include <drivers/rtc.h>
 #include <drivers/tty.h>
 #include <fs/devfs.h>
@@ -394,10 +395,6 @@ static void pty_recheck_writers(pty_pair_t *pty) {
 }
 
 /* Share wcwidth's generated, freestanding data. Low bits encode width + 1. */
-struct unicode_range { uint32_t last; uint16_t flags, mapping; };
-struct case_delta { int upper, lower; };
-#include "../../../libc/src/wchar/unicode.inc"
-
 static unsigned pty_cell_width(uint32_t cp) {
     if (cp < 128) return 1;
     size_t lo = 0, hi = sizeof(unicode_ranges) / sizeof(unicode_ranges[0]) - 1;

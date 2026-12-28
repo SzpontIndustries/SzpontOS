@@ -33,10 +33,10 @@ endif
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@
 
-$(BUILD_OBJ_DIR)/ToolbarIcons.inc: compile_icons.py $(sort $(wildcard icons/*.svg)) Makefile | $(BUILD_OBJ_DIR)
+$(BUILD_OBJ_DIR)/ToolbarIcons.hpp: compile_icons.py $(sort $(wildcard icons/*.svg)) Makefile | $(BUILD_OBJ_DIR)
 	@python3 compile_icons.py icons > $@.tmp && mv $@.tmp $@
 
-$(BUILD_OBJ_DIR)/SzponterWindow.o: $(BUILD_OBJ_DIR)/ToolbarIcons.inc
+$(BUILD_OBJ_DIR)/SzponterWindow.o: $(BUILD_OBJ_DIR)/ToolbarIcons.hpp
 
 $(BUILD_OBJ_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
 	@mkdir -p $(BUILD_OBJ_DIR)
