@@ -478,7 +478,8 @@ public:
         refresh();
         set_visible(true);
         window()->set_focus_scope(this);
-        keep->set_focus();
+        if (job_->merge_requested && merge->is_enabled()) merge->set_focus();
+        else keep->set_focus();
         update();
     }
 
@@ -901,6 +902,7 @@ class EditorWindow final : public SzpontUI::Window {
 public:
     EditorWindow() : Window({ui_px(707), ui_px(492)}, "Text Editor") {}
     Editor *editor{nullptr};
+    std::function<void()> review_disk;
     void focus_ready();
     bool closed{false};
 protected:
@@ -1029,6 +1031,127 @@ public:
     }
 };
 
+class DiskReview final : public Widget {
+public:
+    enum Action { Skip, Reload, Keep, Compare, Merge, Copy };
+    struct Row {
+        unsigned long owner, generation, revision, watch;
+        std::shared_ptr<const Document> base;
+        Inspection disk;
+        bool dirty, kept;
+        Action action{Skip};
+        std::optional<FilePicker::SaveTarget> target{};
+        bool matches(const Row &other) const {
+            return owner == other.owner && generation == other.generation && revision == other.revision &&
+                   watch == other.watch && base == other.base && disk == other.disk && dirty == other.dirty;
+        }
+        bool allows(Action a) const {
+            if (a == Skip) return true;
+            if (base->preview || disk.change == DiskChange::Unchanged) return false;
+            if (a == Copy) return true;
+            if (base->unresolved || base->sync_pending) return false;
+            if (a == Keep) return true;
+            if (!disk.version.filesystem) return false;
+            return a != Reload || (!dirty && (disk.change == DiskChange::Contents || disk.change == DiskChange::Metadata));
+        }
+    };
+    std::vector<Row> rows;
+    std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> apply{std::make_shared<Button>("Apply choices")}, cancel{std::make_shared<Button>("Cancel")};
+    std::shared_ptr<FilePicker> picker;
+    bool picking() const { return picker && picker->is_visible(); }
+
+    DiskReview() : Widget("DiskReview") {
+        add_child(list);
+        for (auto a : {Reload, Keep, Compare, Merge, Copy, Skip}) {
+            auto button = std::make_shared<Button>(label(a));
+            add_child(button);
+            buttons.push_back(button);
+            button->on_click.connect([this, a]() { choose(a); });
+        }
+        add_child(apply);
+        add_child(cancel);
+        list->on_selected.connect([this](int i) { controls(i); });
+        set_visible(false);
+    }
+    void refresh() {
+        int i = list->selected();
+        std::vector<ListEntry> entries;
+        bool any = false;
+        for (auto &r : rows) {
+            std::string title = r.base->preview ? "Preview" : r.base->unresolved ? "Save pending" :
+                                r.dirty ? "Modified" : "Clean";
+            title += " · ";
+            switch (r.disk.change) {
+            case DiskChange::Unchanged: title += "Unchanged"; break;
+            case DiskChange::Contents: title += "Contents changed"; break;
+            case DiskChange::Metadata: title += "Metadata changed"; break;
+            case DiskChange::Replaced: title += "Replaced"; break;
+            case DiskChange::Deleted: title += "Deleted or moved"; break;
+            case DiskChange::Folder: title += "Folder changed"; break;
+            case DiskChange::Unavailable: title += "Unavailable"; break;
+            }
+            if (r.kept) title += " · Local kept";
+            if (r.action != Skip) { title += " → "; title += label(r.action); any = true; }
+            auto path = display_path(r.base->path);
+            if (r.target) path += " → " + display_path(r.target->path);
+            entries.push_back({title, path, ":file"});
+        }
+        apply->set_enabled(any);
+        list->set_entries(std::move(entries), true);
+        if (i < 0 || size_t(i) >= rows.size()) i = 0;
+        if (!rows.empty()) list->restore_selection(i);
+        controls(i);
+        update();
+    }
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int h = ThemeManager::instance().control_height(), gap = ui_px(5), w = (width() - gap * 5) / 4;
+        int y = height() - 2 * (h + gap);
+        list->set_bounds({gap, h, width() - 2 * gap, std::max(1, y - h - gap)});
+        for (int i = 0; i < 8; ++i) {
+            auto b = i == 7 ? cancel : i == 6 ? apply : buttons[i];
+            b->set_bounds({gap + i % 4 * (w + gap), y + i / 4 * (h + gap), w, h});
+        }
+    }
+    void on_paint(Painter &p) override {
+        auto &theme = current_theme();
+        p.fill_rect({0, 0, width(), height()}, theme.surface());
+        p.draw_text({ui_px(6), 0, width(), ThemeManager::instance().control_height()},
+                    rows.empty() ? "Disk changes · No named documents" :
+                    "Disk changes · Reload clean files only · Merge non-overlapping edits, review conflicts",
+                    theme.default_font(), theme.text_primary());
+    }
+private:
+    std::vector<std::shared_ptr<Button>> buttons;
+    static const char *label(Action a) {
+        static const char *names[] = {"Skip", "Reload", "Keep local", "Compare", "Merge", "Save copy…"};
+        return names[a];
+    }
+    void controls(int i) {
+        for (size_t n = 0; n < buttons.size(); ++n)
+            buttons[n]->set_enabled(size_t(i) < rows.size() && rows[i].allows(Action((n + 1) % 6)));
+    }
+    void choose(Action a) {
+        size_t i = list->selected();
+        if (picking() || i >= rows.size() || !rows[i].allows(a)) return;
+        auto &r = rows[i];
+        if (a == Copy) {
+            picker = std::make_shared<FilePicker>("Save independent copy under a new name", true, "", window());
+            picker->on_save().connect([this, i, expected = r](const FilePicker::SaveTarget &target) {
+                if (i >= rows.size() || !rows[i].matches(expected)) return;
+                rows[i].target = target;
+                rows[i].action = Copy;
+                refresh();
+            });
+            return picker->show();
+        }
+        r.action = a;
+        r.target.reset();
+        refresh();
+    }
+};
+
 class EditorTabs final : public Widget {
 public:
     EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budget);
@@ -1081,11 +1204,19 @@ public:
     void closing_tab(unsigned long owner);
     bool bind_save(FileJob &job);
     bool reviewing_batch() const { return batch_review_->is_visible(); }
+    bool reviewing_disk() const { return disk_->is_visible(); }
+    void show_disk();
+    void refresh_disk();
     void save_result(const FileJob &job);
     void autosave_result(const FileJob &job, const std::shared_ptr<const Document> &successor);
     void arrange(Rect bounds) override;
     DocumentIO io_;
 private:
+    std::shared_ptr<Button> disk_button_{std::make_shared<Button>("Disk (Ctrl+F7)")};
+    std::shared_ptr<DiskReview> disk_{std::make_shared<DiskReview>()};
+    std::deque<DiskReview::Row> comparisons_;
+    DiskReview::Row disk_row(const Editor &tab) const;
+    void finish_disk(bool apply);
     std::shared_ptr<Button> clipboard_button_{std::make_shared<Button>("Open clipboard…")};
     std::shared_ptr<ClipboardPanel> clipboard_{std::make_shared<ClipboardPanel>()};
     std::shared_ptr<ClipboardScan> clipboard_scan_;
@@ -1330,21 +1461,7 @@ public:
         });
         review_->reload->on_click.connect([this]() { resolve(false); });
         review_->overwrite->on_click.connect([this]() { resolve(true); });
-        review_->merge->on_click.connect([this]() {
-            auto item = end_review();
-            if (!current(*item)) return status("Buffer changed. Compare again (F7).", true);
-            ++generation_;
-            auto job = request(Operation::Merge);
-            job->review = conflict_;
-            if (document_->recovered) recovery_review_ = generation_;
-            job->watch_serial = watch_serial_;
-            job->path = item->path;
-            job->reviewed = std::make_unique<Document>(std::move(item->document));
-            job->buffer = std::move(item->buffer);
-            job->fragments = std::move(item->fragments);
-            status("Verifying merge…");
-            io_.submit(std::move(job));
-        });
+        review_->merge->on_click.connect([this]() { merge_review(*end_review()); });
         query_->set_placeholder("Find");
         replacement_->set_placeholder("Replace with");
         search_visible(false);
@@ -1688,6 +1805,8 @@ public:
         review_->observe(current);
         if (current == observed_) return;
         observed_ = current;
+        kept_version_.reset();
+        tabs_.refresh_disk();
         if (current.change != DiskChange::Unchanged) {
             cancel_autosave();
             autosave_paused_ = true;
@@ -1725,6 +1844,7 @@ public:
 
     void shortcut(KeyEvent &event) {
         const auto key = event.keysym();
+        if (tabs_.reviewing_disk()) return;
         if (cleanup_panel_->is_visible()) {
             if (key == XK_Escape) { finish_cleanup(false); event.accept(); }
             return;
@@ -2032,6 +2152,7 @@ private:
         history_.observe(buffer_);
         ++revision_;
         tabs_.invalidate_source(id_);
+        tabs_.refresh_disk();
         reconcile_format();
         refresh_format();
         selection_->set_accent(text_->selection_limited());
@@ -2123,7 +2244,7 @@ private:
     }
 
     bool modal() const {
-        return tabs_.reviewing_clipboard() || tabs_.repairing() || tabs_.reviewing_batch() || tabs_.collecting() || cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
+        return tabs_.reviewing_disk() || tabs_.reviewing_clipboard() || tabs_.repairing() || tabs_.reviewing_batch() || tabs_.collecting() || cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
                dialog_->is_visible() || (picker_ && picker_->is_visible());
     }
 
@@ -2293,11 +2414,62 @@ private:
         else dialog_->present(title, message, action, apply);
     }
 
+    void adopt_disk(Document next, Buffer buffer) {
+        auto view = text_->view_state();
+        auto line = text_->line(), column = text_->column();
+        if (buffer_.text != buffer.text) {
+            for (auto *offset : {&view.anchor, &view.cursor, &view.top}) {
+                auto mark = Bookmark::capture(buffer_.text, *offset);
+                if (auto moved = mark.locate(buffer.text, false)) *offset = *moved;
+                else *offset = Utf8::grapheme_ceil(buffer.text, std::min(*offset, buffer.text.size()));
+            }
+        }
+        ++generation_;
+        conflict_.reset();
+        document_ = std::make_shared<Document>(std::move(next));
+        monitor_document();
+        autosave_paused_ = document_->dirty(buffer);
+        cancel_recovery();
+        replace_buffer(std::move(buffer));
+        if (!text_->restore_view(view)) text_->set_cursor(line, column);
+        if (dirty()) {
+            cancel_recovery();
+            publish();
+        }
+        tabs_.checkpoint();
+    }
+
     void complete(std::unique_ptr<FileJob> job) {
         if (interactive_ && interactive_->first == job->generation && interactive_->second == job->op)
             interactive_.reset();
         if ((job->op == Operation::Compare || job->op == Operation::Merge) && job->generation == recovery_review_)
             recovery_review_ = 0;
+        if (job->external && job->op != Operation::Save) {
+            if (!current(*job) || closing_ || saving_ || modal() || !job->error.empty() ||
+                (watch_id_ >= 0 && !tabs_.drain_events()) || job->watch_serial != watch_serial_ ||
+                !(observed_ == *job->external) || !(document_->inspect() == *job->external) ||
+                (job->op != Operation::Inspect && job->document.inspect().change != DiskChange::Unchanged)) {
+                check_disk();
+                return status(job->error.empty() ? "Review expired. Buffer kept (Ctrl+F7)." : job->error, true);
+            }
+            if (job->op == Operation::Inspect) {
+                kept_local_ = true;
+                kept_version_ = observed_;
+                cancel_autosave();
+                autosave_paused_ = true;
+                title();
+                publish();
+                return status("Local version kept as a draft. Original unchanged.");
+            }
+            if (job->op == Operation::Reload) {
+                // A reviewed reload has a separate, explicit confirmation.
+                if (!job->reviewed && (dirty() || !document_->same_identity(job->document)))
+                    return status("Reload skipped. Buffer kept.", true);
+                auto next = job->document.baseline;
+                adopt_disk(std::move(job->document), std::move(next));
+                return status("Reloaded — " + buffer_.format() + " · Ctrl+Z to undo");
+            }
+        }
         // A background result must never install a focus scope over another tab.
         if (!is_visible() && current(*job) &&
             (job->preview_encoding || job->op == Operation::EditRange || job->op == Operation::Compare || job->op == Operation::CompareDocument ||
@@ -2503,17 +2675,7 @@ private:
                 check_disk();
                 return status("Disk changed during merge. Review again (F7).", true);
             }
-            ++generation_;
-            conflict_.reset();
-            document_ = std::make_shared<Document>(std::move(job->document));
-            monitor_document();
-            autosave_paused_ = true; // The user still has to approve the merged buffer.
-            cancel_recovery();
-            replace_buffer(std::move(job->buffer));
-            if (dirty()) {
-                cancel_recovery();
-                publish();
-            }
+            adopt_disk(std::move(job->document), std::move(job->buffer));
             status(dirty() ? "Merged. Save to publish changes." : "Merged. Buffer matches disk.");
             break;
         case Operation::CompareDocument:
@@ -2537,6 +2699,10 @@ private:
                 return status(job->error, true);
             }
             inspected(job->inspection);
+            if (job->merge_requested && job->inspection.change != DiskChange::Replaced &&
+                job->overwrite_blocked.empty() && std::all_of(job->fragments.begin(), job->fragments.end(),
+                    [](const auto &part) { return part.resolution == Resolution::Automatic; }))
+                return merge_review(*job);
             if (job->review && job->overwrite_blocked.empty()) review_->checkpoint(job->review);
             review_->present(std::move(job));
             break;
@@ -2555,9 +2721,9 @@ private:
                     check_disk();
                     break;
                 }
-                auto line = text_->line(), column = text_->column();
-                opened(*job);
-                text_->set_cursor(line, column);
+                auto next = job->document.baseline;
+                adopt_disk(std::move(job->document), std::move(next));
+                status("Reloaded after nano — Ctrl+Z to undo");
                 break;
             }
             if (current(*job) && !modal()) {
@@ -2681,10 +2847,12 @@ private:
     // and the recovery lease belong to this live tab, not its pathname.
     void adopt_move(std::shared_ptr<Document> next, Inspection change, unsigned long requested, bool history) {
         auto old = document_;
+        bool kept = kept_local_;
         if (old->preview) cancel_page();
         tabs_.invalidate_source(id_);
         document_ = std::move(next);
         monitor_document();
+        kept_local_ = kept;
         cancel_recovery();
         if (dirty()) publish();
         title();
@@ -2772,7 +2940,7 @@ private:
         tabs_.drain_profile(*this);
     }
 
-    bool dirty() const { return conflict_ || document_->dirty(buffer_); }
+    bool dirty() const { return kept_local_ || conflict_ || document_->dirty(buffer_); }
 
     void notice(std::string message, bool reviewable = true) {
         const bool missing = observed_.change == DiskChange::Deleted || observed_.change == DiskChange::Replaced ||
@@ -2872,6 +3040,8 @@ private:
         lost_folder_.clear();
         folder_cookie_ = 0;
         observed_ = {};
+        kept_local_ = false;
+        kept_version_.reset();
         if (!notice_.empty()) notice({});
         const auto &path = document_->path;
         if (path.empty()) {
@@ -2974,7 +3144,7 @@ private:
             !is_visible() || modal() || interactive_ || deferred_ || batch_timer_ || !tabs_.autosave_ready() ||
             document_->unresolved || document_->sync_pending) return;
         nano_watch_->handled = observed_;
-        if (dirty()) return compare({}, true);
+        if (dirty() || observed_.change == DiskChange::Replaced) return compare({}, true);
         ++generation_;
         auto job = request(Operation::Reload);
         job->nano = true;
@@ -3158,7 +3328,7 @@ private:
         status("Changes applied. Ctrl+Z to undo.");
     }
 
-    void compare(std::unique_ptr<Document> expected = {}, bool nano = false) {
+    void compare(std::unique_ptr<Document> expected = {}, bool nano = false, const DiskReview::Row *row = nullptr) {
         if (saving_ || closing_ || modal() || document_->path.empty()) return;
         if (document_->unresolved) return pending_notice();
         go_error_.clear();
@@ -3166,6 +3336,12 @@ private:
         auto job = request(Operation::Compare);
         job->review = conflict_;
         job->nano = nano;
+        if (row) {
+            job->external = row->disk;
+            job->watch_serial = row->watch;
+            job->merge_requested = row->action == DiskReview::Merge;
+            job->picked = FilePicker::OpenFile{document_->path, row->disk.version, document_->parent};
+        }
         if (nano) job->picked = FilePicker::OpenFile{document_->path, observed_.version, document_->parent};
         if (document_->recovered) recovery_review_ = generation_;
         job->reviewed = std::move(expected);
@@ -3184,6 +3360,22 @@ private:
         return job;
     }
 
+    void merge_review(FileJob &item) {
+        if (!current(item)) return status("Buffer changed. Compare again (F7).", true);
+        ++generation_;
+        auto job = request(Operation::Merge);
+        job->review = item.review;
+        job->external = item.external;
+        if (document_->recovered) recovery_review_ = generation_;
+        job->watch_serial = item.external ? item.watch_serial : watch_serial_;
+        job->path = item.path;
+        job->reviewed = std::make_unique<Document>(std::move(item.document));
+        job->buffer = std::move(item.buffer);
+        job->fragments = std::move(item.fragments);
+        status("Verifying merge…");
+        io_.submit(std::move(job));
+    }
+
     void resolve(bool overwrite) {
         auto item = end_review();
         const bool split = overwrite && item->offer_split;
@@ -3197,6 +3389,10 @@ private:
                 ++generation_;
                 auto job = request(overwrite ? Operation::Save : Operation::Reload);
                 job->path = item->path;
+                if (!overwrite) {
+                    job->external = item->external;
+                    job->watch_serial = item->watch_serial;
+                }
                 job->reviewed = std::make_unique<Document>(std::move(item->document));
                 if (overwrite) {
                     job->split_link = split;
@@ -3483,7 +3679,8 @@ private:
     }
 
     void save_to(const std::string &destination, Transition after, bool copy = false,
-                 const FilePicker::SaveTarget *selection = nullptr, bool automatic = false, bool prepared = false) {
+                 const FilePicker::SaveTarget *selection = nullptr, bool automatic = false, bool prepared = false,
+                 std::optional<Inspection> external = {}) {
         ++generation_;
         auto job = request(Operation::Save);
         if (after == Transition::Batch && !tabs_.bind_save(*job))
@@ -3492,6 +3689,8 @@ private:
         if (selection) job->selection = *selection;
         job->buffer = prepared ? document_->unresolved->submitted : buffer_;
         job->copy = copy;
+        job->external = external;
+        if (external && copy) job->rescue = true;
         job->nano = after == Transition::Nano;
         job->automatic = automatic;
         cancel_autosave();
@@ -3977,6 +4176,8 @@ private:
     bool saving_{false}, may_confirm_{false}, awaiting_replace_{false}, closing_{false};
     std::shared_ptr<RecoveryStore> recovery_{std::make_shared<RecoveryStore>()};
     Inspection observed_;
+    bool kept_local_{};
+    std::optional<Inspection> kept_version_;
     std::string notice_, parent_, filename_;
     int watch_id_{-1}, move_watch_{-1};
     struct FolderWatch { std::string path; file_version_t id; int wd; };
@@ -3998,6 +4199,82 @@ private:
     const char *autosave_state_{"idle"};
     std::optional<std::pair<unsigned long, Operation>> interactive_;
 };
+
+DiskReview::Row EditorTabs::disk_row(const Editor &tab) const {
+    return {tab.id_, tab.generation_, tab.revision_, tab.watch_serial_, tab.document_, tab.observed_,
+            tab.dirty(), bool(tab.kept_version_)};
+}
+
+void EditorTabs::refresh_disk() {
+    if (!reviewing_disk()) return;
+    bool changed = false;
+    for (auto &row : disk_->rows) {
+        auto *tab = source(row.owner);
+        if (!tab) continue;
+        auto now = disk_row(*tab);
+        if (row.matches(now)) continue;
+        row = std::move(now);
+        changed = true;
+    }
+    if (changed) disk_->refresh();
+}
+
+void EditorTabs::show_disk() {
+    if (!ready_for_file_list() || !comparisons_.empty()) return;
+    if (watch_fd_ >= 0) drain_events();
+    for (auto &tab : tabs_) {
+        if (tab->document_->path.empty()) continue;
+        disk_->rows.push_back(disk_row(*tab));
+        tab->check_disk();
+    }
+    add_child(disk_);
+    disk_->set_visible(true);
+    arrange(bounds());
+    window_.set_focus_scope(disk_.get());
+    disk_->refresh();
+    disk_->list->set_focus();
+}
+
+void EditorTabs::finish_disk(bool apply) {
+    if (!reviewing_disk() || disk_->picking()) return;
+    window_.set_focus_scope(nullptr);
+    disk_->set_visible(false);
+    remove_child(disk_);
+    window_.editor->focus_editor();
+    auto rows = std::exchange(disk_->rows, {});
+    if (!apply) return retry_dispatch();
+    if (watch_fd_ >= 0) drain_events();
+    for (auto &row : rows) {
+        if (row.action == DiskReview::Skip) continue;
+        auto *tab = source(row.owner);
+        if (!tab) continue;
+        if (!row.matches(disk_row(*tab)) || !row.allows(row.action) || tab->saving_ || tab->closing_) {
+            tab->status("Review expired. Buffer kept (Ctrl+F7).", true);
+            continue;
+        }
+        if (row.action == DiskReview::Compare || row.action == DiskReview::Merge) {
+            comparisons_.push_back(std::move(row));
+            continue;
+        }
+        if (row.action == DiskReview::Copy) {
+            if (!row.target || row.target->version || std::any_of(tabs_.begin(), tabs_.end(), [&](const auto &other) {
+                    return other->document_->path == row.target->path;
+                })) tab->status("Choose a new copy name outside the open documents.", true);
+            else tab->save_to(row.target->path, Editor::Transition::Idle, true, &*row.target, false, false, row.disk);
+            continue;
+        }
+        ++tab->generation_;
+        auto job = tab->request(row.action == DiskReview::Keep ? Operation::Inspect : Operation::Reload);
+        job->external = row.disk;
+        job->watch_serial = row.watch;
+        job->path = row.base->path;
+        if (job->op == Operation::Reload)
+            job->picked = FilePicker::OpenFile{job->path, row.disk.version, row.base->parent};
+        tab->status("Checking disk version…");
+        io_.submit(std::move(job));
+    }
+    dispatch();
+}
 
 void EditorTabs::toggle_bookmark() {
     if (blocked()) return;
@@ -4280,7 +4557,11 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
         job->relocations = repair_->items;
         io_.submit(std::move(job));
     });
-    for (auto button : {previous_, next_, close_, save_all_, export_tabs_, clipboard_button_, skip_, stop_}) add_child(button);
+    for (auto button : {previous_, next_, close_, save_all_, export_tabs_, clipboard_button_, disk_button_, skip_, stop_}) add_child(button);
+    window_.review_disk = [this]() { show_disk(); };
+    disk_button_->on_click.connect(window_.review_disk);
+    disk_->cancel->on_click.connect([this]() { finish_disk(false); });
+    disk_->apply->on_click.connect([this]() { finish_disk(true); });
     clipboard_button_->on_click.connect([this]() { open_clipboard(); });
     clipboard_->cancel->on_click.connect([this]() { close_clipboard(false); });
     clipboard_->open->on_click.connect([this]() { close_clipboard(true); });
@@ -4650,6 +4931,11 @@ void EditorTabs::review_profile(bool closing) {
 }
 
 bool EditorTabs::shortcut(XKeyEvent key) {
+    if (reviewing_disk()) {
+        if (XLookupKeysym(&key, 0) != XK_Escape) return false;
+        finish_disk(false);
+        return true;
+    }
     if (reviewing_clipboard()) {
         if (XLookupKeysym(&key, 0) != XK_Escape) return false;
         close_clipboard(false);
@@ -4899,6 +5185,7 @@ void EditorTabs::shutdown() {
     if (!tabs_.empty()) checkpoint();
     window_.set_file_drop_handler({});
     window_.set_close_guard({});
+    window_.review_disk = {};
     window_.editor = nullptr;
     if (retry_) Application::instance()->cancel_timer(retry_);
     Application::instance()->unwatch_fd(io_.fd());
@@ -5049,9 +5336,14 @@ void EditorTabs::arrange(Rect bounds) {
     Widget::arrange(bounds);
     if (tabs_.empty()) return;
     const int row = ThemeManager::instance().control_height(), gap = ui_px(4);
-    const int action = ui_px(batch_ == Batch::Idle ? 178 : 96);
+    const bool compact = width() < ui_px(830);
+    const int action = ui_px(batch_ == Batch::Idle ? (compact ? 76 : 178) : 96);
+    const int disk_width = ui_px(compact ? 64 : 120);
+    if (batch_ == Batch::Idle) save_all_->set_text(compact ? "Save All" : "Save All (Ctrl+Alt+S)");
+    disk_button_->set_text(compact ? "Disk…" : "Disk (Ctrl+F7)");
+    disk_button_->set_visible(batch_ == Batch::Idle);
     const int extra = ui_px(58) + gap;
-    const int list_action = export_tabs_->is_visible() ? ui_px(110 + 144) + 2 * gap : 0;
+    const int list_action = export_tabs_->is_visible() ? ui_px(110 + 144) + disk_width + 3 * gap : 0;
     const int controls = action + gap + list_action + (skip_->is_visible() ? extra : 0) + (stop_->is_visible() ? extra : 0);
     const int space = std::max(1, width() - 2 * row - ui_px(68) - 4 * gap - controls);
     const size_t count = std::min(tabs_.size(), size_t(std::max(1, space / ui_px(128))));
@@ -5064,6 +5356,7 @@ void EditorTabs::arrange(Rect bounds) {
     if (list_action) {
         export_tabs_->set_bounds({x, gap, ui_px(110), row});
         clipboard_button_->set_bounds({x + ui_px(110) + gap, gap, ui_px(144), row});
+        disk_button_->set_bounds({x + ui_px(254) + 2 * gap, gap, disk_width, row});
     }
     x += list_action;
     for (auto button : {skip_, stop_}) {
@@ -5099,6 +5392,7 @@ void EditorTabs::arrange(Rect bounds) {
     if (collecting()) collection_->arrange({0, 0, width(), height()});
     if (reviewing_clipboard()) clipboard_->arrange({0, 0, width(), height()});
     if (reviewing_batch()) batch_review_->arrange({0, 0, width(), height()});
+    if (reviewing_disk()) disk_->arrange({0, 0, width(), height()});
     if (repairing()) repair_->arrange({0, 0, width(), height()});
 }
 
@@ -6202,6 +6496,18 @@ bool EditorTabs::route_positions(const FileJob &job) {
 
 void EditorTabs::dispatch() {
     advance_saves();
+    if (reviewing_disk()) return;
+    while (batch_ == Batch::Idle && !comparisons_.empty()) {
+        if (blocked() || window_.editor->saving_ || (window_.editor->interactive_ &&
+            window_.editor->interactive_->first == window_.editor->generation_)) return retry_dispatch();
+        auto row = std::move(comparisons_.front());
+        comparisons_.pop_front();
+        auto *tab = source(row.owner);
+        if (!tab || !row.matches(disk_row(*tab)) || tab->closing_ || tab->saving_) continue;
+        for (size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i].get() == tab) activate(i, false);
+        tab->compare({}, false, &row);
+        return retry_dispatch();
+    }
     if (reviewing_batch() || (restoring_ && batch_ != Batch::Idle)) return;
     while (batch_ == Batch::Idle && !batch_conflicts_.empty()) {
         if (blocked() || window_.editor->saving_) return retry_dispatch();
@@ -6539,6 +6845,11 @@ void EditorWindow::focus_ready() {
 }
 
 void EditorWindow::on_key_down(KeyEvent &event) {
+    if (review_disk && event.keysym() == XK_F7 && event.modifiers().ctrl) {
+        review_disk();
+        event.accept();
+        return;
+    }
     if (editor) editor->shortcut(event);
 }
 

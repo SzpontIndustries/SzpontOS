@@ -520,6 +520,8 @@ struct FileJob {
     std::string overwrite_blocked;
     bool offer_split{}, split_link{};
     Inspection inspection;
+    std::optional<Inspection> external; // Exact observation approved in the disk changes panel.
+    bool merge_requested{};
     StoreResult result{StoreResult::Rejected};
     std::unique_ptr<Recovery> snapshot;
     std::string recovery_error;

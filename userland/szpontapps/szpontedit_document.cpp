@@ -5436,6 +5436,10 @@ void move_document(FileJob &job) {
 } // namespace
 
 void FileJob::run() {
+    if (external && !(base->inspect() == *external)) {
+        error = "Disk changed again. Review disk changes again.";
+        return;
+    }
     if (discard_profile) {
         if (session) return session->stop_tracking();
         if (op == Operation::RecoverProfile || op == Operation::LoadPreferences) return;
@@ -5647,7 +5651,7 @@ void FileJob::run() {
         auto state = load_file(path, document.saved, document.identity, document.version, document.parent,
                                picked ? &*picked : nullptr, &document.parent_info);
         bool large = !compare_source && state == FileResult::TooLarge && document.identity.st_size > off_t(SzpontUI::max_text_bytes) &&
-                     !nano && (op == Operation::Open || op == Operation::Reload);
+                     !nano && !external && (op == Operation::Open || op == Operation::Reload);
         if (state == FileResult::TooLarge && !large) error = "The file exceeds the 2 MiB editor limit.";
         else if (state == FileResult::Missing) error = "The file no longer exists.";
         else if (state == FileResult::Unavailable) error = "File unavailable or access denied.";
@@ -6017,7 +6021,7 @@ void DocumentIO::submit(std::unique_ptr<FileJob> job) {
     for (auto it = pending_.begin(); it != pending_.end();) {
         if (!job->owner || (*it)->owner != job->owner) { ++it; continue; }
         auto op = (*it)->op;
-        bool obsolete = (op == Operation::Inspect && job->op == Operation::Inspect) ||
+        bool obsolete = (op == Operation::Inspect && job->op == Operation::Inspect && !(*it)->external) ||
             (op == Operation::Page && (job->op == Operation::Page || job->op == Operation::Reload)) ||
             ((op == Operation::Compare || op == Operation::CompareDocument) &&
              (job->op == Operation::Compare || job->op == Operation::CompareDocument)) ||
