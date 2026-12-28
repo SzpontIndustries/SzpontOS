@@ -202,6 +202,13 @@ public:
             retry_ = 0;
             if (closing_.empty()) flush(false);
         };
+        window->retry_publication = [this] {
+            if (job_ || repairing_ || reviewing_ || paused_ || !closing_.empty()) return;
+            // An unreadable startup intent may have no in-memory edits yet.
+            // Reopen it under the profile lock even for an empty batch.
+            retry_ = 0;
+            start_save();
+        };
         window->reserve_repair = [this](const Session::Publication &base) {
             if (repairing_ || job_ || held_ || !closing_.empty() || !pending_.empty() ||
                 last_ != ProfileSave::Saved || publication_.active() ||
@@ -227,7 +234,7 @@ public:
             }
             for (auto &[key, live] : windows_) live->reload_places();
         };
-        window->start(path, expected, saved, std::move(initial_selection_), manifest);
+        window->start(path, expected, saved, std::move(initial_selection_), manifest, windows_.size() == 1);
         window->show();
         window->focus_files();
     }

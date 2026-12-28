@@ -7,6 +7,7 @@ namespace Szponter::Session {
 
 using SzpontUI::ProfileRead;
 using SzpontUI::ProfileSave;
+inline std::string name() { return "szponter-" + std::to_string(geteuid()); }
 constexpr size_t max_windows = 24, max_history = 32, max_views = 128;
 constexpr size_t max_selection = 64;
 constexpr size_t profile_limit = 8 + max_windows * (10 + max_history * (282 + max_selection * 280)) + max_views * 281;
@@ -14,6 +15,14 @@ constexpr size_t profile_limit = 8 + max_windows * (10 + max_history * (282 + ma
 inline bool same(const file_version_t &a, const file_version_t &b) {
     return a.filesystem == b.filesystem && a.inode == b.inode &&
            a.generation == b.generation && a.changes == b.changes;
+}
+
+// Absence is a versioned observation too. An inaccessible volume must never
+// be mistaken for a free destination or a completed rename.
+inline bool observe(const std::string &path, file_version_t &id) {
+    if (!szpont_lversion(path.c_str(), &id)) return id.filesystem != 0;
+    id = {};
+    return errno == ENOENT;
 }
 
 // Carried between jobs, including when there is no pending write. Never
@@ -87,15 +96,9 @@ class SessionJournal {
         return same(identity, cursor.parent);
     }
 
-    static bool lookup(const std::string &path, file_version_t &id) {
-        if (!szpont_lversion(path.c_str(), &id)) return id.filesystem != 0;
-        id = {};
-        return errno == ENOENT;
-    }
-
     static bool matches(const std::string &path, const file_version_t &id) {
         file_version_t now{};
-        return lookup(path, now) && same(now, id);
+        return observe(path, now) && same(now, id);
     }
 
     bool read_private(const std::string &path, const file_version_t &id,
@@ -159,6 +162,26 @@ public:
         : cursor(state), target(dir + "/" + name + ".conf"), journal(target + ".pending") {}
     ~SessionJournal() { if (directory >= 0) close(directory); }
 
+    enum class State { Clear, Prepared, Published, Conflict };
+
+    // Advisory only. The session writer reopens under its own profile lock.
+    State inspect() {
+        file_version_t record{}, current{};
+        if (dir.empty() || !observe(journal, record)) return State::Conflict;
+        if (!record.filesystem) return State::Clear;
+        Intent intent;
+        std::string bytes;
+        if (!pin() || !read_private(journal, record, record_size, bytes) ||
+            !intent.decode(bytes, cursor.parent) || !observe(target, current)) return State::Conflict;
+        const auto temp = dir + "/" + intent.leaf;
+        const bool published = same(current, intent.staged);
+        if (!(published ? matches(temp, {}) : same(current, intent.base)) ||
+            !read_private(published ? target : temp, intent.staged, profile_limit, bytes) ||
+            checksum(bytes) != intent.digest || !matches(journal, record) || !matches(target, current))
+            return State::Conflict;
+        return published ? State::Published : State::Prepared;
+    }
+
     ProfileSave check_parent() const {
         if (!cursor.parent.filesystem) return ProfileSave::Saved;
         file_version_t now{};
@@ -188,7 +211,7 @@ public:
     template<typename Validate>
     ProfileSave recover(Validate validate) {
         file_version_t record{}, current{}, parent{};
-        if (!attached(parent) || !lookup(journal, record) || !lookup(target, current))
+        if (!attached(parent) || !observe(journal, record) || !observe(target, current))
             return ProfileSave::Conflict;
         if (!record.filesystem) {
             if (!cursor.active()) return ProfileSave::Saved;
@@ -216,7 +239,7 @@ public:
             change(temp, target.c_str(), intent.staged, &current, &record);
             // A late error can follow a successful rename.
             if (!attached(parent) || !matches(journal, record)) return ProfileSave::Conflict;
-            if (!lookup(target, current) || same(current, intent.base)) return ProfileSave::Indeterminate;
+            if (!observe(target, current) || same(current, intent.base)) return ProfileSave::Indeterminate;
         }
         if (same(current, intent.staged)) {
             if (!read_private(target, current, profile_limit, bytes) ||

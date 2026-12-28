@@ -206,7 +206,6 @@ inline std::string encode(const Profile &profile) {
     return bytes;
 }
 
-inline std::string name() { return "szponter-" + std::to_string(geteuid()); }
 
 struct Changes {
     Views views;

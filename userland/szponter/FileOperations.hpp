@@ -184,6 +184,8 @@ struct HistoryEntry {
     std::string rename_directory{};
 };
 
+enum class RecoveryAction { Resume, Sync, Clean, KeepBoth };
+
 struct PendingTransfer {
     Source source; // Version observed at review, never inferred from a name on retry.
     std::string target;
@@ -192,6 +194,8 @@ struct PendingTransfer {
     bool split_merge{};
     std::shared_ptr<TransferPlan> replacement{};
     std::vector<Source> changed_leaves{};
+    std::vector<Source> observed{};
+    bool sync{}, clean{}, conflict{}, blocked{};
 };
 
 struct LinkProposal {
@@ -231,6 +235,7 @@ struct Result {
     bool history_loaded{};
     std::vector<HistoryEntry> history{};
     HistoryEntry recovery{};
+    Message session_pending{};
     bool rename_recovery{}, trash_recovery{};
     size_t removal_objects{}, reclaimable_bytes{};
     bool recovery_review{}; // Resume requires a fresh destination decision.
@@ -352,6 +357,7 @@ struct Request {
     size_t review_focus{};
     std::shared_ptr<ManifestTransfer> manifest{};
     std::vector<PendingTransfer> pending_transfers{};
+    RecoveryAction recovery_action{RecoveryAction::Resume};
     std::shared_ptr<DiskUsage> usage{};
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||
                                   operation == Operation::CreateDocument || operation == Operation::CreateLink ||

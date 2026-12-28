@@ -153,7 +153,7 @@ public:
     explicit SzponterWindow(const Session::Profile &profile);
     void start(const std::string &path, const file_version_t *expected, const Session::Location *saved,
                std::map<std::string, file_version_t> selection = {},
-               const SzpontUI::FilePicker::OpenFile *manifest = nullptr);
+               const SzpontUI::FilePicker::OpenFile *manifest = nullptr, bool review_publications = true);
     Session::Location location() const;
     enum class CloseAction { Request, Retry, Resume };
     std::function<void(CloseAction)> session_close;
@@ -162,7 +162,7 @@ public:
     void show_session_review(const Session::Conflict &conflict, size_t number);
     void hide_session_review();
     std::function<void(Session::Choice)> resolve_session;
-    std::function<void()> cancel_review, retry_review;
+    std::function<void()> cancel_review, retry_review, retry_publication;
     std::function<bool()> review_paused;
     void resume_work();
     void finish_close();
@@ -383,7 +383,7 @@ private:
     void recover_operation(FileOperations::Operation action);
     void history_action(bool forget);
     void apply_history(FileOperations::HistoryEntry entry, bool forget);
-    LocalButton history_action_{tr("Undo history", "Historia cofania")};
+    LocalButton history_action_{tr("Recovery and undo history", "Odzyskiwanie i historia cofania")};
     std::vector<FileOperations::HistoryEntry> undo_history_;
     FileOperations::Operation active_operation_{};
     void refresh_trashes(bool initial = false);

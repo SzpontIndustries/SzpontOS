@@ -382,6 +382,10 @@ public:
         add_child(rescan);
         add_child(recalculate);
         add_child(undo_confirmed);
+        for (auto button : {sync_selected, clean_selected, keep_selected, session_retry}) {
+            add_child(button);
+            button->set_visible(false);
+        }
         undo_confirmed->set_visible(false);
         recalculate->set_visible(false);
         recalculate->on_click.connect([this] {
@@ -440,6 +444,7 @@ public:
             auto index = line_numbers[row] - 1;
             if (index >= pending.pending_transfers.size()) return;
             auto &choice = pending.pending_transfers[index];
+            if (choice.blocked) return;
             choice.selected = !choice.selected;
             lines[index + 1].set_mark(choice.selected);
             arrange(bounds());
@@ -459,6 +464,16 @@ public:
         int y = card.bottom() - pad - row;
         bool analysis = pending.usage && pending.operation == Operation::Usage;
         int extra = redirect->is_visible() || pending.comparison || !groups.empty() || analysis ? row + ui_px(8) : 0;
+        int actions = 0;
+        for (auto button : {sync_selected, clean_selected, keep_selected, session_retry})
+            if (button->is_visible()) ++actions;
+        int action_height = actions ? row + ui_px(8) : 0;
+        int column = 0;
+        for (auto button : {sync_selected, clean_selected, keep_selected, session_retry}) {
+            if (!button->is_visible()) continue;
+            int width = (w - 2 * pad) / actions;
+            button->set_bounds({card.x + pad + column++ * width, y - extra - action_height, width - ui_px(4), row});
+        }
         int slot = (w - 2 * pad) / 9;
         for (int i = 0; i < 3; ++i)
             decision[i]->set_bounds({card.x + pad + i * slot, y - extra, slot - ui_px(4), row});
@@ -469,7 +484,7 @@ public:
         int balance_height = pending.comparison || !groups.empty() ? ui_px(52) : 0;
         recalculate->set_bounds({card.right() - pad - ui_px(124), card.y + ui_px(8), ui_px(124), row});
         rows->set_bounds({card.x + pad, card.y + ui_px(52) + balance_height, w - 2 * pad,
-                          h - row - ui_px(84) - extra - balance_height});
+                          h - row - ui_px(84) - extra - balance_height - action_height});
         folder->set_bounds({card.x + pad, y - extra, w - 2 * pad - ui_px(188), row});
         redirect->set_bounds({card.right() - pad - ui_px(180), y - extra, ui_px(180), row});
         done->set_bounds({card.x + pad, y, ui_px(120), row});
@@ -790,6 +805,10 @@ public:
     std::shared_ptr<LocalButton> rescan{std::make_shared<LocalButton>(tr("Compare again", "Porównaj ponownie"))};
     std::shared_ptr<LocalButton> recalculate{std::make_shared<LocalButton>(tr("Recalculate", "Przelicz"))};
     std::shared_ptr<LocalButton> undo_confirmed{std::make_shared<LocalButton>(tr("Undo confirmed", "Cofnij potwierdzone"))};
+    std::shared_ptr<LocalButton> sync_selected{std::make_shared<LocalButton>(tr("Confirm sync", "Potwierdź trwałość"))};
+    std::shared_ptr<LocalButton> clean_selected{std::make_shared<LocalButton>(tr("Clean staging", "Usuń tymczasowe"))};
+    std::shared_ptr<LocalButton> keep_selected{std::make_shared<LocalButton>(tr("Keep both", "Zachowaj obie"))};
+    std::shared_ptr<LocalButton> session_retry{std::make_shared<LocalButton>(tr("Retry session", "Ponów zapis sesji"))};
     FileOperations::Executor probe;
     TimerId balance_timer{};
     bool has_selection{}, balance_ready{}, restart_probe{};
@@ -2159,6 +2178,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (!closing_ && !executor_.active()) run_properties(true);
     });
     report_->done->on_click.connect([this] {
+        for (auto button : {report_->sync_selected, report_->clean_selected, report_->keep_selected, report_->session_retry})
+            button->set_visible(false);
         open_report_.reset();
         report_->toggle_open = {};
         if (report_->reviewing) release_cut({});
@@ -2189,6 +2210,18 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     });
     report_->decision[2]->on_click.connect([this] {
         if (report_->pending.usage && report_->usage_files) usage_action(UsageAction::Move);
+    });
+    auto recover_selected = [this](FileOperations::RecoveryAction action) {
+        report_->pending.recovery_action = action;
+        recover_operation(Operation::Resume);
+        report_->pending.recovery_action = FileOperations::RecoveryAction::Resume;
+    };
+    report_->sync_selected->on_click.connect([recover_selected] { recover_selected(FileOperations::RecoveryAction::Sync); });
+    report_->clean_selected->on_click.connect([recover_selected] { recover_selected(FileOperations::RecoveryAction::Clean); });
+    report_->keep_selected->on_click.connect([recover_selected] { recover_selected(FileOperations::RecoveryAction::KeepBoth); });
+    report_->session_retry->on_click.connect([this] {
+        report_->done->on_click();
+        if (!closing_ && retry_publication) retry_publication();
     });
     report_->direction->on_click.connect([this] {
         auto &pending = report_->pending;
@@ -2984,8 +3017,8 @@ void SzponterWindow::restore_window(Session::Location saved, bool startup) {
 
 void SzponterWindow::start(const std::string &initial_path, const file_version_t *expected,
                            const Session::Location *saved, std::map<std::string, file_version_t> selection,
-                           const FilePicker::OpenFile *manifest) {
-    load_history(false);
+                           const FilePicker::OpenFile *manifest, bool review_publications) {
+    if (review_publications) load_history(false);
     if (saved) {
         detached_ = *saved;
         detached_->history[saved->index].deferred = true;
@@ -8051,15 +8084,22 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->recalculate->set_visible(comparing);
     report_->recalculate->set_text(tr("Recalculate", "Przelicz"));
     report_->undo_confirmed->set_visible(false);
+    report_->session_retry->set_visible(!result.session_pending.empty());
+    report_->sync_selected->set_visible(false);
+    report_->clean_selected->set_visible(false);
+    report_->keep_selected->set_visible(false);
     if (!report_->pending.pending_transfers.empty()) {
         auto &job = report_->pending;
         report_->recheck = false;
         bool split = false;
         std::vector<Message> choices{tr("Double-click or press Enter to toggle. Recheck after fixing permissions.", "Dwuklik lub Enter zmienia zaznaczenie. Po naprawie uprawnień sprawdź ponownie.")};
         for (const auto &row : job.pending_transfers) {
+            if (!row.blocked && row.sync) report_->sync_selected->set_visible(true);
+            if (!row.blocked && row.clean) report_->clean_selected->set_visible(true);
+            if (!row.blocked && row.conflict) report_->keep_selected->set_visible(true);
             choices.push_back(std::string(row.selected ? "[x] " : "[ ] ") + FileOperations::encode_path(row.source.path) +
                 " → " + FileOperations::encode_path(row.target) + (row.issue.empty() ? "" : " · " + row.issue) +
-                (row.split_merge ? tr(" · redirect pending branches", " · przekieruj oczekujące gałęzie") : row.redirectable ? "" : tr(" · current folder only", " · tylko bieżący katalog")));
+                (row.blocked ? tr(" · blocked", " · zablokowano") : row.split_merge ? tr(" · redirect pending branches", " · przekieruj oczekujące gałęzie") : row.redirectable ? "" : tr(" · current folder only", " · tylko bieżący katalog")));
             split |= row.split_merge;
             job.can_redirect |= row.redirectable;
         }
@@ -8145,6 +8185,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
 void SzponterWindow::load_history(bool present) {
     if (executor_.active() || waiting_ || closing_ || report_->is_visible()) return;
     start_operation({Operation::History, {}, {}}, [this, present](auto result, auto, bool) {
+        if (!result.session_pending.empty()) result.report.insert(result.report.begin(), result.session_pending);
         if (result.comparison) {
             auto &roots = result.comparison->roots;
             FileOperations::Request view{Operation::Compare, roots[0].path, roots[1].path, roots[0].version, roots[1].version};
@@ -8152,6 +8193,10 @@ void SzponterWindow::load_history(bool present) {
             return show_report(std::move(result), std::move(view));
         }
         if (result.recovery.id) return show_report(std::move(result));
+        if (!result.session_pending.empty()) {
+            if (result.ok) result.detail = tr("Pending publications", "Oczekujące publikacje");
+            return show_report(std::move(result));
+        }
         if (!result.ok) return paste_status(result.detail);
         if (!present) return;
         if (undo_history_.empty()) return paste_status(tr("Nothing to undo.", "Nie ma czego cofnąć."));
@@ -8170,7 +8215,14 @@ void SzponterWindow::recover_operation(Operation action) {
     if (action == Operation::Resume && !report_->pending.pending_transfers.empty()) {
         request = report_->pending;
         bool any = false;
-        for (const auto &row : request.pending_transfers) if (row.selected) {
+        using Action = FileOperations::RecoveryAction;
+        for (auto &row : request.pending_transfers) if (row.selected) {
+            if ((request.recovery_action == Action::Sync && !row.sync) ||
+                (request.recovery_action == Action::Clean && !row.clean) ||
+                (request.recovery_action == Action::KeepBoth && !row.conflict)) {
+                row.selected = false;
+                continue;
+            }
             any = true;
             changed |= row.changed;
         }
@@ -8197,6 +8249,10 @@ void SzponterWindow::recover_operation(Operation action) {
     };
     if (changed) return dialog_->present(tr("Accept changed sources?", "Zaakceptować zmienione źródła?"),
         tr("Use the current contents of the selected changed documents and check name conflicts again.", "Użyj bieżącej zawartości wybranych zmienionych dokumentów i sprawdź konflikty nazw ponownie."), tr("Accept", "Akceptuj"), run);
+    if (request.recovery_action == FileOperations::RecoveryAction::Clean)
+        return dialog_->present(tr("Remove temporary copies?", "Usunąć kopie tymczasowe?"),
+            tr("Verify the originals and remove only staged data. The transfers will remain pending.", "Sprawdź oryginały i usuń tylko dane tymczasowe. Transfery nadal będą oczekiwać."),
+            tr("Clean staging", "Usuń tymczasowe"), run);
     if (action == Operation::StopTrash)
         return dialog_->present(tr("Stop pending Trash operations?", "Zatrzymać oczekujące operacje kosza?"), tr("Forget pending steps. Keep files and confirmed undo entries.", "Zapomnij oczekujące kroki. Zachowaj pliki i potwierdzone wpisy cofania."), tr("Stop pending", "Zatrzymaj oczekujące"), run);
     if (action == Operation::RollbackRename)
