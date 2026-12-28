@@ -7,6 +7,7 @@
 #include "SessionJournal.hpp"
 
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <sys/file.h>
 #include <sys/random.h>
@@ -3993,7 +3994,13 @@ Result transfer_item(Progress &p, const Request &request, TransferOutcome &item,
         }
     } else r = run_transfer_item(p, request, item.source, item.destination, protect, plan);
     if (p.log && r.skipped) {
-        p.log->current->skipped = true;
+        if (request.manifest && !request.manifest->hits.empty()) {
+            // A late collision may leave a rename intent. Preserve it for
+            // reconciliation, rather than treating Skip as a completed item.
+            auto &pending = *p.log->current->plan;
+            pending.deferred = ENOSPC;
+            if (!pending.steps.empty()) pending.steps.front().review_target = true;
+        } else p.log->current->skipped = true;
         auto saved = checkpoint(*p.log);
         if (!saved.ok) r = saved;
     }
@@ -5426,6 +5433,7 @@ struct UndoGroup {
     unsigned long id{}, revision{};
     std::vector<TrashItem> trash;
     Receipts transfers;
+    std::vector<PositionHit> hits{}; // Reindexed against the undo receipts.
 
     HistoryEntry describe() const {
         Message label;
@@ -5437,7 +5445,16 @@ struct UndoGroup {
                     r.repair.version.filesystem ? (transfers.size() > 1 ? tr("Repair links: ", "Naprawa dowiązań: ") : tr("Repair link: ", "Naprawa dowiązania: ")) + r.published :
                     r.original.empty() ? tr("Copy: ", "Kopiowanie: ") + r.published : tr("Move: ", "Przenoszenie: ") + r.original + " → " + r.published;
         }
-        return {id, revision, trash.size() + transfers.size(), std::move(label)};
+        HistoryEntry entry{id, revision, trash.size() + transfers.size(), std::move(label)};
+        if (!hits.empty()) {
+            auto project = std::make_shared<PositionProject>();
+            project->hits = hits;
+            for (const auto &r : transfers)
+                project->documents.push_back({{r->published, r->tree.front().source}, r->parent});
+            entry.positions = std::move(project);
+            entry.label = ".positions0 · " + entry.label;
+        }
+        return entry;
     }
 };
 
@@ -5525,10 +5542,30 @@ struct Archive {
         return true;
     }
 
+    bool positions(std::vector<PositionHit> &hits, size_t documents) {
+        size_t n = hits.size();
+        if (!number(n) || !documents || documents > n || n > 4096) return false;
+        if (reading) hits.resize(n);
+        std::vector<bool> referenced(documents);
+        for (auto &hit : hits) {
+            if (!number(hit.document) || hit.document >= documents ||
+                !number(hit.line) || !hit.line || hit.line > LONG_MAX ||
+                !number(hit.column) || !hit.column || hit.column > LONG_MAX) return false;
+            referenced[hit.document] = true;
+        }
+        return std::find(referenced.begin(), referenced.end(), false) == referenced.end();
+    }
+
     bool group(UndoGroup &g) {
         size_t trash = g.trash.size(), count = g.transfers.size();
-        if (!number(g.id) || !g.id || !number(g.revision) || !g.revision || !number(trash) || !number(count) ||
-            bool(trash) == bool(count) || trash > 32768 || count > 32768) return false;
+        // Outside the legacy count range so old readers reject the extension.
+        constexpr size_t positioned = 1UL << 32;
+        if (!g.hits.empty()) count |= positioned;
+        if (!number(g.id) || !g.id || !number(g.revision) || !g.revision || !number(trash) || !number(count)) return false;
+        bool project = count & positioned;
+        count &= ~positioned;
+        if (bool(trash) == bool(count) || trash > 32768 || count > 32768 ||
+            (project && !positions(g.hits, count))) return false;
         for (size_t i = 0; i < trash; ++i) {
             if (reading) g.trash.emplace_back();
             if (!trash_item(g.trash[i])) return false;
@@ -5555,6 +5592,7 @@ struct Archive {
                 !number(r.folder_mode) || (r.folder_mode & ~0777) || !number(retained) || retained > 4 ||
                 !number(container) || container <= i || container > count) return false;
             if (i + 1 < count && (retained == 2) != bool(g.transfers.back()->repair.version.filesystem)) return false;
+            if (project && (retained || r.published.empty() || container != count)) return false;
             if (retained == 3) {
                 r.original_parent = parent;
                 return count == 1 && !r.original.empty() && !r.published.empty() && r.original != r.published &&
@@ -5576,6 +5614,7 @@ struct Archive {
             if (container != count && (!r.container->published.empty() || parent_of(r.original) != r.container->original))
                 return false;
             if (!tree(r)) return false;
+            if (project && (r.tree.size() != 1 || !S_ISREG(r.tree.front().st.st_mode))) return false;
             if (r.empty_container && (!r.original.empty() || r.tree.size() != 1 || !S_ISDIR(r.tree.front().st.st_mode))) return false;
         }
         return true;
@@ -6017,7 +6056,7 @@ Result map_manifest(Progress &p, Request &request, const std::set<std::string> &
     m.targets.clear();
     m.skipped.clear();
     std::map<std::string, std::string> branches;
-    std::set<std::string> reserved, used;
+    std::set<std::string> reserved, used, deferred_branches;
     const auto offset = m.base.path.size() + (m.base.path != "/");
     for (const auto &src : request.sources) {
         p.item = m.targets.size() + 1;
@@ -6026,6 +6065,7 @@ Result map_manifest(Progress &p, Request &request, const std::set<std::string> &
         auto start = m.flatten ? src.path.rfind('/') + 1 : offset;
         std::string parent = m.destination.path;
         bool skip = false;
+        bool defer = false;
         for (;;) {
             if (p.stop) return cancelled();
             auto slash = src.path.find('/', start);
@@ -6037,6 +6077,7 @@ Result map_manifest(Progress &p, Request &request, const std::set<std::string> &
                 return fail(EACCES, tr("protected collection destination", "chroniony cel kolekcji"));
             auto known = branches.find(key);
             if (known != branches.end()) {
+                defer |= deferred_branches.count(key) != 0;
                 if (known->second.empty()) skip = true;
                 else path = known->second;
             } else if (!skip) {
@@ -6050,6 +6091,13 @@ Result map_manifest(Progress &p, Request &request, const std::set<std::string> &
                     conflict.keep_only = true;
                     if (ask_conflict(p, conflict) != Decision::KeepBoth) skip = true;
                     if (p.stop) return cancelled();
+                    // A skipped hit remains selectable on resume. Reserve a
+                    // collision-free proposal but do not admit its document.
+                    if (skip && !m.hits.empty()) {
+                        defer = true;
+                        if (folder) deferred_branches.insert(key);
+                        skip = false;
+                    }
                     if (!skip) {
                         Publication name(path, Naming::Alternate);
                         name.folder = folder;
@@ -6075,6 +6123,10 @@ Result map_manifest(Progress &p, Request &request, const std::set<std::string> &
                 if (folder) branches.emplace(key, skip ? std::string{} : path);
             }
             if (!folder) {
+                if (defer) {
+                    request.held.resize(request.sources.size());
+                    request.held[m.targets.size()] = true;
+                }
                 m.targets.emplace(src.path, path);
                 m.skipped.push_back(skip);
                 if (!skip) for (; parent != m.destination.path; parent = parent_of(parent)) used.insert(parent);
@@ -6252,10 +6304,11 @@ bool archive_transfer(Archive &a, TransferLog &log) {
     // The only repeated names are the shared ancestor directories.
     // Tag 4 keeps the original manifest intact and appends a linked projection.
     // Tag 5 pins a collection's two roots and its shared destination tree.
-    size_t count = log.items.size(), batch = log.manifest ? 5 : log.split ? 4 : log.project ? 2 : count && log.items.front().plan->subset ? 3 : log.batch;
+    // Tag 6 adds an ordered hit stream to tag 5, indexed by log item.
+    size_t count = log.items.size(), batch = log.manifest ? (log.manifest->hits.empty() ? 5 : 6) : log.split ? 4 : log.project ? 2 : count && log.items.front().plan->subset ? 3 : log.batch;
     unsigned op = static_cast<unsigned>(log.operation);
     if (!a.number(log.id) || !log.id || !a.number(log.revision) || !log.revision || !a.number(op) ||
-        op > static_cast<unsigned>(Operation::Move) || !a.number(batch) || batch > 5 ||
+        op > static_cast<unsigned>(Operation::Move) || !a.number(batch) || batch > 6 ||
         !a.number(count) || !count || count > 32768 || ((batch == 0 || batch == 2) && count != 1) ||
         (batch == 3 && (count != 2 || !a.mutation_intents || op == unsigned(Operation::Duplicate)))) return false;
     log.operation = static_cast<Operation>(op);
@@ -6263,10 +6316,11 @@ bool archive_transfer(Archive &a, TransferLog &log) {
         !a.number(log.split) || !log.split || log.split >= count)) return false;
     log.batch = batch == 1 || batch >= 3;
     log.project = batch == 2;
-    if (batch == 5) {
+    if (batch >= 5) {
         if (!a.mutation_intents || op == unsigned(Operation::Duplicate)) return false;
         if (a.reading) log.manifest = std::make_shared<ManifestTransfer>();
         auto &m = *log.manifest;
+        if (batch == 6 && !a.positions(m.hits, count)) return false;
         for (auto root : {&m.base, &m.destination}) {
             if (!a.text(root->path) || !a.version(root->version)) return false;
             std::string checked;
@@ -6335,6 +6389,8 @@ bool archive_transfer(Archive &a, TransferLog &log) {
         snapshot.tree.swap(p.tree);
         if (!valid || p.tree.empty() || !same(p.tree.front().source, item.source.version) ||
             item.remaining > p.tree.size()) return false;
+        if (batch == 6 && (p.tree.size() != 1 || !S_ISREG(p.tree.front().st.st_mode) ||
+            !a.number(p.deferred) || (p.deferred && p.deferred != ENOSPC))) return false;
         size_t steps = p.steps.size(), next = 0;
         if (!a.number(steps) || steps > p.tree.size()) return false;
         std::vector<size_t> ends(p.tree.size());
@@ -6844,6 +6900,10 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                 if (!r.ok) return r;
                 root.review_target = false;
                 if (r.skipped) {
+                    if (request.manifest && !request.manifest->hits.empty()) {
+                        root.review_target = true;
+                        return fail(EAGAIN, tr("Conflict skipped; document remains pending", "Pominięto konflikt; dokument nadal oczekuje"));
+                    }
                     record->skipped = true;
                     return ok();
                 }
@@ -6988,6 +7048,11 @@ Result collection_review(Request &request, TransferLog &log, Result r) {
     if (request.manifest) {
         r.report.insert(r.report.begin(), Message(request.operation == Operation::Move ? tr("Move", "Przenieś") : tr("Copy", "Kopiuj")) +
             (request.manifest->flatten ? tr(" · flatten: ", " · spłaszcz: ") : tr(" · keep tree: ", " · zachowaj drzewo: ")) + encode_path(request.manifest->base.path));
+        if (!request.manifest->hits.empty()) {
+            request.held.resize(request.sources.size());
+            r.report.insert(r.report.begin() + 1, std::to_string(request.manifest->hits.size()) +
+                tr(" hits · Enter toggles a document. Unchecked documents stay pending.", " trafień · Enter przełącza dokument. Odznaczone dokumenty pozostaną oczekujące."));
+        }
     } else if (request.sources.size() > 1) {
         if (request.held.empty()) request.held.resize(request.sources.size());
         r.report.insert(r.report.begin() + 1, tr("Enter or double-click a root to toggle and recalculate. Unchecked roots stay pending.", "Enter lub dwuklik zmienia wybór korzenia i przelicza. Odznaczone korzenie pozostaną oczekujące."));
@@ -7647,20 +7712,58 @@ Receipts confirmed(const TransferLog &log, bool &irreversible) {
     return receipts;
 }
 
-Result promote(TransferLog &log, bool discard) {
+// Only a durable publication with a completed move (including source
+// removal) may own hits. Never infer a destination from the preview name.
+std::shared_ptr<PositionProject> published_positions(const TransferLog &log) {
+    if (!log.manifest || log.manifest->hits.empty() || log.error) return {};
+    auto project = std::make_shared<PositionProject>();
+    std::vector<size_t> indices(log.items.size(), log.items.size());
+    for (size_t i = 0; i < log.items.size(); ++i) {
+        const auto &item = log.items[i];
+        const auto &plan = *item.plan;
+        if (item.skipped || pending_item(log, item) || plan.steps.size() != 1 || plan.tree.size() != 1) continue;
+        const auto &step = plan.steps.front();
+        if (publication_state(step) != PublicationState::Confirmed || step.published_name.empty() ||
+            step.replace.filesystem || !plan.tree.front().staged.filesystem) continue;
+        indices[i] = project->documents.size();
+        project->documents.push_back({{branch_path(item, step), plan.tree.front().staged}, plan.destination_parent.version});
+    }
+    for (auto hit : log.manifest->hits) {
+        hit.document = indices.at(hit.document);
+        if (hit.document < project->documents.size()) project->hits.push_back(hit);
+    }
+    return project->hits.empty() ? nullptr : project;
+}
+
+Result promote(TransferLog &log, bool discard, bool rollback = false) {
     auto &groups = log.owner->groups;
     if (!discard) {
         bool irreversible = false;
         auto receipts = confirmed(log, irreversible);
         if (irreversible) groups.clear();
         if (!receipts.empty()) {
+            auto project = rollback ? nullptr : published_positions(log);
+            if (project) {
+                if (receipts.size() != project->documents.size()) return fail(EAGAIN, tr("Incomplete project receipts", "Niepełne potwierdzenia projektu"));
+                for (size_t i = 0; i < receipts.size(); ++i) {
+                    const auto &doc = project->documents[i];
+                    const auto &receipt = *receipts[i];
+                    if (receipt.published != doc.file.path || receipt.tree.size() != 1 ||
+                        !same(receipt.tree.front().source, doc.file.version) || !same_object(receipt.parent, doc.parent))
+                        return fail(EAGAIN, tr("Project receipt mismatch", "Niezgodne potwierdzenie projektu"));
+                }
+            }
             if (groups.size() == group_limit) groups.erase(groups.begin());
             groups.push_back({log.id, log.revision, {}, std::move(receipts)});
+            if (project) groups.back().hits = std::move(project->hits);
         }
     }
+    const auto promoted = log.id;
     log.id = 0;
     auto r = log.owner->save();
     if (!r.ok) log.error = r.error;
+    else if (!groups.empty() && groups.back().id == promoted && !groups.back().hits.empty())
+        r.positions = groups.back().describe().positions;
     return r;
 }
 
@@ -7878,10 +7981,14 @@ Result retire_split_stage(Progress &p, TransferLog &log) {
 Result recovery_report(TransferLog &log, Result r, const std::set<const LogStep *> &published = {}) {
     r.project_recovery = log.project;
     r.recovery = {log.id, log.revision, 0, log.project ? tr("Project", "Projekt") : log.operation == Operation::Move ? tr("Move", "Przenieś") : tr("Copy", "Kopiuj")};
+    r.recovery.positions = published_positions(log);
     if (!r.ok) r.report.insert(r.report.begin(), (r.conflict ? tr("Conflict: ", "Konflikt: ") : "") + r.detail);
     r.detail = tr("Interrupted transfer · ", "Przerwany transfer · ") + r.recovery.label;
     for (const auto &item : log.items) {
-        if (item.skipped) continue;
+        if (item.skipped) {
+            r.report.push_back(tr("Skipped: ", "Pominięto: ") + encode_path(item.source.path));
+            continue;
+        }
         auto &plan = *item.plan;
         const bool split = can_split(log, item);
         if ((log.batch || split) && pending_item(log, item)) {
@@ -8250,7 +8357,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
                 if (!r.ok) return r;
             }
             auto id = log.id;
-            r = promote(log, false);
+            r = promote(log, false, rollback);
             if (!r.ok) return r;
             r.detail = tr("Transfer recorded.", "Zapisano transfer.");
             // Publish the transition first. Even a crash in undo can never
@@ -8381,6 +8488,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
     }
     p.phase = Phase::Syncing;
     auto saved = promote(log, false);
+    r.positions = std::move(saved.positions);
     if (!saved.ok) {
         r.ok = false;
         r.error = saved.error;
@@ -9391,6 +9499,24 @@ Result journaled(Progress &p, Request &request) {
         else ++selected->revision;
     } else if (undo) {
         result = undo_group(p, selected->transfers);
+        if (!selected->hits.empty() && (result.published || result.receipts.size() != selected->transfers.size())) {
+            // Partial undo preserves receipt order but can remove any subset.
+            std::map<const Receipt *, size_t> remaining;
+            for (size_t i = 0; i < result.receipts.size(); ++i) {
+                // A restored original awaiting cleanup is no longer a
+                // completed project. Keep its undo data without export metadata.
+                if (result.receipts[i]->retained) { selected->hits.clear(); break; }
+                remaining.emplace(result.receipts[i].get(), i);
+            }
+            std::vector<PositionHit> hits;
+            for (auto hit : selected->hits) {
+                auto it = remaining.find(selected->transfers[hit.document].get());
+                if (it == remaining.end()) continue;
+                hit.document = it->second;
+                hits.push_back(hit);
+            }
+            selected->hits.swap(hits);
+        }
         selected->transfers = std::move(result.receipts);
         if (selected->transfers.empty()) groups.erase(selected);
         else ++selected->revision;

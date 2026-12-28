@@ -284,7 +284,7 @@ private:
     LocalButton import_list_{tr("Import .files0 or .positions0…", "Importuj .files0 lub .positions0…")};
     LocalButton recover_list_{tr("Recover project export…", "Odzyskaj eksport projektu…")};
     LocalButton rebase_list_{tr("Change collection base…", "Zmień bazę kolekcji…")};
-    LocalButton transfer_list_{tr("Copy or move .files0…", "Kopiuj lub przenieś .files0…")};
+    LocalButton transfer_list_{tr("Copy or move collection…", "Kopiuj lub przenieś kolekcję…")};
     LocalButton collect_files_{tr("Collect documents from folders…", "Zbierz dokumenty z katalogów…")};
     LocalButton export_selection_{tr("Export selection (.files0)…", "Eksportuj zaznaczenie (.files0)…")};
     LocalButton export_results_{tr("Export all results (NUL)…", "Eksportuj wszystkie wyniki (NUL)…")};
@@ -299,6 +299,8 @@ private:
     void review_project(std::shared_ptr<Search> job);
     void confirm_manifest(bool change_base = false);
     void show_manifest_picker(std::shared_ptr<Search> job, bool all = false);
+    void export_transfer(std::shared_ptr<const FileOperations::PositionProject> project);
+    void transfer_manifest(std::shared_ptr<Search> job);
     void start_manifest(std::shared_ptr<Search> job);
     void finish_manifest();
     void accept_collection(std::shared_ptr<Search> job);

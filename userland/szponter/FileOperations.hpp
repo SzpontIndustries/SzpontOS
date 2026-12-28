@@ -17,6 +17,16 @@ struct Source {
     file_version_t version{};
 };
 
+struct PositionHit {
+    size_t document{}, line{}, column{};
+};
+
+struct PositionProject {
+    struct Document { Source file; file_version_t parent; };
+    std::vector<Document> documents;
+    std::vector<PositionHit> hits;
+};
+
 struct ManifestTransfer {
     Source base, destination, list;
     bool flatten{};
@@ -26,6 +36,7 @@ struct ManifestTransfer {
     std::string publishing;
     std::map<std::string, std::string> targets;
     std::vector<bool> skipped;
+    std::vector<PositionHit> hits; // Indices in the original, unfiltered batch.
 };
 
 struct DiskUsage {
@@ -185,6 +196,7 @@ struct HistoryEntry {
     size_t count{};
     Message label{};
     std::string rename_directory{};
+    std::shared_ptr<const PositionProject> positions{};
 };
 
 enum class RecoveryAction { Resume, Sync, Clean, KeepBoth };
@@ -238,6 +250,7 @@ struct Result {
     bool history_loaded{};
     std::vector<HistoryEntry> history{};
     HistoryEntry recovery{};
+    std::shared_ptr<const PositionProject> positions{};
     Message session_pending{};
     bool rename_recovery{}, trash_recovery{};
     size_t removal_objects{}, reclaimable_bytes{};

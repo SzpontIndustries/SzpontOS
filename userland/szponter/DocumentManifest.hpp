@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Locale.hpp"
+#include "FileOperations.hpp"
 #include "DocumentExportPlan.hpp"
 #include "DocumentLaunch.hpp"
 #include "ManifestRecovery.hpp"
@@ -29,6 +30,26 @@ struct Record {
     size_t line{}, column{}, ordinal{};
     bool directory{};
 };
+
+// The journal owns one item per canonical document. Keep the hit stream
+// separate: even identical and non-adjacent matches are significant.
+inline bool index_positions(std::vector<Record> &records, FileOperations::ManifestTransfer &transfer) {
+    std::map<std::string, size_t> indices;
+    std::vector<Record> documents;
+    transfer.hits.clear();
+    for (const auto &record : records) {
+        const auto &file = record.file;
+        auto [it, added] = indices.emplace(file.path, documents.size());
+        if (added) documents.push_back(record);
+        else {
+            const auto &first = documents[it->second].file;
+            if (!matches(first.version, file.version) || !matches(first.parent, file.parent, false)) return false;
+        }
+        transfer.hits.push_back({it->second, record.line, record.column});
+    }
+    records.swap(documents);
+    return true;
+}
 
 inline bool positioned(const std::string &path) {
     return SzpontDesktop::DocumentLaunch::manifest(path) == SzpontDesktop::DocumentLaunch::Manifest::Positions;
@@ -113,7 +134,7 @@ struct ExportPlan {
     // particular, staging the manifest inside one changes its change counter.
     bool verify(const Record &record, const SzpontDesktop::OpenCollectionRoot &root) const {
         const auto &file = record.file;
-        if (positions && !relative) return current(file);
+        if (positions && !relative && root.path() != "/") return current(file);
         std::string absolute;
         file_version_t parent{}, version{};
         if (!root.contains(file.path) ||
