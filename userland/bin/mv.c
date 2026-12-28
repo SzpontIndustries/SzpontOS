@@ -30,6 +30,13 @@ typedef enum { MOVE_LIST, MOVE_INSPECT, MOVE_RESUME, MOVE_ABORT } MoveRecovery;
 /* Match the VFS path and component limits before any syscall can truncate. */
 typedef char Path[256];
 typedef file_version_t Version;
+typedef struct Prefix Prefix;
+struct Prefix {
+    Path path;
+    Version version;
+    Prefix *parent, *child, *next;
+    bool counted;
+};
 typedef struct Entry Entry;
 typedef struct Binding Binding;
 struct Binding {
@@ -41,6 +48,7 @@ struct Binding {
 };
 struct Entry {
     Path src, dst, tmp;
+    Prefix *prefix;
     struct stat st;
     Version original, copy, folder, source_folder, dest;
     mode_t dest_mode;
@@ -71,6 +79,9 @@ static struct {
     bool backup, numbered, dry_run, guarded, index_renames;
     Path base_path;
     Version base;
+    Path source_root;
+    Version source_base;
+    Prefix base_prefix;
 
     const Entry *failed;
     char policy;
@@ -183,11 +194,54 @@ static int plain_directories(const char *path) {
     }
 }
 
+static bool contains(const char *a, const char *b);
+static int absent(const char *path);
+
+static int pinned_directory(const char *path, Version expected) {
+    int error = plain_directories(path);
+    Version now;
+    if (error) return error;
+    if (RETRY(szpont_lversion(path, &now))) return errno;
+    return identical(now, expected) ? 0 : EAGAIN;
+}
+
+/* Missing prefixes use their nearest existing ancestor for planning only. */
+static Prefix *existing_prefix(Prefix *p) {
+    while (!p->version.filesystem) p = p->parent;
+    return p;
+}
+
+static int check_prefix(Prefix *p) {
+    Prefix *existing = existing_prefix(p);
+    int error = pinned_directory(existing->path, existing->version);
+    if (error || p == existing) return error;
+    while (p->parent != existing) p = p->parent;
+    return absent(p->path);
+}
+
+static const char *relative_name(const char *base, const char *path) {
+    return path + strlen(base) + (strcmp(base, "/") != 0);
+}
+
 /* Existing merge directories may change counters as siblings are installed,
  * but never identity. Publication repeats this walk inside the epoch guard. */
 static int check_route(const Entry *e) {
     if (!opt.guarded) return 0;
-    int error = plain_directories(opt.base_path);
+    int error = pinned_directory(opt.base_path, opt.base);
+    if (!error && opt.source_base.filesystem) {
+        error = pinned_directory(opt.source_root, opt.source_base);
+        const char *source = e->is_backup ? opt.base_path : opt.source_root;
+        if (!contains(opt.base_path, e->dst) || !strcmp(opt.base_path, e->dst) ||
+            !contains(source, e->src) || !strcmp(source, e->src)) return EINVAL;
+        if (!e->is_backup && strcmp(relative_name(source, e->src), relative_name(opt.base_path, e->dst)))
+            return EINVAL;
+        if (!error && !e->parent) {
+            Path folder;
+            strcpy(folder, e->dst);
+            parent_path(folder);
+            error = e->prefix ? check_prefix(e->prefix) : plain_directories(folder);
+        }
+    }
     if (!error && !e->parent) {
         Path folder;
         strcpy(folder, e->src);
@@ -196,8 +250,6 @@ static int check_route(const Entry *e) {
     }
     Version now;
     if (error) return error;
-    if (RETRY(szpont_lversion(opt.base_path, &now))) return errno;
-    if (!identical(now, opt.base)) return EAGAIN;
     for (const Entry *p = e->parent; p; p = p->parent) {
         if (!p->dest.filesystem) continue;
         if (RETRY(szpont_lversion(p->dst, &now))) return errno;
@@ -306,9 +358,9 @@ static int finalize(Entry *e, int fd) {
 
 /* Flush before reading back the entire logical file, including holes.
  * Reads on either volume may complete in different sized chunks. */
-static int compare_bytes(int in, int out, off_t size) {
+static int compare_bytes(int in, int out, off_t size, bool sync_output) {
     char a[16384], b[sizeof(a)];
-    if (!opt.inspecting && RETRY(fsync(out))) return errno;
+    if (sync_output && !opt.inspecting && RETRY(fsync(out))) return errno;
     for (off_t pos = 0; pos < size;) {
         size_t count = size - pos < (off_t)sizeof(a) ? (size_t)(size - pos) : sizeof(a);
         ssize_t n = RETRY(pread(in, a, count, pos));
@@ -473,7 +525,7 @@ static int copy_bytes(Entry *e) {
     bool skipped = false;
     if (!error) error = record_creation(e);
     if (!error) error = copy_stream(e, in, out, &skipped, 0, NULL);
-    if (!error) error = compare_bytes(in, out, e->st.st_size);
+    if (!error) error = compare_bytes(in, out, e->st.st_size, true);
     if (!error) error = verify(NULL, in, e->original);
     error = finish(in, error);
     if (!error) error = finalize(e, out);
@@ -663,9 +715,12 @@ static int check_ancestors(const Entry *root) {
     /* A lexical prefix test misses aliases. Refuse indirect directory
      * moves when a symlink could hide a descendant from the walk. */
     Path path;
-    strcpy(path, root->dst);
-    for (;;) {
+    if (root->prefix) strcpy(path, existing_prefix(root->prefix)->path);
+    else {
+        strcpy(path, root->dst);
         parent_path(path);
+    }
+    for (;;) {
         if (!strcmp(path, "/")) return 0;
         struct stat st;
         if (RETRY(lstat(path, &st))) return errno;
@@ -675,6 +730,7 @@ static int check_ancestors(const Entry *root) {
             if (RETRY(szpont_lversion(path, &v))) return errno;
             if (identical(root->original, v)) return EINVAL;
         }
+        parent_path(path);
     }
 }
 
@@ -819,6 +875,7 @@ static int recheck(Entry *e) {
     Version now;
     error = bound_parent(e->src, e->source_folder, &now);
     if (error) return error;
+    if (e->prefix && !e->prefix->version.filesystem) return check_prefix(e->prefix);
     error = directory_version(folder, &now);
     if (error) return error;
     /* Earlier siblings may legitimately have changed the directory counter. */
@@ -932,10 +989,79 @@ static int resolve_parent(Path result, const char *path) {
     return error ? error : append(result, leaf(path));
 }
 
+/* Intern shared destination parents without creating them during preflight. */
+static int plan_prefix(Entry *e) {
+    Prefix *parent = &opt.base_prefix;
+    Path path;
+    strcpy(path, e->dst);
+    char *relative = path + (relative_name(opt.base_path, e->dst) - e->dst);
+    for (char *p = relative; (p = strchr(p, '/')) != NULL; ++p) {
+        *p = 0;
+        Prefix *dir = parent->child;
+        while (dir && strcmp(dir->path, path)) dir = dir->next;
+        if (!dir) {
+            dir = calloc(1, sizeof(*dir));
+            if (!dir) return ENOMEM;
+            dir->next = parent->child;
+            parent->child = dir;
+            dir->parent = parent;
+            strcpy(dir->path, path);
+            if (parent->version.filesystem) {
+                int error = directory_version(path, &dir->version);
+                if (error && error != ENOENT) return error;
+                if (!error && (error = pinned_directory(path, dir->version))) return error;
+            }
+        }
+        parent = dir;
+        *p = '/';
+    }
+    e->prefix = parent;
+    e->folder = existing_prefix(parent)->version;
+    return check_prefix(parent);
+}
+
+static void free_prefixes(Prefix *p) {
+    while (p) {
+        Prefix *next = p->next;
+        free_prefixes(p->child);
+        free(p);
+        p = next;
+    }
+}
+
+static int make_prefix(Prefix *p) {
+    if (p->version.filesystem) return check_prefix(p);
+    Prefix *parent = p->parent;
+    int error = make_prefix(parent);
+    if (!error) error = pinned_directory(opt.source_root, opt.source_base);
+    if (!error) error = pinned_directory(opt.base_path, opt.base);
+    if (error) return error;
+    int fd = RETRY(open(parent->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+    if (fd < 0) return errno;
+    Version now;
+    if (RETRY(fversion(fd, &now))) error = errno;
+    else if (!identical(now, parent->version)) error = EAGAIN;
+    else if (mkdirat(fd, leaf(p->path), 0777)) error = errno;
+    if (!error) {
+        int child = RETRY(openat(fd, leaf(p->path), O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+        if (child < 0) error = errno;
+        else error = finish(child, RETRY(fversion(child, &p->version)) ? errno : 0);
+    }
+    if (!error && p->version.filesystem != parent->version.filesystem) error = EAGAIN;
+    if (!error) error = check_prefix(p);
+    if (!error && RETRY(fsync(fd))) error = errno;
+    return finish(fd, error);
+}
+
 static int operand(Operation *op, const char *arg, const char *target, bool into, Version base) {
     Entry *root = &op->root;
     strcpy(root->dst, target);
-    int error = absolute(root->src, arg);
+    int error;
+    if (opt.source_base.filesystem) {
+        strcpy(root->src, opt.source_root);
+        error = components(root->src, arg, true);
+        if (!error) error = components(root->dst, arg, true);
+    } else error = absolute(root->src, arg);
     if (error) return error;
     if (!strcmp(root->src, "/")) return EINVAL;
     if (opt.guarded) {
@@ -954,6 +1080,11 @@ static int operand(Operation *op, const char *arg, const char *target, bool into
     while (start && arg[start - 1] != '/') --start;
     bool dot = (len - start == 1 && arg[start] == '.') || (len - start == 2 && !strncmp(arg + start, "..", 2));
     if (dot) return EINVAL;
+    if (opt.source_base.filesystem) {
+        strcpy(op->source, root->src);
+        strcpy(op->target, root->dst);
+        return plan_prefix(root);
+    }
     if (into && !dot) error = append(root->dst, leaf(root->src));
     if (!error) error = resolve_parent(op->source, root->src);
     if (!error) error = resolve_parent(op->target, root->dst);
@@ -1028,7 +1159,7 @@ static int bind_name(Binding **index, Binding *item, Version *v, const char *pat
             if (v->changes != b->version->changes) return EAGAIN;
             regular->alias_next = b->regular->alias_next;
             b->regular->alias_next = regular;
-            if (tree->folder.filesystem != tree->original.filesystem) {
+            if (!opt.source_base.filesystem && tree->folder.filesystem != tree->original.filesystem) {
                 Entry *a = batch_head(tree), *other = batch_head(b->source_tree);
                 if (a != other) {
                     if (a->operand_index < other->operand_index) other->batch = a;
@@ -1107,6 +1238,8 @@ static int prepare(Entry *e, Entry *tree, Binding **index) {
 /* A currently absent name may be the destination of a later operand or
  * merge child. Match by parent identity so aliases cannot hide it. */
 static bool reserved(const Entry *other, Version folder, const char *name) {
+    /* The planning ancestor is not the final parent of a missing branch. */
+    if (other->prefix && !other->prefix->version.filesystem) return false;
     return identical(other->folder, folder) &&
            (!strcmp(leaf(other->dst), name) ||
             (other->backup && other->backup->dst[0] && !strcmp(leaf(other->backup->dst), name)));
@@ -1145,6 +1278,9 @@ static int plan_backup(Entry *e, Operation *plan, int count) {
                 for (int i = 0; i < count && !taken; ++i)
                     if (&plan[i].root != e) taken = reserved(&plan[i].root, b->folder, name);
             }
+            if (opt.source_base.filesystem)
+                for (int i = 0; i < count && !taken; ++i)
+                    taken = contains(b->dst, plan[i].root.dst);
             if (!taken) return 0;
         }
         if (n == (unsigned)-1) return EEXIST;
@@ -1171,6 +1307,8 @@ static int approve(Entry *e, Operation *plan, int count) {
     parent_path(folder);
     if (RETRY(access(folder, W_OK | X_OK))) return errno;
     if (!merge_dir) {
+        if (e->prefix && !e->prefix->version.filesystem)
+            return RETRY(access(existing_prefix(e->prefix)->path, W_OK | X_OK)) ? errno : 0;
         strcpy(folder, e->dst);
         parent_path(folder);
         return RETRY(access(folder, W_OK | X_OK)) ? errno : 0;
@@ -1206,7 +1344,7 @@ struct Volume {
     Path path;
     struct statvfs stats;
     bool dense, copy_links;
-    uint64_t unit, logical;
+    uint64_t unit, logical, directories;
     Entry *first, *last;
     Volume *next;
 };
@@ -1289,17 +1427,28 @@ static int queue_space(Volume *v, Entry *e, Entry *root, Entry **links) {
     return 0;
 }
 
+static void prefix_space(Volume *v, Prefix *p) {
+    if (p->version.filesystem || p->counted) return;
+    prefix_space(v, p->parent);
+    p->counted = true;
+    ++v->directories;
+    DisplayPath path;
+    if (opt.dry_run) printf("mv: mkdir '%s'\n", display(path, p->path));
+}
+
 static int plan_space(Volume **list, Entry *e, Entry **links, bool fallback) {
     opt.failed = e;
     bool merge_dir = merging(e);
     bool rename = !fallback && e->folder.filesystem == e->original.filesystem;
     Path path;
     strcpy(path, e->dst);
-    if (!merge_dir) parent_path(path);
+    if (!merge_dir && e->prefix) strcpy(path, existing_prefix(e->prefix)->path);
+    else if (!merge_dir) parent_path(path);
     Volume *v = NULL;
     int error = volume_for(list, merge_dir ? e->dest : e->folder, path, &v);
     if (error) return error;
     if (!e->skip && !merge_dir) {
+        if (e->prefix) prefix_space(v, e->prefix);
         if (e->backup && e->backup->publication == UNPUBLISHED)
             error = queue_space(v, e->backup, e->backup, links);
         if (!error) error = queue_space(v, e, rename ? NULL : e, links);
@@ -1353,7 +1502,9 @@ static int check_volume(Volume *v) {
     struct statvfs *s = &v->stats;
     uint64_t available = bytes(s->f_bavail, v->unit), free_bytes = bytes(s->f_bfree, v->unit);
     bool probe = (s->f_blocks && v->logical > available);
-    TransferPeak total = {0}, peak = {0};
+    TransferPeak total = {.inodes = v->directories,
+                          .estimated_bytes = v->dense ? 0 : bytes(v->directories, v->unit)};
+    TransferPeak peak = total;
     uint64_t released = 0, removed = 0;
     for (Entry *e = v->first; e; e = e->space_next) {
         if (e->stage_root && !e->anchor) {
@@ -1474,6 +1625,13 @@ typedef struct {
     uint64_t magic, id, count;
     uint32_t format, record_size, uid, mask;
 } MoveHeader;
+
+/* Format 5: the first publication parent may be several levels below
+ * the destination, and other records may have different parents. */
+typedef struct {
+    Path source, target;
+    Version source_version, target_version;
+} MoveRoots;
 
 typedef struct {
     Path src, dst, tmp;
@@ -1659,7 +1817,8 @@ static int publish_draft(Journal *j, const char *draft, int error) {
 }
 
 static int start_plan(Journal *j, Entry *root) {
-    MoveHeader h = {.magic = MOVE_MAGIC, .format = opt.guarded ? 4 : 3, .record_size = sizeof(MoveRecord),
+    MoveHeader h = {.magic = MOVE_MAGIC, .format = opt.source_base.filesystem ? 5 : opt.guarded ? 4 : 3,
+                    .record_size = sizeof(MoveRecord),
                     .uid = geteuid(), .mask = opt.mask};
     for (Entry *p = root; p; p = p->batch_next) h.count += node_count(p);
     if (h.count > MOVE_LIMIT) return E2BIG;
@@ -1668,6 +1827,13 @@ static int start_plan(Journal *j, Entry *root) {
     if (error) return error;
     j->checksum = digest(MOVE_MAGIC, &h, sizeof(h));
     error = journal_io(j->fd, &h, sizeof(h), true);
+    if (!error && h.format == 5) {
+        MoveRoots roots = {.source_version = opt.source_base, .target_version = opt.base};
+        strcpy(roots.source, opt.source_root);
+        strcpy(roots.target, opt.base_path);
+        j->checksum = digest(j->checksum, &roots, sizeof(roots));
+        error = journal_io(j->fd, &roots, sizeof(roots), true);
+    }
     for (Entry *p = root; !error && p; p = p->batch_next)
         error = save_plan(j, p, UINT32_MAX, UINT32_MAX, false);
     if (!error) error = journal_io(j->fd, &j->checksum, sizeof(j->checksum), true);
@@ -1860,15 +2026,22 @@ static int load_plan(Journal *j) {
     int error = journal_io(j->fd, &h, sizeof(h), false);
     if (error) return error;
     snprintf(j->id, sizeof(j->id), "%016lx", (unsigned long)h.id);
-    if (h.magic != MOVE_MAGIC || !h.format || h.format > 4 || h.record_size != sizeof(MoveRecord) ||
+    if (h.magic != MOVE_MAGIC || !h.format || h.format > 5 || h.record_size != sizeof(MoveRecord) ||
         h.uid != geteuid() || !h.count || h.count > MOVE_LIMIT || strcmp(j->id, leaf(j->path)))
         return EINVAL;
     uint64_t size = sizeof(h) + h.count * sizeof(MoveRecord) + sizeof(uint64_t);
+    if (h.format == 5) size += sizeof(MoveRoots);
     if (st.st_size < 0 || (uint64_t)st.st_size < size) return EINVAL;
     j->count = h.count;
     j->nodes = calloc(j->count, sizeof(*j->nodes));
     if (!j->nodes) return ENOMEM;
     j->checksum = digest(MOVE_MAGIC, &h, sizeof(h));
+    MoveRoots roots = {0};
+    if (h.format == 5) {
+        error = journal_io(j->fd, &roots, sizeof(roots), false);
+        if (error) return error;
+        j->checksum = digest(j->checksum, &roots, sizeof(roots));
+    }
     opt.mask = h.mask;
     Entry *links[BUCKETS] = {0};
     for (unsigned i = 0; i < j->count; ++i) {
@@ -1889,9 +2062,18 @@ static int load_plan(Journal *j) {
     uint64_t checksum;
     error = journal_io(j->fd, &checksum, sizeof(checksum), false);
     if (error || checksum != j->checksum) return EIO;
-    /* Even formats retain list-mode route checks on resume. The first record
-     * (possibly a backup) always lives directly under the selected base. */
-    if (!(h.format & 1)) {
+    if (h.format == 5) {
+        if ((!safe_path(roots.source) && memcmp(roots.source, "/", 2)) ||
+            (!safe_path(roots.target) && memcmp(roots.target, "/", 2)) ||
+            !roots.source_version.filesystem || !roots.target_version.filesystem) return EINVAL;
+        if (opt.guarded && (!identical(opt.base, roots.target_version) ||
+                            !identical(opt.source_base, roots.source_version))) return EAGAIN;
+        strcpy(opt.source_root, roots.source);
+        strcpy(opt.base_path, roots.target);
+        opt.source_base = roots.source_version;
+        opt.base = roots.target_version;
+    } else if (!(h.format & 1)) {
+        /* Older list formats published directly under the selected base. */
         Entry *first = &j->nodes[0].e;
         if (!first->folder.filesystem || first->parent) return EINVAL;
         if (opt.guarded && !identical(opt.base, first->folder)) return EAGAIN;
@@ -1899,7 +2081,8 @@ static int load_plan(Journal *j) {
         strcpy(opt.base_path, first->dst);
         parent_path(opt.base_path);
     }
-    opt.guarded = !(h.format & 1);
+    if (h.format != 5) opt.source_base = (Version){0};
+    opt.guarded = h.format == 5 || !(h.format & 1);
     while (size < (uint64_t)st.st_size) {
         MoveEvent ev;
         error = journal_io(j->fd, &ev, sizeof(ev), false);
@@ -2013,7 +2196,7 @@ static int recover_prefix(Entry *e, bool metadata, Version *version) {
     if (!error && (fversion(out, &now) || fstat(out, &st))) error = errno;
     if (!error && (!identical(now, e->copy) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
                    st.st_size < 0 || st.st_size > e->st.st_size)) error = EAGAIN;
-    if (!error) error = compare_bytes(in, out, st.st_size);
+    if (!error) error = compare_bytes(in, out, st.st_size, true);
     uint64_t changes = 0;
     if (!error && !metadata && st.st_size)
         error = copy_stream(e, in, REPLAY_PREFIX, NULL, st.st_size, &changes);
@@ -2190,8 +2373,40 @@ static int move_partial(Journal *j, unsigned i) {
     return 0;
 }
 
+/* Compare through the published names, including on replay. The subsequent
+ * epoch-guarded check_move pins these versions through each unlink. */
+static int verify_published(Entry *e) {
+    if (S_ISDIR(e->st.st_mode)) return 0;
+    if (S_ISLNK(e->st.st_mode)) {
+        Path src, dst;
+        ssize_t a = RETRY(readlink(e->src, src, sizeof(src)));
+        if (a < 0) return errno;
+        ssize_t b = RETRY(readlink(e->dst, dst, sizeof(dst)));
+        if (b < 0) return errno;
+        return a == b && a == e->st.st_size && a < (ssize_t)sizeof(src) && !memcmp(src, dst, a) ? 0 : EIO;
+    }
+    int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+    int in = RETRY(open(e->src, flags));
+    if (in < 0) return errno;
+    int out = RETRY(open(e->dst, flags));
+    if (out < 0) return finish(in, errno);
+    int error = verify(NULL, in, e->original);
+    if (!error) error = verify(NULL, out, e->owner->copy);
+    struct stat st;
+    if (!error && RETRY(fstat(out, &st))) error = errno;
+    if (!error && (!S_ISREG(st.st_mode) || st.st_size != e->st.st_size)) error = EIO;
+    if (!error) error = compare_bytes(in, out, st.st_size, false);
+    return finish(in, finish(out, error));
+}
+
 static int run_plan(Journal *j, bool abort_move) {
-    int error = settle(j);
+    int error = 0;
+    if (opt.source_base.filesystem) {
+        error = pinned_directory(opt.source_root, opt.source_base);
+        if (!error) error = pinned_directory(opt.base_path, opt.base);
+        if (error) return error;
+    }
+    error = settle(j);
     if (error) return error;
     if (abort_move && j->irreversible) {
         fprintf(stderr, "mv: already published or removing sources; finish recovery with mv --resume %s\n", j->id);
@@ -2220,6 +2435,17 @@ static int run_plan(Journal *j, bool abort_move) {
         if (e->skip || merging(e) || e->publication == PUBLISHED) continue;
         error = publish_node(j, i);
         if (error) return error;
+    }
+    if (opt.source_base.filesystem) {
+        if ((error = check_move(j))) return error;
+        for (unsigned i = 0; i < j->count; ++i) {
+            MoveNode *n = &j->nodes[i];
+            if (n->keep || n->e.is_backup || n->e.removal == REMOVAL_SYNCED) continue;
+            Entry *root = &j->nodes[n->root].e;
+            if (merging(root)) continue;
+            if (root->publication != PUBLISHED || root->durability != DURABLE) return EIO;
+            if ((error = verify_published(&n->e))) return error;
+        }
     }
     for (unsigned i = j->count; i-- > 0;) {
         MoveNode *n = &j->nodes[i];
@@ -2259,7 +2485,7 @@ static int journal_move(Entry *root) {
     for (Entry *p = root; !error && p; p = p->batch_next)
         if (overlaps(p->src, j.dir) || overlaps(p->dst, j.dir)) error = EINVAL;
     if (!error) error = start_plan(&j, root);
-    if (!error && opt.guarded && root->parent) opt.base = root->folder;
+    if (!error && opt.guarded && !opt.source_base.filesystem && root->parent) opt.base = root->folder;
     if (!error) error = load_plan(&j);
     if (!error && j.count != j.current) error = EINVAL;
     if (!error) {
@@ -2333,6 +2559,10 @@ static int remaining_space(Volume *list, int error) {
 static int inspect_move(Journal *j) {
     unsigned long epoch = szpont_tree_epoch();
     printf("mv: %s (%s)\n", j->id, j->aborting ? "aborting" : "move");
+    if (opt.source_base.filesystem) {
+        DisplayPath src, dst;
+        printf("roots: '%s' -> '%s'\n", display(src, opt.source_root), display(dst, opt.base_path));
+    }
     /* settle and move_partial project transitions onto the in-memory
      * plan. No publication, source removal or journal append is attempted. */
     int conflict = settle(j);
@@ -2347,6 +2577,11 @@ static int inspect_move(Journal *j) {
         int error = uncertain ? EAGAIN : move_partial(j, i);
         const char *problem = NULL;
         if (!error) error = check_move_entry(j, i, &problem);
+        if (!error && opt.source_base.filesystem && published && !n->keep && !e->is_backup &&
+            e->removal != REMOVAL_SYNCED) {
+            problem = e->dst;
+            error = verify_published(e);
+        }
         DisplayPath src, dst;
         const char *state = uncertain ? "unconfirmed" : e->skip ? "skipped" :
             published ? "published" : merging(e) ? "merge" :
@@ -2434,8 +2669,8 @@ static void report(const Entry *e) {
     fprintf(stderr, "%s: '%s' -> '%s': %s\n", opt.name, display(src, e->src), display(dst, e->dst), state);
 }
 
-/* A list names entries below the working directory, never the working
- * directory itself. Allow find's leading ./ but reject a final dot, which
+/* A list names entries below the source base, never the base itself.
+ * Allow find's leading ./ but reject a final dot, which
  * otherwise has special merge-into-destination semantics in operand(). */
 static int list_path(const char *path) {
     if (*path == '/') return EINVAL;
@@ -2498,7 +2733,7 @@ static int read_list(TransferList *list, const char *file, int *count, Version *
 }
 
 static int run_transfer(int argc, char **argv, TransferList *list) {
-    const char *list_file = NULL;
+    const char *list_file = NULL, *source_root = NULL;
     opt.name = "mv";
     int first = 1;
     for (; first < argc && argv[first][0] == '-' && argv[first][1]; ++first) {
@@ -2506,6 +2741,11 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
         if (!strncmp(argv[first], "--files0-from=", 14)) {
             if (list_file || !argv[first][14]) goto usage;
             list_file = argv[first] + 14;
+            continue;
+        }
+        if (!strncmp(argv[first], "--files0-from-root=", 19)) {
+            if (source_root || !argv[first][19]) goto usage;
+            source_root = argv[first] + 19;
             continue;
         }
         if (!strcmp(argv[first], "--dry-run")) { opt.dry_run = true; continue; }
@@ -2522,6 +2762,7 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
             }
         }
     }
+    if (source_root && !list_file) goto usage;
     if (list_file ? argc - first != 1 : argc - first < 2) goto usage;
     if (list_file && !strcmp(list_file, "-") && opt.policy == 'i' && !opt.dry_run) {
         fprintf(stderr, "%s: -i and --files0-from=- cannot share standard input; nothing changed\n", opt.name);
@@ -2531,6 +2772,16 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
     opt.mask = umask(0);
     umask(opt.mask);
     const char *target = argv[argc - 1];
+    /* Bind before a potentially blocking read from --files0-from=-. */
+    if (source_root) {
+        int rc = absolute(opt.source_root, source_root);
+        if (!rc) rc = plain_directories(opt.source_root);
+        if (!rc) rc = directory_version(opt.source_root, &opt.source_base);
+        if (rc) {
+            fprintf(stderr, "mv: source root '%s': %s; nothing changed\n", source_root, reason(rc));
+            return 1;
+        }
+    }
     Path dst;
     int error = absolute(dst, target);
     struct stat st;
@@ -2546,6 +2797,8 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
     if (!error && opt.guarded) {
         strcpy(opt.base_path, dst);
         opt.base = base;
+        strcpy(opt.base_prefix.path, dst);
+        opt.base_prefix.version = base;
     }
     int count = argc - first - 1;
     char **sources = argv + first;
@@ -2553,6 +2806,10 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
     Path journal = "", list_pathname = "";
     if (!error && list_file) {
         if (read_list(list, list_file, &count, &manifest)) return 1;
+        if (source_root && (error = pinned_directory(opt.source_root, opt.source_base))) {
+            fprintf(stderr, "mv: source root '%s': %s; nothing changed\n", source_root, reason(error));
+            return 1;
+        }
         if (!count) return 0;
         sources = list->paths;
         {
@@ -2620,6 +2877,17 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
             conflicts = plan[i].invalid = true;
         }
     }
+    /* A rooted cross-volume collection shares one recovery ID and one
+     * publication barrier, even for unrelated files in different parents. */
+    if (source_root && !conflicts) {
+        Entry *batch = NULL;
+        for (int i = 0; i < count; ++i) {
+            Entry *e = &plan[i].root;
+            if (e->skip || e->folder.filesystem == e->original.filesystem) continue;
+            if (!batch) batch = e;
+            e->batch = batch;
+        }
+    }
     for (int i = count; i-- > 0;) {
         /* A failed preview may have indexed only part of an operand. */
         if (conflicts) {
@@ -2646,6 +2914,30 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
         }
     }
     if (opt.dry_run) { error = conflicts ? EINVAL : 0; goto done; }
+    if (source_root) {
+        /* Bind all new parents before allowing the first rename. Never
+         * adopt a directory that appeared since the planning pass. */
+        for (int i = 0; i < count; ++i) {
+            Entry *e = &plan[i].root;
+            error = make_prefix(e->prefix);
+            if (error) {
+                DisplayPath path;
+                fprintf(stderr, "mv: preparing '%s': %s; no sources moved\n",
+                        display(path, e->prefix->path), reason(error));
+                goto done;
+            }
+            e->folder = e->prefix->version;
+        }
+        for (int i = 0; i < count; ++i) {
+            error = validate_plan(&plan[i].root);
+            if (error) {
+                DisplayPath path;
+                fprintf(stderr, "mv: rechecking '%s': %s; no sources moved\n",
+                        display(path, opt.failed->src), reason(error));
+                goto done;
+            }
+        }
+    }
     opt.failed = NULL;
     for (int i = 0; i < count; ++i) {
         Entry *head = &plan[i].root;
@@ -2671,10 +2963,12 @@ done:
         free(plan[j].root.backup);
     }
     free(plan);
+    free_prefixes(opt.base_prefix.child);
     return error ? 1 : 0;
 usage:
     fprintf(stderr, "usage: mv --list-pending | --inspect ID | --resume ID | --abort ID\n");
-    fprintf(stderr, "usage: %s [options] --files0-from=FILE [--] existing-directory\n"
+    fprintf(stderr, "usage: %s [options] --files0-from=FILE [--files0-from-root=DIR] [--] existing-directory\n"
+                              "  --files0-from-root=DIR anchors source paths there and preserves their relative hierarchy.\n"
                               "  Read up to %d NUL-terminated relative paths (%d bytes total); no '..' or symlink ancestors.\n"
                               "  FILE=- reads standard input and cannot prompt with -i.\n",
                       opt.name, TRANSFER_LIST_RECORDS, TRANSFER_LIST_BYTES);
