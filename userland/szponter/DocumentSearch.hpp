@@ -3,7 +3,7 @@
 #include "XdgApp.hpp"
 #include "LegacyText.hpp"
 #include "SearchFilters.hpp"
-#include "../lib/libszpontui/src/Widgets/PickerTimeZone.hpp"
+#include "AccountCalendar.hpp"
 #include <SzpontUI/Theme/Theme.hpp>
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
@@ -13,33 +13,30 @@
 
 namespace Szponter {
 
-// Load the account's TZif once on the traversal worker. Compare civil days
+// Share the window's TZif snapshot with the traversal worker. Compare civil days
 // rather than subtracting 86400 seconds across a clock change.
 struct DocumentCriteria {
     SearchFilters::Bounds bounds;
-    std::shared_ptr<const SzpontUI::PickerTimeZone> zone;
-    std::string timezone;
+    AccountCalendar calendar;
     int today{};
 
     int local_day(time_t stamp) const {
-        auto wall = zone->format(stamp);
+        auto wall = calendar.zone->format(stamp);
         return SearchFilters::day(std::string_view(wall).substr(0, 10));
     }
-    bool prepare(const SearchFilters &filters) {
+    bool prepare(const SearchFilters &filters, const AccountCalendar &active) {
         if (!filters.modified.empty()) {
-            timezone = SzpontUI::ThemeManager::instance().region()->timezone;
-            zone = SzpontUI::PickerTimeZone::load(timezone);
-            if (!zone || !(today = local_day(time(nullptr)))) return false;
+            calendar = active;
+            if (!calendar.zone || !(today = local_day(time(nullptr)))) return false;
         }
         return filters.resolve(today, bounds);
     }
     bool current() const {
-        return !zone || (timezone == SzpontUI::ThemeManager::instance().region()->timezone &&
-                         today == local_day(time(nullptr)));
+        return !calendar.zone || (calendar.current() && today == local_day(time(nullptr)));
     }
     bool matches(uint64_t size, time_t modified) const {
         if (size < bounds.low || size > bounds.high) return false;
-        if (!zone) return true;
+        if (!calendar.zone) return true;
         int date = local_day(modified);
         return date && date >= bounds.first && date <= bounds.last;
     }

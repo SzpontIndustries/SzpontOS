@@ -5,6 +5,7 @@
 #include <vector>
 #include <stdio.h>
 #include <memory>
+#include <optional>
 #include <atomic>
 #include <map>
 #include <pthread.h>
@@ -117,18 +118,24 @@ struct Properties {
 };
 
 enum class PropertyState { Success, Denied, Changed, Skipped, Cancelled, Failed };
+struct DeletionTime {
+    std::optional<time_t> epoch{};
+    std::string legacy_wall{}; // Old Trash records carry no offset or zone.
+};
+
 struct PropertyEntry {
     Properties item;
     file_version_t parent{};
     Message problem, outcome;
     PropertyState state{PropertyState::Skipped};
     bool editable{};
+    DeletionTime deleted{};
 };
 
 struct Document {
     Source file;
     unsigned long size{};
-    long modified{};
+    time_t modified{};
 };
 
 struct TransferPlan;
@@ -159,6 +166,7 @@ struct RestoreTarget {
     file_version_t metadata{};
     Source ancestor{};
     std::string mapped{};
+    DeletionTime deleted{};
 };
 
 struct TrashItem {
@@ -203,6 +211,7 @@ struct HistoryEntry {
     Message label{};
     std::string rename_directory{};
     std::shared_ptr<const PositionProject> positions{};
+    time_t recorded{-1};
 };
 
 enum class RecoveryAction { Resume, Sync, Clean, KeepBoth };

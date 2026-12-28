@@ -14,6 +14,10 @@
 
 namespace Szponter::FileOperations::ConflictComparison {
 
+inline Document snapshot(Source file, const struct stat &metadata) {
+    return {std::move(file), static_cast<unsigned long>(metadata.st_size), metadata.st_mtime};
+}
+
 // Only attempt a textual interpretation for complete editor-sized documents.
 // Guessed encodings never participate in automatic skip decisions.
 inline const char *decode(std::string &text, const Progress &p) {

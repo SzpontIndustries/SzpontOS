@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Locale.hpp"
+#include "AccountCalendar.hpp"
 #include "SearchFilters.hpp"
 
 #include "FileOperations.hpp"
@@ -244,6 +245,7 @@ private:
     void update_filter(const std::string &select_name = {}, bool preserve_view = false,
                        const std::string &top = {});
     SzpontUI::ListEntry file_row(const FileItem &entry, bool trash) const;
+    void refresh_file_rows();
     void refresh_title();
     struct Scan;
     const Session::Profile &profile_;
@@ -315,6 +317,7 @@ private:
     bool resort_results_{}, refresh_results_{};
     bool search_contents_{}, match_case_{};
     SearchFilters filters_;
+    AccountCalendar calendar_;
     std::shared_ptr<const DocumentCriteria> criteria_;
     SzpontUI::ConnectionId search_region_{};
     bool require_reselection_{};
@@ -324,7 +327,7 @@ private:
     void toggle_search();
     void restart_search(bool preserve = false);
     void poll_search();
-    void stop_search();
+    void stop_search(bool keep_occurrences = false);
     void reveal_result();
     void finish_navigation(Scan &scan);
     std::unique_ptr<Scan> scan_;

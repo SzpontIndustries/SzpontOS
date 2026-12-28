@@ -1,4 +1,5 @@
 #include "Locale.hpp"
+#include "AccountCalendar.hpp"
 #include "FileOperations.hpp"
 #include "DocumentLaunch.hpp"
 #include "ArchiveExtraction.hpp"
@@ -1501,9 +1502,8 @@ struct Publication {
                 !szpont_lversion(path.c_str(), &conflict.existing.file.version) &&
                 !lstat(path.c_str(), &existing) && S_ISREG(existing.st_mode)) {
                 conflict.keep_only = true;
-                conflict.incoming = {{src, expected.source}, static_cast<unsigned long>(incoming.st_size), incoming.st_mtime};
-                conflict.existing.size = existing.st_size;
-                conflict.existing.modified = existing.st_mtime;
+                conflict.incoming = ConflictComparison::snapshot({src, expected.source}, incoming);
+                conflict.existing = ConflictComparison::snapshot(conflict.existing.file, existing);
                 bool stale = false;
                 auto r = decide_document(p, conflict, expected.source_parent, expected.directory, choice, stale);
                 if (!r.ok) return r;
@@ -2622,6 +2622,7 @@ struct TrashBatch {
     std::map<std::string, file_version_t> directories, created;
     TrashStep *step{};
     DuplicateKeepers compared{};
+    AccountCalendar calendar{};
     Result prepare(const Trash &, const std::string &, file_version_t, file_version_t);
     Result remember(const Source &folder);
     Result create_parent(Progress &, const Source &, Source &);
@@ -2653,13 +2654,16 @@ Result move_to_trash(Progress &progress, const Request &req, const Trash &trash,
     if (!fits(req.source) || req.source.front() != '/' || inside(req.source, trash.root) || inside(trash.root, req.source))
         return fail(EINVAL, tr("cannot trash this path", "nie można przenieść tej ścieżki do kosza"));
     if (req.version.filesystem != trash.files.version.filesystem) return fail(EXDEV, tr("Trash is on another filesystem", "kosz na innym systemie plików"));
+    batch.calendar.refresh();
     time_t now = time(nullptr);
-    struct tm local{};
-    char date[32];
-    if (now == (time_t)-1 || !localtime_r(&now, &local) ||
-        !strftime(date, sizeof(date), "%Y-%m-%dT%H:%M:%S", &local)) return fail(EIO, tr("deletion time", "czas usunięcia"));
+    auto date = batch.calendar.zone ? batch.calendar.zone->format(now) : std::string{};
+    if (now < 0 || date.size() != 19) return fail(EIO, tr("deletion time", "czas usunięcia"));
+    date[10] = 'T';
     auto original = trash.volume.empty() ? req.source : req.source.substr(trash.volume == "/" ? 1 : trash.volume.size() + 1);
-    auto data = "[Trash Info]\nPath=" + encode_path(original) + "\nDeletionDate=" + date + "\n";
+    // Keep the standard local field for other readers. The instant also
+    // distinguishes the two occurrences of a repeated autumn wall time.
+    auto data = "[Trash Info]\nPath=" + encode_path(original) + "\nDeletionDate=" + date +
+                "\nX-Szpont-DeletionEpoch=" + std::to_string(now) + "\n";
     auto name = req.source.substr(req.source.find_last_of('/') + 1);
     const size_t overhead = trash.info.path.size() + 1 + strlen(".trashinfo");
     if (overhead >= 255) return fail(ENAMETOOLONG, tr("Trash path", "ścieżka kosza"));
@@ -2714,7 +2718,8 @@ struct Removal {
 
 namespace {
 
-Result read_info(GuardedPath &info, std::string &original, const std::string &volume, unsigned long filesystem) {
+Result read_info(GuardedPath &info, std::string &original, const std::string &volume, unsigned long filesystem,
+                 DeletionTime *deleted = nullptr) {
     if (!fits(info.path)) return fail(ENAMETOOLONG, tr("metadata path", "ścieżka metadanych"));
     struct stat st{};
     if (lstat(info.path.c_str(), &st)) return fail(errno, tr("inspect metadata", "kontrola metadanych"));
@@ -2740,6 +2745,9 @@ Result read_info(GuardedPath &info, std::string &original, const std::string &vo
     if (!r.ok) return r;
     if (size == sizeof(buf) || memchr(buf, 0, size)) return fail(EINVAL, tr("invalid metadata", "błędne metadane"));
     std::string text(buf, size), date;
+    constexpr std::string_view epoch_key = "X-Szpont-DeletionEpoch=";
+    std::optional<time_t> epoch;
+    bool seen_epoch = false;
     for (size_t offset = 0; offset < size;) {
         auto end = text.find('\n', offset);
         auto line = text.substr(offset, end - offset);
@@ -2755,6 +2763,15 @@ Result read_info(GuardedPath &info, std::string &original, const std::string &vo
         } else if (line.rfind("DeletionDate=", 0) == 0) {
             if (!date.empty()) return fail(EINVAL, tr("duplicate deletion date", "powtórzona data usunięcia"));
             date = line.substr(13);
+        } else if (deleted && line.rfind(epoch_key, 0) == 0) {
+            // An unknown or malformed extension must not prevent restoration.
+            auto value = line.substr(epoch_key.size());
+            epoch.reset();
+            if (!seen_epoch && !value.empty() && value.size() <= 12 && value.find_first_not_of("0123456789") == value.npos) {
+                auto seconds = strtoll(value.c_str(), nullptr, 10);
+                if (seconds <= 253402300799LL) epoch = seconds;
+            }
+            seen_epoch = true;
         } else if (!line.empty() && line.front() == '[') break;
         if (end == std::string::npos) break;
         offset = end + 1;
@@ -2764,6 +2781,10 @@ Result read_info(GuardedPath &info, std::string &original, const std::string &vo
         char pattern = "0000-00-00T00:00:00"[i];
         if (pattern == '0' ? date[i] < '0' || date[i] > '9' : date[i] != pattern)
             return fail(EINVAL, tr("invalid deletion date", "błędna data usunięcia"));
+    }
+    if (deleted) {
+        date[10] = ' ';
+        *deleted = {epoch, epoch ? std::string{} : date};
     }
     return ok();
 }
@@ -3114,7 +3135,7 @@ Result validate_trash(const std::string &root, const file_version_t &files) {
 RestoreTarget restore_target(const std::string &root, const std::string &name, unsigned long filesystem) {
     GuardedPath record{root + "/info/" + name + ".trashinfo"};
     RestoreTarget target;
-    if (!read_info(record, target.original, trash_volume(root), filesystem).ok) return {};
+    if (!read_info(record, target.original, trash_volume(root), filesystem, &target.deleted).ok) return {};
     target.metadata = record.version;
     if (!directories(parent_of(target.original), target.ancestor, {}, false, true).ok) target.ancestor = {};
     return target;
@@ -3298,8 +3319,8 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
                 r = check(source.path, source.version);
                 if (!r.ok) return r;
                 if (!same_object(source.version, version)) {
-                    conflict.incoming = {source, static_cast<unsigned long>(incoming.st_size), incoming.st_mtime};
-                    conflict.existing = {{destination, version}, static_cast<unsigned long>(existing.st_size), existing.st_mtime};
+                    conflict.incoming = ConflictComparison::snapshot(source, incoming);
+                    conflict.existing = ConflictComparison::snapshot({destination, version}, existing);
                     conflict.changed = changed;
                     conflict.folders = folders;
                     conflict.keep_only = !folders && request.preserve_conflicts;
@@ -4887,7 +4908,7 @@ Result clipboard_document(Progress &p, const Request &req) {
         if (!r.ok) return r;
         Conflict conflict{};
         conflict.incoming = {{req.clipboard_png ? "Clipboard.png" : "Clipboard.txt"}, bytes.size(), time(nullptr)};
-        conflict.existing = {{path, replace}, static_cast<unsigned long>(st.st_size), st.st_mtime};
+        conflict.existing = ConflictComparison::snapshot({path, replace}, st);
         conflict.encoding = req.clipboard_png ? "PNG" : "UTF-8";
         conflict.keep_only = st.st_nlink != 1;
         auto choice = ask_conflict(p, std::move(conflict));
@@ -5736,6 +5757,7 @@ struct UndoGroup {
     std::vector<TrashItem> trash;
     Receipts transfers;
     std::vector<PositionHit> hits{}; // Reindexed against the undo receipts.
+    time_t recorded{time(nullptr)};
 
     HistoryEntry describe() const {
         Message label;
@@ -5748,6 +5770,7 @@ struct UndoGroup {
                     r.original.empty() ? tr("Copy: ", "Kopiowanie: ") + r.published : tr("Move: ", "Przenoszenie: ") + r.original + " → " + r.published;
         }
         HistoryEntry entry{id, revision, trash.size() + transfers.size(), std::move(label)};
+        entry.recorded = recorded;
         if (!hits.empty()) {
             auto project = std::make_shared<PositionProject>();
             project->hits = hits;
@@ -5875,11 +5898,15 @@ struct Archive {
     bool group(UndoGroup &g) {
         size_t trash = g.trash.size(), count = g.transfers.size();
         // Outside the legacy count range so old readers reject the extension.
-        constexpr size_t positioned = 1UL << 32;
+        constexpr size_t positioned = 1UL << 32, dated = 1UL << 33;
         if (!g.hits.empty()) count |= positioned;
+        if (!reading && g.recorded >= 0) count |= dated;
         if (!number(g.id) || !g.id || !number(g.revision) || !g.revision || !number(trash) || !number(count)) return false;
         bool project = count & positioned;
-        count &= ~positioned;
+        if (count & dated) {
+            if (!number(g.recorded) || g.recorded < 0) return false;
+        } else if (reading) g.recorded = -1; // Never date legacy receipts at load time.
+        count &= ~(positioned | dated);
         if (bool(trash) == bool(count) || trash > 32768 || count > 32768 ||
             (project && !positions(g.hits, count))) return false;
         for (size_t i = 0; i < trash; ++i) {

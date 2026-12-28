@@ -219,8 +219,9 @@ Message space_text(FileOperations::SpaceState state, bool known, size_t required
 } // namespace
 
 class DocumentConflict final : public Widget {
+    const AccountCalendar &calendar;
 public:
-    DocumentConflict() : Widget("DocumentConflict") {
+    explicit DocumentConflict(const AccountCalendar &active) : Widget("DocumentConflict"), calendar(active) {
         for (auto &button : buttons) add_child(button);
         set_visible(false);
     }
@@ -281,11 +282,7 @@ public:
             auto slash = path.find_last_of('/');
             label += path.substr(slash + 1) + "  ·  " + path.substr(0, slash + 1);
             painter.draw_text({x, y, w, ui_px(26)}, label, theme.default_font(), theme.text_primary());
-            time_t when = doc.modified;
-            struct tm local{};
-            char date[32];
-            auto modified = localtime_r(&when, &local) && strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local)
-                ? std::string(date) : std::to_string(when);
+            auto modified = calendar.display(doc.modified);
             auto type = folders ? tr("Folder", "Katalog") : std::to_string(doc.size) + tr(" bytes", " bajtów");
             painter.draw_text({x, y + ui_px(26), w, ui_px(26)}, type + tr(" · Modified ", " · Zmieniono ") + modified,
                               theme.default_font(), theme.text_secondary());
@@ -375,10 +372,11 @@ static std::vector<ListEntry> wrapped_rows(const std::vector<Message> &lines, in
 }
 
 class TrashReport final : public Widget {
+    const AccountCalendar &calendar;
 public:
     std::function<void(size_t)> toggle_open;
     std::function<void()> recheck_positions;
-    TrashReport() : Widget("TrashReport") {
+    explicit TrashReport(const AccountCalendar &active) : Widget("TrashReport"), calendar(active) {
         add_child(rows);
         add_child(done);
         add_child(retry);
@@ -509,7 +507,10 @@ public:
         }
         if (pending.operation == Operation::History) {
             std::vector<ListEntry> entries;
-            for (auto &line : lines) entries.push_back({line, {}, {}});
+            for (size_t i = 0; i < lines.size(); ++i) {
+                auto stamp = i < history_times.size() ? history_times[i] : -1;
+                entries.push_back({lines[i], stamp < 0 ? std::string{} : calendar.display(stamp), {}});
+            }
             rows->set_entries(std::move(entries), true);
         } else if (toggle_open || pending.usage || reviewing || !pending.pending_transfers.empty() || !groups.empty() || pending.comparison || pending.operation == Operation::FindLinks) {
             int selected = rows->selected();
@@ -793,6 +794,7 @@ public:
     Rect card;
     Message summary;
     std::vector<Message> lines;
+    std::vector<time_t> history_times;
     std::vector<FileOperations::DuplicateGroup> groups;
     std::vector<size_t> line_numbers;
     std::vector<FileOperations::DuplicateGroup> deferred_groups;
@@ -833,8 +835,9 @@ public:
 };
 
 class PropertyPanel final : public Widget {
+    const AccountCalendar &calendar;
 public:
-    PropertyPanel() : Widget("PropertyPanel") {
+    explicit PropertyPanel(const AccountCalendar &active) : Widget("PropertyPanel"), calendar(active) {
         add_child(rows);
         add_child(previous);
         add_child(next);
@@ -873,12 +876,6 @@ public:
         if (!mode) return;
         Message type = S_ISDIR(mode) ? tr("Folder", "Katalog") : S_ISREG(mode) ? tr("Regular file", "Plik zwykły") : S_ISLNK(mode) ? tr("Symbolic link", "Dowiązanie symboliczne") :
             S_ISCHR(mode) ? tr("Character device", "Urządzenie znakowe") : S_ISBLK(mode) ? tr("Block device", "Urządzenie blokowe") : S_ISFIFO(mode) ? tr("Pipe", "Potok") : tr("Socket", "Gniazdo");
-        auto date = [](time_t t) -> std::string {
-            struct tm local{};
-            char text[32];
-            if (localtime_r(&t, &local) && strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &local)) return text;
-            return std::to_string(t);
-        };
         std::string owner = std::to_string(st.st_uid), group = std::to_string(st.st_gid);
         if (auto *pw = getpwuid(st.st_uid)) owner += " · " + std::string(pw->pw_name);
         if (auto *gr = getgrgid(st.st_gid)) group += " · " + std::string(gr->gr_name);
@@ -896,12 +893,10 @@ public:
         if (!S_ISDIR(mode)) lines.push_back(tr("Size: ", "Rozmiar: ") + std::to_string(st.st_size) + " B");
         lines.push_back(tr("Owner: ", "Właściciel: ") + owner + tr("   Group: ", "   Grupa: ") + group);
         lines.push_back(tr("Permissions: ", "Uprawnienia: ") + rights + " (" + octal + ")");
-        lines.push_back(tr("Last access: ", "Ostatni dostęp: ") + date(st.st_atime));
-        lines.push_back(tr("Modified: ", "Modyfikacja: ") + date(st.st_mtime));
-        lines.push_back(tr("Metadata changed: ", "Zmiana metadanych: ") + date(st.st_ctime));
+        property_dates(lines, entry, calendar);
     }
 
-    void refresh() {
+    void refresh(bool preserve = false) {
         lines.clear();
         if (!notice.empty()) lines.push_back(notice);
         if (!issue.empty()) lines.push_back(issue);
@@ -916,7 +911,7 @@ public:
         for (size_t i = first; i < end; ++i) describe(entries[i]);
         if (edit.eligible) lines.push_back(tr("r: read · w: write · x: execute or enter folder", "r: odczyt · w: zapis · x: wykonanie lub wejście do katalogu"));
         arrange(bounds());
-        rows->restore_selection(0);
+        if (!preserve) rows->restore_selection(0);
         update();
     }
 
@@ -2095,6 +2090,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     set_app_id("szponter");
     session_panel_ = std::make_shared<SessionPanel>();
     searches_ = std::make_shared<SavedSearchPanel>();
+    calendar_.refresh();
     search_region_ = ThemeManager::instance().region_changed.connect([this](auto) { refresh_calendar(); });
     occurrences_ = std::make_shared<OccurrencePanel>();
     occurrences_action_.on_click.connect([this] { show_occurrences(); });
@@ -2174,9 +2170,9 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         X11Backend::instance().cancel_pastes(this);
     });
     chooser_ = std::make_shared<AppChooser>();
-    report_ = std::make_shared<TrashReport>();
-    properties_ = std::make_shared<PropertyPanel>();
-    documents_ = std::make_shared<DocumentConflict>();
+    report_ = std::make_shared<TrashReport>(calendar_);
+    properties_ = std::make_shared<PropertyPanel>(calendar_);
+    documents_ = std::make_shared<DocumentConflict>(calendar_);
     hint_ = std::make_shared<ToolHint>();
     menu_ = std::make_shared<ActionMenu>();
     auto tool = [this](Message label, const auto &icon) {
@@ -2571,6 +2567,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     mode_->on_click.connect([this]() {
         grid_ = !grid_;
         sync_view_controls();
+        refresh_file_rows();
         remember_view(Session::Grid);
     });
     rename_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Rename); });
@@ -3677,9 +3674,7 @@ struct OccurrencePage {
 // A single producer owns the traversal. Once published, a slot belongs to
 // the UI and is never touched again by the worker, even on cancellation.
 struct SzponterWindow::Search {
-    SearchFilters filters;
     std::shared_ptr<const DocumentCriteria> criteria;
-    std::atomic<bool> criteria_ready{};
     static constexpr size_t limit = 1024, max_depth = 32, max_query = SavedSearches::max_query;
     static constexpr size_t max_document = 64 * 1024 * 1024, context = 12, preview = 80;
     FileItem hits[limit];
@@ -3772,6 +3767,7 @@ struct SzponterWindow::Search {
                 if (position_source) {
                     auto name = file.path.substr(file.path.rfind('/') + 1);
                     FileItem item{name, file.path, file_type(name, st.st_mode), st.st_mode, size_t(st.st_size)};
+                    item.modified = st.st_mtim;
                     item.version = file.version;
                     item.parent = file.parent;
                     item.record = record.ordinal;
@@ -4339,15 +4335,7 @@ struct SzponterWindow::Search {
             if (fd >= 0) ::close(fd);
             if (!ok) job.page_item.reset();
         } else if (job.recovery || job.source || job.destination || !job.paths.empty()) job.process_manifest();
-        else {
-            if (job.filters.active() && !job.criteria) {
-                auto snapshot = std::make_shared<DocumentCriteria>();
-                if (snapshot->prepare(job.filters)) job.criteria = std::move(snapshot);
-                else job.message = tr("Cannot load the search calendar.", "Nie można wczytać kalendarza wyszukiwania.");
-            }
-            job.criteria_ready = true;
-            if (job.message.empty()) job.walk(job.root, job.identity, 0);
-        }
+        else if (job.message.empty()) job.walk(job.root, job.identity, 0);
         job.done = true;
         return nullptr;
     }
@@ -4521,6 +4509,8 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Oc
     if (transfer) job->transfer = std::make_shared<FileOperations::ManifestTransfer>();
     if (panel) {
         const auto &item = panel->item;
+        if (filters_.active() && (!criteria_ || !criteria_->matches(item.size, item.modified.tv_sec)))
+            return paste_status(tr("This document is outside the current date range.", "Dokument jest poza bieżącym zakresem dat."));
         if (panel->rows->selected() < 0 && panel->marked.empty()) return;
         DocumentManifest::File file{item.full_path, item.version, item.parent};
         if (panel->marked.empty()) {
@@ -5289,8 +5279,8 @@ bool SzponterWindow::drained() const {
            (!job_ || job_->done) && (!page_job_ || page_job_->done) && (!retired_sort_ || retired_sort_->done);
 }
 
-void SzponterWindow::stop_search() {
-    close_occurrences();
+void SzponterWindow::stop_search(bool keep_occurrences) {
+    if (!keep_occurrences) close_occurrences();
     cancel_scan();
     resort_results_ = false;
     ++query_generation_;
@@ -5361,8 +5351,21 @@ void SzponterWindow::toggle_search() {
 }
 
 bool SzponterWindow::refresh_calendar() {
-    if (closing_ || !recursive_ || collection_ || !criteria_ || criteria_->current()) return false;
-    restart_search();
+    if (closing_) return false;
+    const bool changed = !calendar_.current();
+    if (changed) {
+        calendar_.refresh();
+        refresh_file_rows();
+        if (properties_->is_visible()) properties_->refresh(true);
+        if (documents_->is_visible()) documents_->update();
+        if (report_->is_visible() && report_->pending.operation == Operation::History)
+            report_->arrange(report_->bounds());
+    }
+    if (!recursive_ || collection_ || filters_.modified.empty()) return false;
+    // A failed zone load leaves no criteria. Retry that search when a new
+    // account zone becomes available, even if the worker already finished.
+    if (criteria_ ? criteria_->current() : !changed) return false;
+    restart_search(true);
     return true;
 }
 
@@ -5381,13 +5384,23 @@ void SzponterWindow::restart_search(bool preserve) {
     // Do not turn the first hit of a different calendar day into an implicit
     // replacement for the user's selection, even on a background rescan.
     const bool expired = criteria_ && !criteria_->current();
-    if (expired) preserve = false;
-    if (!preserve) {
+    if (!preserve || expired) {
         require_reselection_ = expired;
         criteria_.reset();
     }
-    if (queued_open_ || (opening_ && opening_->step != OpenJob::Step::Save)) cancel_open();
-    stop_search();
+    if (!(expired && preserve) && (queued_open_ || (opening_ && opening_->step != OpenJob::Step::Save))) cancel_open();
+    stop_search(expired && preserve);
+    if (expired && preserve) {
+        // Remove obsolete hits immediately, keeping identities and the scroll
+        // anchor for survivors until the new traversal finds additional rows.
+        auto snapshot = std::make_shared<DocumentCriteria>();
+        if (snapshot->prepare(filters_, calendar_)) criteria_ = std::move(snapshot);
+        std::vector<FileItem> kept;
+        for (const auto &item : files_)
+            if (criteria_ && criteria_->matches(item.size, item.modified.tv_sec)) kept.push_back(item);
+        auto top = replace_entries(kept, true);
+        update_filter({}, true, top);
+    }
     error_.clear();
     search_incomplete_ = true;
     if (recursive_) search_->set_placeholder(search_contents_ ? tr("Search document text", "Szukaj tekstu w dokumentach") : tr("Search file names", "Szukaj nazw plików"));
@@ -5437,7 +5450,11 @@ void SzponterWindow::poll_search() {
         job_->trash = trash_root_;
         job_->hidden = show_hidden_;
         job_->contents = search_contents_;
-        job_->filters = filters_;
+        if (filters_.active() && !criteria_) {
+            auto snapshot = std::make_shared<DocumentCriteria>();
+            if (snapshot->prepare(filters_, calendar_)) criteria_ = std::move(snapshot);
+            else job_->message = tr("Cannot load the search calendar.", "Nie można wczytać kalendarza wyszukiwania.");
+        }
         job_->criteria = criteria_;
         job_->exact = match_case_;
         job_->prepare(trim(search_->text()));
@@ -5449,7 +5466,6 @@ void SzponterWindow::poll_search() {
     bool done = !job_ || job_->done.load();
     size_t count = job_ ? job_->published.load() : files_.size();
     // Observe the calendar even during a long walk with no matches yet.
-    if (job_ && job_->criteria_ready) criteria_ = job_->criteria;
     if (refresh_calendar()) return;
     if (!scan_ && refresh_results_ && job_ && done) {
         refresh_results_ = resort_results_ = false;
@@ -6132,15 +6148,23 @@ ListEntry SzponterWindow::file_row(const FileItem &entry, bool trash) const {
     if (entry.occurrences) detail = std::to_string(entry.occurrences->hits.size()) +
         (entry.occurrences->more ? "+" : "") + (entry.occurrences->hits.size() == 1 ? tr(" match", " traf.") : tr(" matches", " traf.")) +
         " (F6) · " + detail;
+    if (grid_ && !recursive_) {
+        // The grid caption has room for a civil date, not the full list row.
+        const auto &deleted = entry.restore.deleted;
+        auto date = trash && !deleted.legacy_wall.empty() ? deleted.legacy_wall :
+            calendar_.display(trash && deleted.epoch ? *deleted.epoch : entry.modified.tv_sec);
+        return {entry.name, date.substr(0, 10), icon};
+    }
+    auto stamp = trash ? deletion_label(entry.restore.deleted, calendar_).text() : std::string{};
+    if (stamp.empty()) stamp = calendar_.display(entry.modified.tv_sec);
     if (collection_ && (!Utf8::valid(detail) || detail.find_first_of("\r\n\t") != std::string::npos))
-        return {FileOperations::encode_path(entry.name), FileOperations::encode_path(detail), icon};
-    return {entry.name, detail, icon};
+        return {FileOperations::encode_path(entry.name), stamp + " · " + FileOperations::encode_path(detail), icon};
+    return {entry.name, stamp + " · " + detail, icon};
 }
 
-void SzponterWindow::refresh_language() {
+void SzponterWindow::refresh_file_rows() {
     // Repaint the installed snapshot, even if a different navigation or search
     // is pending. In particular do not re-filter, select, poll or resolve jobs.
-    if (!current_path_.empty()) refresh_title();
     std::vector<ListEntry> rows;
     rows.reserve(visible_.size());
     bool trash = in_trash();
@@ -6150,6 +6174,11 @@ void SzponterWindow::refresh_language() {
         if (selected_.count(entry.row_key())) rows.back().title = "[+] " + rows.back().title;
     }
     list_->set_entries(std::move(rows), true);
+}
+
+void SzponterWindow::refresh_language() {
+    if (!current_path_.empty()) refresh_title();
+    refresh_file_rows();
     for (auto &list : {places_, template_list_, searches_->rows, occurrences_->rows,
                        chooser_->programs, session_panel_->rows, locations_panel_->rows})
         list->refresh_language();
@@ -7311,8 +7340,11 @@ void SzponterWindow::run_properties(bool apply) {
         for (auto index : visible_) {
             const auto &item = files_[index];
             auto it = selected_.find(item.row_key());
-            if (it != selected_.end() && seen.insert(item.full_path).second)
-                job.properties.emplace_back().item.source = {item.full_path, it->second};
+            if (it != selected_.end() && seen.insert(item.full_path).second) {
+                auto &entry = job.properties.emplace_back();
+                entry.item.source = {item.full_path, it->second};
+                entry.deleted = item.restore.deleted;
+            }
         }
     }
     panel.issue.clear();
@@ -8978,8 +9010,11 @@ void SzponterWindow::load_history(bool present) {
         if (!present) return;
         if (undo_history_.empty()) return paste_status(tr("Nothing to undo.", "Nie ma czego cofnąć."));
         result.detail = tr("Undo history · newest first", "Historia cofania · od najnowszych");
-        for (auto it = undo_history_.rbegin(); it != undo_history_.rend(); ++it)
+        report_->history_times.clear();
+        for (auto it = undo_history_.rbegin(); it != undo_history_.rend(); ++it) {
+            report_->history_times.push_back(it->recorded);
             result.report.push_back(std::to_string(it->count) + tr(" remaining · ", " pozostało · ") + it->label);
+        }
         show_report(std::move(result), {Operation::History, {}, {}});
     });
 }
