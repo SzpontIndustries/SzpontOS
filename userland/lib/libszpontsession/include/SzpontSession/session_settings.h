@@ -119,9 +119,11 @@ static inline int session_setting(session_settings_t *s, const char *key, const 
  * always see the actual stored values, including during a temporary login. */
 #define SESSION_LANG_ENV "SZPONT_SESSION_LANG"
 #define SESSION_LAYOUT_ENV "SZPONT_SESSION_LAYOUT"
+#define SESSION_ZONE_ENV "SZPONT_SESSION_ZONE"
 static inline void session_apply_overrides(session_settings_t *s) {
     session_setting(s, "LANG", getenv(SESSION_LANG_ENV));
     session_setting(s, "XKB_DEFAULT_LAYOUT", getenv(SESSION_LAYOUT_ENV));
+    session_setting(s, "TZ", getenv(SESSION_ZONE_ENV));
 }
 
 static inline session_settings_t session_system_settings(void) {

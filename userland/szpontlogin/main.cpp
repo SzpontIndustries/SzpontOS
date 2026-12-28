@@ -212,20 +212,56 @@ enum { RetryProfile = 10, SystemProfile = 11, RepairedProfile = 12, ProfileLangu
 #include "ProfileRepair.hpp"
 #include "ConflictReview.hpp"
 
-// The helper returns only a validated pair of indices, never arbitrary environment text.
 using SzpontSession::SessionOverride;
 static constexpr auto &languages = SessionOverride::languages;
 static constexpr auto &layouts = SessionOverride::layouts;
 
 class RegionPanel final : public Widget {
     LoginLanguage tr;
-    int &choice;
+    SessionOverride &choice;
     size_t language{}, layout{};
     std::string defaults;
+    std::string account_zone, zone;
+    std::vector<std::string> zones, filtered;
+    std::shared_ptr<TextBox> search = std::make_shared<TextBox>();
+    std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
+    bool available{};
     bool failed{}, finished{};
     Rect card{};
     std::shared_ptr<Button> lang = std::make_shared<Button>(), keys = std::make_shared<Button>(),
                             cancel = std::make_shared<Button>(), start = std::make_shared<Button>();
+
+    static std::string normalized(std::string name) {
+        for (char &c : name) c = c == ' ' ? '_' : std::tolower(static_cast<unsigned char>(c));
+        return name;
+    }
+
+    void filter() {
+        auto query = normalized(search->text());
+        std::vector<ListEntry> rows;
+        rows.push_back({tr("Keep account setting: ", "Pozostaw ustawienie konta: ") + account_zone, {}, {}});
+        filtered.clear();
+        int selected = zone.empty() ? 0 : -1;
+        for (const auto &name : zones) {
+            if (normalized(name).find(query) == std::string::npos) continue;
+            if (name == zone) selected = static_cast<int>(rows.size());
+            filtered.push_back(name);
+            rows.push_back({name, {}, {}});
+        }
+        list->set_entries(std::move(rows));
+        list->set_selected(selected, false);
+        update();
+    }
+
+    void preview() {
+        // TZ is local to this short-lived dialog process, even on cancellation.
+        const auto &name = zone.empty() ? account_zone : zone;
+        session_settings_t checked{};
+        available = session_setting(&checked, "TZ", name.c_str()) && !setenv("TZ", name.c_str(), 1);
+        if (available) tzset();
+        start->set_enabled(available);
+        update();
+    }
 
     void refresh() {
         lang->set_text(std::string(tr("Language (F5): ", "Język (F5): ")) + languages[language]);
@@ -233,10 +269,13 @@ class RegionPanel final : public Widget {
                        (layout ? tr("Polish (PL)", "Polska (PL)") : tr("US", "Amerykańska (US)")));
         cancel->set_text(tr("Cancel", "Anuluj"));
         start->set_text(tr("Start session", "Uruchom sesję"));
-        update();
+        search->set_placeholder(tr("Search time zones… (F7)", "Szukaj strefy czasowej… (F7)"));
+        filter();
     }
 
     void accept() {
+        preview();
+        if (!available) return;
         auto &backend = X11Backend::instance();
         auto previous = backend.keyboard_layout();
         if (previous != layouts[layout] && !backend.set_keyboard_layout(layouts[layout])) {
@@ -246,18 +285,34 @@ class RegionPanel final : public Widget {
             return update();
         }
         finished = true;
-        choice = SessionOverride::first + language * layouts.size() + layout;
+        choice = {languages[language], layouts[layout], zone};
         Application::instance()->quit();
     }
 
 public:
-    RegionPanel(LoginLanguage language_ui, int &result) : tr(language_ui), choice(result) {
+    RegionPanel(LoginLanguage language_ui, SessionOverride &result) : tr(language_ui), choice(result) {
         auto active = session_settings(1);
         for (size_t i = 0; i < languages.size(); ++i)
             if (!strcmp(active.lang + 5, languages[i])) language = i;
         layout = !strcmp(session_layout(&active), "pl");
         defaults = std::string(languages[language]) + " / " + layouts[layout];
-        for (auto button : {lang, keys, cancel, start}) add_child(button);
+        account_zone = active.zone + 3;
+        size_t count;
+        auto *catalog = zone_catalog_load("", &count);
+        for (size_t i = 0; i < count; ++i) zones.emplace_back(catalog[i].name);
+        free(catalog);
+        add_child(lang);
+        add_child(keys);
+        add_child(search);
+        add_child(list);
+        add_child(cancel);
+        add_child(start);
+        search->on_text_changed.connect([this](const std::string &) { filter(); });
+        list->on_selected.connect([this](int index) {
+            if (index < 0 || static_cast<size_t>(index) > filtered.size()) return;
+            zone = index ? filtered[index - 1] : "";
+            preview();
+        });
         lang->on_click.connect([this] {
             language = (language + 1) % languages.size();
             tr.polish = !strcmp(languages[language], "pl_PL.UTF-8");
@@ -272,13 +327,14 @@ public:
         start->set_style(ButtonStyle::Primary);
         start->on_click.connect([this] { accept(); });
         refresh();
+        preview();
     }
 
     void focus_start() { start->set_focus(); }
     bool done() const { return finished; }
     void dismiss() {
         finished = true;
-        choice = 0;
+        choice = {};
         Application::instance()->quit();
     }
 
@@ -287,6 +343,7 @@ public:
         auto *display = X11Backend::instance().display();
         if (key.keycode == XKeysymToKeycode(display, XK_F5)) lang->on_click();
         else if (key.keycode == XKeysymToKeycode(display, XK_F6)) keys->on_click();
+        else if (key.keycode == XKeysymToKeycode(display, XK_F7)) search->set_focus();
         else if (key.keycode == XKeysymToKeycode(display, XK_Escape)) cancel->on_click();
         else return false;
         return true;
@@ -294,12 +351,14 @@ public:
 
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
-        int w = std::min(440, width() - 20);
-        card = {(width() - w) / 2, (height() - 272) / 2, w, 272};
+        int w = std::min(540, width() - 20), h = std::min(540, height() - 12);
+        card = {(width() - w) / 2, (height() - h) / 2, w, h};
         lang->set_bounds({card.x + 20, card.y + 80, w - 40, 40});
         keys->set_bounds({card.x + 20, card.y + 128, w - 40, 40});
-        cancel->set_bounds({card.x + 20, card.y + 212, w / 2 - 24, 40});
-        start->set_bounds({card.x + w / 2 + 4, card.y + 212, w / 2 - 24, 40});
+        search->set_bounds({card.x + 20, card.y + 206, w - 40, 38});
+        list->set_bounds({card.x + 20, card.y + 252, w - 40, h - 354});
+        cancel->set_bounds({card.x + 20, card.y + h - 60, w / 2 - 24, 40});
+        start->set_bounds({card.x + w / 2 + 4, card.y + h - 60, w / 2 - 24, 40});
     }
 
     void on_paint(Painter &p) override {
@@ -314,6 +373,13 @@ public:
                     failed ? tr("Cannot apply keyboard layout.", "Błąd zmiany układu klawiatury.") :
                     layout ? tr("Right Alt + A → ą", "Prawy Alt + A → ą") : tr("US keyboard layout", "Układ amerykański"),
                     theme.caption_font(), failed ? theme.danger() : theme.text_secondary());
+        auto label = zone.empty() ? account_zone : zone;
+        if (available) {
+            SessionClock clock(time(nullptr));
+            label += "   " + clock.short_date + "   " + clock.time;
+        } else label += tr(" — unavailable", " — niedostępna");
+        p.draw_text({card.x + 20, card.y + card.height - 98, card.width - 40, 30}, label,
+                    theme.default_font(), available ? theme.text_primary() : theme.danger());
     }
 };
 
@@ -323,6 +389,14 @@ static int profile_choice(int argc, char **argv) {
     const bool regional = !strcmp(argv[1], "--session-region");
     if ((argc != 3 && argc != 4) || !getenv("XAUTHORITY") ||
         (regional ? load_session_settings() : load_system_session_settings())) return 1;
+    int result_fd = -1;
+    if (regional) {
+        if (argc != 4) return 1;
+        char *end;
+        long fd = strtol(argv[3], &end, 10);
+        if (*end || fd < 0 || end == argv[3] || fd > INT_MAX || fcntl(fd, F_SETFD, FD_CLOEXEC)) return 1;
+        result_fd = static_cast<int>(fd);
+    }
     LoginLanguage tr{regional ? !strcmp(argv[2], "pl") : argc == 4 ? !strcmp(argv[3], "pl") :
                      !strcmp(getenv("LANG"), "pl_PL.UTF-8")};
     const bool initial_polish = tr.polish;
@@ -344,6 +418,7 @@ static int profile_choice(int argc, char **argv) {
     auto &backend = X11Backend::instance();
     if (!backend.display()) return 1;
     int choice = 0;
+    SessionOverride selection;
     std::shared_ptr<SzpontUI::Window> window;
     std::shared_ptr<ProfileRepairWindow> repair;
     std::shared_ptr<ConflictReview> conflict;
@@ -351,8 +426,9 @@ static int profile_choice(int argc, char **argv) {
     std::shared_ptr<RegionPanel> region;
     if (regional) {
         window = std::make_shared<SzpontUI::Window>(backend.screen_size(), tr(reason));
-        region = std::make_shared<RegionPanel>(tr, choice);
+        region = std::make_shared<RegionPanel>(tr, selection);
         window->set_root_widget(region);
+        app.set_interval(1000, [&] { region->update(); });
     } else if (failure == SETTINGS_BAD_PROFILE) {
         repair = std::make_shared<ProfileRepairWindow>(backend.screen_size(), tr(reason), tr, choice);
         window = repair;
@@ -419,24 +495,59 @@ static int profile_choice(int argc, char **argv) {
     app.set_timeout(timeout_ms, [&] { app.quit(); });
     app.exec();
     backend.set_raw_event_filter({});
+    if (regional) {
+        if (!selection) return 1;
+        auto record = selection.argument();
+        ssize_t n;
+        do { n = write(result_fd, record.data(), record.size()); } while (n < 0 && errno == EINTR);
+        return n == static_cast<ssize_t>(record.size()) ? 0 : 1;
+    }
     // Carry the UI choice across recovery retries only, never into the profile.
     if ((choice == RetryProfile || choice == RepairedProfile) && tr.polish != initial_polish)
         return choice | ProfileLanguageChanged;
     return choice;
 }
 
-static int ask_profile(LoginLanguage language, const char *reason = nullptr) {
+static int ask_profile(LoginLanguage language, const char *reason, const int *channel = nullptr) {
     pid_t pid = fork();
     if (!pid) {
         const char *locale = language.polish ? "pl" : "en";
         if (reason) execl("/usr/bin/szpontlogin", "szpontlogin", "--profile-choice", reason, locale, (char *)nullptr);
-        else execl("/usr/bin/szpontlogin", "szpontlogin", "--session-region", locale, (char *)nullptr);
+        else if (channel) {
+            close(channel[0]);
+            char fd[16];
+            snprintf(fd, sizeof(fd), "%d", channel[1]);
+            execl("/usr/bin/szpontlogin", "szpontlogin", "--session-region", locale, fd, (char *)nullptr);
+        }
         _exit(1);
     }
+    if (channel) close(channel[1]);
     if (pid < 0) return -1;
     int status;
     while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static SessionOverride choose_region(LoginLanguage language) {
+    int channel[2];
+    if (pipe(channel)) return {};
+    // One record (prefix, language, layout and catalog name) fits in PIPE_BUF.
+    // Require both successful exit and an exact, NUL-free message through EOF.
+    char record[128];
+    size_t used = 0;
+    if (ask_profile(language, nullptr, channel) == 0) {
+        while (used < sizeof(record)) {
+            ssize_t n = read(channel[0], record + used, sizeof(record) - used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) used = 0;
+            if (n <= 0) break;
+            used += n;
+        }
+    }
+    close(channel[0]);
+    if (!used || used == sizeof(record) || memchr(record, 0, used)) return {};
+    record[used] = 0;
+    return SessionOverride::parse(record);
 }
 
 static int recover_profile(const std::string &home, session_update_t &activated, LoginLanguage &language) {
@@ -961,12 +1072,12 @@ private:
             fail(Reply::Failed);
         const bool desktop = desktop_native_client(session_args_.front().c_str());
         if (regional) {
-            const auto selection = SessionOverride::decode(ask_profile(tr));
+            const auto selection = choose_region(tr);
             if (!selection) fail(Reply::Failed);
             const auto saved = session_settings(1);
             const auto effective = selection.effective(saved);
             if (session_difference(&saved, &effective)) {
-                // Never start a checkpoint observer for an untested account pair.
+                // Never checkpoint a saved profile that the desktop did not use.
                 activated = {};
                 if (desktop) session_args_.push_back(selection.argument());
                 else if (!selection.export_fixed() || activate_session_settings(&effective)) fail(Reply::Failed);

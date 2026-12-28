@@ -1568,7 +1568,8 @@ private:
             // A notification also accompanies unrelated input and startup
             // changes. Compare committed values, never the overlaid snapshot.
             bool replace = selection_ && session_applied_ && job->account &&
-                (retry || (session_difference(&saved_, &job->settings) & (SESSION_LANG | SESSION_LAYOUT)));
+                (retry || (session_difference(&saved_, &job->settings) &
+                           (SESSION_LANG | SESSION_LAYOUT | (selection_.zone.empty() ? 0 : SESSION_ZONE))));
             auto effective = replace ? job->settings : selection_.effective(job->settings);
             auto result = apply_session(*job, effective);
             if (selection_ && !session_applied_) {
@@ -3669,7 +3670,7 @@ int main(int argc, char **argv) {
     }
     // Fixed overrides inherited by a long-lived launcher would eclipse future
     // X11 publications. Only the isolated system session needs those variables.
-    if (unsetenv(SESSION_LANG_ENV) || unsetenv(SESSION_LAYOUT_ENV)) return 1;
+    if (unsetenv(SESSION_LANG_ENV) || unsetenv(SESSION_LAYOUT_ENV) || unsetenv(SESSION_ZONE_ENV)) return 1;
     auto baseline = session_system_settings();
     if (selection && session_system_only() && !selection.export_fixed()) return 1;
     // Seed widgets before construction, including accounts with no profile
