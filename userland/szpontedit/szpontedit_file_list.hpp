@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <map>
+#include <set>
 #include <tuple>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -46,6 +47,7 @@ struct Position {
     // through list filtering, asynchronous opens and subsequent F4 visits.
     std::shared_ptr<const MatchReport> report{};
     size_t record{};
+    bool versioned{};
 };
 
 // TextArea and Buffer use normalized UTF-8. SZGREP1 start/end count Unicode
@@ -195,17 +197,15 @@ struct FileList {
             if (prefix.back() != '/') prefix += '/';
         }
         auto key = [](const file_version_t &v) { return std::make_tuple(v.filesystem, v.inode, v.generation); };
-        std::map<decltype(key({})), std::optional<Encoding>> interpretations;
-        for (const auto &r : records) if (r.position.encoding && !report) {
-            auto [it, fresh] = interpretations.emplace(key(r.expected), r.position.encoding);
-            if (!fresh && it->second != r.position.encoding) it->second.reset();
-        }
+        std::map<decltype(key({})), std::set<std::optional<Encoding>>> interpretations;
+        for (const auto &r : records) if (r.position.versioned)
+            interpretations[key(r.expected)].insert(r.position.encoding);
         for (size_t i = 0; i < records.size(); ++i) {
             if (progress && progress->state == ExportProgress::Cancelled) return "Import cancelled";
             const auto &[name, location, expected] = records[i];
             if (!positioned) manifest.push_back(name);
             errno = 0;
-            if (auto reason = location.encoding && !report && !interpretations.at(key(expected)) ?
+            if (auto reason = location.versioned && interpretations.at(key(expected)).size() > 1 ?
                     "Conflicting encodings. Select one interpretation." : verify(name, prefix, location, expected)) {
                 if (!positioned) issue(reason, project && project->valid_record(name) ? project->join(name) : name, errno);
                 else problems.push_back({"#" + std::to_string(i + 1) + " — " + msg_id(reason),
@@ -244,20 +244,11 @@ private:
     }
 
     static bool metadata(std::string_view field, Record &record) {
-        auto split = field.find(':');
-        if (split == field.npos || field.size() != split + 65) return false;
-        auto name = field.substr(0, split);
-        if (!SzpontDesktop::DocumentLaunch::position_encoding(name)) return false;
-        record.position.encoding = encoding_for(name);
-        field.remove_prefix(split + 1);
-        auto &v = record.expected;
-        for (auto word : {&v.filesystem, &v.inode, &v.generation, &v.changes}) {
-            auto end = field.data() + 16;
-            auto result = std::from_chars(field.data(), end, *word, 16);
-            if (result.ec != std::errc{} || result.ptr != end) return false;
-            field.remove_prefix(16);
-        }
-        return v.filesystem != 0;
+        std::string_view name;
+        if (!SzpontDesktop::DocumentLaunch::position_metadata(field, name, record.expected)) return false;
+        record.position.versioned = true;
+        if (!name.empty()) record.position.encoding = encoding_for(name);
+        return true;
     }
 
     static bool coordinate(const std::string &field, size_t &value) {
@@ -381,7 +372,7 @@ private:
         }
         if (!S_ISREG(doc.identity.st_mode)) { errno = EINVAL; return "Not a regular file"; }
         if (doc.inspect().change != DiskChange::Unchanged) return "Cannot verify file or folder";
-        if (location.encoding && !location.report && (!SzpontDesktop::DocumentLaunch::same_object(expected, doc.version) ||
+        if (location.versioned && (!SzpontDesktop::DocumentLaunch::same_object(expected, doc.version) ||
                                   expected.changes != doc.version.changes))
             return "Document changed or replaced. Review matches again.";
         for (size_t i = 0; i < files.size(); ++i) {

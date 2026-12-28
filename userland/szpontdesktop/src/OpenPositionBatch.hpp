@@ -15,36 +15,37 @@ namespace SzpontDesktop {
 class OpenPositionBatch {
     std::set<std::tuple<unsigned long, unsigned long, unsigned long>> tabs;
     size_t records{}, bytes{};
-    bool encoded{};
+    bool versioned{};
 
 public:
     static constexpr size_t max_records = 4096, max_bytes = 512 * 1024;
 
     bool add(const std::string &path, const file_version_t &version, size_t line, size_t column,
-             std::string_view encoding = {}, std::string *stream = nullptr) {
+             std::string_view encoding = {}, std::string *stream = nullptr, bool pinned = false) {
+        const bool extended = pinned || !encoding.empty();
         if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX || path.find('\0') != path.npos ||
             !version.filesystem || !line || !column || line > LONG_MAX || column > LONG_MAX ||
             (!encoding.empty() && !DocumentLaunch::position_encoding(encoding)) ||
-            (records && encoded != !encoding.empty())) {
+            (records && versioned != extended)) {
             errno = EINVAL;
             return false;
         }
         auto row = std::to_string(line), col = std::to_string(column);
-        encoded = !encoding.empty();
         const size_t size = path.size() + row.size() + col.size() + 3 +
-            (encoded ? encoding.size() + 66 + (records ? 0 : DocumentLaunch::position_header.size()) : 0);
+            (extended ? encoding.size() + 66 + (records ? 0 : DocumentLaunch::position_header.size()) : 0);
         auto key = std::make_tuple(version.filesystem, version.inode, version.generation);
         if (records == max_records || size > max_bytes - bytes || (tabs.size() == 512 && !tabs.count(key))) {
             errno = E2BIG;
             return false;
         }
         tabs.insert(key);
+        versioned = extended;
         ++records;
         bytes += size;
         if (stream) {
-            if (encoded && records == 1) stream->append(DocumentLaunch::position_header);
+            if (versioned && records == 1) stream->append(DocumentLaunch::position_header);
             stream->append(path).append(1, '\0').append(row).append(1, '\0').append(col).append(1, '\0');
-            if (encoded) {
+            if (versioned) {
                 stream->append(encoding).push_back(':');
                 for (auto word : {version.filesystem, version.inode, version.generation, version.changes})
                     DocumentLaunch::append_word(*stream, word);
@@ -59,7 +60,7 @@ public:
         OpenPositionBatch batch;
         std::string data;
         for (const auto &file : files)
-            if (!batch.add(file.path, file.version, file.line, file.column, file.encoding, &data)) return -1;
+            if (!batch.add(file.path, file.version, file.line, file.column, file.encoding, &data, file.versioned_position)) return -1;
         return sealed_input("szpontedit-positions", data);
     }
 

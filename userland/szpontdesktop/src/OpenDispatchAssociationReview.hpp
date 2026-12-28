@@ -47,14 +47,15 @@ int Dispatch::associations(Options &options, Review &review, std::vector<Batch> 
         const bool changed = !DocumentLaunch::same_object(now, doc.version) || now.changes != doc.version.changes;
         // A stored grep interpretation is evidence about the original bytes,
         // not a generic instruction to open any replacement at this offset.
-        if (changed && doc.position.encoding.empty()) doc.version = now;
+        const bool pinned = !doc.position.metadata.empty() || !doc.position.encoding.empty();
+        if (changed && !pinned) doc.version = now;
         doc.check_access = true;
         if (!doc.current() || !doc.recheck_type()) {
             status[doc.input_index] += ":stale";
             continue;
         }
         auto [it, fresh] = plans.try_emplace(std::make_tuple(doc.mime, old.id, old.fingerprint, old.pinned,
-            changed, item.result == Unknown, !doc.position.encoding.empty()));
+            changed, item.result == Unknown, doc.position.requires_editor()));
         auto &plan = it->second;
         plan.records.push_back(&doc);
         if (!fresh) continue;
@@ -69,8 +70,7 @@ int Dispatch::associations(Options &options, Review &review, std::vector<Batch> 
         for (const auto &app : apps) {
             if (&app != &apps.front() && app.id != old.id) continue;
             if (doc.position.line && app.position_format() == XdgApp::PositionFormat::Unsupported) continue;
-            if (!doc.position.encoding.empty() && app.position_format() != XdgApp::PositionFormat::SzpontEdit &&
-                doc.position.encoding != "UTF-8") continue;
+            if (doc.position.requires_editor() && app.position_format() != XdgApp::PositionFormat::SzpontEdit) continue;
             unsigned long key;
             if (app.exec.empty() || app.exec.size() > command_limit || !signature(app, terminal, key)) continue;
             if (&app == &apps.front()) { plan.current = &app; plan.current_key = key; }

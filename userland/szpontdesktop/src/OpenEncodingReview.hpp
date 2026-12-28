@@ -15,7 +15,9 @@ struct PositionInterpretations {
     static Identity key(const file_version_t &v) { return {v.filesystem, v.inode, v.generation}; }
 
     void add(const OpenDocument &doc) {
-        if (doc.position.encoding.empty()) return;
+        // Automatic decoding is a distinct interpretation, not an instruction
+        // to let another hit force its encoding on this one.
+        if (doc.position.encoding.empty() && doc.position.metadata.empty()) return;
         auto [it, fresh] = indices.emplace(key(doc.version), groups.size());
         if (fresh) groups.emplace_back();
         auto &group = groups[it->second];

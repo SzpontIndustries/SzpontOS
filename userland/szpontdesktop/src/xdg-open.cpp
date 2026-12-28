@@ -57,7 +57,7 @@ constexpr const char *usage =
     "                         (32 levels, 8192 children, 4096 records, 512 KiB). Retry unavailable\n"
     "                         branches during review or save them to a new --remaining0 file.\n"
     "  --positions0-from=FILE Read literal PATH NUL LINE NUL COLUMN NUL records (- for stdin)\n"
-    "                         SZPOS1 also binds each position to its encoding and exact file version.\n"
+    "                         SZPOS1 binds each position to an exact file version; encoding is optional.\n"
     "                         SzpontEdit groups up to 512 tabs; repeated files keep all positions.\n"
     "                         System nano opens each match separately (UTF-8).\n"
     "                         Both input formats: at most 4096 records and 512 KiB including NULs.\n"
@@ -937,7 +937,7 @@ struct Review {
                 label = "#" + std::to_string(doc.input_index + 1) + (doc.workspace() ? "  workspace: " : "  select: ") + label;
                 if (!doc.workspace()) label += "  [" + printable(doc.source_mime) + "]";
             } else if (resuming && !doc.origin) label = "#" + std::to_string(doc.input_index + 1) + "  " + label;
-            if (!doc.grep && !doc.position.encoding.empty()) label += " [" + doc.position.encoding + "]";
+            if (!doc.position.metadata.empty()) label += doc.position.encoding.empty() ? " [auto]" : " [" + doc.position.encoding + "]";
             if (doc.grep ? !doc.grep->inspect(doc.grep_index, filter, label) : label.find(filter) == std::string::npos)
                 continue;
             matched = true;
@@ -1089,7 +1089,7 @@ struct Batch {
                 files->push_back({doc.parent, doc.directory, outer});
             } else if (files) {
                 files->push_back({doc.path, doc.version, doc.directory, doc.position.line, doc.position.column,
-                                  doc.position.encoding});
+                                  doc.position.encoding, !doc.position.metadata.empty()});
             }
         }
         // A shared %F/%U entry must still be eligible for every type in this exec.
@@ -1130,7 +1130,8 @@ struct FolderGroups {
 // Both initial selection and journal relocation can expand relative names
 // beyond the byte budget. Start a new run before recording its intent.
 bool fit_position(OpenPositionBatch &budget, const OpenDocument &doc, bool &split) {
-    auto add = [&] { return budget.add(doc.path, doc.version, doc.position.line, doc.position.column, doc.position.encoding); };
+    auto add = [&] { return budget.add(doc.path, doc.version, doc.position.line, doc.position.column,
+                                       doc.position.encoding, nullptr, !doc.position.metadata.empty()); };
     if (split) budget = {};
     if (add()) return true;
     if (!split && errno == E2BIG) {
@@ -1883,7 +1884,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                 if (issue != EIO && !dispatch.record(batch, start, count, Dispatch::Failed, issue))
                     return launched ? PartialLaunch : DocumentError;
                 if (issue == E2BIG && files.size() > 1) { mark(report.Unsent); limit = count / 2; continue; }
-                if (issue == ECANCELED && !files.front().encoding.empty() &&
+                if (issue == ECANCELED && files.front().needs_position_metadata() &&
                     app.document_receiver() == XdgApp::Receiver::Editor) {
                     // The child rejected the entire exec. Drop only stale
                     // snapshots and stage a fresh sealed stream for survivors.

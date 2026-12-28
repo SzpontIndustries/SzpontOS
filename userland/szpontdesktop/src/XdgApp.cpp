@@ -2361,7 +2361,7 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
         if (!doc.require_utf8()) return -1;
     }
     const bool positions = approved && !approved->empty() && approved->front().line &&
-                           (approved->size() > 1 || !approved->front().encoding.empty()) &&
+                           (approved->size() > 1 || approved->front().needs_position_metadata()) &&
                            receiver == XdgApp::Receiver::Editor && mode == XdgApp::LaunchMode::Detached;
     if (positions) {
         args = {"/usr/bin/szpontedit", "--positions0-from=-"};

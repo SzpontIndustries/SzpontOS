@@ -339,7 +339,7 @@ struct Dispatch {
                     !in.text(doc.mime) || !doc.valid_position_type() || !in.version(doc.version) ||
                     !doc.position.matches(doc.version) || !in.version(doc.directory)) return false;
                 if (grouped && !budget.add(doc.path, doc.version, doc.position.line, doc.position.column,
-                                           doc.position.encoding)) return false;
+                                           doc.position.encoding, nullptr, !doc.position.metadata.empty())) return false;
                 items[index].group = i + 1;
                 items[index].choice = {id, command, group.fingerprint, !defaults};
                 items[index].parent = doc.directory;
@@ -456,8 +456,7 @@ struct Dispatch {
             !signature(*app, terminal, key) || key != choice.fingerprint ||
             (options.szponter_selection() && !Handler::reveals(*app)) ||
             (!doc.folder && doc.position.line && (app->position_format() == XdgApp::PositionFormat::Unsupported ||
-                                   (!doc.position.encoding.empty() && app->position_format() != XdgApp::PositionFormat::SzpontEdit &&
-                                    doc.position.encoding != "UTF-8")))) {
+                                   (doc.position.requires_editor() && app->position_format() != XdgApp::PositionFormat::SzpontEdit)))) {
             fprintf(stderr, "xdg-open: application changed or unavailable: %s (%s)\n", choice.id.c_str(), mime.c_str());
             return false;
         }

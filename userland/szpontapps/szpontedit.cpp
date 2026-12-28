@@ -2479,7 +2479,9 @@ public:
                 tabs_.checkpoint();
                 if (target.document_->unresolved) target.pending_notice();
                 else target.status(detached ? msg_id("Recovered copy. Use Save as to choose a destination.") : msg_id("Recovered unsaved document — ") + target.buffer_.format());
-                if (item->verified_position && (detached || positions_.empty() || !positions_.front().report)) target.positions_.clear();
+                if ((!positions_.empty() && positions_.front().versioned) ||
+                    (item->verified_position && (detached || positions_.empty() || !positions_.front().report)))
+                    target.positions_.clear();
                 else if (!detached && item->op == Operation::Open && item->start_line) {
                     if (separate) target.positions_ = positions_;
                     target.start_position(*item);
@@ -9120,7 +9122,10 @@ bool EditorTabs::route_positions(const FileJob &job) {
     if (!job.picked || reading_positions_.empty()) return false;
     // A live tab is not proof that the reviewed descriptor still exists.
     const bool report = bool(reading_positions_.front().report);
-    if (!report && job.verified_position && (job.document.path.empty() || !job.error.empty())) return false;
+    // Even automatic SZPOS1 hits must finish the pinned read before reuse.
+    // verified_position controls explicit encoding validation in the decoder.
+    const bool pinned = reading_positions_.front().versioned;
+    if (pinned && (job.document.path.empty() || job.preview_encoding || !job.error.empty())) return false;
     const auto &file = *job.picked;
     for (size_t i = 0; i < tabs_.size(); ++i) {
         auto &tab = *tabs_[i];
@@ -9133,7 +9138,7 @@ bool EditorTabs::route_positions(const FileJob &job) {
         // instead of replacing local edits with a newly decoded disk copy.
         if (!report && (tab.dirty() || tab.saving_ || file.version.changes != tab.document_->version.changes ||
             !ClipboardScan::current(file) || tab.document_->inspect().change != DiskChange::Unchanged ||
-            (job.verified_position && (tab.document_->baseline.encoding != job.document.baseline.encoding ||
+            (pinned && (tab.document_->baseline.encoding != job.document.baseline.encoding ||
             job.document.inspect().change != DiskChange::Unchanged)))) {
             failed_opens_.push_back({msg_id("Open buffer differs from reviewed matches. Review again."), display_path(file.path), ":file"});
             return true;

@@ -20,23 +20,19 @@ struct Position {
     file_version_t expected{};
 
     bool parse_metadata(std::string_view field) {
-        auto colon = field.find(':');
-        if (colon == field.npos || field.size() != colon + 65 ||
-            !DocumentLaunch::position_encoding(field.substr(0, colon))) return false;
-        auto digits = field.data() + colon + 1;
-        for (auto word : {&expected.filesystem, &expected.inode, &expected.generation, &expected.changes}) {
-            auto result = std::from_chars(digits, digits + 16, *word, 16);
-            if (result.ec != std::errc{} || result.ptr != digits + 16) return false;
-            digits += 16;
-        }
-        if (!expected.filesystem) return false;
-        encoding = field.substr(0, colon);
+        std::string_view name;
+        if (!DocumentLaunch::position_metadata(field, name, expected)) return false;
+        encoding = name;
         metadata = field; // Preserve hex case as well as literal decimal coordinates.
         return true;
     }
 
     bool matches(const file_version_t &file) const {
         return metadata.empty() || (DocumentLaunch::same_object(expected, file) && expected.changes == file.changes);
+    }
+
+    bool requires_editor() const {
+        return !metadata.empty() || (!encoding.empty() && encoding != "UTF-8");
     }
 
     bool read_fields(OpenDispatchJournal::Reader &in, size_t &left, bool versioned) {
