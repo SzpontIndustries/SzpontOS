@@ -4379,9 +4379,21 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
             choices_->set_selected(0);
             return on_read_files();
         }
-        if (index >= 0 && index == cancel_row_) {
+        if (save_row_ >= 0 && index >= save_row_ && index < save_row_ + (pending_.running ? 1 : 3)) {
+            int offset = index - save_row_;
+            SaveAction action;
+            if (pending_.running) action = SaveAction::Cancel;
+            else if (offset == 0) action = pending_.conflict ? SaveAction::Choose : SaveAction::Retry;
+            else if (offset == 1) action = SaveAction::Choose;
+            else if (!confirm_discard_) {
+                confirm_discard_ = true;
+                open(area_, right_x_);
+                choices_->set_selected(save_row_);
+                return;
+            } else action = SaveAction::Discard;
+            auto id = pending_.id;
             dismiss();
-            if (on_cancel_document) on_cancel_document();
+            if (on_save_action) on_save_action(id, action);
             return;
         }
         if (index > files_row_) {
@@ -4395,6 +4407,7 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
             return;
         }
         if (index == 4) {
+            confirm_discard_ = false;
             browsing_ = true;
             choices_->set_selected(0);
             refresh_history();
@@ -4409,15 +4422,16 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
     });
 }
 
-void SessionMenu::document_status(bool saving, Publication published) {
-    saving_document_ = saving;
+void SessionMenu::document_status(PendingSave pending, Publication published) {
+    pending_ = std::move(pending);
+    confirm_discard_ = false;
     if (!published.file.path.empty()) (published.png ? image_ : document_) = std::move(published);
     if (is_visible()) open(area_, right_x_);
 }
 
 void SessionMenu::clear_publications() {
     document_ = image_ = {};
-    if (is_visible()) open(area_, right_x_);
+    document_status({}, {});
 }
 
 bool SessionMenu::back() {
@@ -4490,7 +4504,7 @@ void SessionMenu::edit_pin(size_t id) {
 }
 
 void SessionMenu::save_image(size_t id) {
-    if (saving_document_ || !on_save_image || !clipboard_.image(id)) return;
+    if (pending_.id || !on_save_image || !clipboard_.image(id)) return;
     dismiss();
     on_save_image(id);
 }
@@ -4574,7 +4588,7 @@ void SessionMenu::activate_history(int index) {
         }
     } else if (combining_ && index == 7) {
         std::string snapshot;
-        if (!saving_document_ && on_save_document && clipboard_.compose(&snapshot) == ClipboardManager::Result::Ready) {
+        if (!pending_.id && on_save_document && clipboard_.compose(&snapshot) == ClipboardManager::Result::Ready) {
             dismiss();
             return on_save_document(std::move(snapshot));
         }
@@ -4997,7 +5011,7 @@ void SessionMenu::open(Rect area, int right_x) {
     else if (viewing_image_) {
         rows.push_back({shell_text("‹ Back", "‹ Wstecz"), {}, {}});
         rows.push_back({shell_text("Copy image", "Kopiuj obraz"), "image/png", {}});
-        rows.push_back({saving_document_ ? shell_text("Saving…", "Zapisywanie…") :
+        rows.push_back({pending_.id ? shell_text("Pending save in Session", "Oczekujący zapis w menu Sesja") :
             shell_text("Save PNG…", "Zapisz PNG…"), "Ctrl+S", {}});
         rows.push_back({shell_text("Remove from history", "Usuń z historii"), {}, {}});
         first_history_entry_ = rows.size();
@@ -5091,7 +5105,7 @@ void SessionMenu::open(Rect area, int right_x) {
                 break;
             }
             rows.push_back({title, preview, {}});
-            rows.push_back({saving_document_ ? shell_text("Saving document…", "Zapisywanie dokumentu…")
+            rows.push_back({pending_.id ? shell_text("Pending save in Session", "Oczekujący zapis w menu Sesja")
                                              : shell_text("Save as document…", "Zapisz jako dokument…"),
                             text.empty() ? title : std::to_string(text.size()) + " B · UTF-8", {}});
             rows.push_back({std::string(shell_text("Reset selection", "Wyzeruj wybór")) + " (" +
@@ -5164,10 +5178,19 @@ void SessionMenu::open(Rect area, int right_x) {
                                          shell_text("Copy document path", "Kopiuj ścieżkę dokumentu"), {}, {}});
             return first;
         };
+        save_row_ = pending_.id ? static_cast<int>(rows.size()) : -1;
+        if (pending_.running) {
+            rows.push_back({shell_text("Stop save and keep copy", "Przerwij zapis i zachowaj kopię"), clipboard_preview(pending_.detail), {}});
+        } else if (pending_.id) {
+            rows.push_back({pending_.unsynced ? shell_text("Retry synchronization only", "Ponów tylko synchronizację") :
+                            pending_.conflict ? shell_text("Confirm destination again…", "Potwierdź cel ponownie…") :
+                            shell_text("Retry clipboard save", "Ponów zapis schowka"), clipboard_preview(pending_.detail), {}});
+            rows.push_back({shell_text("Choose another destination…", "Wybierz inny cel…"), {}, {}});
+            rows.push_back({confirm_discard_ ? shell_text("Confirm: discard pending copy", "Potwierdź: odrzuć oczekującą kopię") :
+                            shell_text("Discard pending copy…", "Odrzuć oczekującą kopię…"), {}, {}});
+        }
         document_row_ = append(document_);
         image_row_ = append(image_);
-        cancel_row_ = saving_document_ ? static_cast<int>(rows.size()) : -1;
-        if (saving_document_) rows.push_back({shell_text("Cancel document save", "Anuluj zapis dokumentu"), {}, {}});
     }
     int count = std::min(12, static_cast<int>(rows.size()));
     choices_->set_entries(std::move(rows), is_visible());
@@ -5182,7 +5205,7 @@ void SessionMenu::open(Rect area, int right_x) {
     auto font = current_theme().default_font();
     int labels = std::max({text_width(files, font), text_width(settings, font), text_width(logout, font),
                            text_width(restart, font), text_width(off, font), text_width(history, font)});
-    bool wide = browsing_ || saving_document_ || document_row_ >= 0 || image_row_ >= 0;
+    bool wide = browsing_ || pending_.id || document_row_ >= 0 || image_row_ >= 0;
     int w = std::min(std::max(ui_px(reviewing_files_ ? 700 : wide ? 510 : 213), labels + ui_px(88)), area.width - ui_px(24));
     if (filter_->is_visible()) ++count;
     int h = std::min(area.height - ui_px(10), count * (ThemeManager::instance().control_height() + ui_px(4)) + ui_px(16));
@@ -5205,6 +5228,7 @@ void SessionMenu::open(Rect area, int right_x) {
 }
 
 void SessionMenu::dismiss() {
+    confirm_discard_ = false;
     if (is_visible()) hide();
     if (reviewing_files_) reset_files();
     if (browsing_) reset_history_panel();

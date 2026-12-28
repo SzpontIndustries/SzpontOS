@@ -567,7 +567,7 @@ public:
         cancel_clipboard_files();
         if (collection_job_) app_.unwatch_fd(collection_job_->fd);
         app_.cancel_timer(export_timer_);
-        if (export_job_) pthread_join(export_job_->thread, nullptr);
+        if (export_job_ && export_job_->running) pthread_join(export_job_->thread, nullptr);
         app_.cancel_timer(document_timer_);
         if (history_.fd >= 0) app_.unwatch_fd(history_.fd);
         if (pin_job_) app_.unwatch_fd(pin_job_->fd);
@@ -754,10 +754,18 @@ public:
         };
         session_.on_save_document = [this](std::string text) { save_clipboard_document(std::move(text)); };
         session_.on_save_image = [this](size_t id) { save_clipboard_document({}, id); };
-        session_.on_cancel_document = [this] {
+        session_.on_save_action = [this](size_t id, SessionMenu::SaveAction action) {
+            using Action = SessionMenu::SaveAction;
             panel_.set_session_active(false);
-            if (export_job_) export_job_->cancel = true;
             restore_focus();
+            if (logout_ != Logout::Idle || !publication_session_current() || !export_job_ || export_job_->id != id) return;
+            if (export_job_->running) {
+                if (action == Action::Cancel) export_job_->cancel = true;
+                return;
+            }
+            if (action == Action::Discard) return discard_export();
+            if (action == Action::Choose) return save_clipboard_document({}, 0, id);
+            if (action == Action::Retry) start_export();
         };
         session_.on_publication = [this](SessionMenu::Publication result, SessionMenu::PublicationAction action) {
             panel_.set_session_active(false);
@@ -902,6 +910,8 @@ public:
         maintenance_ = app_.set_interval(1000, [this]() {
             // Release the X window outside the close / on_paths signal stack.
             if (picker_ && !picker_->is_visible()) picker_.reset();
+            if (export_job_ && !publication_invalid_ && !publication_session_current() &&
+                logout_ == Logout::ExportDecision) cancel_logout();
             history_.poll();
             poll_pins();
             if (session_job_ && session_job_->done) complete_session();
@@ -2045,27 +2055,35 @@ private:
 
     bool publication_session_current() {
         const char *home = getenv("HOME");
-        if (geteuid() == publication_uid_ && getsid(0) == publication_sid_ &&
+        if (!publication_invalid_ && geteuid() == publication_uid_ && getsid(0) == publication_sid_ &&
             publication_home_ == (home ? home : "")) return true;
-        if (export_job_) export_job_->cancel = true;
+        publication_invalid_ = true;
+        if (export_job_ && export_job_->running) export_job_->cancel = true;
+        else export_job_.reset();
         session_.clear_publications();
         panel_.report("Session changed. Sign in again.", "Sesja zmieniona. Zaloguj się ponownie.");
         return false;
     }
 
-    void save_clipboard_document(std::string text, size_t image_id = 0) {
+    void discard_export() {
+        export_job_.reset();
+        session_.document_status({}, {});
+    }
+
+    void save_clipboard_document(std::string text, size_t image_id = 0, size_t retry_id = 0) {
         panel_.set_session_active(false);
-        if (logout_ != Logout::Idle || export_job_ || !publication_session_current()) return;
+        if (logout_ != Logout::Idle || !publication_session_current()) return;
+        if (retry_id ? (!export_job_ || export_job_->id != retry_id || export_job_->running) : bool(export_job_)) return;
         if (picker_ && picker_->is_visible()) return focus_popup(*picker_);
         auto *image = clipboard_.image(image_id);
         if (image_id && !image) return;
-        export_image_ = image_id;
-        export_bytes_ = image ? image->png.size() : text.size();
-        picker_ = std::make_shared<FilePicker>(image ? shell_text("Save PNG", "Zapisz PNG") :
+        export_image_ = retry_id ? export_job_->png : image_id != 0;
+        export_bytes_ = retry_id ? export_job_->bytes.size() : image ? image->png.size() : text.size();
+        picker_ = std::make_shared<FilePicker>(export_image_ ? shell_text("Save PNG", "Zapisz PNG") :
             shell_text("Save as document", "Zapisz jako dokument"), true,
-            image ? shell_text("Clipboard.png", "Schowek.png") : shell_text("Clipboard.txt", "Schowek.txt"));
+            export_image_ ? shell_text("Clipboard.png", "Schowek.png") : shell_text("Clipboard.txt", "Schowek.txt"));
         picker_->set_override_redirect(true);
-        picker_->set_save_extension(image ? ".png" : ".txt");
+        picker_->set_save_extension(export_image_ ? ".png" : ".txt");
         picker_->set_save_requirements({export_bytes_});
         picker_->on_close.connect([this] {
             if (picker_focused()) wm_.activate_window(wm_.focused_client());
@@ -2073,59 +2091,100 @@ private:
         // Signal copies callbacks during emission. Move the bytes only once,
         // leaving the picker with no clipboard data after approval.
         auto snapshot = std::make_shared<std::string>(std::move(text));
-        picker_->on_save().connect([this, snapshot, image_id](const FilePicker::SaveTarget &target) {
-            if (logout_ != Logout::Idle || export_job_ || (!image_id && snapshot->empty()) ||
-                !publication_session_current()) return;
-            auto job = std::make_unique<ClipboardDocumentExport>();
+        picker_->on_save().connect([this, snapshot, image_id, retry_id](const FilePicker::SaveTarget &target) {
+            if (logout_ != Logout::Idle || !publication_session_current()) return;
+            if (retry_id) {
+                if (!export_job_ || export_job_->id != retry_id || export_job_->running) return;
+                if (export_job_->committed && target.path == export_job_->target.path)
+                    return panel_.report("Already published — retry sync", "Już zapisano — ponów synchronizację");
+                export_job_->target = target;
+                export_job_->committed = false;
+                export_job_->result = ClipboardDocumentExport::Result::Failed;
+                return start_export();
+            }
+            if (export_job_ || (!image_id && snapshot->empty())) return;
             // The picker holds only a session ID. Clearing history or evicting
             // the image while it is open invalidates the pending operation.
             if (image_id) {
                 auto *current = clipboard_.image(image_id);
                 if (!current || !clipboard_.collecting())
                     return panel_.report("Clipboard image expired", "Obraz zniknął ze schowka");
-                job->png = true;
-                job->bytes = current->png;
-            } else job->bytes.swap(*snapshot);
-            job->target = target;
-            if (pthread_create(&job->thread, nullptr, ClipboardDocumentExport::run, job.get()))
-                return panel_.report("Cannot start document save", "Nie można rozpocząć zapisu dokumentu");
-            export_job_ = std::move(job);
-            session_.document_status(true, {});
-            export_timer_ = app_.set_interval(40, [this] { poll_clipboard_document(); });
+                *snapshot = current->png;
+            }
+            export_job_ = std::make_unique<ClipboardDocumentExport>(++export_serial_, std::move(*snapshot), image_id != 0);
+            export_job_->target = target;
+            start_export();
         });
         layout_picker();
         picker_->show();
         focus_popup(*picker_);
     }
 
+    void export_status(SessionMenu::Publication published = {}) {
+        auto &job = *export_job_;
+        std::string detail = std::string(job.png ? "PNG" : "UTF-8") + " · " + std::to_string(job.bytes.size()) +
+                             " B · " + job.target.path;
+        if (!job.running) {
+            using Result = ClipboardDocumentExport::Result;
+            if (job.result == Result::NoSpace) detail.insert(0, shell_text("Disk full · ", "Brak miejsca · "));
+            if (job.result == Result::Denied) detail.insert(0, shell_text("Access denied · ", "Odmowa dostępu · "));
+            if (job.result == Result::Conflict) detail.insert(0, shell_text("Changed · ", "Cel zmieniony · "));
+        }
+        session_.document_status({job.id, std::move(detail), job.running,
+            !job.running && job.result == ClipboardDocumentExport::Result::Conflict,
+            !job.running && job.committed}, std::move(published));
+    }
+
+    void start_export() {
+        if (!publication_session_current()) {
+            if (logout_ != Logout::Idle) cancel_logout();
+            return;
+        }
+        if (!export_job_ || export_job_->running ||
+            export_job_->result == ClipboardDocumentExport::Result::Conflict) return;
+        bool started = export_job_->start();
+        export_status();
+        if (started) export_timer_ = app_.set_interval(40, [this] { poll_clipboard_document(); });
+        else {
+            if (logout_ != Logout::Idle) return review_export();
+            panel_.report("Cannot start save — retry in Session", "Nie można rozpocząć zapisu — ponów w menu Sesja");
+        }
+    }
+
     void poll_clipboard_document() {
-        if (!export_job_ || !export_job_->done) return;
+        if (!export_job_ || !export_job_->running || !export_job_->done) return;
         app_.cancel_timer(export_timer_);
         export_timer_ = 0;
-        auto job = std::move(export_job_);
+        auto *job = export_job_.get();
         pthread_join(job->thread, nullptr);
+        job->running = false;
         using Result = ClipboardDocumentExport::Result;
-        SessionMenu::Publication published{};
-        bool current = publication_session_current();
-        if (current && (job->result == Result::Saved || job->result == Result::Unsynced))
-            published = {{job->target.path, job->published, job->parent}, job->png, job->result == Result::Unsynced};
-        session_.document_status(false, std::move(published));
-        if (logout_ != Logout::Idle) {
-            if (job->result == Result::Saved) {
-                wait_for_clients();
-                return schedule_review();
-            }
-            cancel_logout();
+        if (!publication_session_current()) {
+            if (logout_ != Logout::Idle) cancel_logout();
+            return;
         }
-        if (!current) return;
-        switch (job->result) {
+        SessionMenu::Publication published{};
+        if (job->committed)
+            published = {{job->target.path, job->published, job->parent}, job->png, job->result == Result::Unsynced};
+        auto result = job->result;
+        bool png = job->png;
+        if (result == Result::Saved) {
+            export_job_.reset();
+            session_.document_status({}, std::move(published));
+        } else export_status(std::move(published));
+        if (logout_ != Logout::Idle) {
+            if (export_job_) return review_export();
+            wait_for_clients();
+            return schedule_review();
+        }
+        switch (result) {
         case Result::Saved:
-            if (job->png) return panel_.report("PNG saved — open from Session", "Zapisano PNG — otwórz z menu Sesja");
+            if (png) return panel_.report("PNG saved — open from Session", "Zapisano PNG — otwórz z menu Sesja");
             return panel_.report("Document saved — open from Session", "Zapisano dokument — otwórz z menu Sesja");
         case Result::Unsynced:
-            if (job->png) return panel_.report("PNG published; sync unconfirmed", "Zapisano PNG bez potwierdzenia synchronizacji");
+            if (png) return panel_.report("PNG published; sync unconfirmed", "Zapisano PNG bez potwierdzenia synchronizacji");
             return panel_.report("Document published; sync unconfirmed", "Zapisano dokument bez potwierdzenia synchronizacji");
-        case Result::Cancelled: return panel_.report("Document save cancelled", "Anulowano zapis dokumentu");
+        case Result::Cancelled: return panel_.report("Save stopped — copy kept in Session", "Zapis przerwany — kopia w menu Sesja");
         case Result::Conflict: return panel_.report("Destination changed; save again", "Cel zmieniony — zapisz ponownie");
         case Result::NoSpace: return panel_.report("Document not saved: disk full", "Nie zapisano dokumentu: brak miejsca");
         case Result::Denied: return panel_.report("Document not saved: access denied", "Nie zapisano dokumentu: odmowa dostępu");
@@ -2622,15 +2681,20 @@ private:
         app_.watch_fd(pin_job_->fd, [this] { poll_pins(); });
     }
 
-    enum class Logout { Idle, Waiting, Decision, SavingPins, PinDecision, PinCancel,
+    enum class Logout { Idle, Waiting, Decision, ExportDecision, ExportCancel, SavingPins, PinDecision, PinCancel,
                         SavingClipboard, ClipboardDecision, ClipboardCancel,
                         SavingSearches, SearchDecision, SearchCancel,
                         SavingHistory, HistoryDecision, HistoryCancel,
                         Saving, PlacementDecision, LeaveUnconfirmed };
 
     bool save_decision() const {
-        return logout_ == Logout::PinDecision || logout_ == Logout::HistoryDecision ||
+        return logout_ == Logout::ExportDecision || logout_ == Logout::PinDecision || logout_ == Logout::HistoryDecision ||
                logout_ == Logout::SearchDecision || logout_ == Logout::ClipboardDecision;
+    }
+
+    void review_export() {
+        logout_ = Logout::ExportDecision;
+        show_save_dialog(true);
     }
 
     void logout(SessionMenu::Action action = SessionMenu::Action::Logout) {
@@ -2653,7 +2717,9 @@ private:
         panel_.set_launcher_active(false);
         panel_.set_session_active(false);
         if (install_prompt_ && install_prompt_->is_visible()) install_dialog_->dismiss();
+        if (export_job_) publication_session_current();
         if (export_job_) {
+            if (!export_job_->running) return review_export();
             logout_ = Logout::Saving;
             return panel_.report("Waiting for document save…", "Oczekiwanie na zapis dokumentu…");
         }
@@ -2701,6 +2767,8 @@ private:
     }
 
     void show_save_dialog(bool focus) {
+        const bool document = logout_ == Logout::ExportDecision;
+        if (document && (!publication_session_current() || !export_job_)) return cancel_logout();
         const bool clipboard = logout_ == Logout::ClipboardDecision;
         const bool history = logout_ == Logout::HistoryDecision;
         const bool searches = logout_ == Logout::SearchDecision;
@@ -2720,13 +2788,15 @@ private:
             pin_dialog_->on_dismissed.connect([this] {
                 if (!save_decision()) return;
                 pin_prompt_->hide();
-                logout_ = logout_ == Logout::ClipboardDecision ? Logout::ClipboardCancel :
+                logout_ = logout_ == Logout::ExportDecision ? Logout::ExportCancel :
+                          logout_ == Logout::ClipboardDecision ? Logout::ClipboardCancel :
                           logout_ == Logout::SearchDecision ? Logout::SearchCancel :
                           logout_ == Logout::HistoryDecision ? Logout::HistoryCancel : Logout::PinCancel;
                 schedule_review();
             });
         }
-        auto title = clipboard ? shell_text("Clipboard history setting unconfirmed", "Nie potwierdzono ustawienia historii schowka") :
+        auto title = document ? shell_text("Pending clipboard save", "Oczekujący zapis schowka") :
+            clipboard ? shell_text("Clipboard history setting unconfirmed", "Nie potwierdzono ustawienia historii schowka") :
             searches ? shell_text("Saved searches not confirmed", "Nie potwierdzono zapisu wyszukiwań") :
             history ? shell_text("Launch history not confirmed", "Nie potwierdzono historii uruchomień") :
             shell_text("Taskbar pins not confirmed", "Nie potwierdzono przypięć");
@@ -2738,6 +2808,37 @@ private:
             logout_action_ == SessionMenu::Action::Restart ? shell_text("Restart", "Restart") :
             logout_action_ == SessionMenu::Action::PowerOff ? shell_text("Power off", "Wyłącz") :
             shell_text("Sign out", "Wyloguj");
+        if (document) {
+            const auto id = export_job_->id;
+            const bool conflict = export_job_->result == ClipboardDocumentExport::Result::Conflict;
+            const bool sync = export_job_->committed;
+            auto finish = [this, id, conflict] {
+                if (logout_ != Logout::ExportCancel || !export_job_ || export_job_->id != id) return;
+                if (conflict) {
+                    cancel_logout();
+                    return save_clipboard_document({}, 0, id);
+                }
+                logout_ = Logout::Saving;
+                start_export();
+            };
+            auto discard = [this, id] {
+                if (logout_ != Logout::ExportCancel || !export_job_ || export_job_->id != id) return;
+                discard_export();
+                wait_for_clients();
+                schedule_review();
+            };
+            std::string message = export_job_->png ? "PNG · " : "UTF-8 · ";
+            message += std::to_string(export_job_->bytes.size()) + " B\n";
+            message += sync ? shell_text("Published, but sync is unconfirmed.", "Zapisano bez potwierdzenia synchronizacji.") :
+                conflict ? shell_text("Destination changed. Choose again in the desktop.", "Cel zmieniony. Wybierz ponownie na pulpicie.") :
+                shell_text("Leaving will discard the unsaved copy.", "Wyjście usunie niezapisaną kopię.");
+            pin_dialog_->present(title, message, shell_text("Discard and leave", "Odrzuć i wyjdź"), discard,
+                sync ? shell_text("Sync", "Synchronizuj") : conflict ? shell_text("Choose…", "Wybierz…") :
+                shell_text("Retry", "Ponów"), finish);
+            if (!pin_prompt_->is_visible()) pin_prompt_->show();
+            if (focus) focus_popup(*pin_prompt_);
+            return;
+        }
         auto retry = [this, history, searches, clipboard] {
             if (clipboard && logout_ == Logout::ClipboardCancel) {
                 clipboard_deadline_.reset();
@@ -2838,6 +2939,7 @@ private:
         if (review_timer_) return;
         review_timer_ = app_.set_timeout(delay, [this] {
             review_timer_ = 0;
+            if (logout_ == Logout::ExportCancel) return cancel_logout();
             if (logout_ == Logout::Idle || export_job_) return;
             if (logout_ == Logout::PinCancel || logout_ == Logout::HistoryCancel ||
                 logout_ == Logout::SearchCancel || logout_ == Logout::ClipboardCancel) return cancel_logout();
@@ -2958,6 +3060,7 @@ private:
 
     void show_remaining(bool focus) {
         if (save_decision()) return show_save_dialog(focus);
+        if (logout_ == Logout::ExportCancel) return;
         if (logout_ == Logout::SavingClipboard || logout_ == Logout::ClipboardCancel) return;
         if (logout_ == Logout::SavingSearches || logout_ == Logout::SearchCancel) return;
         if (logout_ == Logout::SavingHistory || logout_ == Logout::HistoryCancel) return;
@@ -3115,7 +3218,8 @@ private:
     PanelWindow panel_;
     LauncherWindow launcher_;
     std::shared_ptr<FilePicker> picker_;
-    size_t export_bytes_{}, export_image_{};
+    size_t export_bytes_{}, export_serial_{};
+    bool export_image_{}, publication_invalid_{};
     std::unique_ptr<ClipboardDocumentExport> export_job_;
     TimerId export_timer_{};
     const uid_t publication_uid_{geteuid()};

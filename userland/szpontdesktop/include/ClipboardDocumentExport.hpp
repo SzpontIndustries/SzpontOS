@@ -15,18 +15,30 @@ namespace SzpontDesktop {
 
 struct ClipboardDocumentExport {
     enum class Result { Saved, Unsynced, Conflict, NoSpace, Denied, Cancelled, CleanupFailed, Failed };
+    const size_t id;
+    const std::string bytes;
+    const bool png;
     SzpontUI::FilePicker::SaveTarget target;
-    std::string bytes;
-    bool png{};
+    bool committed{}, running{};
     file_version_t published{}, parent{};
     pthread_t thread{};
     std::atomic<bool> cancel{}, done{};
     Result result{Result::Failed};
 
+    ClipboardDocumentExport(size_t serial, std::string content, bool image)
+        : id(serial), bytes(std::move(content)), png(image) {}
+
+    bool start() {
+        done = cancel = false;
+        if (!committed) published = parent = {};
+        running = pthread_create(&thread, nullptr, run, this) == 0;
+        return running;
+    }
+
     static void *run(void *data) {
         auto &job = *static_cast<ClipboardDocumentExport *>(data);
-        try { job.result = job.save(); }
-        catch (const std::bad_alloc &) { job.result = Result::Failed; }
+        try { job.result = job.committed ? job.retry_sync() : job.save(); }
+        catch (const std::bad_alloc &) { job.result = job.committed ? Result::Unsynced : Result::Failed; }
         job.done = true;
         return nullptr;
     }
@@ -44,6 +56,27 @@ private:
     static bool sync(int fd) {
         while (fsync(fd)) if (errno != EINTR) return false;
         return true;
+    }
+
+    // The staged file was fsynced before rename. Only the directory barrier
+    // remains; never recreate a missing or subsequently edited publication.
+    Result retry_sync() {
+        auto slash = target.path.rfind('/');
+        auto folder = target.path.substr(0, slash ? slash : 1);
+        int dir = open(folder.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir < 0) return Result::Unsynced;
+        file_version_t current{};
+        auto matches = [&] {
+            file_version_t file{}, named{};
+            return !fversion(dir, &current) && DocumentLaunch::same_object(current, parent) &&
+                   !szpont_lversion(folder.c_str(), &named) && DocumentLaunch::same_object(named, parent) &&
+                   !szpont_lversion(target.path.c_str(), &file) && DocumentLaunch::same_object(file, published) &&
+                   file.changes == published.changes;
+        };
+        bool saved = matches() && !cancel && sync(dir) && matches();
+        if (close(dir) || !saved) return Result::Unsynced;
+        parent = current;
+        return Result::Saved;
     }
 
     Result write_bytes(int fd) const {
@@ -68,6 +101,7 @@ private:
             // destination version, even when retrying an unrelated tree race.
             if (!szpont_publish_sibling(temp, target.path.c_str(), &published,
                     target.version ? &*target.version : nullptr, &parent, epoch)) {
+                committed = true;
                 file_version_t after{};
                 if (!sync(dir) || fversion(dir, &after)) return Result::Unsynced;
                 parent = after;

@@ -442,14 +442,20 @@ public:
     std::function<void(size_t)> on_copy;
     std::function<void(std::string)> on_save_document;
     std::function<void(size_t)> on_save_image;
-    std::function<void()> on_cancel_document;
+    enum class SaveAction { Cancel, Retry, Choose, Discard };
+    struct PendingSave {
+        size_t id{};
+        std::string detail;
+        bool running{}, conflict{}, unsynced{};
+    };
+    std::function<void(size_t, SaveAction)> on_save_action;
     enum class PublicationAction { Open, Reveal, CopyPath };
     struct Publication {
         DocumentLaunch::File file;
         bool png{}, unsynced{};
     };
     std::function<void(Publication, PublicationAction)> on_publication;
-    void document_status(bool saving, Publication published);
+    void document_status(PendingSave pending, Publication published);
     void clear_publications();
     void open(SzpontUI::Rect area, int right_x = -1);
     void dismiss();
@@ -473,9 +479,10 @@ private:
     void activate_files(int index);
     void reset_files();
     void append_files(std::vector<SzpontUI::ListEntry> &rows) const;
-    bool saving_document_{};
+    PendingSave pending_;
+    bool confirm_discard_{};
     Publication document_, image_;
-    int cancel_row_{-1}, document_row_{-1}, image_row_{-1};
+    int save_row_{-1}, document_row_{-1}, image_row_{-1};
     SzpontUI::Rect area_{};
     int right_x_{};
     bool browsing_{}, removing_{}, combining_{};
