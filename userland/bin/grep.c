@@ -188,7 +188,7 @@ static size_t npatterns, capacity;
 static void usage(void) {
     fprintf(stderr, "Usage: grep [-ivnclLZqxwHhoaI] [-rR] [-EF] [-A N] [-B N] [-C N] [-m N]\n"
                     "            [--column] [--encoding=NAME] [--files0-from=FILE] [-e pattern] [-f file]\n"
-                    "            [--base-directory=DIR] [--positions0 | --match-report [--report-context]]\n"
+                    "            [--base-directory=DIR] [--positions0 [--export-base=DIR] | --match-report [--report-context]]\n"
                     "            [pattern] [file ...]\n"
                     "  --base-directory=DIR  Resolve relative --files0-from entries beneath DIR (no ..).\n"
                     "                        Filters and normal output keep the original names.\n"
@@ -196,6 +196,8 @@ static void usage(void) {
                     "                First hit per line, or each nonempty hit with -o; same units as --column.\n"
                     "                Named text files only; no -vclLqI or context. Auto without BOM: UTF-8.\n"
                     "                Up to 4096 positions / 512 KiB per stream.\n"
+                    "  --export-base=DIR  With --positions0, emit paths relative to DIR for xdg-open\n"
+                    "                     --base-directory=DIR. Search only within DIR; no .. or empty components.\n"
                     "  --match-report  NUL-terminated fields on stdout; named regular text files only.\n"
                     "    Auto without BOM requires UTF-8. No embedded NUL or -vclLqmI.\n"
                     "    Header: SZGREP1. Records (one field per token):\n"
@@ -318,11 +320,12 @@ static unsigned long fingerprint(unsigned long hash, const char *data, size_t n)
     return hash;
 }
 
-static bool verify_source(Input *in, const struct stat *original) {
+static bool verify_source(Input *in, const struct stat *original, bool limited) {
     unsigned long hash = FNV_OFFSET;
-    if (in->bytes != in->expected) return false;
+    if (!limited && in->bytes != in->expected) return false;
     for (size_t pos = 0; pos < in->bytes;) {
-        ssize_t n = pread(in->fd, in->data, sizeof(in->data), pos);
+        size_t left = in->bytes - pos;
+        ssize_t n = pread(in->fd, in->data, left < sizeof(in->data) ? left : sizeof(in->data), pos);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0 || (size_t)n > in->bytes - pos) return false;
         hash = fingerprint(hash, in->data, n);
@@ -858,12 +861,15 @@ static bool emit_context(Encoding encoding, const char *prefix, size_t number, c
 enum { POSITION_BYTES = 512 * 1024, POSITION_COUNT = 4096 };
 static struct {
     char *data;
+    const char *record;
     size_t used, count, sent_bytes, sent_count;
 } positions;
 
+static bool verify_export(const struct stat *original);
+
 static bool stage_position(size_t line, size_t column) {
     char row[32], col[32];
-    size_t path_len = strlen(results.path) + 1;
+    size_t path_len = strlen(positions.record) + 1;
     int r = snprintf(row, sizeof(row), "%zu", line);
     int c = snprintf(col, sizeof(col), "%zu", column);
     if (r <= 0 || c <= 0 || line > LONG_MAX || column > LONG_MAX ||
@@ -878,7 +884,7 @@ static bool stage_position(size_t line, size_t column) {
         return false;
     }
     char *p = positions.data + positions.used;
-    memcpy(p, results.path, path_len);
+    memcpy(p, positions.record, path_len);
     memcpy(p + path_len, row, r + 1);
     memcpy(p + path_len + r + 1, col, c + 1);
     positions.used += path_len + r + c + 2;
@@ -886,7 +892,7 @@ static bool stage_position(size_t line, size_t column) {
     return true;
 }
 
-static void grep_file(Input *file, const char *name, bool nested) {
+static void grep_file(Input *file, const char *name, bool nested, const struct stat *original) {
     static bool printed_group;
     const char *prefix = (opt.prefix ? opt.prefix == 'H' : nested || opt.multiple) ? name : NULL;
     History history = {0};
@@ -971,6 +977,13 @@ static void grep_file(Input *file, const char *name, bool nested) {
     }
     /* Only clean exhaustion can establish absence; errors jump to done. */
     if (opt.positions0 && positions.used) {
+        /* A limited search may have read only a prefix. Verify every byte
+         * read and both names before releasing any records for this file. */
+        if (file->tracked && (!verify_source(file, original, count == opt.limit) || !verify_export(original))) {
+            fprintf(stderr, "grep: %s: source or --export-base changed during search\n", name);
+            failed = true;
+            goto done;
+        }
         if (fwrite(positions.data, 1, positions.used, stdout) != positions.used ||
             fflush(stdout) == EOF || ferror(stdout))
             goto write_error;
@@ -1206,33 +1219,51 @@ static bool excluded_parent(char *file) {
     return false;
 }
 
-static struct {
+typedef struct {
     int fd;
     char root[PATH_MAX];
     size_t len;
-} collection = {.fd = AT_FDCWD};
+    const char *requested;
+} Directory;
 
-static bool open_collection(const char *base) {
-    if (!realpath(base, collection.root)) return false;
-    collection.len = strlen(collection.root);
-    do collection.fd = open(collection.root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    while (collection.fd < 0 && errno == EINTR);
-    return collection.fd >= 0;
+static Directory collection = {.fd = AT_FDCWD}, project = {.fd = AT_FDCWD};
+
+static bool open_directory(Directory *dir, const char *base) {
+    if (!realpath(base, dir->root)) return false;
+    dir->requested = base;
+    dir->len = strlen(dir->root);
+    do dir->fd = open(dir->root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    while (dir->fd < 0 && errno == EINTR);
+    return dir->fd >= 0;
 }
 
 /* Match xdg-open's relative record grammar, including find's ./ prefix. */
-static bool relative_record(const char *name) {
+static bool relative_record(const char *name, bool directory) {
     for (;;) {
         size_t n = strcspn(name, "/");
         if (!n || n > NAME_MAX || (n == 2 && !memcmp(name, "..", 2))) return false;
-        if (!name[n]) return n != 1 || *name != '.';
+        if (!name[n]) return directory || n != 1 || *name != '.';
+        if (directory && !name[n + 1]) return true;
         name += n + 1;
     }
 }
 
+static bool current_directory(const Directory *dir) {
+    char resolved[PATH_MAX];
+    struct stat pinned, named;
+    return realpath(dir->requested, resolved) && !strcmp(resolved, dir->root) &&
+           fstat(dir->fd, &pinned) == 0 && lstat(resolved, &named) == 0 &&
+           S_ISDIR(named.st_mode) && pinned.st_dev == named.st_dev && pinned.st_ino == named.st_ino;
+}
+
+static bool beneath(const Directory *dir, const char *absolute) {
+    return !strncmp(absolute, dir->root, dir->len) && absolute[dir->len] &&
+           (dir->len == 1 || absolute[dir->len] == '/');
+}
+
 /* Keep path literal for filters, diagnostics and -lZ. Check the absolute
  * export name against the descriptor-relative lookup, including under -R. */
-static bool collection_path(const struct stat *expected) {
+static bool collection_path(const struct stat *expected, char *absolute) {
     char joined[PATH_MAX];
     size_t prefix = collection.len + (collection.len > 1);
     if (strlen(path) >= sizeof(joined) - prefix) {
@@ -1242,17 +1273,53 @@ static bool collection_path(const struct stat *expected) {
     memcpy(joined, collection.root, collection.len);
     if (prefix > collection.len) joined[collection.len] = '/';
     strcpy(joined + prefix, path);
-    if (!realpath(joined, results.path)) return false;
-    if (strncmp(results.path, collection.root, collection.len) ||
-        (collection.len > 1 && results.path[collection.len] != '/') ||
-        !results.path[collection.len]) {
+    if (!realpath(joined, absolute)) return false;
+    if (!beneath(&collection, absolute)) {
         errno = EACCES;
         return false;
     }
     struct stat named;
-    if (stat(results.path, &named) < 0) return false;
+    if (stat(absolute, &named) < 0) return false;
     if (named.st_dev != expected->st_dev || named.st_ino != expected->st_ino) {
         errno = EAGAIN;
+        return false;
+    }
+    return true;
+}
+
+/* Resolve the original operand again as well as the canonical record. A
+ * retargeted input link must not silently publish its former destination. */
+static bool verify_export(const struct stat *original) {
+    char resolved[PATH_MAX];
+    struct stat named;
+    if (collection.len) {
+        if (!current_directory(&collection) || !collection_path(original, resolved)) return false;
+    } else if (!realpath(path, resolved)) return false;
+    return !strcmp(resolved, results.path) && current_directory(&project) &&
+           fstatat(project.fd, positions.record, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+           same_source(original, &named);
+}
+
+static bool prepare_export(const struct stat *expected, bool directory) {
+    const char *operand = path + (path[0] == '/');
+    if ((*operand || !directory) && !relative_record(operand, directory)) {
+        fprintf(stderr, "grep: %s: ambiguous path for --export-base\n", path);
+        return false;
+    }
+    if (!collection.len && !realpath(path, results.path)) {
+        report(path);
+        return false;
+    }
+    if (directory && !strcmp(results.path, project.root)) positions.record = ".";
+    else {
+        if (!beneath(&project, results.path)) {
+            fprintf(stderr, "grep: %s: outside --export-base %s\n", path, project.requested);
+            return false;
+        }
+        positions.record = results.path + project.len + (project.len > 1);
+    }
+    if (!relative_record(positions.record, directory) || !verify_export(expected)) {
+        fprintf(stderr, "grep: %s: cannot verify path against --export-base %s\n", path, project.requested);
         return false;
     }
     return true;
@@ -1279,8 +1346,12 @@ static void search(int parent, const char *name, size_t depth) {
     }
     /* Skip physical links, devices and FIFOs discovered during traversal. */
     if (depth && !directory && !S_ISREG(st.st_mode)) return;
-    if (collection.len && !collection_path(&st)) {
+    if (collection.len && !collection_path(&st, results.path)) {
         report(path);
+        return;
+    }
+    if (project.len && !prepare_export(&st, directory)) {
+        failed = true;
         return;
     }
     if ((document_output() || collection.len) && !directory && !S_ISREG(st.st_mode)) {
@@ -1322,15 +1393,17 @@ static void search(int parent, const char *name, size_t depth) {
         file.pos = file.end = 0;
         file.binary = file.has_nul = file.skip_lf = false;
         file.encoding = AUTO;
-        if (document_output() && !collection.len && !report_path(path)) report(path);
-        else if (!opt.match_report) grep_file(&file, path, depth != 0);
+        if (!project.len) positions.record = results.path;
+        if (document_output() && !collection.len && !project.len && !report_path(path)) report(path);
         else {
-            file.tracked = true;
-            file.expected = actual.st_size;
-            file.bytes = 0;
-            file.fingerprint = FNV_OFFSET;
-            grep_file(&file, path, depth != 0);
-            if (!failed && !verify_source(&file, &actual)) {
+            file.tracked = opt.match_report || project.len;
+            if (file.tracked) {
+                file.expected = actual.st_size;
+                file.bytes = 0;
+                file.fingerprint = FNV_OFFSET;
+            }
+            grep_file(&file, path, depth != 0, &actual);
+            if (opt.match_report && !failed && !verify_source(&file, &actual, false)) {
                 fprintf(stderr, "grep: %s: source changed or could not be verified\n", path);
                 failed = true;
             }
@@ -1423,7 +1496,7 @@ static void search_list(const char *source) {
         } else {
             path[len] = '\0';
             /* Even a single '-' is a literal filename in the list. */
-            if (collection.len && !relative_record(path)) {
+            if (collection.len && !relative_record(path, false)) {
                 fprintf(stderr, "grep: %s: record %zu: invalid relative collection path\n", source, record);
                 failed = true;
             } else search(collection.fd, path, 0);
@@ -1451,7 +1524,7 @@ int main(int argc, char **argv) {
     bool explicit_before = false, explicit_after = false;
     bool explicit_patterns = false; /* An empty -f file supplies zero patterns. */
     bool stdin_patterns = false;
-    const char *files_from = NULL, *base = NULL;
+    const char *files_from = NULL, *base = NULL, *export_base = NULL;
     int i = 1;
     while (i < argc && argv[i][0] == '-' && argv[i][1]) {
         char *arg = argv[i++];
@@ -1472,6 +1545,15 @@ int main(int argc, char **argv) {
         if (!strcmp(arg, "--positions0")) {
             opt.positions0 = true;
             opt.column = true;
+            continue;
+        }
+        if (!strncmp(arg, "--export-base=", 14) || !strcmp(arg, "--export-base")) {
+            const char *value = arg[13] ? arg + 14 : i < argc ? argv[i++] : "";
+            if (export_base || !*value) {
+                fprintf(stderr, "grep: --export-base requires exactly one nonempty directory\n");
+                return 2;
+            }
+            export_base = value;
             continue;
         }
         if (!strncmp(arg, "--base-directory=", 17) || !strcmp(arg, "--base-directory")) {
@@ -1599,6 +1681,10 @@ int main(int argc, char **argv) {
         }
         add_patterns(argv[i++]);
     }
+    if (export_base && !opt.positions0) {
+        fprintf(stderr, "grep: --export-base requires --positions0\n");
+        return 2;
+    }
     if (base && !files_from) {
         fprintf(stderr, "grep: --base-directory requires --files0-from\n");
         return 2;
@@ -1647,8 +1733,13 @@ int main(int argc, char **argv) {
     if (!compile_patterns()) return 2;
     if (!opt.limit) return 1;
     signal(SIGPIPE, SIG_IGN);
-    if (base && !open_collection(base)) {
+    if (base && !open_directory(&collection, base)) {
         report(base);
+        return 2;
+    }
+    if (export_base && !open_directory(&project, export_base)) {
+        report(export_base);
+        if (base) close(collection.fd);
         return 2;
     }
     if (document_output()) {
@@ -1664,7 +1755,7 @@ int main(int argc, char **argv) {
     if (files_from) search_list(files_from);
     else do {
         const char *operand = i < argc ? argv[i] : (opt.recursive ? "." : "-");
-        if (!strcmp(operand, "-")) grep_file(&standard_input, "(standard input)", false);
+        if (!strcmp(operand, "-")) grep_file(&standard_input, "(standard input)", false, NULL);
         else if (strlen(operand) >= sizeof(path)) {
             errno = ENAMETOOLONG;
             report(operand);
@@ -1675,6 +1766,7 @@ int main(int argc, char **argv) {
     } while (++i < argc && !stopped());
 
     if (base && close(collection.fd) < 0) report(base);
+    if (export_base && close(project.fd) < 0) report(export_base);
     for (size_t j = 0; j < npatterns; ++j) {
         if (!literal_search()) regfree(&patterns[j].regex);
         free(patterns[j].text);
