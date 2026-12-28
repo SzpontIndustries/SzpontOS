@@ -15,6 +15,13 @@ struct PickerCollections {
             std::none_of(s.begin(), s.end(), [](unsigned char c) { return c < 32 || c == 127; });
     }
 
+    static bool valid_path(const std::string &s) {
+        return !s.empty() && s.size() <= 255 && Utf8::valid(s) &&
+            std::none_of(s.begin(), s.end(), [](unsigned char c) {
+                return (c < 32 && c != '\t' && c != '\n' && c != '\r') || c == 127;
+            });
+    }
+
     // Version 1: little-endian 64-bit fields and length-prefixed strings.
     // Never persist struct padding, pointers or ABI-dependent field widths.
     struct Codec {
@@ -33,7 +40,7 @@ struct PickerCollections {
             return true;
         }
 
-        bool text(std::string &s, size_t limit) {
+        bool text(std::string &s, size_t limit, bool path = false) {
             uint64_t length = s.size();
             if (!number(length) || length > limit) return false;
             if (reading) {
@@ -41,7 +48,7 @@ struct PickerCollections {
                 s.assign(bytes, pos, length);
                 pos += length;
             } else bytes += s;
-            return valid_text(s, limit);
+            return path ? valid_path(s) : valid_text(s, limit);
         }
 
         bool version(file_version_t &v) {
@@ -77,7 +84,7 @@ struct PickerCollections {
                 docs.resize(n);
                 std::set<std::string> seen;
                 for (auto &doc : docs) {
-                    if (!text(doc.path, 255) || doc.path.front() != '/' || doc.path.back() == '/' ||
+                    if (!text(doc.path, 255, true) || doc.path.front() != '/' || doc.path.back() == '/' ||
                         !seen.insert(doc.path).second || !identity(doc.approved.file, S_IFREG) ||
                         !identity(doc.approved.parent, S_IFDIR)) return false;
                 }
@@ -105,9 +112,12 @@ struct PickerCollections {
 };
 
 #include "PickerCollectionJournal.hpp"
+#include "CollectionRelocation.hpp"
+#include "PickerCollectionImport.hpp"
 
 struct CollectionEdit {
-    enum Operation { Read, Create, Update, Delete, Merge, Move } operation{Read};
+    enum Operation { Read, Create, Update, Delete, Merge, Move, Import } operation{Read};
+    PickerCollectionImport import;
     std::string name;
     using Documents = PickerCollections::Documents;
     // Empty is unambiguous: the codec forbids empty named sets.
@@ -136,6 +146,7 @@ struct CollectionEdit {
         bool included{};
         size_t position{};
         bool duplicate{}, conflict{};
+        std::string original{}; // Before any files0 folder remapping.
 
         int check(Reader read_version) const {
             DocumentVersion now;
@@ -149,7 +160,7 @@ struct CollectionEdit {
     file_version_t expected_version{};
     bool preview{};
     size_t selected{}, duplicates{}, unavailable{}, conflicts{};
-    bool transfer() const { return operation == Merge || operation == Move; }
+    bool transfer() const { return operation == Merge || operation == Move || operation == Import; }
 
     // The destination prefix is immutable. Keep original approvals even when
     // unavailable; moving a reference never approves a replacement file.
@@ -183,6 +194,7 @@ struct CollectionEdit {
         }
         error.clear();
         if (conflicts) error = "Revision conflict: exclude conflicting entries or repair the sets first.";
+        else if (operation == Import && selected == duplicates) error = "No new readable documents selected. Go back to repair paths.";
         else if (!selected) error = "Select documents to transfer.";
         else if (documents.size() > FilePicker::collection_limit) error = "Too many documents. Exclude some entries.";
         else if (result.sets.size() >= PickerCollections::max_sets && !result.sets.count(name) &&
@@ -196,7 +208,7 @@ struct CollectionEdit {
             return false;
         }
         if (!PickerCollections::valid_text(name, 64) || ProfileIO::trim(name) != name ||
-            sources.empty() || (operation == Move && sources.size() != 1)) return false;
+            (operation != Import && sources.empty()) || (operation == Move && sources.size() != 1)) return false;
         std::set<std::string> seen{name};
         size_t index = 0;
         auto append = [&](const std::string &from) {
@@ -215,8 +227,24 @@ struct CollectionEdit {
             return true;
         };
         if (sets.count(name) && !append(name)) return false;
-        for (const auto &from : sources)
-            if (!seen.insert(from).second || !sets.count(from) || !append(from)) return false;
+        if (operation == Import) {
+            std::vector<PickerCollectionImport::Record> paths;
+            if (!import.load(paths, error)) return false;
+            for (auto &[original, path] : paths) {
+                if (preview) {
+                    inputs.push_back({{}, {path, {}}});
+                    auto &row = inputs.back();
+                    row.original = std::move(original);
+                    row.issue = import.inspect(path, row.doc.approved, read_version);
+                    row.included = !row.issue;
+                } else if (index >= inputs.size() || !inputs[index].set.empty() ||
+                           inputs[index].doc.path != path || (inputs[index].included && inputs[index].issue)) return false;
+                ++index;
+            }
+        } else {
+            for (const auto &from : sources)
+                if (!seen.insert(from).second || !sets.count(from) || !append(from)) return false;
+        }
         if (index != inputs.size()) return false;
         plan();
         if (preview) {
@@ -279,6 +307,7 @@ struct CollectionEdit {
             return !read_version(doc.path, now, true) && doc.approved.same_parent(now) &&
                    doc.approved.file.same_revision(now.file);
         };
+        bool importing_new = operation == Import && !sets.count(name);
         if (!(transfer() ? prepare_transfer(read_version) : prepare_single(current))) return;
         ++result.revision; // Keep the revision even after deleting the last set.
         PickerCollections::Codec codec;
@@ -287,17 +316,30 @@ struct CollectionEdit {
             state = ProfileSave::Failed;
             return;
         }
-        auto kind = operation == Merge ? PickerCollectionJournal::Merge :
+        auto kind = importing_new || operation == Create ? PickerCollectionJournal::Create :
+                    operation == Import || operation == Merge ? PickerCollectionJournal::Merge :
                     operation == Move ? PickerCollectionJournal::Move :
-                    operation == Create ? PickerCollectionJournal::Create :
                     operation == Update ? PickerCollectionJournal::Update : PickerCollectionJournal::Delete;
         state = journal.save(kind, result, codec.bytes, [&] {
             if (transfer()) {
                 for (const auto &row : inputs) {
+                    if (operation == Import && row.set.empty() && row.included) {
+                        DocumentVersion now;
+                        if (import.inspect(row.doc.path, now, read_version) || !row.doc.approved.same_parent(now) ||
+                            !row.doc.approved.file.same_revision(now.file)) {
+                            error = "Imported document changed. Go back and preview again.";
+                            return false;
+                        }
+                        continue;
+                    }
                     if (row.included && row.check(read_version) != row.issue) {
                         error = "Document status changed. Preview again: " + row.doc.path;
                         return false;
                     }
+                }
+                if (operation == Import && !import.current()) {
+                    error = "List changed. Go back and preview again.";
+                    return false;
                 }
                 return true;
             }

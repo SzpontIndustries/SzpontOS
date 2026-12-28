@@ -14,7 +14,7 @@ struct CollectionRelocation {
     std::vector<Proposal> rows;
 
     static bool safe(const std::string &path) {
-        if (!PickerCollections::valid_text(path, 255) || path.front() != '/') return false;
+        if (!PickerCollections::valid_path(path) || path.front() != '/') return false;
         if (path == "/") return true;
         for (size_t start = 1;;) {
             auto end = path.find('/', start);
