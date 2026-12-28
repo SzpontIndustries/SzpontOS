@@ -6,6 +6,7 @@
 #include "NanoCompletion.hpp"
 #include "OpenDispatchJournal.hpp"
 #include "OpenPositionBatch.hpp"
+#include "OpenCollectionReport.hpp"
 #include "../../szponter/DocumentSearch.hpp"
 #include "../../szponter/RevealSelection.hpp"
 #include "OpenClipboardInput.hpp"
@@ -30,7 +31,7 @@ using namespace SzpontDesktop;
 
 using namespace SzpontDesktop::XdgCli;
 
-namespace {
+namespace SzpontDesktop::Collection {
 constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
     "       xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] (--files0-from=FILE | --clipboard-files)\n"
@@ -67,7 +68,8 @@ constexpr const char *usage =
     "  --relocate-base=DIR    With --review-report, preview a new root without writing or launching.\n"
     "                         With --retry-report, save and retry matching records under DIR.\n"
     "                         Rooted reports only; no links in records. Copies require explicit approval.\n"
-    "  --index=N              Restrict retry or export to this original 1-based index (repeatable)\n"
+    "  --index=N[,N...]       Restrict retry or export to original 1-based indices (repeatable)\n"
+    "  --report-version=HEX   Require the reviewed report revision for retry\n"
     "  --accept-changed       Approve changed documents or directories for indexed retries or repairs\n"
     "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
     "                         Lines and character columns start at 1; column defaults to 1\n"
@@ -110,40 +112,8 @@ constexpr const char *usage =
     "                         block export. Retry with --files0-from or --positions0-from as indicated.\n"
     "  --retry-unknown Include unknown deliveries in retries or exports (may open duplicates)\n";
 
-enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp, Print0 };
-struct Position {
-    size_t line{}, column{};
-    std::string encoding{};
-
-    static bool valid(size_t value) { return value != 0 && value <= LONG_MAX; }
-
-    void print_fields() const {
-        if (line) printf("\tline=%zu\tcolumn=%zu", line, column);
-        if (!encoding.empty()) printf("\tencoding=%s", encoding.c_str());
-    }
-
-    static bool number(std::string_view text, size_t &value) {
-        if (value || text.empty()) return false;
-        const auto end = text.data() + text.size();
-        const auto result = std::from_chars(text.data(), end, value);
-        return result.ec == std::errc{} && result.ptr == end && valid(value);
-    }
-
-    bool parse(std::string_view arg) {
-        if (line || column || arg.empty() || arg.front() != '+') return false;
-        arg.remove_prefix(1);
-        const auto colon = arg.find(':');
-        if (!number(arg.substr(0, colon), line)) return false;
-        if (colon == arg.npos) column = 1;
-        else if (!number(arg.substr(colon + 1), column)) return false;
-        return true;
-    }
-};
-
 #include "GrepMatchReport.hpp"
 #include "GrepMatchReview.hpp"
-#include "OpenCollectionReport.hpp"
-#include "OpenReportRelocation.hpp"
 
 struct Options {
     int nano_completion{-1};
@@ -173,6 +143,13 @@ struct Options {
     bool apply{};
     bool retry_unknown{};
     OpenCollectionReport failures;
+    bool restore_matches(std::string_view data, OpenCollectionReport &) {
+        grep = std::make_unique<GrepMatchReview>();
+        int fd = OpenPositionBatch::sealed_input("xdg-open-matches", data);
+        if (fd < 0) return false;
+        bool ok = read_paths(fd);
+        return !close(fd) && ok;
+    }
 
     bool filtering() const { return mode == Mode::FilterMime || mode == Mode::FilterApp; }
 
@@ -263,11 +240,21 @@ struct Options {
                 failures.relocate = arg == "--relocate-base" ? argv[i] : argv[i] + sizeof("--relocate-base=") - 1;
                 if (!*failures.relocate) return false;
             }
+            else if (arg.find("--report-version=") == 0 && failures.expected_revision.empty()) {
+                auto value = arg.substr(sizeof("--report-version=") - 1);
+                if (value.size() != 64 || value.find_first_not_of("0123456789abcdef") != value.npos) return false;
+                failures.expected_revision = value;
+            }
             else if (arg == "--index" || arg.find("--index=") == 0) {
                 if (arg == "--index" && ++i == argc) return false;
-                size_t index{};
-                if (!Position::number(arg == "--index" ? std::string_view(argv[i]) : arg.substr(8), index) ||
-                    index > max_paths || !failures.indices.insert(index).second) return false;
+                auto list = arg == "--index" ? std::string_view(argv[i]) : arg.substr(8);
+                for (;;) {
+                    size_t index{}, comma = list.find(',');
+                    if (!Position::number(list.substr(0, comma), index) || index > max_paths ||
+                        !failures.indices.insert(index).second) return false;
+                    if (comma == list.npos) break;
+                    list.remove_prefix(comma + 1);
+                }
             }
             else if (auto key = arg.substr(0, arg.find('=')); key == "--state" || key == "--resume" ||
                      key == "--review-state" || key == "--discard" || key == "--report" ||
@@ -325,6 +312,7 @@ struct Options {
         if (positioned_list && (position.line || position.column || folder ||
                                 mode == Mode::List || mode == Mode::Query || mode == Mode::Reset)) return false;
         if (export_pending && ((!review_state && !failures.inspect) || apply || replacement || failures.accept)) return false;
+        if (!failures.expected_revision.empty() && !failures.retry) return false;
         if (retry_unknown && !resume && !failures.retry && !export_pending) return false;
         bool correction = (review_state && (failures.relocate || replacement)) || (failures.inspect && replacement);
         if (replacement && (!correction || failures.relocate || failures.indices.size() != 1)) return false;
@@ -620,8 +608,6 @@ struct OpenDocument : Document {
         return probe(mime) && (!mime.empty() || fail("unsupported or unreadable document"));
     }
 };
-
-#include "OpenReportRepair.hpp"
 
 struct Handler {
     XdgApp app;
@@ -997,6 +983,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
 } // namespace
 
 int main(int argc, char **argv) {
+    using namespace SzpontDesktop::Collection;
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         fputs(usage, stdout);
         return 0;
@@ -1352,7 +1339,7 @@ int main(int argc, char **argv) {
     return launch(options, batches, review, dispatch, terminal, choices, versions);
 }
 
-namespace {
+namespace SzpontDesktop::Collection {
 int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispatch &dispatch,
            const std::string &terminal, const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions) {
     const auto mode = options.mode;

@@ -1,5 +1,6 @@
 #include "Shell.hpp"
 #include "SearchCollectionExport.hpp"
+#include "LauncherCollectionRecovery.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontSession/session_clock.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
@@ -1183,6 +1184,9 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     review_button_ = std::make_shared<Button>();
     add_child(review_button_);
     review_button_->on_click.connect([this] { toggle_review(); });
+    reports_button_ = std::make_shared<Button>();
+    add_child(reports_button_);
+    reports_button_->on_click.connect([this] { if (on_collection_reports) on_collection_reports(); });
     new_path_ = std::make_shared<TextBox>();
     add_child(new_path_);
     for (auto *button : {&forget_, &relocate_, &duplicate_}) {
@@ -2899,6 +2903,8 @@ void LauncherWindow::update_button() {
     new_path_->set_visible(reviewing_);
     duplicate_->set_visible(reviewing_ && duplicate_row_ >= 0);
     bool showing = reviewing_ || !action_app_.empty();
+    reports_button_->set_visible(!files_ && !recent_ && !showing && !browsing_pins_ && bool(on_collection_reports));
+    reports_button_->set_text(shell_text("Reports (F12)", "Raporty (F12)"));
     bool pinnable = files_ && !browsing_saved_ && !choosing_location_ && documents_ &&
                     index >= 0 && size_t(index) < documents_->results.size();
     pins_button_->set_visible(pinnable || (!files_ && !recent_ && !showing));
@@ -3407,6 +3413,10 @@ void LauncherWindow::layout_controls() {
     saved_button_->set_bounds({width() - pad - footer_tab, footer, footer_tab, row});
     int pick_x = pad + (files_ ? footer_tab + gap : 0);
     int pick_end = files_ && marked_.empty() ? saved_button_->bounds().x - gap : width() - pad;
+    if (reports_button_->is_visible()) {
+        reports_button_->set_bounds({pick_x, footer, footer_tab, row});
+        pick_x += footer_tab + gap;
+    }
     if (review_button_->is_visible()) {
         review_button_->set_bounds({width() - pad - tab, footer, tab, row});
         pick_end = review_button_->bounds().x - gap;
@@ -3516,6 +3526,7 @@ void LauncherWindow::on_paint(Painter &painter) {
 }
 
 void LauncherWindow::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_F12 && on_collection_reports) return on_collection_reports();
     if (event.modifiers().ctrl && event.keysym() == XK_p) return toggle_pins();
     if (browsing_pins_) {
         if (event.keysym() == XK_Escape) toggle_pins();
@@ -3884,6 +3895,244 @@ static std::string clipboard_preview(const std::string &text) {
     return preview;
 }
 
+CollectionWindow::CollectionWindow() : Window({1, 1}, shell_text("Collection reports", "Raporty kolekcji")) {
+    set_visible(false);
+    set_override_redirect(true);
+    add_child(list_);
+    add_child(path_);
+    for (auto b : {&previous_, &next_, &refresh_, &filter_, &forget_, &close_, &mode_, &mark_, &app_, &preview_, &retry_}) {
+        *b = std::make_shared<Button>();
+        add_child(*b);
+    }
+    set_close_guard([this] { on_dismiss(); return false; });
+    close_->on_click.connect([this] { on_dismiss(); });
+    previous_->on_click.connect([this] { navigate(-1); });
+    next_->on_click.connect([this] { navigate(1); });
+    refresh_->on_click.connect([this] { navigate(0); });
+    filter_->on_click.connect([this] {
+        failures_only_ = !failures_only_;
+        render(false);
+        list_->set_focus();
+    });
+    forget_->on_click.connect([this] {
+        if (forgetting_) return submit(Action::Forget);
+        invalidate();
+        forgetting_ = true;
+        status_ = shell_text("Remove this report, including pending items?", "Usunąć raport razem z oczekującymi wpisami?");
+        render();
+    });
+    mode_->on_click.connect([this] {
+        model_.change = model_.change == Change::Original ? Change::File :
+                        model_.change == Change::File ? Change::Project : Change::Original;
+        path_->set_text({});
+        invalidate();
+        if (model_.change != Change::Original) path_->set_focus();
+    });
+    path_->on_text_changed.connect([this](const std::string &) { if (!busy_) invalidate(); });
+    path_->on_return_pressed.connect([this](const std::string &) { submit(Action::Preview); });
+    list_->on_activated.connect([this](int i) { toggle(i); });
+    mark_->on_click.connect([this] { toggle(list_->selected()); });
+    preview_->on_click.connect([this] { submit(Action::Preview); });
+    app_->on_click.connect([this] {
+        auto &choices = model_.choices;
+        auto it = std::find_if(choices.begin(), choices.end(), [&](const auto &a) { return a.first == model_.app; });
+        if (it == choices.end()) it = choices.begin(); else ++it;
+        model_.app = it == choices.end() ? "" : it->first;
+        render();
+    });
+    retry_->set_style(ButtonStyle::Primary);
+    retry_->on_click.connect([this] { submit(Action::Apply); });
+}
+
+void CollectionWindow::present(Rect area) {
+    resize({std::min(area.width, ui_px(790)), std::min(area.height, ui_px(530))});
+    set_position({area.x + (area.width - width()) / 2, area.y + (area.height - height()) / 2});
+    render();
+    show();
+    list_->set_focus();
+    focus_popup(*this);
+}
+
+void CollectionWindow::navigate(int step) {
+    if (busy_) return;
+    Model next;
+    auto &names = model_.names;
+    auto i = std::find(names.begin(), names.end(), model_.name) - names.begin() + step;
+    if (i >= 0 && size_t(i) < names.size()) next.name = names[i];
+    on_submit(std::move(next));
+}
+
+void CollectionWindow::toggle(int i) {
+    if (busy_ || i < 0 || size_t(i) >= visible_.size()) return;
+    auto &row = model_.rows[visible_[i]];
+    if (!row.selectable()) return;
+    row.selected = !row.selected;
+    invalidate();
+    list_->set_focus();
+}
+
+void CollectionWindow::invalidate() {
+    model_.preview = forgetting_ = false;
+    model_.app.clear();
+    model_.choices.clear();
+    model_.action = Action::Load;
+    status_ = shell_text("Mark failures, choose a location and preview before retrying.",
+                         "Zaznacz błędy, wybierz lokalizację i sprawdź podgląd przed ponowieniem.");
+    render();
+}
+
+void CollectionWindow::submit(Action action) {
+    if (busy_ || !model_.valid || (action == Action::Apply && !model_.preview) ||
+        (action == Action::Preview && !preview_->is_enabled())) return;
+    model_.target = path_->text();
+    model_.action = action;
+    on_submit(model_);
+}
+
+void CollectionWindow::busy() {
+    busy_ = true;
+    status_ = shell_text("Checking collection…", "Sprawdzanie kolekcji…");
+    render();
+}
+
+void CollectionWindow::receive(Model model, bool failed) {
+    model_ = std::move(model);
+    forgetting_ = false;
+    if (model_.action == Action::Load) {
+        failures_only_ = false;
+        path_->set_text({});
+    }
+    busy_ = false;
+    if (!model_.valid) {
+        model_.rows.clear();
+        model_.preview = false;
+        status_ = shell_text("Report busy, changed or unavailable. Refresh before retrying.",
+                             "Raport zajęty, zmieniony lub niedostępny. Odśwież przed ponowieniem.");
+    } else if (model_.rows.empty()) status_ = shell_text("No saved reports", "Brak zapisanych raportów");
+    else if (failed) status_ = shell_text("Dispatch incomplete. Check each result below.", "Nie ukończono otwierania. Sprawdź wyniki poniżej.");
+    else if (model_.action == Action::Preview) status_ = model_.preview ?
+        shell_text("Check the targets. Retry approves only marked rows.", "Sprawdź cele. Ponowienie zatwierdzi tylko zaznaczone wpisy.") :
+        shell_text("Fix or unmark blocked rows and preview again.", "Popraw lub odznacz zablokowane wpisy i ponów podgląd.");
+    else status_ = shell_text("Select a failure and press Mark or Enter. Opened items are read-only.",
+                              "Wybierz błąd i naciśnij Zaznacz lub Enter. Otwarte pliki są tylko do odczytu.");
+    render(model_.action == Action::Preview);
+}
+
+static const char *collection_reason(const Collection::OpenCollectionReport::Item &item) {
+    using R = Collection::OpenCollectionReport;
+    if (item.uncertain || item.reason == R::Unknown) return shell_text("Delivery uncertain", "Niepewny wynik");
+    switch (item.reason) {
+    case R::Delivered: return shell_text("Opened", "Otwarto");
+    case R::Missing: return shell_text("Missing", "Brak pliku");
+    case R::Recognition: return shell_text("Unsupported or unreadable", "Nieobsługiwany lub nieczytelny");
+    case R::Denied: return shell_text("Access denied", "Brak dostępu");
+    case R::Changed: return shell_text("Changed", "Zmieniono plik");
+    case R::BaseChanged: return shell_text("Project unavailable", "Projekt niedostępny");
+    case R::NoApp: return shell_text("No usable app", "Brak zgodnej aplikacji");
+    case R::DisplayError: return shell_text("Display unavailable", "Ekran niedostępny");
+    case R::LaunchFailed: return shell_text("Launch failed", "Błąd uruchomienia");
+    case R::Encoding: case R::EncodingConflict: return shell_text("Encoding problem", "Problem z kodowaniem");
+    case R::Skipped: case R::Duplicate: case R::Cancel: return shell_text("Skipped", "Pominięto");
+    default: return shell_text("Pending", "Oczekuje");
+    }
+}
+
+void CollectionWindow::render(bool preserve) {
+    std::vector<ListEntry> entries;
+    size_t selected = 0;
+    auto app = std::find_if(model_.choices.begin(), model_.choices.end(), [&](const auto &a) { return a.first == model_.app; });
+    visible_.clear();
+    for (size_t i = 0; i < model_.rows.size(); ++i) {
+        auto &row = model_.rows[i];
+        if (failures_only_ && Model::Report::historical(row.item)) continue;
+        visible_.push_back(i);
+        selected += row.selected;
+        const auto &path = row.item.path;
+        std::string title = !row.selectable() ? "" : row.selected ? "[✓] " : "[ ] ";
+        title += clipboard_preview(path.substr(path.rfind('/') + 1)) + " · " + collection_reason(row.item);
+        if (row.item.position.line) title += "  +" + std::to_string(row.item.position.line) + ":" +
+            std::to_string(row.item.position.column) + " " + row.item.position.encoding;
+        std::string detail = row.suggestion.empty() ? shell_text("No suggestion", "Brak propozycji") : row.suggestion;
+        if (row.selected && model_.action == Action::Preview) {
+            if (app != model_.choices.end()) detail = app->second;
+            if (!row.problem.empty()) detail = row.problem;
+            else if (row.changed) detail = std::string(shell_text("Changed target · ", "Zmieniony cel · ")) + detail;
+            detail += " → " + Collection::OpenCollectionReport::escaped(row.candidate.path);
+        } else detail += " · " + Collection::OpenCollectionReport::escaped(path);
+        entries.push_back({title, detail, ":file"});
+    }
+    list_->set_entries(std::move(entries), preserve);
+    auto &names = model_.names;
+    auto it = std::find(names.begin(), names.end(), model_.name);
+    previous_->set_text(shell_text("‹ Newer", "‹ Nowszy"));
+    next_->set_text(shell_text("Older ›", "Starszy ›"));
+    previous_->set_enabled(!busy_ && it != names.begin());
+    next_->set_enabled(!busy_ && it != names.end() && it + 1 != names.end());
+    refresh_->set_text(shell_text("Refresh", "Odśwież"));
+    refresh_->set_enabled(!busy_);
+    filter_->set_text(failures_only_ ? shell_text("All results", "Wszystkie") : shell_text("Failures", "Błędy"));
+    filter_->set_enabled(!busy_ && model_.valid && model_.pending);
+    forget_->set_text(forgetting_ ? shell_text("Confirm delete", "Potwierdź usunięcie") : shell_text("Delete report", "Usuń raport"));
+    close_->set_text(shell_text("Close", "Zamknij"));
+    bool ready = !busy_ && model_.valid && !model_.rows.empty();
+    for (auto b : {forget_, mark_, mode_}) b->set_enabled(ready);
+    mode_->set_enabled(ready && !model_.encoded);
+    mark_->set_text(shell_text("Mark / unmark", "Zaznacz / odznacz"));
+    mode_->set_text(model_.change == Change::Original ? shell_text("Original ▸", "Oryginał ▸") :
+                    model_.change == Change::File ? shell_text("File ▸", "Plik ▸") : shell_text("Project ▸", "Projekt ▸"));
+    path_->set_enabled(ready && model_.change != Change::Original);
+    path_->set_placeholder(model_.change == Change::Original ? shell_text("Click Original to change location", "Kliknij Oryginał, aby zmienić lokalizację") :
+        model_.change == Change::File ? shell_text("Absolute file path (mark one)", "Pełna ścieżka pliku (zaznacz jeden)") :
+                                         shell_text("New project folder", "Nowy katalog projektu"));
+    preview_->set_text(shell_text("Preview", "Podgląd"));
+    preview_->set_enabled(ready && selected && (model_.change != Change::File || selected == 1) &&
+                          (model_.change == Change::Original || (!path_->text().empty() && path_->text().front() == '/')));
+    app_->set_text(app == model_.choices.end() ? shell_text("Default apps ▸", "Domyślne aplikacje ▸") : app->second + " ▸");
+    app_->set_enabled(ready && model_.preview && !model_.choices.empty());
+    retry_->set_text(shell_text("Approve & retry: ", "Zatwierdź i ponów: ") + std::to_string(selected));
+    retry_->set_enabled(ready && model_.preview && selected);
+    update();
+}
+
+void CollectionWindow::on_resize(ResizeEvent &event) {
+    Window::on_resize(event);
+    int gap = ui_px(8), h = ThemeManager::instance().control_height(), full = width() - gap * 2;
+    int x = gap, y = ui_px(40), w = (full - 5 * gap) / 6;
+    for (auto b : {previous_, next_, refresh_, filter_, forget_, close_}) {
+        b->set_bounds({x, y, w, h});
+        x += w + gap;
+    }
+    y += h + gap;
+    int bottom = height() - 2 * (gap + h);
+    list_->set_bounds({gap, y, full, std::max(1, bottom - y - ui_px(36))});
+    mode_->set_bounds({gap, bottom, w, h});
+    path_->set_bounds({2 * gap + w, bottom, full - w - gap, h});
+    x = gap;
+    w = (full - 3 * gap) / 4;
+    for (auto b : {mark_, preview_, app_, retry_}) {
+        b->set_bounds({x, bottom + gap + h, w, h});
+        x += w + gap;
+    }
+}
+
+void CollectionWindow::on_paint(Painter &p) {
+    auto &theme = current_theme();
+    p.fill_rect({0, 0, width(), height()}, theme.surface());
+    auto &names = model_.names;
+    auto it = std::find(names.begin(), names.end(), model_.name);
+    std::string title = shell_text("Collection reports", "Raporty kolekcji");
+    if (it != names.end()) title += "  " + std::to_string(it - names.begin() + 1) + "/" + std::to_string(names.size()) + " · " + clipboard_preview(model_.base);
+    p.draw_text({ui_px(10), 0, width() - ui_px(20), ui_px(40)}, title, theme.title_font(), theme.text_primary());
+    p.draw_text({ui_px(10), mode_->bounds().y - ui_px(34), width() - ui_px(20), ui_px(32)}, status_, theme.default_font(), theme.text_secondary());
+}
+
+void CollectionWindow::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_Escape) on_dismiss();
+    else if (event.keysym() == XK_space && list_->is_focused()) toggle(list_->selected());
+    else return;
+    event.accept();
+}
+
 void SessionMenu::reset_files() {
     reviewing_files_ = checking_files_ = false;
     files_ = {};
@@ -3907,8 +4156,9 @@ void SessionMenu::activate_files(int index) {
     if (!index) { back(); return; }
     if (checking_files_ || index < 1) return;
     if (index == 1) {
-        if (!on_confirm_files || std::none_of(files_.ready.begin(), files_.ready.end(),
-                                              [](const auto &item) { return item.selected; })) return;
+        if (!on_confirm_files || (files_.sources.empty() && files_.ready.empty()) ||
+            (!files_.ready.empty() && std::none_of(files_.ready.begin(), files_.ready.end(),
+                                              [](const auto &item) { return item.selected; }))) return;
         checking_files_ = true;
         auto selection = std::exchange(files_, {});
         open(area_, right_x_);
@@ -3932,7 +4182,8 @@ void SessionMenu::append_files(std::vector<ListEntry> &rows) const {
     std::string detail = files_.cut ? shell_text("Cut · open only", "Wycięte · bez przenoszenia")
                                     : shell_text("Default apps", "Domyślne aplikacje");
     if (skipped) detail += std::string(shell_text(" · Skipped: ", " · Pominięto: ")) + std::to_string(skipped);
-    rows.push_back({std::string(shell_text("Open selected: ", "Otwórz zaznaczone: ")) + std::to_string(selected), detail, {}});
+    rows.push_back({files_.ready.empty() && !files_.sources.empty() ? shell_text("Review failures", "Pokaż niepowodzenia") :
+                    std::string(shell_text("Open selected: ", "Otwórz zaznaczone: ")) + std::to_string(selected), detail, {}});
     auto label = [](const std::string &path) { return clipboard_preview(path.substr(path.rfind('/') + 1)); };
     for (const auto &item : files_.ready)
         rows.push_back({(item.selected ? "[✓] " : "[ ] ") + label(item.file.path),
@@ -3942,6 +4193,8 @@ void SessionMenu::append_files(std::vector<ListEntry> &rows) const {
     if (files_.duplicates) rows.push_back({shell_text("Duplicates", "Duplikaty"), std::to_string(files_.duplicates), {}});
     for (const auto &[path, issue] : files_.skipped) {
         auto reason = issue == ClipboardFiles::Issue::Changed ? shell_text("Changed", "Zmieniono") :
+                      issue == ClipboardFiles::Issue::Missing ? shell_text("Missing", "Brak pliku") :
+                      issue == ClipboardFiles::Issue::Denied ? shell_text("Access denied", "Brak dostępu") :
                       issue == ClipboardFiles::Issue::Unsupported ? shell_text("Unsupported", "Nieobsługiwany typ") :
                       issue == ClipboardFiles::Issue::InvalidUri ? shell_text("Invalid local URI", "Nieprawidłowy lokalny URI") :
                       shell_text("Unavailable", "Niedostępny");

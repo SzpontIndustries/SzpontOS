@@ -12,6 +12,7 @@
 #include "DisplayProfile.hpp"
 #include "DisplayReview.hpp"
 #include "Shell.hpp"
+#include "LauncherCollectionRecovery.hpp"
 #include "PlacementExitDialog.hpp"
 #include "StartupReview.hpp"
 #include "StartupDisable.hpp"
@@ -274,6 +275,24 @@ struct PinJob {
     }
 };
 
+struct CollectionJob {
+    int fd{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    LauncherCollectionRecovery model;
+    bool failed{};
+    std::atomic<bool> done{};
+    ~CollectionJob() { if (fd >= 0) close(fd); }
+
+    static void *run(void *arg) {
+        std::unique_ptr<std::shared_ptr<CollectionJob>> owner(static_cast<std::shared_ptr<CollectionJob> *>(arg));
+        auto &job = **owner;
+        try { job.model.valid = job.model.run(); }
+        catch (const std::bad_alloc &) { job.model.valid = false; }
+        job.done = true;
+        while (eventfd_write(job.fd, 1) < 0 && errno == EINTR) {}
+        return nullptr;
+    }
+};
+
 struct ClipboardFilesJob {
     using Files = SessionMenu::ClipboardFiles;
     using Issue = Files::Issue;
@@ -301,13 +320,14 @@ struct ClipboardFilesJob {
         char resolved[PATH_MAX];
         struct stat st{};
         if (!realpath(path.c_str(), resolved) || szpont_lversion(path.c_str(), &file.version) ||
-            szpont_lversion(parent.c_str(), &file.parent) || lstat(path.c_str(), &st)) return Issue::Unavailable;
+            szpont_lversion(parent.c_str(), &file.parent) || lstat(path.c_str(), &st))
+            return errno == ENOENT || errno == ENOTDIR ? Issue::Missing : errno == EACCES ? Issue::Denied : Issue::Unavailable;
         if (path != resolved || (expected.filesystem && !same_version(expected, file.version)) ||
             (expected_parent.filesystem && !DocumentLaunch::same_object(expected_parent, file.parent)))
             return Issue::Changed;
         bool directory = S_ISDIR(st.st_mode);
         if (!directory && !S_ISREG(st.st_mode)) return Issue::Unsupported;
-        if (access(path.c_str(), directory ? R_OK | X_OK : R_OK)) return Issue::Unavailable;
+        if (access(path.c_str(), directory ? R_OK | X_OK : R_OK)) return Issue::Denied;
         // The registry probes bounded file contents with a checked read. Keep
         // its answer only if it still describes the named object and parent.
         int error = 0;
@@ -398,6 +418,7 @@ struct ClipboardFilesJob {
             const auto &source = selection.files[i];
             Files::Item item{{source.path}, {}};
             auto parent = selection.parents.empty() ? file_version_t{} : selection.parents[i];
+            result.sources.push_back({source.path, source.version, parent});
             if (auto issue = inspect(item, source.version, parent)) result.skipped.emplace_back(source.path, *issue);
             else result.ready.push_back(std::move(item));
         }
@@ -544,6 +565,7 @@ public:
     ~DesktopSession() {
         close_ready();
         cancel_clipboard_files();
+        if (collection_job_) app_.unwatch_fd(collection_job_->fd);
         app_.cancel_timer(export_timer_);
         if (export_job_) pthread_join(export_job_->thread, nullptr);
         app_.cancel_timer(document_timer_);
@@ -700,6 +722,15 @@ public:
             wm_.expect_launch(startup, pid, "szponter");
         };
         launcher_.on_pick_documents = [this] { pick_documents(); };
+        if (!system_only_) {
+            launcher_.on_collection_reports = [this] {
+                launcher_.dismiss();
+                panel_.set_launcher_active(false);
+                show_collection({});
+            };
+            Collection saved;
+            if (saved.account()) show_collection(std::move(saved), true);
+        }
         launcher_.on_documents = [this](DocumentSearch::Selection selection, bool open_parent,
                                         std::optional<LauncherWindow::SearchCriteria> search) {
             panel_.set_launcher_active(false);
@@ -1934,6 +1965,7 @@ private:
         if (rejected_profile_) layout_display_review();
         if (startup_prompt_ && startup_prompt_->is_visible()) show_startup_review();
         if (picker_ && picker_->is_visible()) layout_picker();
+        if (collection_ && collection_->is_visible()) collection_->present(workarea_);
         if (launcher_.is_visible()) launcher_.open(workarea_, panel_.launcher_anchor_x());
         if (session_.is_visible()) session_.open(workarea_, panel_.panel_right_x());
         if (remaining_.is_visible()) remaining_.present(workarea_, false);
@@ -2124,6 +2156,64 @@ private:
         session_.files_error(shell_text("Could not read the clipboard.", "Nie można odczytać schowka."));
     }
 
+    using Collection = LauncherCollectionRecovery;
+    void show_collection(Collection model, bool restore = false) {
+        if (logout_ != Logout::Idle) return;
+        if (!collection_) {
+            collection_ = std::make_unique<CollectionWindow>();
+            collection_->on_submit = [this](Collection request) { run_collection(std::move(request)); };
+            collection_->on_dismiss = [this] { collection_->hide(); restore_focus(); };
+        }
+        if (!restore) collection_->present(workarea_);
+        if (!collection_job_ && !collection_pid_) run_collection(std::move(model));
+    }
+
+    void run_collection(Collection model, bool failed = false) {
+        if (logout_ != Logout::Idle || collection_job_ || collection_pid_) return;
+        collection_->busy();
+        auto job = std::make_shared<CollectionJob>();
+        job->model = std::move(model);
+        job->failed = failed;
+        if (!start_worker(job)) return collection_->receive({});
+        collection_job_ = job;
+        app_.watch_fd(job->fd, [this] {
+            if (!collection_job_ || !collection_job_->done) return;
+            auto done = std::move(collection_job_);
+            app_.unwatch_fd(done->fd);
+            if (logout_ != Logout::Idle) return;
+            auto &result = done->model;
+            if (!result.account()) {
+                collection_->receive({});
+                return panel_.report("Collection profile unavailable", "Profil kolekcji niedostępny");
+            }
+            if (!result.valid) {
+                result.valid = false;
+                collection_->receive(std::move(result));
+                return panel_.report("Check collection report (F12)", "Sprawdź raport kolekcji (F12)");
+            }
+            if (result.action == Collection::Action::Forget) return run_collection({});
+            if (!result.command.empty()) {
+                auto startup = wm_.startup_context(false);
+                auto pid = XdgApp::launch_command(std::move(result.command), {}, XdgApp::LaunchMode::Inherit, &startup);
+                if (pid > 0) {
+                    children_.push_back(pid);
+                    collection_pid_ = pid;
+                    collection_path_ = result.name;
+                    return;
+                }
+                done->failed = true;
+            }
+            if (result.action == Collection::Action::Create || result.action == Collection::Action::Apply) {
+                Collection reload;
+                reload.name = result.name;
+                return run_collection(std::move(reload), done->failed);
+            }
+            if (result.pending && !collection_->is_visible())
+                panel_.report("Unopened documents: Launcher → F12", "Nieotwarte dokumenty: Menu → F12");
+            collection_->receive(std::move(result), done->failed);
+        });
+    }
+
     void complete_clipboard_files() {
         if (!clipboard_files_job_ || !clipboard_files_job_->done) return;
         auto job = std::move(clipboard_files_job_);
@@ -2137,6 +2227,19 @@ private:
         if (job->error) return session_.files_error(shell_text(job->error, job->polish));
         clipboard_files_offer_ = std::move(job->offer);
         if (!job->confirm) return session_.preview_files(std::move(job->result));
+
+        if (!system_only_) {
+            if (collection_job_ || collection_pid_) {
+                panel_.report("Collection in progress. Try again shortly.", "Trwa obsługa kolekcji. Spróbuj za chwilę.");
+                return session_.preview_files(std::move(job->result));
+            }
+            Collection model;
+            model.action = Collection::Action::Create;
+            model.files = std::move(job->result);
+            session_.dismiss();
+            panel_.set_session_active(false);
+            return show_collection(std::move(model));
+        }
 
         DocumentRequest request;
         request.clipboard = true;
@@ -2156,6 +2259,9 @@ private:
     }
 
     void stop_documents() {
+        if (collection_) collection_->hide();
+        if (collection_pid_ > 0) kill(collection_pid_, SIGTERM);
+        if (auto job = std::move(collection_job_)) app_.unwatch_fd(job->fd);
         documents_.clear();
         document_count_ = 0;
         // Cancel dispatch as well as queued work. Keep tracking the child
@@ -2854,6 +2960,13 @@ private:
             if (pid <= 0) break;
             wm_.expire_launches(pid);
             children_.erase(std::remove(children_.begin(), children_.end(), pid), children_.end());
+            if (pid == collection_pid_) {
+                collection_pid_ = 0;
+                Collection reload;
+                reload.name = std::move(collection_path_);
+                run_collection(std::move(reload), !WIFEXITED(status) || WEXITSTATUS(status));
+                continue;
+            }
             if (pid == document_pid_) {
                 document_pid_ = 0;
                 // A logout clears the in-flight request. A later selection can
@@ -2966,6 +3079,10 @@ private:
     uint64_t clipboard_files_serial_{};
     std::shared_ptr<const X11Backend::SelectionData> clipboard_files_offer_;
     std::shared_ptr<ClipboardFilesJob> clipboard_files_job_;
+    std::unique_ptr<CollectionWindow> collection_;
+    std::shared_ptr<CollectionJob> collection_job_;
+    pid_t collection_pid_{};
+    std::string collection_path_;
     LaunchHistory history_;
     std::optional<std::chrono::steady_clock::time_point> history_deadline_;
     bool leave_history_{};

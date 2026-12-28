@@ -1,6 +1,19 @@
 #pragma once
 
-int OpenCollectionReport::repair(const std::vector<std::string> &args, const std::string &path, bool apply) {
+inline bool OpenCollectionReport::compatible(const Item &item, const Document &doc, const std::string &expected) const {
+    bool unchanged = DocumentLaunch::same_object(item.file, doc.version) && item.file.changes == doc.version.changes;
+    bool text = doc.mime == "text/plain" || XdgRegistry::document_parent(doc.mime) == "text/plain";
+    return !doc.mime.empty() && (!item.position.line || text) && (!folder || doc.mime != "inode/directory") &&
+           (expected.empty() ? unchanged || item.position.line : expected == doc.mime);
+}
+
+inline void OpenCollectionReport::write_repair(Writer &out, size_t index, const Document &doc) {
+    out.word(0); // No status updates, including for unknown delivery.
+    out.text("repair/1"); out.word(index); out.text(doc.path); out.text(doc.mime);
+    out.version(doc.directory); out.version(doc.version);
+}
+
+inline int OpenCollectionReport::repair(const std::vector<std::string> &args, const std::string &path, bool apply) {
     const size_t index = *indices.begin();
     const auto &item = items[index - 1];
     if (historical(item)) {
@@ -14,11 +27,8 @@ int OpenCollectionReport::repair(const std::vector<std::string> &args, const std
     const std::string leaf = path.substr(slash + 1);
     if (leaf.empty() || path.size() >= PATH_MAX) return Usage;
     OpenCollectionRoot root;
-    OpenDocument doc(item.position);
-    doc.root = &root;
-    doc.mapped_record = &leaf;
-    doc.check_access = true;
-    doc.input_index = index - 1;
+    Document doc("xdg-open");
+    doc.approved = true;
     const auto &old = item.path.empty() ? args[index - 1] : item.path;
     // Older frames and missing operands may only have a name to classify.
     auto expected = item.mime.empty() ? XdgRegistry::document_type(old.substr(old.rfind('/') + 1)) : item.mime;
@@ -46,20 +56,19 @@ int OpenCollectionReport::repair(const std::vector<std::string> &args, const std
         if (!same) printf("\t%s", item.file.filesystem ? "different-document" : "unverified");
         else if (!unchanged) printf("\tversion-changed");
         if (!same_parent) printf("\tdifferent-parent");
-        bool compatible = !doc.mime.empty() && doc.valid_position_type() &&
-                          (!folder || doc.mime != "inode/directory") &&
-                          (expected.empty() ? unchanged || item.position.line : expected == doc.mime);
+        bool compatible = this->compatible(item, doc, expected);
         bool approved = (unchanged && same_parent) || accept;
         if (!compatible) puts("\tblocked:incompatible-or-unknown-type");
         else if (!approved) printf("\trequires=--index=%zu --accept-changed\n", index);
         else puts(apply ? "\tready" : "\tpreview only");
         if (fflush(stdout) || ferror(stdout) || !compatible || (apply && !approved)) return false;
-        out.word(0); // No status updates, including for unknown delivery.
-        out.text("repair/1"); out.word(index); out.text(doc.path); out.text(doc.mime);
-        out.version(doc.directory); out.version(doc.version);
+        write_repair(out, index, doc);
         return true;
     };
-    auto validate = [&] { return doc.recheck_type() && doc.current() && attached(); };
+    auto validate = [&] {
+        std::string type;
+        return doc.probe(type) && type == doc.mime && root.matches(leaf, doc.path, doc.directory, doc.version) && attached();
+    };
     if (!apply) {
         Writer preview;
         return prepare(preview) && validate() ? 0 : int(Conflict);

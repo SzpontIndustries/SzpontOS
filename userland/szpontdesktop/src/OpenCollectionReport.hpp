@@ -1,6 +1,43 @@
 #pragma once
 
-// Private to xdg-open. Use the dispatch journal's locked, checksummed frames,
+#include "OpenDispatchJournal.hpp"
+#include "OpenCollectionRoot.hpp"
+#include "XdgApp.hpp"
+#include <algorithm>
+#include <charconv>
+#include <set>
+
+namespace SzpontDesktop::Collection {
+using namespace XdgCli;
+
+enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp, Print0 };
+struct Position {
+    size_t line{}, column{};
+    std::string encoding{};
+
+    static bool valid(size_t value) { return value != 0 && value <= LONG_MAX; }
+    void print_fields() const {
+        if (line) printf("\tline=%zu\tcolumn=%zu", line, column);
+        if (!encoding.empty()) printf("\tencoding=%s", encoding.c_str());
+    }
+    static bool number(std::string_view text, size_t &value) {
+        if (value || text.empty()) return false;
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, value);
+        return result.ec == std::errc{} && result.ptr == end && valid(value);
+    }
+    bool parse(std::string_view arg) {
+        if (line || column || arg.empty() || arg.front() != '+') return false;
+        arg.remove_prefix(1);
+        const auto colon = arg.find(':');
+        if (!number(arg.substr(0, colon), line)) return false;
+        if (colon == arg.npos) column = 1;
+        else if (!number(arg.substr(colon + 1), column)) return false;
+        return true;
+    }
+};
+
+// Use the dispatch journal's locked, checksummed frames,
 // but a distinct plan tag: this is a list of operands, never an Exec plan.
 struct OpenCollectionReport {
     using Writer = OpenDispatchJournal::Writer;
@@ -31,6 +68,13 @@ struct OpenCollectionReport {
     std::set<size_t> indices;
     std::string base;
     file_version_t identity{}, report_file{};
+    std::string expected_revision;
+    std::string revision() const {
+        std::string result;
+        for (auto n : {report_file.filesystem, report_file.inode, report_file.generation, report_file.changes})
+            DocumentLaunch::append_word(result, n);
+        return result;
+    }
     std::vector<Item> items;
 
     const char *format() const {
@@ -79,11 +123,7 @@ struct OpenCollectionReport {
             // Reuse its parser so retry checks the same match, range and context.
             if (encoded) {
                 if (rooted || base != "/" || count > Options::max_bytes || count > in.data.size()) return false;
-                int fd = OpenPositionBatch::sealed_input("xdg-open-matches", in.data.substr(0, count));
-                if (fd < 0) return false;
-                options.grep = std::make_unique<GrepMatchReview>();
-                bool ok = options.read_paths(fd);
-                if (close(fd) || !ok) return false;
+                if (!options.restore_matches(in.data.substr(0, count), *this)) return false;
                 in.data.remove_prefix(count);
                 count = 0; // No separate operand list.
             } else {
@@ -241,6 +281,7 @@ struct OpenCollectionReport {
                 fputs("xdg-open: invalid, inaccessible or busy collection report\n", stderr);
                 return DocumentError;
             }
+            if (!expected_revision.empty() && revision() != expected_revision) return Conflict;
             created = true;
             options.positioned_list = positioned;
             if (options.review && matches.empty()) return Usage;
@@ -320,7 +361,7 @@ struct OpenCollectionReport {
         return 0;
     }
 
-    bool historical(const Item &item) const {
+    static bool historical(const Item &item) {
         return item.reason == Delivered || item.reason == Skipped || item.reason == Duplicate || item.reason == Cancel;
     }
 
@@ -352,6 +393,8 @@ struct OpenCollectionReport {
     static const char *conflict(const Item &, const file_version_t &, const file_version_t &, const file_version_t &);
     int preview(const std::vector<std::string> &args) const;
     int repair(const std::vector<std::string> &args, const std::string &path, bool apply);
+    bool compatible(const Item &item, const Document &doc, const std::string &expected) const;
+    static void write_repair(Writer &out, size_t index, const Document &doc);
     bool capture_mapped(size_t i, const OpenCollectionRoot &root, const Document &doc, bool ready, int error);
 
     static Reason changed_guard(const Item &item, const file_version_t &root, const Document &doc) {
@@ -389,3 +432,7 @@ struct OpenCollectionReport {
         return ready;
     }
 };
+
+#include "OpenReportRelocation.hpp"
+#include "OpenReportRepair.hpp"
+} // namespace SzpontDesktop::Collection

@@ -181,6 +181,7 @@ public:
     explicit LauncherWindow(AppCatalog apps);
     ~LauncherWindow() override;
     std::function<void()> on_pick_documents;
+    std::function<void()> on_collection_reports;
     using SearchCriteria = SavedDocumentSearches::Entry;
     std::function<void(DocumentSearch::Selection, bool, std::optional<SearchCriteria>)> on_documents;
     void report_hits(DocumentSearch::Selection selection, SearchCriteria search);
@@ -286,7 +287,7 @@ private:
     void start_review(std::shared_ptr<FailureJob> job);
     void poll_review();
     void dispatch_hits(DocumentSearch::Selection selection);
-    std::shared_ptr<SzpontUI::Button> review_button_;
+    std::shared_ptr<SzpontUI::Button> review_button_, reports_button_;
     bool reviewing_{};
     void toggle_review();
     void retry_search(int index);
@@ -390,7 +391,7 @@ private:
 class SessionMenu final : public SzpontUI::Window {
 public:
     struct ClipboardFiles {
-        enum class Issue { Changed, Unavailable, Unsupported, InvalidUri };
+        enum class Issue { Changed, Unavailable, Unsupported, InvalidUri, Missing, Denied };
         struct Item {
             DocumentLaunch::File file;
             std::string mime;
@@ -398,6 +399,7 @@ public:
         };
         std::vector<Item> ready;
         std::vector<std::pair<std::string, Issue>> skipped;
+        std::vector<DocumentLaunch::File> sources;
         size_t duplicates{};
         bool cut{};
     };
