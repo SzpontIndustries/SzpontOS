@@ -44,13 +44,21 @@ inline bool canonicalize(std::string &text, bool legacy = false) {
     return true;
 }
 
-inline std::string display(std::string text) {
-    if (polish_numbers()) {
+inline std::string display(std::string text, char separator = polish_numbers() ? ',' : '.') {
+    if (separator == ',') {
         std::replace(text.begin(), std::find(text.begin(), text.end(), '#'), '.', ',');
         auto split = text.find('=');
         if (split != text.npos) std::replace(text.begin() + split + 1, text.end(), '.', ',');
     }
     return text;
+}
+
+// A file dialect is explicit. Do not accept grouping or a second notation
+// just because interactive entry accepts both decimal marks.
+inline bool canonicalize_field(std::string &text, char separator) {
+    auto other = text.find(separator == ',' ? '.' : ',');
+    if (other < text.find('#')) return false;
+    return canonicalize(text, true);
 }
 
 inline std::string format_result(double value) {

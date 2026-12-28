@@ -4,6 +4,7 @@
 #pragma once
 
 #include "szpontcalc_recovery.hpp"
+#include "szpontcalc_csv.hpp"
 #include "LegacyText.hpp"
 #include "XdgApp.hpp"
 #include <SzpontUI/Core/String.hpp>
@@ -14,6 +15,7 @@ struct TextTransfer {
     Target source{}; // empty for export
     TextEncoding encoding{TextEncoding::Auto};
     bool utf8_bom{};
+    std::optional<CsvFormat> csv;
     size_t invalid{}, mismatches{};
     std::vector<Record> rows; // empty result denotes an unselectable diagnostic
     std::vector<SzpontUI::ListEntry> entries;
@@ -26,6 +28,10 @@ struct TextTransfer {
         auto label = error.empty() ? std::to_string(line) + " · = " + display(row.result) :
                                      Msg::line() + std::to_string(line) + ": " + error;
         auto detail = row.result.empty() ? row.expression : display(row.expression);
+        if (csv && source.path.empty()) {
+            detail.clear();
+            append_csv(detail, row, *csv);
+        }
         if (detail.size() > 256) {
             detail.resize(SzpontUI::Utf8::previous(detail, 256));
             detail += "…";
@@ -145,19 +151,6 @@ inline std::string encode_transfer(const std::string &text, TextEncoding encodin
     return {};
 }
 
-inline void append_field(std::string &out, const std::string &field) {
-    if (field.find_first_of("\t\r\n\"") == std::string::npos) {
-        out += field;
-        return;
-    }
-    out += '"';
-    for (char c : field) {
-        if (c == '"') out += '"';
-        out += c;
-    }
-    out += '"';
-}
-
 inline std::string encode_text(const std::vector<Record> &rows, bool tsv) {
     std::string bytes;
     for (const auto &row : rows) {
@@ -172,11 +165,65 @@ inline std::string encode_text(const std::vector<Record> &rows, bool tsv) {
 }
 
 inline std::string prepare_text(const std::vector<Record> &rows, bool tsv, TextEncoding encoding,
-                                bool bom, std::string &bytes) {
+                                bool bom, std::string &bytes, std::optional<CsvFormat> csv = {}) {
     if (rows.empty()) return Msg::select_calculations_first();
-    auto error = encode_transfer(encode_text(rows, tsv), encoding, bytes, bom);
+    std::string text;
+    if (csv) {
+        for (const auto &row : rows) {
+            append_csv(text, row, *csv);
+            text += "\r\n";
+        }
+        if (text.size() > 2 * max_bytes) return Msg::decoded_text_exceeds_2_mib();
+    } else text = encode_text(rows, tsv);
+    auto error = encode_transfer(text, encoding, bytes, bom);
     if (!error.empty()) return error;
     if (bytes.size() > max_transfer_bytes) return Msg::export_exceeds_the_import_size();
+    return {};
+}
+
+template<class Calculate, class Number>
+std::string preview_csv(TextTransfer &transfer, std::string_view bytes, Calculate calculate, Number number) {
+    const auto format = *transfer.csv;
+    CsvReader reader(format.column);
+    auto emit = [&](size_t line, Record row) {
+        auto reject = [&](std::string message) {
+            std::string detail;
+            append_csv(detail, row, format);
+            for (auto &c : detail) if (c == '\r' || c == '\n') c = ' ';
+            transfer.add(line, {std::move(detail), {}}, std::move(message));
+        };
+        // Native serialization uses one line per row, '=' as delimiter and
+        // strips trailing padding. Never silently flatten a quoted field.
+        if (row.expression.empty() || row.expression.find_first_of("\r\n=") != row.expression.npos ||
+            row.expression.back() == ' ' || row.expression.back() == '\t')
+            return reject(polish() ? "Nie można zachować wyrażenia w arkuszu." : "Cannot preserve expression in worksheet.");
+        if (!canonicalize_field(row.expression, format.point) || !canonicalize_field(row.result, format.point))
+            return reject(polish() ? "Sprawdź separator dziesiętny." : "Check decimal mark.");
+        auto saved = std::move(row.result);
+        row.result.clear();
+        auto error = calculate(row.expression, row.result);
+        if (!error.empty()) {
+            row.result = std::move(saved);
+            return reject(std::move(error));
+        }
+        if (saved != row.result) {
+            if (!saved.empty() && number(saved).empty()) {
+                row.result = std::move(saved);
+                return reject(Msg::invalid_result_field());
+            }
+            row.corrected_line = line;
+            error = Msg::calculated() + display(row.result) + Msg::file() +
+                    (saved.empty() ? (polish() ? "(puste)" : "(empty)") : display(saved.substr(0, 48)));
+            if (saved.size() > 48) error += "…";
+        }
+        transfer.add(line, std::move(row), std::move(error));
+    };
+    do {
+        auto chunk = bytes.substr(0, 8192);
+        bytes.remove_prefix(chunk.size());
+        auto error = reader.feed(chunk, bytes.empty(), emit);
+        if (!error.empty()) return error;
+    } while (!bytes.empty());
     return {};
 }
 
@@ -189,6 +236,7 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
     transfer.utf8_bom = !bytes.compare(0, 3, "\xef\xbb\xbf");
     error = decode_transfer(bytes, transfer.encoding);
     if (!error.empty()) return error;
+    if (transfer.csv) return preview_csv(transfer, bytes, calculate, number);
     auto &path = transfer.source.path;
     bool tsv = path.size() >= 4 && !strcasecmp(path.c_str() + path.size() - 4, ".tsv");
     size_t start = 0;

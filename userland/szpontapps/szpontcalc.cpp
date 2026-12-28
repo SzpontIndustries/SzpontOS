@@ -359,6 +359,7 @@ protected:
 class ReviewList final : public RowList {
 public:
     std::optional<CalcDocument::TextTransfer> transfer;
+    std::vector<size_t> export_marks;
     bool clipboard{};
     bool importing() const { return clipboard || transfer->source.version.has_value(); }
     bool exporting_rows() const { return transfer && !transfer->rows.empty() && !importing(); }
@@ -1027,6 +1028,7 @@ private:
         deleted_preview_.reset();
         review_->set_multiple(false);
         review_->transfer.reset();
+        review_->export_marks.clear();
         review_->clipboard = false;
         batch_.reset();
         locating_ = false;
@@ -1982,8 +1984,9 @@ private:
         heading_ = (review_->clipboard ? std::string(Msg::clipboard()) : review_->importing() ?
                     std::string(Msg::import_label()) + " " + review_->transfer->format_name() : Msg::export_label()) +
                     " · " + std::to_string(count) + Msg::selected();
-        if (review_->exporting_rows()) heading_ += std::string(" · TXT/TSV: ") + review_->transfer->format_name();
         const auto &data = *review_->transfer;
+        if (review_->exporting_rows()) heading_ += std::string(data.csv ? " · " : " · TXT/TSV: ") + data.format_name();
+        if (data.csv) heading_ += " · " + data.csv->description();
         if (data.invalid) heading_ += " · " + Msg::invalid(data.invalid);
         if (data.mismatches) heading_ += " · " + std::to_string(data.mismatches) + Msg::recalculated_count();
         heading_ += Msg::ctrl_a_all_valid();
@@ -1999,24 +2002,24 @@ private:
         review_->clipboard = clipboard;
         bool importing = review_->importing();
         review_->set_multiple(true);
-        show_review(std::move(entries), {}, importing ? Msg::append() : Msg::export_txt_prompt(),
-                    importing ? Msg::replace_prompt() : Msg::export_tsv_prompt(), Msg::clear_selection());
+        bool csv = review_->transfer->csv.has_value();
+        show_review(std::move(entries), {}, importing ? Msg::append() : csv ? "CSV…" : Msg::export_txt_prompt(),
+                    importing ? Msg::replace_prompt() : csv ? "TXT/TSV" : Msg::export_tsv_prompt(),
+                    importing || csv ? Msg::clear_selection() : "CSV…");
         if (!importing) {
-            review_->set_selected(static_cast<int>(selected_row().value_or(0)));
-            std::vector<size_t> marks;
-            for (auto index : history_->selected_indices())
-                if (static_cast<size_t>(index) < sheet_.records.size()) marks.push_back(sheet_.records.size() - 1 - index);
-            std::sort(marks.begin(), marks.end());
-            if (marks.size() > 1) review_->restore_marks(marks);
+            if (!review_->export_marks.empty()) {
+                review_->set_selected(static_cast<int>(review_->export_marks.front()));
+                review_->restore_marks(review_->export_marks);
+            } else review_->set_selected(-1);
         }
-        actions_[3]->set_text(clipboard ? Msg::cancel() : Msg::encoding_prompt());
+        actions_[3]->set_text(clipboard ? Msg::cancel() : csv ? (CalcDocument::polish() ? "Format…" : "Format…") : Msg::encoding_prompt());
         transfer_heading();
     }
 
     void import_sheets() {
         if (busy() || review_->is_visible()) return;
         if (sheet_.edited) return report(Msg::finish_or_cancel_the_current());
-        picker_ = std::make_shared<FilePicker>(Msg::import_worksheets_txt_tsv_or(), false, "", window());
+        picker_ = std::make_shared<FilePicker>(std::string(Msg::import_worksheets_txt_tsv_or()) + " / CSV", false, "", window());
         picker_->set_multiple(true);
         picker_->on_paths.connect([this](const auto &files) {
             if (!files.empty()) load_sheets(files);
@@ -2055,7 +2058,7 @@ private:
         if (row < 0 || static_cast<size_t>(row) >= batch_->sources.size()) return;
         const auto &source = batch_->sources[row];
         bool single = batch_->sources.size() == 1;
-        actions_[2]->set_text(source.encoding ? Msg::encoding_prompt() : single ? Msg::open_prompt() : Msg::move_up());
+        actions_[2]->set_text(source.csv ? "CSV…" : source.encoding ? Msg::encoding_prompt() : single ? Msg::open_prompt() : Msg::move_up());
         actions_[2]->set_enabled(source.encoding || (single ? source.included && !source.errors.count : row > 0));
     }
 
@@ -2068,7 +2071,8 @@ private:
         for (const auto &source : batch_->sources) {
             auto label = source.included ? std::to_string(++included) : Msg::excluded();
             if (source.encoding) {
-                label += CalcDocument::import_suffix(source.target.path, ".tsv") ? " · TSV · " : " · TXT · ";
+                if (source.csv) label += " · " + source.csv->description() + " · ";
+                else label += CalcDocument::import_suffix(source.target.path, ".tsv") ? " · TSV · " : " · TXT · ";
                 label += CalcDocument::encoding_name(*source.encoding);
             } else label += Msg::worksheet();
             if (source.errors.count) label += " · " + Msg::invalid(source.errors.count);
@@ -2110,8 +2114,9 @@ private:
             }
             int index = review_->selected();
             if (action || index < 0 || static_cast<size_t>(index) >= std::size(import_formats_)) return;
-            command([this, row, source = batch_->sources[row], encoding = import_formats_[index].encoding]
+            command([this, row, source = batch_->sources[row], csv = review_->transfer->csv, encoding = import_formats_[index].encoding]
                     (CalcDocument::Draft &) mutable -> Action {
+                source.csv = csv;
                 auto error = source.read_text<Worksheet>(encoding);
                 return [this, row, error, source = std::move(source)]() mutable {
                     if (!error.empty()) return dialog_->present(Msg::cannot_preview(), error, "OK", {});
@@ -2133,7 +2138,7 @@ private:
                 return preview_sheets();
             }
             const auto &preview = *batch_->preview;
-            if (preview.ready()) apply_import(preview.rows, false);
+            if (preview.ready()) confirm_csv(preview.rows, false, preview.csv_changes, 0);
             return;
         }
         if (!action) return preview_sheets();
@@ -2143,7 +2148,7 @@ private:
         if (action == 1) sources[row].included = !sources[row].included;
         else if (sources[row].encoding) {
             batch_->choosing_encoding = row;
-            choose_encoding(sources[row].target, *sources[row].encoding);
+            choose_encoding(sources[row].target, *sources[row].encoding, false, sources[row].csv);
             if (row) {
                 actions_[1]->set_text(Msg::move_up());
                 actions_[1]->set_enabled(true);
@@ -2169,9 +2174,21 @@ private:
     static constexpr Format export_formats_[]{{Encoding::Utf8, false}, {Encoding::Utf8, true},
         {Encoding::Utf16LE, true}, {Encoding::Utf16BE, true}, {Encoding::Windows1250, false}, {Encoding::Iso88592, false}};
 
-    void choose_encoding(CalcDocument::Target source = {}, Encoding previous = Encoding::Auto, bool bom = false) {
+    void csv_options() {
+        heading_ = review_->transfer->csv->description() +
+            (CalcDocument::polish() ? " · wyrażenie / wynik · wybierz kodowanie" : " · expression / result · choose encoding");
+        actions_[2]->set_text(CalcDocument::polish() ? "Zmień separatory" : "Change separators");
+        actions_[2]->set_enabled(true);
+        update();
+    }
+
+    void choose_encoding(CalcDocument::Target source = {}, Encoding previous = Encoding::Auto, bool bom = false,
+                         std::optional<CalcDocument::CsvFormat> csv = {}) {
+        if (review_->exporting_rows()) remember_export_marks();
         auto &data = review_->transfer.emplace();
         data.source = std::move(source);
+        data.csv = csv;
+        if (!data.csv && CalcDocument::import_suffix(data.source.path, ".csv")) data.csv.emplace();
         review_->set_multiple(false);
         bool importing = review_->importing();
         std::vector<ListEntry> entries;
@@ -2191,13 +2208,14 @@ private:
         review_->set_selected(selected);
         actions_[1]->set_enabled(false);
         actions_[2]->set_enabled(false);
+        if (data.csv) csv_options();
     }
 
     void import_text() {
         if (busy() || review_->is_visible()) return;
         if (sheet_.edited) return report(Msg::finish_or_cancel_the_current());
         picker_ = std::make_shared<FilePicker>(Msg::import_calculations(), false, "", window(),
-            std::vector<FilePicker::Filter>{{Msg::calculation_text(), {"txt", "tsv"}}});
+            std::vector<FilePicker::Filter>{{"TXT / TSV / CSV", {"txt", "tsv", "csv"}}});
         picker_->set_multiple(true);
         picker_->on_paths.connect([this](const auto &files) {
             if (files.empty()) return;
@@ -2213,6 +2231,7 @@ private:
         if (index < 0) return;
         CalcDocument::TextTransfer data;
         data.source = review_->transfer->source;
+        data.csv = review_->transfer->csv;
         const auto &formats = review_->importing() ? import_formats_ : export_formats_;
         if (static_cast<size_t>(index) >= std::size(formats)) return;
         data.encoding = formats[index].encoding;
@@ -2269,7 +2288,7 @@ private:
         }, true);
     }
 
-    enum class Output { Save, SaveCopy, Review, Version, Work, Rows, Text, Tsv, Template };
+    enum class Output { Save, SaveCopy, Review, Version, Work, Rows, Text, Tsv, Csv, Template };
     enum class Approval { Binding, Picker, SyncOnly };
     struct Publication {
         Output mode;
@@ -2370,10 +2389,11 @@ private:
             filter = Msg::szpontcalc_working_copy();
             extension = "szwork";
         } else if (mode == Output::Rows) title = Msg::save_selected_calculations_as_worksheet();
-        else if (mode == Output::Text || mode == Output::Tsv) {
+        else if (mode == Output::Text || mode == Output::Tsv || mode == Output::Csv) {
             title = std::string(Msg::export_label_detail()) + review_->transfer->format_name();
             filter = mode == Output::Tsv ? Msg::tab_separated_values() : Msg::calculation_text();
             if (mode == Output::Tsv) extension = "tsv";
+            if (mode == Output::Csv) { filter = "CSV"; extension = "csv"; }
         } else initial = sheet_.target.path;
         picker_ = std::make_shared<FilePicker>(title, true, initial, window(),
             std::vector<FilePicker::Filter>{{filter, {extension}}});
@@ -2392,7 +2412,7 @@ private:
                     return compare();
                 return write_sheet(dest, image, Approval::Picker);
             }
-            if (dest.version && mode != Output::Rows && mode != Output::Text && mode != Output::Tsv)
+            if (dest.version && mode != Output::Rows && mode != Output::Text && mode != Output::Tsv && mode != Output::Csv)
                 return retry_output(image, Msg::name_already_in_use_choose());
             if (mode == Output::Save || mode == Output::SaveCopy) {
                 if (dest.path == sheet_.target.path) return retry_output(image, Msg::choose_a_different_name_for());
@@ -2414,6 +2434,7 @@ private:
             switch (image->mode) {
             case Output::Template: return pick_template(image);
             case Output::Rows: return export_worksheet();
+            case Output::Csv: return choose_output(image);
             case Output::Text: return transfer_action(0);
             case Output::Tsv: return transfer_action(1);
             case Output::Work: return export_work();
@@ -2436,7 +2457,19 @@ private:
         if (sheet_.records.empty()) return report(Msg::no_calculations_to_export());
         CalcDocument::TextTransfer data;
         data.encoding = Encoding::Utf8;
+        auto &marks = review_->export_marks;
+        marks.clear();
+        for (auto index : history_->selected_indices())
+            if (static_cast<size_t>(index) < sheet_.records.size()) marks.push_back(sheet_.records.size() - 1 - index);
+        if (marks.empty()) marks.push_back(selected_row().value_or(0));
+        std::sort(marks.begin(), marks.end());
         show_export(std::move(data));
+    }
+
+    void remember_export_marks() {
+        const auto &marks = review_->selected_indices();
+        review_->export_marks.assign(marks.begin(), marks.end());
+        std::sort(review_->export_marks.begin(), review_->export_marks.end());
     }
 
     void show_export(CalcDocument::TextTransfer data) {
@@ -2514,13 +2547,36 @@ private:
     void export_selection(std::vector<CalcDocument::Record> rows, bool tsv) {
         const auto &format = *review_->transfer;
         std::string bytes;
-        auto error = CalcDocument::prepare_text(rows, tsv, format.encoding, format.utf8_bom, bytes);
+        auto error = CalcDocument::prepare_text(rows, tsv, format.encoding, format.utf8_bom, bytes, format.csv);
         if (!error.empty()) return dialog_->present(Msg::cannot_export(), error, "OK", {});
-        choose_output(prepare(tsv ? Output::Tsv : Output::Text, std::move(bytes), rows.size()));
+        choose_output(prepare(format.csv ? Output::Csv : tsv ? Output::Tsv : Output::Text, std::move(bytes), rows.size()));
+    }
+
+    void confirm_csv(std::vector<CalcDocument::Record> rows, bool replace, size_t changes, size_t invalid) {
+        if (!changes && !invalid && !replace) return apply_import(std::move(rows), false);
+        std::string message;
+        if (changes) message += (CalcDocument::polish() ? "Użyć obliczonych wyników zamiast pól z pliku: " :
+                                "Use calculated results instead of file fields: ") + std::to_string(changes) + "?\n";
+        if (invalid) message += (CalcDocument::polish() ? "Pominąć niereprezentowalne wiersze: " :
+                                "Skip unrepresentable rows: ") + std::to_string(invalid) + "?\n";
+        if (replace) message += Msg::replace_all_worksheet_rows_with() + std::to_string(rows.size()) + Msg::selected_calculations();
+        dialog_->present("CSV", message, replace ? Msg::replace() : Msg::append(),
+            [this, rows = std::move(rows), replace]() mutable { apply_import(std::move(rows), replace); });
     }
 
     void transfer_action(int index) {
         if (review_->transfer->rows.empty()) return preview_encoding();
+        const auto &data = *review_->transfer;
+        if (!review_->importing()) {
+            if (!data.csv && index == 2) return choose_encoding({}, data.encoding, data.utf8_bom, CalcDocument::CsvFormat{});
+            if (data.csv && index == 1) {
+                remember_export_marks();
+                CalcDocument::TextTransfer plain;
+                plain.encoding = data.encoding;
+                plain.utf8_bom = data.utf8_bom;
+                return show_export(std::move(plain));
+            }
+        }
         if (index == 2) {
             review_->set_selected(-1);
             review_->set_focus();
@@ -2530,6 +2586,10 @@ private:
         for (int i : review_->selected_indices()) rows.push_back(review_->transfer->rows[i]);
         if (rows.empty()) return;
         if (!review_->importing()) return export_selection(std::move(rows), index == 1);
+        if (data.csv) {
+            size_t changes = std::count_if(rows.begin(), rows.end(), [](const auto &row) { return row.corrected_line != 0; });
+            return confirm_csv(std::move(rows), index == 1, changes, data.invalid);
+        }
         if (!index) return apply_import(std::move(rows), false);
         auto message = Msg::replace_all_worksheet_rows_with() + std::to_string(rows.size()) + Msg::selected_calculations();
         dialog_->present(Msg::replace_calculations(), message, Msg::replace(), [this, rows = std::move(rows)]() mutable {
@@ -2539,6 +2599,10 @@ private:
 
     void review_action(int index) {
         if (busy()) return;
+        if (index == 2 && review_->transfer && review_->transfer->rows.empty() && review_->transfer->csv) {
+            review_->transfer->csv->cycle();
+            return csv_options();
+        }
         if (index == 3) {
             if (batch_ && batch_->choosing_encoding) return sheet_action(index);
             if (deleted_preview_) {
@@ -2547,7 +2611,7 @@ private:
             }
             if (review_->transfer && !review_->clipboard && !review_->transfer->rows.empty()) {
                 const auto &data = *review_->transfer;
-                return choose_encoding(data.source, data.encoding, data.utf8_bom);
+                return choose_encoding(data.source, data.encoding, data.utf8_bom, data.csv);
             }
             return end_review();
         }

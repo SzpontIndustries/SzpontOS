@@ -19,12 +19,14 @@ struct ImportSource {
     RowErrors errors;
     bool included = true;
     std::optional<TextEncoding> encoding;
+    std::optional<CsvFormat> csv;
 
     template<class Worksheet>
     std::string read_text(TextEncoding choice) {
         TextTransfer data;
         data.source = target;
         data.encoding = choice;
+        data.csv = csv;
         auto error = Worksheet::preview_file(data);
         if (!error.empty()) return error;
         encoding = data.encoding;
@@ -42,7 +44,7 @@ struct ImportPreview {
     std::vector<Target> sources;
     std::vector<Record> rows;
     std::vector<SzpontUI::ListEntry> entries;
-    size_t skipped{}, invalid{};
+    size_t skipped{}, invalid{}, csv_changes{};
     bool overflow{};
     bool ready() const { return !overflow && !invalid && !rows.empty(); }
 };
@@ -82,7 +84,7 @@ struct SheetImport {
             auto &source = sources.emplace_back();
             source.target = std::move(file);
             auto &path = source.target.path;
-            bool text = import_suffix(path, ".txt") || import_suffix(path, ".tsv");
+            bool text = import_suffix(path, ".txt") || import_suffix(path, ".tsv") || import_suffix(path, ".csv");
             // Save As accepts arbitrary extensions. A native header takes
             // precedence, so dropping a worksheet named .txt still offers Open.
             std::string bytes;
@@ -94,7 +96,10 @@ struct SheetImport {
             }
             if (text) {
                 source.encoding = TextEncoding::Auto;
-                error = source.read_text<Worksheet>(TextEncoding::Auto);
+                if (import_suffix(path, ".csv")) {
+                    source.csv.emplace();
+                    error = polish() ? "Wybierz format CSV i kodowanie." : "Choose CSV format and encoding.";
+                } else error = source.read_text<Worksheet>(TextEncoding::Auto);
                 if (!error.empty()) source.errors = {1, error};
             } else {
                 Worksheet sheet;
@@ -136,6 +141,7 @@ struct SheetImport {
                 }
                 out.entries.push_back({std::move(label), std::move(detail), {}});
                 if (skip) { ++out.skipped; continue; }
+                if (source.csv && row.corrected_line) ++out.csv_changes;
                 bytes += row.bytes();
                 out.rows.push_back({row.expression, row.result});
             }
