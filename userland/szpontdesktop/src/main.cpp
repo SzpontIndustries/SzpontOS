@@ -16,7 +16,7 @@
 #include "PlacementExitDialog.hpp"
 #include "StartupReview.hpp"
 #include "StartupDisable.hpp"
-#include "../../szpontapps/settings_startup_repair.hpp"
+#include "../../szpontsettings/settings_startup_repair.hpp"
 #include "AutostartSchedule.hpp"
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"

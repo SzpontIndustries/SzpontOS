@@ -146,7 +146,7 @@ check-vmm-smp:
 check-szpontedit-host:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		c++ -std=c++17 -Wall -Wextra -Iuserland/lib/libszpontui/include \
-		-Iuserland/szpontapps -Iuserland/szpontdesktop/include -ffunction-sections -fdata-sections scripts/tests/szpontedit_save.cpp \
+		-Iuserland/szpontedit -Iuserland/szpontdesktop/include -ffunction-sections -fdata-sections scripts/tests/szpontedit_save.cpp \
 		-Wl,--gc-sections,--wrap=openat,--wrap=write,--wrap=close,--wrap=fsync,--wrap=fstat,--wrap=fchmod,--wrap=rename -o "$$tmp/test"; \
 		(cd "$$tmp" && ./test)
 

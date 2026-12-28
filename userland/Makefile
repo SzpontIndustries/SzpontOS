@@ -2,7 +2,8 @@
 ROOT_DIR ?= $(abspath ..)
 include $(ROOT_DIR)/config.mk
 
-APPS := szpontinstall szpontlogin szpontdesktop szponter szpontview szpontmon szponterm szpontapps
+APPS := szpontinstall szpontlogin szpontdesktop szponter szpontview szpontmon szponterm \
+	szpontsettings szpontedit szpontcalc
 TOOLS := lib init sh bin $(APPS) xserver
 .PHONY: all userland skeleton tools apps test $(TOOLS)
 

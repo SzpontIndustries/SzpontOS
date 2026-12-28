@@ -1,6 +1,6 @@
 #pragma once
 
-#include "szpontedit_document.hpp"
+#include "../szpontedit/szpontedit_document.hpp"
 #include <SzpontSession/SettingsJournal.hpp>
 
 namespace SettingsTransfer::Editor {

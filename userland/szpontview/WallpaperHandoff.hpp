@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../szpontapps/settings_wallpaper_handoff.hpp"
+#include "../szpontsettings/settings_wallpaper_handoff.hpp"
 #include <atomic>
 #include <sys/mman.h>
 #include <sys/wait.h>
