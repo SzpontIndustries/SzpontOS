@@ -22,6 +22,7 @@ struct PositionHit {
     size_t document{}, line{}, column{};
     std::string encoding{};
     file_version_t expected{}; // Approved source until promotion, then the published receipt.
+    size_t ordinal{}; // Original report record, including gaps left by exclusions.
 };
 
 struct PositionProject {
@@ -34,7 +35,11 @@ struct ManifestTransfer {
     Source base, destination, list;
     // Preview only: re-open the same list and revisit just the approved rows.
     file_version_t list_parent{};
-    std::map<size_t, file_version_t> reviewed;
+    struct Approval {
+        file_version_t version{}, parent{};
+        std::string encoding, path;
+    };
+    std::map<size_t, Approval> reviewed;
     bool flatten{};
     // Missing directories have zero identity until created and synced.
     std::map<std::string, file_version_t> folders;

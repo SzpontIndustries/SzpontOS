@@ -5871,16 +5871,18 @@ struct Archive {
         size_t n = hits.size();
         // Legacy streams contain triples, or triples with a mandatory encoding.
         // Bound streams also allow automatic encoding and pin each revision.
-        constexpr size_t encoded = 1UL << 32, bound = 1UL << 33;
-        if (!reading) n |= encoded | bound;
+        constexpr size_t encoded = 1UL << 32, bound = 1UL << 33, numbered = 1UL << 34;
+        if (!reading) n |= encoded | bound | numbered;
         if (!number(n)) return false;
         bool versioned = n & encoded;
         bool pinned = n & bound;
-        if (pinned && !versioned) return false;
-        n &= ~(encoded | bound);
+        bool ordered = n & numbered;
+        if ((pinned && !versioned) || (ordered && !pinned)) return false;
+        n &= ~(encoded | bound | numbered);
         if (!documents || documents > n || n > 4096) return false;
         if (reading) hits.resize(n);
         std::vector<bool> referenced(documents);
+        size_t previous = 0;
         for (auto &hit : hits) {
             if (!number(hit.document) || hit.document >= documents ||
                 !number(hit.line) || !hit.line || hit.line > LONG_MAX ||
@@ -5890,6 +5892,10 @@ struct Archive {
                     !SzpontDesktop::DocumentLaunch::position_encoding(hit.encoding))) return false;
             } else if (!hit.encoding.empty()) return false;
             if (pinned && !version(hit.expected)) return false;
+            // Older journals kept stream order but not excluded record numbers.
+            if (!ordered) hit.ordinal = previous + 1;
+            else if (!number(hit.ordinal) || hit.ordinal <= previous || hit.ordinal > 4096) return false;
+            previous = hit.ordinal;
             referenced[hit.document] = true;
         }
         return std::find(referenced.begin(), referenced.end(), false) == referenced.end();
@@ -8089,7 +8095,7 @@ Receipts confirmed(const TransferLog &log, bool &irreversible) {
 
 // Only a durable publication with a completed move (including source
 // removal) may own hits. Never infer a destination from the preview name.
-std::shared_ptr<PositionProject> published_positions(const TransferLog &log) {
+std::shared_ptr<PositionProject> published_positions(const TransferLog &log, std::string *conflict = nullptr) {
     if (!log.manifest || log.manifest->hits.empty() || log.error) return {};
     auto project = std::make_shared<PositionProject>();
     std::vector<size_t> indices(log.items.size(), log.items.size());
@@ -8100,8 +8106,20 @@ std::shared_ptr<PositionProject> published_positions(const TransferLog &log) {
         const auto &step = plan.steps.front();
         if (publication_state(step) != PublicationState::Confirmed || step.published_name.empty() ||
             step.replace.filesystem || !plan.tree.front().staged.filesystem) continue;
+        const auto path = branch_path(item, step);
+        const auto &published = plan.tree.front().staged;
+        Source parent;
+        struct stat st{};
+        if (!same(item.source.version, plan.tree.front().source) ||
+            !pin_parent(path, parent, plan.destination_parent.version).ok ||
+            lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || !check(path, published).ok) {
+            // Recovery can still offer other completed documents. Promotion
+            // must keep the journal until every receipt has been accounted for.
+            if (conflict) *conflict = path;
+            continue;
+        }
         indices[i] = project->documents.size();
-        project->documents.push_back({{branch_path(item, step), plan.tree.front().staged}, plan.destination_parent.version});
+        project->documents.push_back({{path, published}, plan.destination_parent.version});
     }
     for (auto hit : log.manifest->hits) {
         hit.document = indices.at(hit.document);
@@ -8120,7 +8138,9 @@ Result promote(TransferLog &log, bool discard, bool rollback = false) {
         auto receipts = confirmed(log, irreversible);
         if (irreversible) groups.clear();
         if (!receipts.empty()) {
-            auto project = rollback ? nullptr : published_positions(log);
+            std::string changed;
+            auto project = rollback ? nullptr : published_positions(log, &changed);
+            if (!changed.empty()) return fail(EAGAIN, tr("Published document changed: ", "Opublikowany dokument zmieniony: ") + encode_path(changed));
             if (project) {
                 if (receipts.size() != project->documents.size()) return fail(EAGAIN, tr("Incomplete project receipts", "Niepełne potwierdzenia projektu"));
                 for (size_t i = 0; i < receipts.size(); ++i) {

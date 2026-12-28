@@ -151,6 +151,8 @@ struct FileItem {
     size_t record{};
     bool needs_review{};
     file_version_t position_expected{};
+    bool automatic_position{};
+    std::string position_encoding() const { return automatic_position ? std::string{} : match_encoding; }
     std::string row_key() const { return record ? std::to_string(record) : full_path; }
 };
 
@@ -292,8 +294,8 @@ private:
     LocalButton collect_files_{tr("Collect documents from folders…", "Zbierz dokumenty z katalogów…")};
     LocalButton export_selection_{tr("Export selection (.files0)…", "Eksportuj zaznaczenie (.files0)…")};
     LocalButton export_results_{tr("Export all results (NUL)…", "Eksportuj wszystkie wyniki (NUL)…")};
-    LocalButton export_positions_{tr("Export selected matches (.positions0)…", "Eksportuj zaznaczone trafienia (.positions0)…")};
-    LocalButton export_all_positions_{tr("Export all matches (.positions0)…", "Eksportuj wszystkie trafienia (.positions0)…")};
+    LocalButton export_positions_{tr("Export selected matches (SZPOS1)…", "Eksportuj zaznaczone trafienia (SZPOS1)…")};
+    LocalButton export_all_positions_{tr("Export all matches (SZPOS1)…", "Eksportuj wszystkie trafienia (SZPOS1)…")};
     void pick_manifest(bool save, bool all, bool positions = false, const OccurrencePanel *panel = nullptr, bool transfer = false);
     void pick_manifest_root(std::shared_ptr<Search> job, bool destination);
     void review_manifest(const SzpontUI::FilePicker::OpenFile &source, bool choose_base = false);
@@ -302,6 +304,8 @@ private:
     void choose_project_paths(std::shared_ptr<Search> job);
     void review_project(std::shared_ptr<Search> job);
     void review_positions(std::shared_ptr<Search> job);
+    void locate_position();
+    void recheck_report(const std::shared_ptr<Search> &job);
     void open_positions(std::vector<FileItem> items, bool choose);
     void confirm_manifest(bool change_base = false);
     void show_manifest_picker(std::shared_ptr<Search> job, bool all = false);

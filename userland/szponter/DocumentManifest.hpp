@@ -27,6 +27,7 @@ namespace Launch = SzpontDesktop::DocumentLaunch;
 // Limit complete records, including repeated positions.
 constexpr size_t max_paths = 4096;
 using File = SzpontUI::FilePicker::OpenFile;
+enum class Format { Files, Triples, SZPOS1 };
 
 struct Record {
     File file;
@@ -51,14 +52,14 @@ inline bool index_positions(std::vector<Record> &records, FileOperations::Manife
     std::vector<FileOperations::PositionHit> hits;
     for (const auto &record : records) {
         const auto &file = record.file;
-        if (!file.version.filesystem || (record.expected.filesystem && !matches(record.expected, file.version))) return false;
+        if (!file.version.filesystem || !matches(record.expected, file.version)) return false;
         auto [it, added] = indices.emplace(file.path, documents.size());
         if (added) documents.push_back(record);
         else {
             const auto &first = documents[it->second].file;
             if (!matches(first.version, file.version) || !matches(first.parent, file.parent, false)) return false;
         }
-        hits.push_back({it->second, record.line, record.column, record.encoding, file.version});
+        hits.push_back({it->second, record.line, record.column, record.encoding, record.expected, record.ordinal});
     }
     records.swap(documents);
     transfer.hits.swap(hits);
@@ -96,10 +97,10 @@ inline int load(const File &source, std::vector<Record> &result_files, Message &
     if (close(fd) && !error) error = errno;
     if (error) return error;
 
-    const bool positions = positioned(source.path);
+    const auto format = !positioned(source.path) ? Format::Files :
+        bytes.front() == '\0' ? Format::SZPOS1 : Format::Triples;
     size_t pos = 0;
-    const bool versioned = positions && bytes.front() == '\0';
-    if (versioned) {
+    if (format == Format::SZPOS1) {
         if (bytes.size() <= Launch::position_header.size() ||
             std::string_view(bytes).substr(0, Launch::position_header.size()) != Launch::position_header) {
             issue = tr("Invalid or empty SZPOS1 report.", "Błędny lub pusty raport SZPOS1.");
@@ -135,12 +136,12 @@ inline int load(const File &source, std::vector<Record> &result_files, Message &
             return invalid(tr("Expected a canonical absolute path.", "Wymagana kanoniczna ścieżka bezwzględna."));
         if (!files.empty() && (files.front().file.path.front() == '/') != (path.front() == '/'))
             return invalid(tr("Cannot mix absolute and base-relative paths.", "Nie można mieszać ścieżek bezwzględnych i względnych."));
-        if (positions) {
+        if (format != Format::Files) {
             if (!field(line) || !field(column)) return invalid(tr("Incomplete position record.", "Niepełny wpis pozycji."));
             if (!number(line, record.line)) return invalid(tr("Invalid or out-of-range line.", "Błędny wiersz lub poza zakresem."));
             if (!number(column, record.column)) return invalid(tr("Invalid or out-of-range column.", "Błędna kolumna lub poza zakresem."));
             std::string_view info;
-            if (versioned && (!field(info) || !metadata(info, record)))
+            if (format == Format::SZPOS1 && (!field(info) || !metadata(info, record)))
                 return invalid(tr("Invalid encoding or file version.", "Błędne kodowanie lub wersja pliku."));
         }
         files.push_back(std::move(record));
@@ -186,10 +187,8 @@ inline int ExportPlan::encode() {
     if (files.size() > max_paths) return EFBIG;
     if (files.empty()) return EINVAL;
     std::string encoded;
-    const bool versioned = positions && std::any_of(files.begin(), files.end(), [](const Record &r) {
-        return r.expected.filesystem || !r.encoding.empty();
-    });
-    if (versioned) encoded.append(Launch::position_header);
+    // Legacy triples are input only. Even automatic decoding needs a binding.
+    if (positions) encoded.append(Launch::position_header);
     if (relative && base.path().empty()) return EINVAL;
     const auto offset = prefix();
     for (const auto &record : files) {
@@ -202,14 +201,12 @@ inline int ExportPlan::encode() {
             if (record.directory || !record.line || !record.column || record.line > LONG_MAX || record.column > LONG_MAX) return EINVAL;
             encoded.append(std::to_string(record.line)).push_back('\0');
             encoded.append(std::to_string(record.column)).push_back('\0');
-            if (versioned) {
-                const auto &v = file.version;
-                if ((!record.encoding.empty() && !Launch::position_encoding(record.encoding)) || !v.filesystem ||
-                    (record.expected.filesystem && !matches(record.expected, v))) return EINVAL;
-                encoded.append(record.encoding).push_back(':');
-                for (auto word : {v.filesystem, v.inode, v.generation, v.changes}) Launch::append_word(encoded, word);
-                encoded.push_back('\0');
-            }
+            const auto &v = record.expected;
+            if ((!record.encoding.empty() && !Launch::position_encoding(record.encoding)) || !v.filesystem ||
+                !matches(v, file.version)) return EINVAL;
+            encoded.append(record.encoding).push_back(':');
+            for (auto word : {v.filesystem, v.inode, v.generation, v.changes}) Launch::append_word(encoded, word);
+            encoded.push_back('\0');
         }
         if (encoded.size() > max_bytes) return EFBIG;
     }
