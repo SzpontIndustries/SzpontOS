@@ -61,6 +61,7 @@ struct FileItem {
     FileOperations::RestoreTarget restore{};
     dev_t target_device{};
     ino_t target_inode{};
+    file_version_t target_version{};
     size_t match_line{}, match_column{};
     size_t nano_column{}; // One-based; zero for non-UTF-8 hits.
     std::string excerpt{};
@@ -342,7 +343,7 @@ private:
     std::vector<FileItem> files_;
     std::vector<size_t> visible_;
     std::map<std::string, file_version_t> selected_;
-    std::string anchor_, cursor_;
+    std::string anchor_, cursor_, first_selected_;
     void select_row(int row, bool all = false, bool toggle = false);
     size_t hidden_count_{0};
 
@@ -379,7 +380,7 @@ private:
     SzpontUI::Button retry_review_{"Resume session merge…"};
     std::shared_ptr<SzpontUI::Button> duplicate_btn_{std::make_shared<SzpontUI::Button>("Duplicate  Ctrl+D")};
     std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};
-    SzpontUI::Button compare_action_{"Compare (edit first)  F7"};
+    SzpontUI::Button compare_action_{"Compare text or images  F7"};
     std::shared_ptr<AppChooser> chooser_;
     std::shared_ptr<DocumentConflict> documents_;
     std::shared_ptr<TrashReport> report_;

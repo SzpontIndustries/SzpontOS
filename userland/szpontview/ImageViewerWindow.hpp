@@ -27,6 +27,7 @@ public:
     bool open_files(const std::vector<std::string> &paths);
     using Collection = std::vector<SzpontUI::FilePicker::OpenFile>;
     bool open_approved(const Collection &files);
+    bool open_comparison(const Collection &files);
     bool open_files0(CollectionInput input);
     // Explicit launches keep their document; create a recovery window only
     // when the worker actually finds an abandoned image.
@@ -127,7 +128,7 @@ private:
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
-    enum class OpenMode { Exact, Slide, Reapprove, Rebase, Paths, Selection, Next, Previous, Inspect, Resume, Recover, Merge };
+    enum class OpenMode { Exact, Compare, Slide, Reapprove, Rebase, Paths, Selection, Next, Previous, Inspect, Resume, Recover, Merge };
     struct Presentation {
         bool fit{true};
         float zoom{1};

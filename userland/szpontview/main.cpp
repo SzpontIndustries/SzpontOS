@@ -11,13 +11,24 @@ using namespace SzpontView;
 int main(int argc, char *argv[]) {
     namespace Launch = SzpontDesktop::DocumentLaunch;
     ImageViewerWindow::Collection selection;
-    if (Launch::present(argc, argv) && !Launch::decode(argc, argv, 2, "/usr/bin/szpontview", selection)) {
+    const bool guarded = Launch::present(argc, argv);
+    const bool compare = guarded && argc > 2 && std::string_view(argv[2]) == "--compare";
+    if (guarded && ((compare && (argc != 6 || std::string_view(argv[3]) != "--")) ||
+                    !Launch::decode(argc, argv, compare ? 4 : 2, "/usr/bin/szpontview", selection))) {
         std::fprintf(stderr, "SzpontView: invalid document launch metadata\n");
         return 2;
     }
     std::optional<CollectionInput> input;
     std::vector<std::string> documents;
-    if (selection.empty()) {
+    const bool direct_compare = !guarded && argc > 1 && std::string_view(argv[1]) == "--compare";
+    if (direct_compare) {
+        int first = argc > 2 && std::string_view(argv[2]) == "--" ? 3 : 2;
+        if (argc != first + 2 || !*argv[first] || !*argv[first + 1]) {
+            std::fprintf(stderr, "Usage: szpontview --compare [--] IMAGE_A IMAGE_B\n");
+            return 2;
+        }
+        for (int i = first; i < argc; ++i) selection.push_back({argv[i], {}, {}});
+    } else if (selection.empty()) {
         constexpr std::string_view prefix = "--files0-from=";
         constexpr std::string_view base_prefix = "--base-directory=";
         const char *source = nullptr, *base = nullptr;
@@ -74,7 +85,8 @@ int main(int argc, char *argv[]) {
     // decides to recover a different document in the first window.
     std::shared_ptr<ImageViewerWindow> recovery;
     if (input || !selection.empty() || !documents.empty()) {
-        if (input) window->open_files0(std::move(*input));
+        if (compare || direct_compare) window->open_comparison(selection);
+        else if (input) window->open_files0(std::move(*input));
         else if (!selection.empty()) window->open_approved(selection);
         else window->open_files(documents);
         window->start_session([&recovery] {

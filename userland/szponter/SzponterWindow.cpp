@@ -919,7 +919,10 @@ void SzponterWindow::select_row(int row, bool all, bool toggle) {
             last = row;
             if (first > last) std::swap(first, last);
         } else anchor_ = cursor_;
-        if (!mods.ctrl) selected_.clear();
+        if (!mods.ctrl) {
+            selected_.clear();
+            first_selected_ = all ? files_[visible_.front()].row_key() : anchor_;
+        }
         for (int i = first; i <= last; ++i) {
             auto &entry = files_[visible_[i]];
             selected_[entry.row_key()] = entry.version;
@@ -927,10 +930,11 @@ void SzponterWindow::select_row(int row, bool all, bool toggle) {
     } else if (mods.ctrl) {
         if (list_->pointer || toggle) {
             anchor_ = cursor_;
+            if (selected_.size() == 1) first_selected_ = selected_.begin()->first;
             if (!selected_.erase(cursor_)) selected_[cursor_] = item.version;
         }
     } else {
-        anchor_ = cursor_;
+        first_selected_ = anchor_ = cursor_;
         selected_.clear();
         selected_[cursor_] = item.version;
     }
@@ -1040,29 +1044,51 @@ struct SzponterWindow::OpenJob {
 
     void launch_comparison() {
         std::vector<Document> pair;
+        bool images = false;
         for (const auto &item : items) {
             if (cancelled) return;
             auto reject = [&](const char *reason) { failures.push_back(item.full_path + ": " + reason); };
-            if (item.is_symlink || !S_ISREG(item.mode))
-                return reject("Select regular text documents, not links or folders.");
             if (access(item.full_path.c_str(), R_OK)) return reject(strerror(errno));
+            if (item.broken_symlink || !S_ISREG(item.mode)) return reject("Expected a readable regular file.");
             file_version_t parent{};
-            auto folder = normalize_path(item.full_path.substr(0, item.full_path.rfind('/')));
+            auto folder = DocumentManifest::folder(item.full_path);
             if (!item.version.filesystem || !present(item) || !directory_version(folder, parent) ||
                 !(item.match_line ? same_version(item.parent, parent) : same_object(item.parent, parent)))
                 return reject("File or folder changed. Refresh and select again.");
-            if (!text_mime(document_mime(item))) return reject("Expected a text document.");
-            pair.push_back({item.full_path, item.version, item.parent});
+            Document doc{item.full_path, item.version, item.parent};
+            if (item.is_symlink) {
+                char path[PATH_MAX];
+                if (!realpath(item.full_path.c_str(), path) || !item.target_version.filesystem ||
+                    !directory_version(DocumentManifest::folder(path), doc.parent))
+                    return reject("Cannot verify link target. Refresh and select again.");
+                doc.path = path;
+                doc.version = item.target_version;
+            }
+            if (!pair.empty() && same_object(pair.front().version, doc.version))
+                return reject("Both selections refer to the same file. Select two different files.");
+            int error = 0;
+            auto mime = Registry::document_type(item.name, doc.path, error);
+            if (error) return reject(error == EAGAIN ? "File changed while checking its type. Select again." : strerror(error));
+            const bool image = mime == "image/png" || mime == "image/jpeg" || mime == "image/bmp";
+            if (!image && (item.type == FileType::Executable || !text_mime(mime)))
+                return reject("Expected text or a PNG, JPEG or BMP image.");
+            if (!pair.empty() && images != image) return reject("Cannot compare text with an image.");
+            images = image;
+            pair.push_back(std::move(doc));
         }
-        if (same_object(pair[0].version, pair[1].version)) {
-            failures.push_back("Select two different documents.");
-            return;
+        for (size_t i = 0; i < pair.size(); ++i) {
+            if (!current(i, pair[i], true)) {
+                failures.push_back(items[i].full_path + ": File or folder changed or unavailable. Select again.");
+                return;
+            }
         }
-        std::vector<std::string> args{"/usr/bin/szpontedit", "--compare", "--", pair[0].path, pair[1].path};
+        std::vector<std::string> args{images ? "/usr/bin/szpontview" : "/usr/bin/szpontedit",
+                                      "--compare", "--", pair[0].path, pair[1].path};
         if (cancelled) return;
-        if (!directory_matches(cwd, directory)) failures.push_back("Folder replaced. Select again.");
+        if (position_source && !DocumentManifest::current(*position_source)) failures.push_back("Position list changed. Import it again.");
+        else if (!directory_matches(cwd, directory)) failures.push_back("Folder replaced. Select again.");
         else if (!SzpontDesktop::DocumentLaunch::attach(args, pair) || App::launch_command(std::move(args), cwd) < 0)
-            failures.push_back(std::string("Cannot start SzpontEdit: ") + strerror(errno));
+            failures.push_back(std::string(images ? "Cannot start SzpontView: " : "Cannot start SzpontEdit: ") + strerror(errno));
         else opened = 2;
     }
 
@@ -2923,6 +2949,9 @@ struct SzponterWindow::Scan {
         if (is_sym && !broken) {
             entries.back().target_device = eff.st_dev;
             entries.back().target_inode = eff.st_ino;
+            char path[PATH_MAX];
+            if (S_ISREG(eff.st_mode) && realpath(full.c_str(), path))
+                szpont_lversion(path, &entries.back().target_version);
         }
         if (!trash.empty() && id.filesystem == version.filesystem)
             entries.back().restore = FileOperations::restore_target(trash, name, version.filesystem);
@@ -4286,6 +4315,7 @@ std::string SzponterWindow::replace_entries(std::vector<FileItem> &entries, bool
             // a multi-document action, even in an ordinary directory.
             if (selected_.count(old.full_path) && ((!recursive_ && selected_.size() == 1) ||
                 (old.full_path == match->full_path && same_version(old.version, match->version) &&
+                 (!old.target_version.filesystem || same_version(old.target_version, match->target_version)) &&
                  same_object(old.parent, match->parent))))
                 kept[match->full_path] = match->version;
             if (old.full_path == cursor_) cursor = match->full_path;
@@ -4334,6 +4364,7 @@ void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
         }
         selected_.swap(matches);
         anchor_ = cursor_ = selected_.count(pending_select_) ? pending_select_ : first;
+        first_selected_ = anchor_;
         pending_select_.clear();
         pending_selection_.clear();
         // Never fall back to selecting the first row if all tracked objects disappeared.
@@ -4675,6 +4706,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         kept[cursor_] = files_[visible_[target_sel]].version;
     }
     selected_.swap(kept);
+    if (!selected_.count(first_selected_)) first_selected_ = selected_.size() == 1 ? selected_.begin()->first : "";
     // A periodic rescan may rebuild every row while the menu is open. Only
     // close it if an action would address a different selection or version.
     if (menu_->is_visible() && !std::equal(selected_.begin(), selected_.end(),
@@ -4959,7 +4991,7 @@ void SzponterWindow::open_windows(bool selected) {
 void SzponterWindow::open_selection(bool choose, bool compare) {
     if (request_ || executor_.creating() || pending_created_.filesystem) return;
     if (compare && (in_trash() || selected_.size() != 2))
-        return paste_status("Select two text documents outside Trash. The first row is editable.");
+        return paste_status("Select two text documents or two images outside Trash.");
     if (in_trash()) return prompt_trash_action(false);
     std::vector<FileItem> items;
     for (auto row : visible_) {
@@ -4971,7 +5003,8 @@ void SzponterWindow::open_selection(bool choose, bool compare) {
         items.back().version = item.match_line && !same_version(item.version, selected->second)
             ? file_version_t{} : selected->second;
     }
-    if (compare && items.size() != 2) return paste_status("Select exactly two visible text documents.");
+    if (compare && items.size() != 2) return paste_status("Select two visible text documents or two images.");
+    if (compare && items.back().row_key() == first_selected_) std::swap(items.front(), items.back());
     if (!choose && !compare && items.size() > 1 &&
         std::all_of(items.begin(), items.end(), [](const auto &item) { return item.broken_symlink; }))
         return repair_links(true);
@@ -5078,6 +5111,7 @@ void SzponterWindow::finish_open() {
     // A stale manifest stops all remaining groups with one diagnostic.
     size_t failed = job->position_source ? job->items.size() - job->opened : job->failures.size();
     std::string summary = "Opened: " + std::to_string(job->opened) + ", failed: " + std::to_string(failed);
+    if (job->compare) summary = job->opened ? "Comparison requested" : "Cannot compare the selected files";
     if (job->step == OpenJob::Step::Save) {
         using Status = OpenJob::Registry::UpdateStatus;
         auto &result = job->result;

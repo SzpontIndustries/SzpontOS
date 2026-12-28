@@ -1094,6 +1094,7 @@ struct ImageViewerWindow::Worker {
 
 struct ImageViewerWindow::Comparison {
     std::shared_ptr<const SessionEdit> rebase;
+    bool launched_pair{};
     bool raw_reference{}, reviewed{};
     PngComparison layout;
     bool moving_divider{};
@@ -6403,7 +6404,8 @@ void ImageViewerWindow::Worker::render(Job &job) {
         return;
     }
     if (!job.document->original.rgba &&
-        !((job.document->mode == OpenMode::Exact || job.document->mode == OpenMode::Slide || job.document->mode == OpenMode::Merge ||
+        !((job.document->mode == OpenMode::Exact || job.document->mode == OpenMode::Compare ||
+           job.document->mode == OpenMode::Slide || job.document->mode == OpenMode::Merge ||
            job.document->mode == OpenMode::Reapprove || job.document->mode == OpenMode::Rebase)
           ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
@@ -6597,6 +6599,29 @@ void ImageViewerWindow::review_import(const std::shared_ptr<Import> &list, size_
                       "/" + std::to_string(list->issues.size()),
                       "#" + std::to_string(index + 1) + ": " + record.error + "\n" + label,
                       list->approved.empty() ? "Close" : "Open valid", accept, retry ? "Retry" : "Next issue", next);
+}
+
+bool ImageViewerWindow::open_comparison(const Collection &files) try {
+    if (files.size() != 2) return fail("comparison", "Select exactly two images");
+    auto pair = std::make_shared<Files>();
+    for (auto file : files) {
+        Snapshot named, parent;
+        if (!absolute(file.path) || !named.lookup(file.path) || !S_ISREG(named.info.st_mode) ||
+            !parent.lookup(parent_path(file.path), true))
+            return fail(file.path, "Comparison source unavailable");
+        if (!named.matches_choice(file)) return fail(file.path, "Comparison source changed; select again");
+        if (!pair->empty() && named.same_object(pair->front().pinned))
+            return fail(file.path, "Both images refer to the same file");
+        if (!has_choice(file)) {
+            file.version = named.token();
+            file.parent = parent.token();
+        }
+        pair->push_back({std::move(file), named});
+    }
+    // Neither side may be skipped or replaced by collection navigation.
+    return start_open(pair->front().path, pair, 0, OpenMode::Compare, 0, 0, {}, &pair->front().pinned);
+} catch (const std::bad_alloc &) {
+    return fail("comparison", "Not enough memory to open images");
 }
 
 bool ImageViewerWindow::open_approved(const Collection &files) try {
@@ -6987,6 +7012,11 @@ void ImageViewerWindow::receive_render() try {
         auto &pair = *comparison_;
         if (!job->error && !pair.ready && job->peer->external_reference && !pair.reference->matches_path())
             job->error = "Comparison file changed before display";
+        if (!job->error && !pair.ready && pair.launched_pair && !current_->matches_path()) {
+            end_comparison();
+            fail(current_file_, "Comparison source changed before display");
+            return;
+        }
         if (job->error) {
             const auto &source = *job->peer->document;
             bool can_reload = pair.rebase && !pair.changed && !exporting_ && !pending_sync_ &&
@@ -7069,7 +7099,7 @@ void ImageViewerWindow::receive_render() try {
             }
             stop_slides();
             status_ = "No more readable images · " + skipped_slides_;
-        } else if (job->conflict && !doc.layout) resolve_conflict(doc);
+        } else if (job->conflict && !doc.layout && doc.mode != OpenMode::Compare) resolve_conflict(doc);
     } else {
         bool changed_dir = false;
         const bool opened = bool(loading_);
@@ -7210,6 +7240,21 @@ void ImageViewerWindow::receive_render() try {
                 }
             }
             layout_strip(true);
+            if (doc.mode == OpenMode::Compare) {
+                navigation_pending_ = false;
+                auto pair = std::make_unique<Comparison>();
+                pair->launched_pair = true;
+                pair->reference = std::make_shared<Document>();
+                auto &reference = *pair->reference;
+                reference.collection = doc.collection;
+                reference.position = 1;
+                const auto &entry = doc.collection->at(1);
+                reference.path = entry.path;
+                reference.expected = entry.pinned;
+                reference.require_version = true;
+                pair->label = filename_only(entry.path);
+                show_comparison(std::move(pair));
+            }
         }
         update();
         if (changed_dir && !doc.detached()) {
@@ -8528,8 +8573,9 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
     auto &pair = *comparison_;
     const auto *job = pair.ready.get();
     auto &theme = current_theme();
-    std::string caption = !job ? "Loading comparison…" : job->composite ? "A: Edited   |   B: " + pair.label :
-                          pair.show_reference ? "B: " + pair.label : "A: Edited";
+    std::string primary = pair.launched_pair ? "A: " + filename_only(current_file_) : "A: Edited";
+    std::string caption = !job ? "Loading comparison…" : job->composite ? primary + "   |   B: " + pair.label :
+                          pair.show_reference ? "B: " + pair.label : primary;
     if (job && job->composite) {
         auto layout = *job->composite;
         if (layout.mode == PngComparison::Wipe) caption += " · Drag split: " + std::to_string(layout.divider(100)) + "%";
