@@ -3,11 +3,14 @@
 #include <SzpontSession/SettingsJournal.hpp>
 #include "settings_mime_transfer.hpp"
 #include "settings_shortcuts_transfer.hpp"
+#include "settings_editor_transfer.hpp"
+#include "settings_viewer_transfer.hpp"
 
 namespace SettingsPresets {
 using SzpontSession::FileSnapshot;
 inline constexpr size_t limit = 8192;
-inline constexpr size_t named_limit = limit + SettingsTransfer::Mime::limit + SettingsTransfer::Bindings::limit;
+inline constexpr size_t named_limit = limit + SettingsTransfer::Mime::limit + SettingsTransfer::Bindings::limit +
+                                      1 + SettingsTransfer::Editor::limit + SettingsTransfer::Viewer::limit;
 inline bool valid_name(const std::string &name) {
     if (name.empty() || name.size() > 64 || name.front() == '.' || name.front() == ' ' || name.back() == ' ') return false;
     for (unsigned char c : name) if (c < 32 || c == 127 || c == '/') return false;
@@ -18,12 +21,16 @@ inline bool valid_name(const std::string &name) {
 // named by a saved draft is no longer installed.
 inline bool parse_fields(const std::string &bytes, std::vector<std::string> &lines,
                          SettingsTransfer::Mime::Registry::Choices *mime = nullptr,
-                         SettingsTransfer::Bindings::Section *shortcuts = nullptr) {
+                         SettingsTransfer::Bindings::Section *shortcuts = nullptr,
+                         SettingsTransfer::Editor::Section *editor = nullptr,
+                         SettingsTransfer::Viewer::Section *viewer = nullptr) {
     namespace Mime = SettingsTransfer::Mime;
     namespace Bindings = SettingsTransfer::Bindings;
     lines.clear();
     if (mime) mime->clear();
     if (shortcuts) shortcuts->reset();
+    if (editor) editor->reset();
+    if (viewer) viewer->reset();
     if (bytes.size() > named_limit || bytes.size() < 2 || bytes.back() != '\n') return false;
     size_t payload = bytes.rfind('\n', bytes.size() - 2) + 1;
     if (!payload || bytes.substr(payload) != std::to_string(settings_hash(bytes.data(), payload)) + '\n') return false;
@@ -31,9 +38,11 @@ inline bool parse_fields(const std::string &bytes, std::vector<std::string> &lin
     // self-delimiting shortcut record precedes an optional MIME record.
     size_t fields_end = payload;
     bool v4 = bytes.rfind("SzpontPreset/4\n", 0) == 0;
-    if (v4 || bytes.rfind("SzpontPreset/3\n", 0) == 0) {
-        fields_end = bytes.rfind(v4 ? Bindings::header : Mime::header, payload);
-        if (fields_end == bytes.npos || !fields_end || bytes[fields_end - 1] != '\n') return false;
+    bool v5 = bytes.rfind("SzpontPreset/5\n", 0) == 0;
+    if (v5 || v4 || bytes.rfind("SzpontPreset/3\n", 0) == 0) {
+        // NUL cannot occur in a text field. Never scan binary preferences for line delimiters.
+        fields_end = v5 ? bytes.find('\0') : bytes.rfind(v4 ? Bindings::header : Mime::header, payload);
+        if (fields_end >= payload || !fields_end || bytes[fields_end - 1] != '\n') return false;
     }
     if (fields_end + bytes.size() - payload > limit) return false;
     for (size_t p = 0; p < fields_end;) {
@@ -49,12 +58,22 @@ inline bool parse_fields(const std::string &bytes, std::vector<std::string> &lin
                                       (lines.size() == 37 && lines.front() == "SzpontPreset/2");
     if (lines.size() != 30 && lines.size() != 37) return false;
     auto data = std::string_view(bytes).substr(fields_end, payload - fields_end);
+    SettingsTransfer::Editor::Section edit;
+    SettingsTransfer::Viewer::Section view;
+    if (v5) {
+        data.remove_prefix(1);
+        if (!SettingsTransfer::Editor::consume(data, edit) || !SettingsTransfer::Viewer::consume(data, view) ||
+            (!edit && !view)) return false;
+    }
     Bindings::Section keys;
-    if (v4 && !Bindings::consume(data, keys)) return false;
+    if ((v4 || (v5 && data.substr(0, Bindings::header.size()) == Bindings::header)) &&
+        !Bindings::consume(data, keys)) return false;
     Mime::Registry::Choices choices;
     if (!Mime::decode(data, choices) || Mime::encode(choices) != data) return false;
     if (mime) *mime = std::move(choices);
     if (shortcuts) *shortcuts = std::move(keys);
+    if (editor) *editor = std::move(edit);
+    if (viewer) *viewer = std::move(view);
     return true;
 }
 

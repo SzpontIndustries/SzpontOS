@@ -5585,8 +5585,9 @@ private:
     EditorTransfer::Snapshot editor_base_, interrupted_editor_;
     bool editor_readable_{};
     std::shared_ptr<Switch> export_editor_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> save_editor_{std::make_shared<Switch>("", false)};
     std::shared_ptr<Switch> include_editor_{std::make_shared<Switch>("", false)};
-    static constexpr auto editor_error = "SzpontEdit defaults changed or unavailable. Check SzpontEdit and reopen the backup.";
+    static constexpr auto editor_error = "SzpontEdit defaults changed or unavailable. Check SzpontEdit and retry.";
 
     static std::string editor_label(const EditorTransfer::Values &v) {
         static constexpr const char *encodings[] = {"UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE", "Windows-1250", "ISO-8859-2"};
@@ -5606,6 +5607,7 @@ private:
     ViewerTransfer::Profile viewer_base_;
     bool viewer_readable_{};
     std::shared_ptr<Switch> export_viewer_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> save_viewer_{std::make_shared<Switch>("", false)};
     std::shared_ptr<Switch> include_viewer_{std::make_shared<Switch>("", false)};
     std::shared_ptr<Label> viewer_summary_{std::make_shared<Label>()};
     static constexpr auto viewer_error = "SzpontView defaults changed or unavailable. Check SzpontView and retry.";
@@ -5615,6 +5617,14 @@ private:
         snprintf(zoom, sizeof zoom, "%.9g%%", double(p.zoom) * 100);
         return (p.fit ? tr("Fit image") : std::string(zoom)) + " · " + std::to_string(p.seconds) + " s · " +
                tr(p.forward ? "Forward" : "Reverse") + " · " + tr(p.loop ? "Loop on" : "Loop off");
+    }
+    void preview_preferences(EditorTransfer::Section editor, ViewerTransfer::Section viewer) {
+        backup_editor_ = std::move(editor);
+        backup_viewer_ = std::move(viewer);
+        editor_readable_ = backup_editor_ && EditorTransfer::capture(editor_base_);
+        viewer_readable_ = backup_viewer_ && ViewerTransfer::capture(viewer_base_);
+        include_editor_->set_checked(false, false);
+        include_viewer_->set_checked(false, false);
     }
     std::optional<SettingsHistory::Local> history_local_;
     FileSnapshot history_desktop_;
@@ -6516,15 +6526,10 @@ private:
         }
         backup_bookmarks_ = std::move(bookmarks);
         read_bookmarks();
-        backup_editor_ = editor;
-        editor_readable_ = editor && EditorTransfer::capture(editor_base_);
-        include_editor_->set_checked(false, false);
-        backup_viewer_ = viewer;
+        preview_preferences(editor, viewer);
         backup_workspaces_ = std::move(workspaces);
         workspace_readable_ = backup_workspaces_ && workspace_base_.capture();
         for (auto &field : workspace_fields_) field->set_checked(false, false);
-        viewer_readable_ = viewer && ViewerTransfer::capture(viewer_base_);
-        include_viewer_->set_checked(false, false);
         include_emulator_->set_checked(false, false);
         reset_shell_preview(history_local_ ? history_local_->shell : std::move(shell));
         include_wallpaper_->set_checked(!source.destination.empty() && !comparison_.identical_image, false);
@@ -7036,10 +7041,18 @@ private:
     }
 
     const char *selected_draft(SettingsPresets::Draft &next) const {
-        if (!portable_ && !mime_preview_.rows.empty() && !desktop_section_->is_checked() &&
+        if (!portable_ && (backup_editor_ || backup_viewer_ || !mime_preview_.rows.empty()) && !desktop_section_->is_checked() &&
             !include_screen_->is_checked() && std::none_of(sections_.begin(), sections_.end(),
                 [](const auto &section) { return section->is_checked(); })) {
             next = current_preset();
+            if (backup_editor_ || backup_viewer_) {
+                SettingsPresets::Draft source;
+                if (auto error = source.decode_record(preset_file_.data)) return error;
+                next.mime = std::move(source.mime);
+                next.editor = std::move(source.editor);
+                next.viewer = std::move(source.viewer);
+                return nullptr;
+            }
             return next.decode_associations(preset_file_.data);
         }
         if (portable_) {
@@ -7540,7 +7553,7 @@ private:
         include_viewer_->set_enabled(selectable_viewer);
         if (!selectable_viewer) include_viewer_->set_checked(false, false);
         viewer_summary_->set_text(viewer_draft_ ? tr("Staged") + ": " + viewer_label(viewer_draft_->desired) :
-            !backup_viewer_ ? tr("No SzpontView defaults in backup.") : !viewer_readable_ ? tr(viewer_error) :
+            !backup_viewer_ ? tr("No SzpontView defaults in this selection.") : !viewer_readable_ ? tr(viewer_error) :
             viewer_label(viewer_base_.values) + " → " + viewer_label(*backup_viewer_));
         preview_pins();
         if (comparison_.identical_image) include_wallpaper_->set_checked(false, false);
@@ -7653,11 +7666,7 @@ private:
         backup_rules_.reset();
         selected_rules_.clear();
         read_bookmarks();
-        backup_editor_.reset();
-        include_editor_->set_checked(false, false);
-        backup_viewer_.reset();
         backup_workspaces_.reset();
-        include_viewer_->set_checked(false, false);
         history_local_.reset();
         reset_shell_preview({});
         pin_preview_ = {};
@@ -7676,8 +7685,10 @@ private:
         if (!ready) preset_file_ = {};
         SettingsPresets::Draft source;
         bool decoded = ready && !source.decode(preset_file_.data);
-        // A missing shell or time zone must not prevent shortcut-only activation.
-        if (source.shortcuts && (decoded || !source.decode_record(preset_file_.data))) {
+        // Independent preferences do not require the saved shell or time zone.
+        bool valid = decoded || (ready && !source.decode_record(preset_file_.data));
+        preview_preferences(valid ? source.editor : std::nullopt, valid ? source.viewer : std::nullopt);
+        if (valid && source.shortcuts) {
             backup_keys_ = std::move(source.shortcuts);
             SettingsPins::Preview apps;
             apps.scan();
@@ -7693,7 +7704,8 @@ private:
             if (!mime_preview_.read(preset_mime_.values)) {
                 mime_preview_ = {};
                 set_status(tr("Cannot read account associations."), true);
-            } else if (!decoded && !backup_keys_) set_status(tr("Only document associations can be restored from this preset."), true);
+            } else if (!decoded && !backup_keys_ && !backup_editor_ && !backup_viewer_)
+                set_status(tr("Only document associations can be restored from this preset."), true);
         }
         show_save_types(0);
         update_types_->set_enabled(decoded);
@@ -7886,6 +7898,16 @@ private:
                 auto draft = current_preset();
                 if (!preset_mime_.current(app_drafts_)) return set_status(tr(Trial::conflict), true);
                 draft.mime = preset_mime_.values;
+                EditorTransfer::Snapshot editor;
+                ViewerTransfer::Profile viewer;
+                if (save_editor_->is_checked()) {
+                    if (!EditorTransfer::capture(editor)) return set_status(tr(editor_error), true);
+                    draft.editor = editor.values;
+                }
+                if (save_viewer_->is_checked()) {
+                    if (!ViewerTransfer::capture(viewer)) return set_status(tr(viewer_error), true);
+                    draft.viewer = viewer.values;
+                }
                 Bindings::Snapshot keys;
                 if (save_keys_->is_checked()) {
                     if (shortcut_timer_) return set_status(tr(keys_changed), true);
@@ -7910,6 +7932,8 @@ private:
                 if (check.look.wallpaper.find(wallpaper_directory() + "/import-") == 0 &&
                     access(check.look.wallpaper.c_str(), R_OK)) return set_status(tr("Invalid or changed image"), true);
                 if (draft.shortcuts && !keys.matches()) return set_status(tr(keys_changed), true);
+                if (draft.editor && !editor.matches()) return set_status(tr(editor_error), true);
+                if (draft.viewer && !ViewerTransfer::matches(viewer)) return set_status(tr(viewer_error), true);
                 result = store.create(name, bytes, preset_generation_);
             }
         }
@@ -7957,10 +7981,6 @@ private:
                     {{}, preset_file_.path, preset_file_.base, workspace_base_.file}};
                 if (!workspaces->desired.set(i, backup_workspaces_->field(i))) return set_status(tr(SettingsTransfer::invalid), true);
             }
-            if (include_editor_->is_checked() && (!backup_editor_ || editor_draft_ || !editor_readable_ ||
-                !editor_base_.matches())) return set_status(tr(editor_error), true);
-            if (include_viewer_->is_checked() && (!backup_viewer_ || viewer_draft_ || !viewer_readable_ ||
-                !ViewerTransfer::matches(viewer_base_))) return set_status(tr(viewer_error), true);
             if (include_emulator_->is_checked() && (!history_local_ || emulator_draft_ ||
                 !history_desktop_.matches(history_desktop_.base) || (!history_local_->emulator.empty() &&
                 !TerminalChoice::available(history_local_->emulator)))) return set_status(tr(profile_changed), true);
@@ -7995,6 +8015,10 @@ private:
             else reload_presets(selected_preset());
             return set_status(tr("Preview changed. Review the differences again."), true);
         }
+        if (include_editor_->is_checked() && (!backup_editor_ || editor_draft_ || !editor_readable_ ||
+            !editor_base_.matches())) return set_status(tr(editor_error), true);
+        if (include_viewer_->is_checked() && (!backup_viewer_ || viewer_draft_ || !viewer_readable_ ||
+            !ViewerTransfer::matches(viewer_base_))) return set_status(tr(viewer_error), true);
         for (auto &row : mime_preview_.rows) {
             if (!row.selected) continue;
             auto handler = reviewed_handlers_.find(row.mime);
@@ -8058,14 +8082,17 @@ private:
             bookmark_draft_->guard.recipe = std::move(recipe.bytes);
             review_imports_.erase(DirectoryPlaces);
         }
-        if (include_editor_->is_checked())
+        if (include_editor_->is_checked()) {
             editor_draft_ = EditorImport{editor_base_, *backup_editor_, {{}, preset_file_.path, preset_file_.base, editor_base_.file}};
+            if (!portable_) editor_draft_->guard.preset_name = selected_preset();
+        }
         if (workspaces) workspace_draft_ = std::move(workspaces);
         if (include_viewer_->is_checked()) {
             FileSnapshot profile;
             profile.path = ViewerTransfer::path();
             profile.base = viewer_base_.version;
             viewer_draft_ = ViewerImport{viewer_base_, *backup_viewer_, {{}, preset_file_.path, preset_file_.base, profile}};
+            if (!portable_) viewer_draft_->guard.preset_name = selected_preset();
         }
         if (include_emulator_->is_checked()) {
             emulator_base_ = history_emulator_;
@@ -8147,7 +8174,7 @@ private:
                                                   backup_profiles_[1], *program, bool(history_local_)};
         mark_dirty(false);
         preview_preset();
-        if (bookmark_draft_ && !flush_draft()) return;
+        if ((bookmark_draft_ || editor_draft_ || viewer_draft_) && !flush_draft()) return;
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
     }
 
@@ -8261,9 +8288,12 @@ private:
         std::vector<ListEntry> rows;
         for (const auto &[name, data] : named_export_.profiles) {
             std::vector<std::string> fields;
-            if (!SettingsPresets::parse_fields(data, fields)) continue;
+            EditorTransfer::Section editor;
+            ViewerTransfer::Section viewer;
+            if (!SettingsPresets::parse_fields(data, fields, nullptr, nullptr, &editor, &viewer)) continue;
             auto state = named_marks_.count(name) ? "Included" : "Excluded";
-            rows.push_back({tr(state) + " · " + name, fields[10] + " · " + fields[28] + " · " + fields[13], {}});
+            auto apps = std::string(editor ? "SzpontEdit · " : "") + (viewer ? "SzpontView · " : "");
+            rows.push_back({tr(state) + " · " + name, apps + fields[10] + " · " + fields[28] + " · " + fields[13], {}});
         }
         named_exports_->set_entries(std::move(rows));
         named_exports_->set_selected(index, false);
@@ -8292,14 +8322,20 @@ private:
             std::vector<std::string> before, after;
             XdgRegistry::Choices old_apps, new_apps;
             Bindings::Section old_keys, new_keys;
-            if (collision) SettingsPresets::parse_fields(local.at(row.name), before, &old_apps, &old_keys);
-            if (!remove) SettingsPresets::parse_fields(backup_named_->at(row.name), after, &new_apps, &new_keys);
+            EditorTransfer::Section old_editor, new_editor;
+            ViewerTransfer::Section old_viewer, new_viewer;
+            if (collision) SettingsPresets::parse_fields(local.at(row.name), before, &old_apps, &old_keys, &old_editor, &old_viewer);
+            if (!remove) SettingsPresets::parse_fields(backup_named_->at(row.name), after, &new_apps, &new_keys, &new_editor, &new_viewer);
             auto compare = [&](std::string label, std::string a, std::string b) {
                 if (a.empty()) a = "—";
                 if (b.empty()) b = "—";
                 details.push_back({label, a == b ? a : a + " → " + b, {}});
             };
             auto labels = current_preset().fields();
+            if (old_editor || new_editor) compare("SzpontEdit", old_editor ? editor_label(*old_editor) : "",
+                                                 new_editor ? editor_label(*new_editor) : "");
+            if (old_viewer || new_viewer) compare("SzpontView", old_viewer ? viewer_label(*old_viewer) : "",
+                                                 new_viewer ? viewer_label(*new_viewer) : "");
             if (old_keys || new_keys) for (size_t i = 0; i < std::size(Keys::definitions); ++i)
                 compare(tr(Keys::definitions[i].label), old_keys ? SettingsDraft::Shortcuts::field(*old_keys, i) : "",
                         new_keys ? SettingsDraft::Shortcuts::field(*new_keys, i) : "");
@@ -9056,6 +9092,8 @@ private:
         });
         files->add_full_widget(update_types_, 38);
         files->add_row("Save keyboard shortcuts", "Use staged shortcuts or current account bindings", save_keys_);
+        files->add_row("Save SzpontEdit defaults", "Preferences only; no documents, history or drafts", save_editor_);
+        files->add_row("Save SzpontView defaults", "Zoom and slideshow only; no image history", save_viewer_);
         files->add_row("Save display mode", "Selected draft or current mode", save_screen_);
         files->add_dynamic_row([this] {
             return std::make_pair(tr("Mode in preset"), preset_capture_ ? mode_label(*preset_capture_) : "—");
@@ -9144,11 +9182,11 @@ private:
         include_editor_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include SzpontEdit defaults", "Takes effect when SzpontEdit restarts", include_editor_);
         compare->add_dynamic_row([this] {
-            return std::make_pair(tr("Current"), !backup_editor_ ? tr("No SzpontEdit defaults in backup.") :
+            return std::make_pair(tr("Current"), !backup_editor_ ? tr("No SzpontEdit defaults in this selection.") :
                 !editor_readable_ ? tr(editor_error) : editor_label(editor_base_.values));
         });
         compare->add_dynamic_row([this] {
-            return std::make_pair(tr(editor_draft_ ? "Staged" : "Settings backup"), editor_draft_ ?
+            return std::make_pair(tr(editor_draft_ ? "Staged" : portable_ ? "Settings backup" : "Preset"), editor_draft_ ?
                 editor_label(editor_draft_->desired) : backup_editor_ ? editor_label(*backup_editor_) : "—");
         });
         include_viewer_->on_toggled.connect([this](bool) { preview_preset(); });
@@ -10052,6 +10090,30 @@ private:
     };
     std::map<std::string, Candidate> candidates_;
     ViewerTransfer::Section interrupted_viewer_;
+    ViewerTransfer::Profile interrupted_viewer_base_;
+    ImportField interrupted_editor_guard_, interrupted_viewer_guard_;
+
+    static std::string preference_context(const ImportField &guard) {
+        if (guard.preset_name.empty()) return {};
+        SettingsDraft::Recipe recipe;
+        recipe.text(guard.preset_name);
+        recipe.version(guard.version);
+        recipe.version(guard.profile.base);
+        return recipe.bytes;
+    }
+
+    static ImportField preference_guard(const SettingsDraft::Edit &edit, bool editor, FileSnapshot profile) {
+        if (edit.context.empty()) return {};
+        SettingsDraft::Reader reader{edit.context};
+        auto name = reader.text(64);
+        auto version = reader.version();
+        std::string path;
+        if (!reader.matches(profile.base) || !reader.done() ||
+            !Named::preference_source(name, version, editor, edit.value, path)) return {};
+        ImportField guard{{}, path, version, std::move(profile)};
+        guard.preset_name = name;
+        return guard;
+    }
     Desks::Snapshot interrupted_workspaces_;
 
     bool recovering() const { return !interrupted_.empty(); }
@@ -10233,9 +10295,9 @@ private:
         for (const auto &[id, value] : startup_drafts_)
             if (auto entry = find_startup(startup_entries_, id))
                 edits["start:" + id] = {encode_startup(startup_saved(*entry)), encode_startup(value), startup_context(*entry)};
-        if (editor_draft_) edits["editor"] = {editor_draft_->base.values, editor_draft_->desired, {}};
+        if (editor_draft_) edits["editor"] = {editor_draft_->base.values, editor_draft_->desired, preference_context(editor_draft_->guard)};
         if (viewer_draft_) edits["viewer"] = {ViewerTransfer::bytes(viewer_draft_->base.values),
-                                             ViewerTransfer::bytes(viewer_draft_->desired), {}};
+                                             ViewerTransfer::bytes(viewer_draft_->desired), preference_context(viewer_draft_->guard)};
         // One-byte tag leaves room for a full 255-byte WM_CLASS in a draft key.
         for (const auto &[id, target] : rule_edit_.changes)
             edits["@" + id] = {std::to_string(Rules::get(rule_edit_.base.values, id)), std::to_string(target), {}};
@@ -10390,7 +10452,7 @@ private:
                 auto effective = inherited == interrupted_defaults_.end() ? std::string{} : inherited->second;
                 add_difference(card, label, tr("Inherited") + (effective.empty() ? "" : " · " + effective), edit.value);
             } else if (section == Viewer)
-                add_difference(card, label, viewer_label(viewer_base_.values), viewer_label(*interrupted_viewer_));
+                add_difference(card, label, viewer_label(interrupted_viewer_base_.values), viewer_label(*interrupted_viewer_));
             else if (section == Editor)
                 add_difference(card, label, editor_label(current), editor_label(edit.value));
             else if (section == Startup && edit.value.size() > 1)
@@ -10485,13 +10547,22 @@ private:
             }
         }
         if (auto it = interrupted_.find("editor"); it != interrupted_.end() && EditorTransfer::valid(it->second.value) &&
-            EditorTransfer::valid(it->second.base) && EditorTransfer::capture(interrupted_editor_))
-            offer("editor", Editor, "SzpontEdit", interrupted_editor_.values);
+            EditorTransfer::valid(it->second.base) && EditorTransfer::capture(interrupted_editor_)) {
+            interrupted_editor_guard_ = preference_guard(it->second, true, interrupted_editor_.file);
+            offer("editor", Editor, "SzpontEdit", interrupted_editor_.values, preference_context(interrupted_editor_guard_));
+        }
         if (auto it = interrupted_.find("viewer"); it != interrupted_.end()) {
             auto data = std::string(ViewerTransfer::header) + it->second.value;
             std::string_view tail(data);
             if (ViewerTransfer::consume(tail, interrupted_viewer_) && tail.empty() && interrupted_viewer_ &&
-                ViewerTransfer::capture(viewer_base_)) offer("viewer", Viewer, "SzpontView", ViewerTransfer::bytes(viewer_base_.values));
+                ViewerTransfer::capture(interrupted_viewer_base_)) {
+                FileSnapshot file;
+                file.path = ViewerTransfer::path();
+                file.base = interrupted_viewer_base_.version;
+                interrupted_viewer_guard_ = preference_guard(it->second, false, file);
+                offer("viewer", Viewer, "SzpontView", ViewerTransfer::bytes(interrupted_viewer_base_.values),
+                      preference_context(interrupted_viewer_guard_));
+            }
         }
         auto configs = config_fields();
         for (int file = 0; file < FileCount; ++file) {
@@ -10539,7 +10610,12 @@ private:
             }
             selected[key] = interrupted_.at(key).value;
         }
-        if (selected.count("editor") && !interrupted_editor_.matches()) return select_tab(review_tab_);
+        auto fresh = [](const ImportField &guard) {
+            return guard.source.empty() || settings_matches(guard.source.c_str(), &guard.version);
+        };
+        if ((selected.count("editor") && (!interrupted_editor_.matches() || !fresh(interrupted_editor_guard_))) ||
+            (selected.count("viewer") && (!ViewerTransfer::matches(interrupted_viewer_base_) || !fresh(interrupted_viewer_guard_))))
+            return select_tab(review_tab_);
         if (selected.empty()) return discard_interrupted();
         auto restore = [&](Section section) {
             auto key = import_key(section);
@@ -10620,14 +10696,14 @@ private:
             }
             if (key.front() == '@') rule_edit_.set(interrupted_rules_, key.substr(1), value[0] - '0');
         }
-        if (selected.count("editor")) editor_draft_ = EditorImport{interrupted_editor_, selected.at("editor"), {}};
+        if (selected.count("editor")) editor_draft_ = EditorImport{interrupted_editor_, selected.at("editor"), interrupted_editor_guard_};
         if (shortcuts && shortcuts->dirty()) {
             shortcut_base_ = shortcuts->base;
             shortcut_readable_ = true;
             shortcut_draft_ = std::move(shortcuts);
             read_shortcuts();
         }
-        if (selected.count("viewer")) viewer_draft_ = ViewerImport{viewer_base_, *interrupted_viewer_, {}};
+        if (selected.count("viewer")) viewer_draft_ = ViewerImport{interrupted_viewer_base_, *interrupted_viewer_, interrupted_viewer_guard_};
         if (workspaces) workspace_draft_ = std::move(workspaces);
         for (auto section : import_sections) {
             auto key = import_key(section);
@@ -12166,12 +12242,12 @@ private:
                 }
                 if (!settings_matches(field.source.c_str(), &field.version)) {
                     save_error_ = field.preset_name.empty() ? tr(backup_changed) :
-                        field.preset_name + ": " + tr("Source preset changed. Reload its associations.");
+                        field.preset_name + ": " + tr(Named::changed);
                     return false;
                 }
                 if (!published && !field.profile.matches(field.profile.base)) {
                     save_error_ = field.preset_name.empty() ? tr(profile_changed) :
-                        field.preset_name + ": " + tr(Trial::conflict);
+                        field.preset_name + ": " + tr(profile_changed);
                     return false;
                 }
             }

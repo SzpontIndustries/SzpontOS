@@ -7,7 +7,7 @@ namespace SettingsTransfer::Named {
 inline constexpr std::string_view marker = "ContainsSessionPresets/1\n";
 inline constexpr auto changed = "Session presets changed or unavailable. Refresh the preview.";
 
-// Preserve monitor identity, MIME choices and shortcuts in the native record.
+// Keep the length-delimited native record intact, including binary preferences.
 // Recovery must not require a connected display or probe executables named
 // by an untrusted backup.
 struct Policy {
@@ -49,4 +49,19 @@ inline constexpr auto open_store = Transfer::open_store;
 inline constexpr auto append = Transfer::append;
 inline constexpr auto consume = Transfer::consume;
 inline constexpr size_t limit = marker.size() + Transfer::limit;
+
+// Rebind a staged preference only through the current account's locked store.
+// A renamed or replaced preset requires an explicit draft conflict decision.
+inline bool preference_source(const std::string &name, const file_version_t &version, bool editor,
+                              const std::string &desired, std::string &path) {
+    SettingsPresets::Store store;
+    SzpontSession::FileSnapshot file;
+    SettingsPresets::Draft source;
+    if (!open_store(store, false) || !store.read(name, file) || !file.matches(version) ||
+        source.decode_record(file.data)) return false;
+    if (editor ? (!source.editor || *source.editor != desired) :
+                 (!source.viewer || Viewer::bytes(*source.viewer) != desired)) return false;
+    path = file.path;
+    return true;
+}
 } // namespace SettingsTransfer::Named

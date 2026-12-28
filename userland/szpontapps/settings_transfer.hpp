@@ -111,11 +111,10 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
     bytes.reserve(bytes.size() + image.size() + 64 + display.size() + locations.size() + apps.size() + shell.size() + section.size());
     if (!image.empty() && !Wallpaper::append(bytes, image)) return {};
     if (viewer) {
-        Viewer::Values checked;
-        if (!Viewer::Profile::decode(Viewer::Profile::encode(*viewer), checked) || checked.seconds != viewer->seconds)
-            return {};
+        auto record = Viewer::bytes(*viewer);
+        if (record.empty()) return {};
         bytes += Viewer::header;
-        bytes += Viewer::bytes(*viewer);
+        bytes += record;
     }
     if (workspaces) {
         auto encoded = Workspaces::encode(*workspaces);

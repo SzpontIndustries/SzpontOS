@@ -16,6 +16,8 @@ inline constexpr size_t limit = header.size() + sizeof(Profile::Record);
 // The only portable data is the canonical SVP1 record, including its CRC.
 inline std::string bytes(const Values &values) {
     auto record = Profile::encode(values);
+    Values checked;
+    if (!Profile::decode(record, checked) || checked.seconds != values.seconds) return {};
     return {reinterpret_cast<const char *>(record.data()), record.size()};
 }
 
