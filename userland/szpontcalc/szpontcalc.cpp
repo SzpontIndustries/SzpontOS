@@ -572,14 +572,7 @@ public:
             keeping_export_ = false;
             if (sheet_.conflict != CalcDocument::BindingConflict::None) {
                 dialog_->present(Msg::unresolved_worksheet, Msg::keep_calculations_and_unfinished_input,
-                    Msg::keep_draft, [this] {
-                        command([this, snapshot = sheet_](CalcDocument::Draft &draft) -> Action {
-                            if (!draft.store(snapshot)) return [this] {
-                                dialog_->present(Msg::cannot_keep_draft, Msg::save_a_copy_or_retry, "OK", {});
-                            };
-                            return [this] { closed_ = true; window()->close(); };
-                        }, true);
-                    });
+                    Msg::keep_draft, [this] { keep_draft(); });
                 return false;
             }
             if (review_->is_visible()) return false;
@@ -648,7 +641,7 @@ public:
                 startup_drafts_ = false;
                 return drafts(true);
             }
-            if (draft_failed_ && !checkpoint_pending_) checkpoint();
+            if (draft_failed_ && !checkpoint_pending_) store_checkpoint();
         });
         window()->on_close.connect([this, timer, monitor] {
             closed_ = true;
@@ -922,9 +915,10 @@ private:
         if (io_.fd() < 0) draft_failed_ = sheet_.needs_draft();
         else {
             checkpoint_pending_ = true;
-            io_.checkpoint(generation_, sheet_, [this](uint64_t generation, bool ok) {
+            io_.checkpoint(generation_, sheet_, [this](uint64_t generation, bool ok, const std::string &detail) {
                 if (generation != generation_) return;
                 checkpoint_pending_ = false;
+                if (!ok && !draft_failed_ && !detail.empty()) report(detail);
                 draft_failed_ = !ok;
                 refresh_title();
             });
@@ -2942,8 +2936,30 @@ private:
     struct Publication : CalcDocument::ExportData {
         uint64_t generation{};
         Action after{};
+        bool recovery_copy{};
     };
     using Image = std::shared_ptr<const Publication>;
+
+    void keep_draft() {
+        command([this, snapshot = sheet_](CalcDocument::Draft &draft) -> Action {
+            std::string detail;
+            if (!draft.store(snapshot, nullptr, &detail)) return [this, detail] {
+                dialog_->present(Msg::cannot_keep_draft, detail.empty() ? Msg::save_a_copy_or_retry() : detail,
+                    Msg::retry_launch, [this] { keep_draft(); }, Msg::save_copy_prompt, [this] { rescue_draft(); });
+            };
+            return [this] { closed_ = true; window()->close(); };
+        }, true);
+    }
+
+    void rescue_draft() {
+        auto image = std::make_shared<Publication>();
+        image->generation = generation_;
+        image->mode = Output::Work;
+        image->recovery_copy = true;
+        image->bytes = CalcDocument::Portable::encode(sheet_);
+        if (image->bytes.empty()) return report(Msg::working_copy_exceeds_the_format());
+        rescue(image);
+    }
 
     Image prepare(Output mode, std::string bytes, Action after = {}) const {
         auto image = std::make_shared<Publication>();
@@ -2978,11 +2994,18 @@ private:
         }
         pending_ = image;
         refresh_title();
+        checkpoint_export(image);
+    }
+
+    void checkpoint_export(Image image) {
+        if (image != pending_) return;
         command([this, image](CalcDocument::Draft &) {
-            bool stored = journal_.store(*image);
-            return [this, image, stored] {
+            std::string detail;
+            bool stored = journal_.store(*image, {}, {}, false, &detail);
+            return [this, image, stored, detail] {
                 durable_export_ = stored;
-                if (!stored) return pending_export();
+                if (!stored) return retry_write(image, detail.empty() ? Msg::journal_full() : detail,
+                    [this, image] { checkpoint_export(image); });
                 choose_output(image);
             };
         }, true);
@@ -2995,17 +3018,13 @@ private:
         refresh_title();
     }
 
-    void remove_export(bool closing, bool memory_only = false) {
-        command([this, closing, memory_only](CalcDocument::Draft &) -> Action {
+    void remove_export(bool closing) {
+        command([this, closing](CalcDocument::Draft &) -> Action {
             if (!journal_.discard()) return [this] {
                 durable_export_ = false;
                 report(Msg::export_cleanup());
             };
-            return [this, closing, memory_only] {
-                if (memory_only) {
-                    durable_export_ = false;
-                    return choose_output(pending_);
-                }
+            return [this, closing] {
                 clear_export();
                 if (closing) window()->close();
             };
@@ -3046,7 +3065,7 @@ private:
     }
 
     bool valid_image(const Image &image) {
-        if (image->independent()) return image == pending_;
+        if (image->independent() && !image->recovery_copy) return image == pending_;
         if (generation_ == image->generation) return true;
         dialog_->present(Msg::worksheet_changed, Msg::prepare_the_save_or_export, "OK", {});
         return false;
@@ -3176,6 +3195,50 @@ private:
             if (image->mode == Output::Template) return pick_template(image);
             choose_output(image);
         });
+    }
+
+    void retry_write(Image image, const std::string &error, Action retry) {
+        dialog_->present(Msg::file_not_saved, error, Msg::retry_launch, std::move(retry),
+            Msg::save_copy_prompt, [this, image] { rescue(image); });
+    }
+
+    // An escape route even when HOME is full. No replacement, account writes,
+    // rebinding, clearing undo or running a pending close continuation.
+    void rescue(Image image) {
+        if (!valid_image(image)) return;
+        auto mode = image->mode;
+        std::string ext = mode == Output::Work ? "szwork" : mode == Output::Csv ? "csv" :
+                          mode == Output::Tsv ? "tsv" : "txt";
+        picker_ = std::make_shared<FilePicker>(Msg::rescue_copy(), true, "", window(),
+            std::vector<FilePicker::Filter>{{ext, {ext}}});
+        picker_->set_save_extension(ext);
+        picker_->set_save_requirements({image->bytes.size()});
+        picker_->on_save().connect([this, image](const auto &dest) {
+            if (!valid_image(image)) return;
+            if (dest.version) return dialog_->present(Msg::file_not_saved, Msg::name_already_in_use_choose,
+                Msg::save_copy_prompt, [this, image] { rescue(image); });
+            write_rescue(dest, image);
+        });
+        picker_->show();
+    }
+
+    void write_rescue(CalcDocument::Target dest, Image image, bool sync = false) {
+        if (!valid_image(image)) return;
+        command([this, dest, image, sync, source = sheet_.target](CalcDocument::Draft &) mutable -> Action {
+            bool published = sync;
+            auto error = sync ? CalcDocument::confirm_sync(dest) : CalcDocument::check_picked_target(dest);
+            if (!sync && error.empty()) error = CalcDocument::check_export_target(dest, source);
+            if (!sync && error.empty()) error = CalcDocument::check_export_target(dest, image->source);
+            if (!sync && error.empty()) error = CalcDocument::save_sheet(dest, image->bytes, published);
+            return [this, image, dest, error, published] {
+                if (error.empty()) return dialog_->present(Msg::copy_saved, Msg::rescued, "OK", {});
+                dialog_->present(published ? Msg::save_not_confirmed : Msg::file_not_saved,
+                    (published ? std::string(Msg::file_published_but_durability_or()) : "") + error,
+                    published ? Msg::retry_sync : Msg::retry_launch,
+                    [this, image, dest, published] { write_rescue(dest, image, published); },
+                    Msg::save_elsewhere_prompt, [this, image] { rescue(image); });
+            };
+        }, true);
     }
 
     void export_work() {
@@ -3337,10 +3400,11 @@ private:
             else if (published) sync_export_ = dest;
         }
         if (!error.empty()) {
-            if (!published) return retry_output(image, error);
+            if (!published) return retry_write(image, error, [this, dest, image] { write_export(dest, image); });
             // The rename already happened. Never repeat it to retry a directory sync.
             return dialog_->present(Msg::export_not_confirmed, [error, dest] { return error + "\n" + Msg::file_published_but_durability_or() + dest.path; },
-                Msg::retry_sync, [this, dest, image] { write_export(dest, image, true); });
+                Msg::retry_sync, [this, dest, image] { write_export(dest, image, true); },
+                Msg::save_copy_prompt, [this, image] { rescue(image); });
         }
         if (image->mode == Output::Template)
             return dialog_->present(Msg::template_saved, [dest] { return Msg::use_templates_to_create_a() + dest.path; }, "OK", {});
@@ -3371,7 +3435,11 @@ private:
                 error = CalcDocument::read_sheet(dest, bytes, image->bytes.size());
                 if (error.empty() && bytes != image->bytes) error = CalcDocument::failure(EAGAIN);
                 if (error.empty()) error = CalcDocument::confirm_sync(dest);
-            } else error = CalcDocument::check_picked_target(dest);
+            } else {
+                error = CalcDocument::check_picked_target(dest);
+                if (error.empty() && dest.version && !CalcDocument::current(dest)) error = CalcDocument::failure(EAGAIN);
+                if (!error.empty()) return [this, image, error] { retry_output(image, error); };
+            }
             if (!sync_only && error.empty() && image->mode == Output::Template) {
                 CalcDocument::TemplateFolder location;
                 if (dest.version || !location.resolve() || !location.contains(dest))
@@ -3381,24 +3449,25 @@ private:
             if (!sync_only && error.empty() && image->independent())
                 error = CalcDocument::check_export_target(dest, image->source);
             if (!sync_only && error.empty()) {
-                bool intent = false, failed = false;
+                bool intent = false;
                 CalcDocument::BeforePublish preserve;
+                CalcDocument::PlanExtras extras;
                 if (image->independent() && journal_.installed()) {
+                    extras = [&](CalcDocument::SavePlan &plan) { return journal_.plan_intent(plan, *image, dest); };
                     preserve = [&](CalcDocument::Target next, const file_version_t &version) -> std::string {
                         auto old = next.version.value_or(file_version_t{});
                         next.version = version;
-                        intent = journal_.store(*image, next, old);
-                        failed = !intent;
-                        return failed ? Msg::journal_full() : std::string{};
+                        std::string detail;
+                        intent = journal_.store(*image, next, old, false, &detail);
+                        if (!intent) durable = false;
+                        return !intent && detail.empty() ? Msg::journal_full() : detail;
+                    };
+                } else if (image->mode == Output::Review || image->mode == Output::Version) {
+                    extras = [&](CalcDocument::SavePlan &plan) {
+                        return Recent{}.update(Recent::Change::Remember, dest, {}, {}, &plan);
                     };
                 }
-                error = CalcDocument::save_sheet(dest, image->bytes, published, nullptr, nullptr, preserve);
-                if (failed) return [this, image] {
-                    durable_export_ = false;
-                    dialog_->present(Msg::pending_export, Msg::journal_full, Msg::memory_only, [this, image] {
-                        if (image == pending_) remove_export(false, true);
-                    });
-                };
+                error = CalcDocument::save_sheet(dest, image->bytes, published, nullptr, nullptr, preserve, extras);
                 if (intent && !published) durable = journal_.store(*image);
                 if (intent && published && !error.empty()) durable = journal_.store(*image, dest, {}, true);
             }
@@ -3662,14 +3731,15 @@ private:
             bool published = sync.has_value();
             if (sync) next.target = *sync;
             auto error = sync ? CalcDocument::confirm_sync(next.target) :
-                CalcDocument::recreate_document(next.target, image->bytes, published);
+                CalcDocument::recreate_document(next.target, image->bytes, published, draft, next);
             if (!error.empty()) {
                 if (published && CalcDocument::current(next.target)) return [this, target = next.target, image, error] {
-                    dialog_->present(Msg::worksheet_published, error, Msg::retry_sync, [this, target, image] { recreate(image, target); });
+                    dialog_->present(Msg::worksheet_published, error, Msg::retry_sync, [this, target, image] { recreate(image, target); },
+                        Msg::save_copy_prompt, [this, image] { rescue(image); });
                 };
                 if (CalcDocument::observe(original.path).conflict(original) != CalcDocument::BindingConflict::Missing)
                     return [this] { compare(); };
-                return [this, error, image] { retry_output(image, error); };
+                return [this, error, image] { retry_write(image, error, [this, image] { recreate(image); }); };
             }
             next.base = next.expressions();
             next.review.reset();
@@ -3712,7 +3782,7 @@ private:
         auto from = active ? pending_move_ : CalcDocument::Target{};
         // Freeze edits across the ordered I/O barrier. No UI state is read by the worker.
         command([this, target = std::move(target), image, retry, from, active, approval, source = sheet_.target,
-                 links = std::move(links)](CalcDocument::Draft &) mutable -> Action {
+                 links = std::move(links), snapshot = sheet_](CalcDocument::Draft &draft) mutable -> Action {
             bool published = retry;
             std::string error;
             if (retry) {
@@ -3722,9 +3792,10 @@ private:
                 if (error.empty()) error = CalcDocument::confirm_sync(target);
             } else {
                 if (approval == Approval::Picker) error = CalcDocument::check_picked_target(target);
+                if (!active && !error.empty()) return [this, image, error] { retry_output(image, error); };
                 if (!active && error.empty()) error = CalcDocument::check_export_target(target, source);
                 if (error.empty()) error = CalcDocument::save_document<Worksheet>(target, image->bytes, published,
-                                                                                 active ? &links : nullptr);
+                    active ? &links : nullptr, draft, std::move(snapshot), from);
                 if (links.state == CalcDocument::LinkReview::State::Ask)
                     return [this, links = std::move(links), image]() mutable {
                         confirm_split(std::move(links), image);
@@ -3733,14 +3804,25 @@ private:
             bool conflict = links.state == CalcDocument::LinkReview::State::Stale ||
                             (active && !error.empty() && !CalcDocument::current(target));
             bool recorded = error.empty() && Recent::remember(target, from);
-            return [this, image, target = std::move(target), error, published, conflict, recorded]() mutable {
+            return [this, image, target = std::move(target), error, published, conflict, recorded, approval]() mutable {
                 if (!valid_image(image)) return;
                 if (conflict) return compare();
                 if (!error.empty()) {
-                    if (!published) return retry_output(image, error);
-                    return dialog_->present(Msg::save_not_confirmed, [target] { return Msg::file_published_but_sync_could() + target.path; },
+                    if (!published) return retry_write(image, error, [this, target, image, approval] {
+                        write_sheet(target, image, approval);
+                    });
+                    // A cancelled sync prompt must not turn the next Save
+                    // into another replacement, even after draft recovery.
+                    if (target.path == sheet_.target.path && !sheet_.pending_sync) {
+                        sheet_.target = target;
+                        sheet_.pending_sync = true;
+                        sheet_.base = sheet_.expressions();
+                        bind_watch();
+                        store_checkpoint();
+                    }
+                    return dialog_->present(Msg::save_not_confirmed, [target, error] { return Msg::file_published_but_sync_could() + target.path + "\n" + error; },
                         Msg::retry_sync, [this, target, image] { write_sheet(target, image, Approval::SyncOnly); },
-                        Msg::save_elsewhere_prompt, [this, image] { choose_output(image); });
+                        Msg::save_copy_prompt, [this, image] { rescue(image); });
                 }
                 recent_failed_ = !recorded;
                 pending_move_ = {};
@@ -3768,13 +3850,24 @@ private:
         checkpoint_pending_ = false;
         ++generation_;
         refresh_history();
+        saved_checkpoint(after);
+    }
+
+    void saved_checkpoint(Action after) {
         command([this, generation = generation_, snapshot = sheet_, after](CalcDocument::Draft &draft) {
-            bool ok = snapshot.needs_draft() ? draft.store(snapshot) : draft.discard();
-            return [this, generation, ok, after] {
+            std::string detail;
+            bool ok = snapshot.needs_draft() ? draft.store(snapshot, nullptr, &detail) : draft.discard();
+            return [this, generation, ok, after, detail] {
                 if (generation != generation_) return;
                 draft_failed_ = !ok;
                 refresh_title();
-                if (!ok) return report(Msg::saved_but_the_recovery_draft());
+                if (!ok) return dialog_->present(Msg::worksheet_published,
+                    std::string(Msg::saved_but_the_recovery_draft()) + "\n" + detail,
+                    Msg::retry_launch, [this, generation, after] {
+                        if (generation == generation_) saved_checkpoint(after);
+                    }, Msg::save_copy_prompt, [this, generation] {
+                        if (generation == generation_) rescue_draft();
+                    });
                 if (after) after();
             };
         });

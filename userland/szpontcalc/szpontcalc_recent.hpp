@@ -28,23 +28,29 @@ struct Recent {
     // Serialize read-modify-publish on a stable sibling, never on the inode
     // replaced by save_sheet. No UI or worksheet parsing under this lock.
     std::string update(Change change = Change::Read, const Target &target = {}, const Target &from = {},
-                       const Repair &repair = {}) {
+                       const Repair &repair = {}, SavePlan *plan = nullptr) {
         const char *home = std::getenv("HOME");
         const char *unavailable = Msg::cannot_access_private_worksheet_history();
         if (!home || *home != '/') return unavailable;
         std::string dir = std::string(home) + "/.szpontcalc";
-        if (mkdir(dir.c_str(), 0700) && errno != EEXIST) return unavailable;
+        if (mkdir(dir.c_str(), 0700) && errno != EEXIST) return failure(errno);
         Descriptor parent(open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
         Target file{dir + "/recent", {}, std::nullopt};
         struct stat st{};
         if (parent.fd < 0 || fstat(parent.fd, &st) || st.st_uid != geteuid() ||
             (st.st_mode & 07777) != 0700 || fversion(parent.fd, &file.parent)) return unavailable;
-        Descriptor lock(openat(parent.fd, "recent.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600));
+        Descriptor lock(openat(parent.fd, "recent.lock", (plan ? 0 : O_CREAT) | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600));
         auto private_file = [&] {
             return S_ISREG(st.st_mode) && st.st_uid == geteuid() && st.st_nlink == 1 && (st.st_mode & 07777) == 0600;
         };
-        if (lock.fd < 0 || fstat(lock.fd, &st) || !private_file()) return unavailable;
-        while (flock(lock.fd, LOCK_EX)) if (errno != EINTR) return unavailable;
+        if (lock.fd < 0) {
+            if (!plan || errno != ENOENT) return failure(errno);
+            auto error = plan->add(parent.fd, file.parent, 0);
+            if (!error.empty()) return error;
+        } else {
+            if (fstat(lock.fd, &st) || !private_file()) return unavailable;
+            while (flock(lock.fd, LOCK_EX)) if (errno != EINTR) return unavailable;
+        }
         file_version_t id{};
         if (szpont_lversion(dir.c_str(), &id) || !same(id, file.parent)) return unavailable;
         entries.clear();
@@ -70,7 +76,7 @@ struct Recent {
             enabled = change == Change::Enable;
             if (!enabled) entries.clear();
         } else if (change == Change::Remember) {
-            if (!valid(target) || !current(target)) return Msg::worksheet_changed_before_history_update();
+            if (!plan && (!valid(target) || !current(target))) return Msg::worksheet_changed_before_history_update();
             bool pinned = false;
             if (from.version && from.path != target.path) {
                 auto old = find(from.path);
@@ -85,6 +91,7 @@ struct Recent {
                 entries.erase(existing);
             }
             entries.insert(entries.begin(), {target, pinned});
+            if (plan && !target.version) entries.front().target.version.emplace();
             if (entries.size() > limit) {
                 auto last = entries.end();
                 do { --last; } while (last->pinned);
@@ -100,6 +107,7 @@ struct Recent {
                 item->pinned = change == Change::Pin;
             }
         }
+        if (plan) return plan->add(parent.fd, file.parent, encode().size());
         return publish(file);
     }
 

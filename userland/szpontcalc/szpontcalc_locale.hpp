@@ -823,8 +823,8 @@ inline constexpr Message file_published_but_sync_could{
     "File published, but sync could not be confirmed.\n",
     "Plik opublikowano, ale nie potwierdzono synchronizacji.\n"};
 inline constexpr Message saved_but_the_recovery_draft{
-    "Saved, but the recovery draft could not be updated. Retry Save.",
-    "Zapisano, ale nie zaktualizowano szkicu odzyskiwania. Ponów zapis."};
+    "Worksheet saved. Retry the recovery checkpoint only.",
+    "Arkusz zapisany. Ponów tylko zapis szkicu odzyskiwania."};
 
 inline constexpr Message insert_row{"Insert row", "Wstaw wiersz"};
 inline constexpr Message apply_edit{"Apply edit", "Zastosuj zmianę"};
@@ -859,8 +859,14 @@ inline constexpr Message file_or_folder_changed_copy{
 inline constexpr Message auto_bom_or_utf_8{"Auto (BOM or UTF-8)", "Automatycznie (BOM lub UTF-8)"};
 inline constexpr Message unknown_encoding{"Unknown encoding", "Nieznane kodowanie"};
 inline constexpr Message no_space_left_free_space{
-    "No space left. Free space or use Save As.",
-    "Brak miejsca. Zwolnij miejsce lub użyj opcji Zapisz jako."};
+    "Not enough free blocks. Free space and retry.",
+    "Za mało wolnych bloków. Zwolnij miejsce i ponów próbę."};
+inline constexpr Message no_inodes{"Not enough free inodes. Remove files and retry.",
+    "Za mało wolnych inode. Usuń pliki i ponów próbę."};
+inline constexpr Message quota_exceeded{"Storage quota exceeded.", "Przekroczono limit miejsca na dysku."};
+inline constexpr Message read_only_volume{"Read-only volume.", "Wolumin tylko do odczytu."};
+inline constexpr Message rescue_copy{"Save an independent copy on another volume", "Zapisz niezależną kopię na innym woluminie"};
+inline constexpr Message rescued{"Copy saved. The original worksheet remains open.", "Zapisano kopię. Oryginalny arkusz pozostaje otwarty."};
 inline constexpr Message permission_denied_or_read_only{
     "Permission denied or read-only file.",
     "Brak uprawnień lub plik tylko do odczytu."};
@@ -874,8 +880,8 @@ inline constexpr Message choose_a_regular_worksheet_file{
     "Choose a regular worksheet file.",
     "Wybierz zwykły plik arkusza."};
 inline constexpr Message published_folder_sync_failed_retry{
-    "Published, folder sync failed. Retry Save.",
-    "Plik opublikowano, ale synchronizacja folderu nie powiodła się. Ponów zapis."};
+    "Published; durability unconfirmed. Retry sync.",
+    "Opublikowano; trwałość niepotwierdzona. Ponów synchronizację."};
 inline constexpr Message file_changed_reopen_it_or{
     "File changed. Reopen it or use Save As.",
     "Plik zmienił się. Otwórz ponownie lub użyj opcji Zapisz jako."};

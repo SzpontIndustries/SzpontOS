@@ -129,11 +129,66 @@ inline bool current(const Target &target) {
 inline std::string failure(int code) {
     switch (code) {
     case ENOSPC: return Msg::no_space_left_free_space();
-    case EACCES: case EPERM: case EROFS: return Msg::permission_denied_or_read_only();
+#ifdef EDQUOT
+    case EDQUOT:
+#else
+    case 122: // Linux EDQUOT, not yet named in SzpontOS libc
+#endif
+        return Msg::quota_exceeded();
+    case EROFS: return Msg::read_only_volume();
+    case EACCES: case EPERM: return Msg::permission_denied_or_read_only();
     case EEXIST: case ENOENT: case EAGAIN: return Msg::file_or_folder_changed_check();
     default: return Msg::worksheet_i_o_failed_error() + std::to_string(code) + ").";
     }
 }
+
+// Charge each new inode separately, rounding each payload on its own volume.
+// Existing names (including a leased archive) are never a source of credit.
+class SavePlan {
+    struct Volume { uint64_t filesystem, blocks{}, nodes{}; };
+    std::vector<Volume> volumes_;
+public:
+    std::string add(int fd, const file_version_t &parent, size_t bytes) {
+        struct statvfs fs{};
+        if (fstatvfs(fd, &fs)) {
+            // Unsupported statistics are advisory; stage and publish still
+            // check every actual allocation, write and sync.
+            if (errno == ENOSYS || errno == ENOTSUP) return {};
+            return failure(errno);
+        }
+        if (fs.f_flag & ST_RDONLY) return failure(EROFS);
+        auto it = std::find_if(volumes_.begin(), volumes_.end(), [&](const Volume &v) {
+            return v.filesystem == parent.filesystem;
+        });
+        if (it == volumes_.end()) {
+            volumes_.push_back({parent.filesystem});
+            it = volumes_.end() - 1;
+        }
+        // Zero totals and all-ones counters denote unknown limits, not a
+        // full filesystem. Check inode and data limits independently.
+        ++it->nodes;
+        auto nodes = fs.f_favail <= fs.f_files ? fs.f_favail : fs.f_ffree;
+        if (fs.f_files && fs.f_files != UINT64_MAX && nodes <= fs.f_files && nodes < it->nodes)
+            return Msg::no_inodes();
+        auto unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
+        if (unit && unit != UINT64_MAX) {
+            auto blocks = bytes / unit + (bytes % unit != 0);
+            if (blocks > UINT64_MAX - it->blocks) return failure(ENOSPC);
+            it->blocks += blocks;
+            if (fs.f_blocks && fs.f_blocks != UINT64_MAX && fs.f_bavail <= fs.f_blocks && fs.f_bavail < it->blocks)
+                return failure(ENOSPC);
+        }
+        return {};
+    }
+
+    std::string add(const Target &file, size_t bytes) {
+        Descriptor dir(open(folder(file.path).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        file_version_t id{};
+        if (dir.fd < 0 || fversion(dir.fd, &id)) return failure(errno);
+        if (!same(id, file.parent)) return failure(EAGAIN);
+        return add(dir.fd, id, bytes);
+    }
+};
 
 // Only plain paths and explicit reinspection lack an approved version.
 inline std::string read_sheet(Target &target, std::string &bytes, size_t limit = max_bytes) {
@@ -226,10 +281,11 @@ struct LinkReview {
 };
 
 using BeforePublish = std::function<std::string(Target, const file_version_t &)>;
+using PlanExtras = std::function<std::string(SavePlan &)>;
 
 inline std::string save_sheet(Target &target, const std::string &bytes, bool &published,
                               Descriptor *draft_lock = nullptr, LinkReview *links = nullptr,
-                              const BeforePublish &preserve = {}) {
+                              const BeforePublish &preserve = {}, const PlanExtras &extras = {}) {
     published = false;
     const auto dir = folder(target.path);
     Descriptor parent(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -237,15 +293,7 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
     if (parent.fd < 0 || fversion(parent.fd, &id)) return failure(errno);
     if (!same(id, target.parent)) return failure(EAGAIN);
     if (!draft_lock) {
-        // The picker snapshot is advisory. Check the opened directory's
-        // volume just before staging, without crediting the old file.
         if (auto conflict = target.conflict()) return conflict;
-        struct statvfs fs{};
-        if (fstatvfs(parent.fd, &fs)) return failure(errno);
-        if (fs.f_flag & ST_RDONLY) return failure(EROFS);
-        auto unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
-        if (unit && fs.f_blocks && fs.f_bavail <= fs.f_blocks &&
-            fs.f_bavail < bytes.size() / unit + (bytes.size() % unit != 0)) return failure(ENOSPC);
     }
     const bool approved = links && links->state == LinkReview::State::Approved;
     if (approved && (!target.version || draft_lock)) return failure(EINVAL);
@@ -272,6 +320,10 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
             return Msg::multiple_hard_links_use_save();
         }
     }
+    SavePlan plan;
+    auto problem = plan.add(parent.fd, id, bytes.size());
+    if (problem.empty() && extras) problem = extras(plan);
+    if (!problem.empty()) return problem;
     unsigned long nonce;
     if (getentropy(&nonce, sizeof(nonce))) return failure(errno);
     const auto leaf = ".szpontcalc-" + std::to_string(nonce);
@@ -316,7 +368,7 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
         auto problem = preserve(target, staged);
         if (!problem.empty()) {
             publish(nullptr, nullptr);
-            return Msg::version_history() + problem;
+            return problem;
         }
     }
     if (!error) error = publish(target.path.c_str(), target.version ? &*target.version : nullptr);

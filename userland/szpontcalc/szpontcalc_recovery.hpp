@@ -281,13 +281,14 @@ class Draft {
 
     static bool directory(std::string &path, file_version_t &id) {
         auto home = std::getenv("HOME");
-        if (!home || *home != '/') return false;
+        if (!home || *home != '/') { errno = EACCES; return false; }
         path = std::string(home) + "/.szpontcalc-recovery";
         if (mkdir(path.c_str(), 0700) && errno != EEXIST) return false;
         Descriptor dir(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         struct stat st{};
-        return dir.fd >= 0 && !fstat(dir.fd, &st) && st.st_uid == geteuid() &&
-               (st.st_mode & 07777) == 0700 && !fversion(dir.fd, &id);
+        if (dir.fd < 0 || fstat(dir.fd, &st)) return false;
+        if (st.st_uid != geteuid() || (st.st_mode & 07777) != 0700) { errno = EACCES; return false; }
+        return !fversion(dir.fd, &id);
     }
 
 public:
@@ -361,12 +362,27 @@ public:
                leaf.find_first_not_of("0123456789", 6) == leaf.npos;
     }
 
-    bool store(const Snapshot &snapshot, bool *installed = nullptr) {
+    std::string plan_store(SavePlan &plan, const Snapshot &snapshot) const {
+        if (!snapshot.needs_draft()) return {};
+        std::string path;
+        file_version_t id{};
+        if (!directory(path, id)) return failure(errno ? errno : EACCES);
+        if (file_.version && !same(id, file_.parent)) return failure(EAGAIN);
+        auto bytes = snapshot.encode();
+        if (bytes.empty()) return failure(EFBIG);
+        if (bytes == unsynced_) return {};
+        return plan.add(Target{path + "/draft", id, std::nullopt}, bytes.size());
+    }
+
+    bool store(const Snapshot &snapshot, bool *installed = nullptr, std::string *detail = nullptr) {
         if (installed) *installed = false;
         if (!finish_removal()) return false;
         std::string path;
         file_version_t id{};
-        if (!directory(path, id)) return false;
+        if (!directory(path, id)) {
+            if (detail) *detail = failure(errno ? errno : EACCES);
+            return false;
+        }
         if (!file_.version) {
             unsigned long nonce;
             if (getentropy(&nonce, sizeof(nonce))) return false;
@@ -378,12 +394,16 @@ public:
         // sync without needing space for a second copy of the same snapshot.
         if (bytes == unsynced_) {
             if (installed) *installed = true;
-            if (!confirm_sync(file_).empty()) return false;
+            auto error = confirm_sync(file_);
+            if (detail) *detail = error;
+            if (!error.empty()) return false;
             unsynced_.clear();
             return true;
         }
         bool published;
-        bool ok = save_sheet(file_, bytes, published, &lease_).empty();
+        auto error = save_sheet(file_, bytes, published, &lease_);
+        if (detail) *detail = error;
+        bool ok = error.empty();
         if (installed) *installed = published;
         if (ok) unsynced_.clear();
         else if (published) unsynced_ = std::move(bytes);

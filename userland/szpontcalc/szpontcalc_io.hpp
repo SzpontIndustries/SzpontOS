@@ -5,6 +5,7 @@
 
 #include "szpontcalc_relocation.hpp"
 #include "szpontcalc_versions.hpp"
+#include "szpontcalc_recent.hpp"
 #include "szpontcalc_text_transfer.hpp"
 #include <deque>
 #include <functional>
@@ -24,24 +25,49 @@ inline std::string check_picked_target(const Target &target) {
     return {};
 }
 
+inline std::string plan_account(SavePlan &plan, Draft &draft, Snapshot &next, const Target &target,
+                                const Target &from, bool recreating = false) {
+    Recent recent;
+    auto error = recent.update(Recent::Change::Remember, target, from, {}, &plan);
+    if (!error.empty()) return error;
+    next.target = target;
+    next.base = next.expressions();
+    next.pending_sync = false;
+    next.conflict = BindingConflict::None;
+    next.history.published(next.history.position(), true);
+    if (recreating) next.review.reset();
+    else {
+        if (next.edited) next.input.clear();
+        next.edited = false;
+        next.row_input.reset();
+    }
+    return draft.plan_store(plan, next);
+}
+
 template<class Sheet>
-std::string save_document(Target &target, const std::string &image, bool &published, LinkReview *links) {
+std::string save_document(Target &target, const std::string &image, bool &published, LinkReview *links,
+                          Draft &draft, Snapshot next, const Target &from) {
     Versions archive;
     return save_sheet(target, image, published, nullptr, links,
-        [&](Target old, const file_version_t &next) {
-            if (!old.version) return std::string{};
+        [&](Target, const file_version_t &id) { return archive.store(id); },
+        [&](SavePlan &plan) {
+            auto old = target;
+            auto error = plan_account(plan, draft, next, target, from);
+            if (!error.empty() || !old.version) return error;
             std::string bytes;
-            auto error = read_sheet(old, bytes);
+            error = read_sheet(old, bytes);
             if (!error.empty()) return error;
             Sheet verified;
             size_t corrected = 0;
             error = verified.parse(bytes, corrected);
             if (!error.empty()) return error;
-            return archive.add(old, next, std::move(bytes));
+            error = archive.plan_add(plan, old, std::move(bytes));
+            return error.empty() ? error : Msg::version_history() + error;
         });
 }
 
-inline std::string recreate_document(Target &target, const std::string &image, bool &published) {
+inline std::string recreate_document(Target &target, const std::string &image, bool &published,
+                                     Draft &draft, Snapshot next) {
     auto state = observe(target.path);
     if (state.conflict(target) != BindingConflict::Missing) return failure(EAGAIN);
     const auto original = *target.version;
@@ -50,7 +76,11 @@ inline std::string recreate_document(Target &target, const std::string &image, b
     Versions archive;
     Target vacant{target.path, state.parent, std::nullopt};
     auto error = save_sheet(vacant, image, published, nullptr, nullptr,
-        [&](const Target &, const file_version_t &next) { return archive.inherit(original, next); });
+        [&](const Target &, const file_version_t &id) { return archive.store(id); },
+        [&](SavePlan &plan) {
+            auto issue = plan_account(plan, draft, next, vacant, target, true);
+            return issue.empty() ? archive.plan_inherit(plan, original) : issue;
+        });
     if (published) target = std::move(vacant);
     return error;
 }
@@ -231,10 +261,11 @@ public:
     void submit(Work work) { enqueue({std::move(work), false}); }
 
     void checkpoint(uint64_t generation, Snapshot snapshot,
-                    std::function<void(uint64_t, bool)> done) {
+                    std::function<void(uint64_t, bool, const std::string &)> done) {
         enqueue({[generation, snapshot = std::move(snapshot), done = std::move(done)](Draft &draft) {
-            bool ok = snapshot.needs_draft() ? draft.store(snapshot) : draft.discard();
-            return [generation, ok, done] { done(generation, ok); };
+            std::string detail;
+            bool ok = snapshot.needs_draft() ? draft.store(snapshot, nullptr, &detail) : draft.discard();
+            return [generation, ok, done, detail] { done(generation, ok, detail); };
         }, true});
     }
 

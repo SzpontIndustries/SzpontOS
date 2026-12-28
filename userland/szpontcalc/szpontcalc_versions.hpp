@@ -32,32 +32,47 @@ public:
         return {};
     }
 
-    std::string add(const Target &source, const file_version_t &next, std::string bytes) {
+    std::string plan_add(SavePlan &plan, const Target &source, std::string bytes) {
         auto error = load();
         if (!error.empty()) return error;
         if (!current(source)) return failure(EAGAIN);
-        entries_.insert(entries_.begin(), {*source.version, next, static_cast<size_t>(std::time(nullptr)),
+        entries_.insert(entries_.begin(), {*source.version, {}, static_cast<size_t>(std::time(nullptr)),
                                            std::move(bytes)});
-        return store();
+        return prepare(plan);
     }
 
     // The deleted head's original bytes are unavailable. Fork its last
     // verified predecessor without claiming reconstructed rows were on disk.
-    std::string inherit(const file_version_t &head, const file_version_t &next) {
+    std::string plan_inherit(SavePlan &plan, const file_version_t &head) {
         auto error = load();
         if (!error.empty()) return error;
         for (const auto &entry : entries_) {
             if (!same(entry.after, head)) continue;
             auto branch = entry;
-            branch.after = next;
             entries_.insert(entries_.begin(), std::move(branch));
-            return store();
+            return prepare(plan);
         }
         return {};
     }
 
+    std::string store(const file_version_t &next) {
+        if (!prepared_) return {};
+        entries_.front().after = next;
+        bool published;
+        auto error = save_sheet(file_, encode(), published, &lease_);
+        return error.empty() ? error : Msg::version_history() + error;
+    }
+
 private:
-    std::string store() {
+    bool prepared_{};
+    std::string prepare(SavePlan &plan) {
+        prepared_ = true;
+        // The new inode's identity occupies four fixed-width fields. The
+        // retained bytes and bounded older lineage share one staging file.
+        return plan.add(file_, encode().size());
+    }
+
+    std::string encode() const {
         std::string data = "SZCV0001";
         auto put = [&](size_t n) { data.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         auto identity = [&](const file_version_t &id) {
@@ -74,8 +89,7 @@ private:
             data += entry.bytes;
         }
         put(HistoryCodec::checksum(data));
-        bool published;
-        return save_sheet(file_, data, published, &lease_);
+        return data;
     }
 
     static constexpr size_t budget = 8 * max_bytes, limit = 48;

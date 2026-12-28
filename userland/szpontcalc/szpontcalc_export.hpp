@@ -86,15 +86,7 @@ class ExportJournal {
         }
     };
 
-public:
-    bool store(const ExportData &image, const Target &staged = {}, file_version_t previous = {}, bool published = false) {
-        std::string dir;
-        file_version_t parent{};
-        if (!lease_.finish_removal() || !Draft::directory(dir, parent)) return false;
-        auto &file = lease_.file_;
-        auto path = dir + "/export-" + std::to_string(image.id);
-        if (!file.version) file = {path, parent, std::nullopt};
-        else if (file.path != path || !same(file.parent, parent)) return false;
+    static std::string encode(const ExportData &image, const Target &staged, file_version_t previous, bool published) {
         std::string data = "SZEXP001";
         auto put = [&](size_t n) { data.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         auto version = [&](file_version_t v) { put(v.filesystem); put(v.inode); put(v.generation); put(v.changes); };
@@ -107,8 +99,39 @@ public:
         target(image.source); target(staged); version(previous); put(published);
         data += image.bytes;
         put(HistoryCodec::checksum(data));
+        return data;
+    }
+
+public:
+    std::string plan_intent(SavePlan &plan, const ExportData &image, const Target &dest) const {
+        return plan.add(lease_.file_, encode(image, dest, {}, false).size());
+    }
+
+    bool store(const ExportData &image, const Target &staged = {}, file_version_t previous = {}, bool published = false,
+               std::string *detail = nullptr) {
+        std::string dir;
+        file_version_t parent{};
+        if (!lease_.finish_removal() || !Draft::directory(dir, parent)) {
+            if (detail) *detail = failure(errno ? errno : EACCES);
+            return false;
+        }
+        auto &file = lease_.file_;
+        auto path = dir + "/export-" + std::to_string(image.id);
+        if (!file.version) file = {path, parent, std::nullopt};
+        else if (file.path != path || !same(file.parent, parent)) return false;
+        auto data = encode(image, staged, previous, published);
+        if (data.size() > limit) return false;
+        if (data == lease_.unsynced_) {
+            auto error = confirm_sync(file);
+            if (detail) *detail = error;
+            if (error.empty()) lease_.unsynced_.clear();
+            return error.empty();
+        }
         bool installed;
-        return data.size() <= limit && save_sheet(file, data, installed, &lease_.lease_).empty();
+        auto error = save_sheet(file, data, installed, &lease_.lease_);
+        if (detail) *detail = error;
+        if (installed) lease_.unsynced_ = error.empty() ? std::string{} : std::move(data);
+        return error.empty();
     }
 
     bool recover(ExportData &image, Target &sync) {
