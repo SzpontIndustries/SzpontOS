@@ -191,6 +191,11 @@ struct Snapshot {
     }
 };
 
+inline bool same_binding(const Target &a, const Target &b) {
+    return a.path == b.path && a.version && b.version && same(a.parent, b.parent) &&
+           same(*a.version, *b.version) && a.version->changes == b.version->changes;
+}
+
 class Draft {
     Target file_{};
     Descriptor lease_{-1};
@@ -236,7 +241,7 @@ public:
         return true;
     }
 
-    bool acquire(const Target &file, Snapshot &snapshot) {
+    bool acquire(const Target &file, Snapshot &snapshot, std::string *raw = nullptr) {
         if (!file.version) return false;
         Descriptor lock(open(file.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
         struct stat st{};
@@ -249,7 +254,37 @@ public:
             !read_sheet(checked, bytes, max_snapshot_bytes).empty() || !snapshot.decode(bytes)) return false;
         file_ = file;
         std::swap(lock.fd, lease_.fd);
+        if (raw) *raw = std::move(bytes);
         return true;
+    }
+
+    // All supported snapshot formats share this prefix. Replace only the
+    // location fields, leaving even the serialized undo history byte-for-byte.
+    bool rebind(std::string bytes, const Target &from, const Target &to) {
+        constexpr size_t start = 8 + sizeof(size_t); // magic and flags
+        constexpr size_t fields = 9 * sizeof(size_t); // path length and two versions
+        std::string location;
+        auto put = [&](size_t n) { location.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
+        auto version = [&](const file_version_t &v) {
+            put(v.filesystem); put(v.inode); put(v.generation); put(v.changes);
+        };
+        put(to.path.size());
+        location += to.path;
+        version(to.parent);
+        version(*to.version);
+        bytes.replace(start, fields + from.path.size(), location);
+        if (bytes.size() > max_snapshot_bytes) return false;
+        bool published;
+        return save_sheet(file_, bytes, published, &lease_).empty();
+    }
+
+    static bool owns_path(const Target &file) {
+        std::string dir;
+        file_version_t id{};
+        if (!directory(dir, id) || !same(id, file.parent) || folder(file.path) != dir) return false;
+        auto leaf = file.path.substr(dir.size() + 1);
+        return leaf.size() > 6 && !leaf.compare(0, 6, "draft-") &&
+               leaf.find_first_not_of("0123456789", 6) == leaf.npos;
     }
 
     bool store(const Snapshot &snapshot, bool *installed = nullptr) {

@@ -6,7 +6,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include "szpontcalc_io.hpp"
-#include "szpontcalc_recent.hpp"
+#include "szpontcalc_relocation_journal.hpp"
 #include "szpontcalc_import.hpp"
 #include "DocumentLaunch.hpp"
 #include <cerrno>
@@ -308,6 +308,9 @@ class Calculator final : public Widget {
     using Recent = CalcDocument::Recent;
     std::optional<Recent> recent_;
     std::optional<CalcDocument::Target> recent_source_;
+    std::vector<std::string> project_roots_;
+    std::optional<CalcDocument::ProjectPlan> project_;
+    std::vector<std::string> draft_paths_;
     // A comparison alone does not accept the disk version at a new path.
     CalcDocument::Target pending_move_{};
     bool recent_failed_{};
@@ -373,7 +376,7 @@ public:
         tools_[9]->on_click.connect([this] { versions(); });
         review_->on_selected.connect([this](int row) {
             if (review_->transfer) transfer_heading();
-            if (recent_ && !recent_source_) recent_buttons(row);
+            if (recent_ && !recent_source_ && project_roots_.empty()) recent_buttons(row);
         });
         for (auto label : {"Edit", "Insert", "Delete", "Up", "Down", "Undo", "Redo"}) {
             row_tools_.push_back(std::make_shared<Button>(label));
@@ -826,6 +829,9 @@ private:
         version_index_.reset();
         recent_.reset();
         recent_source_.reset();
+        project_roots_.clear();
+        project_.reset();
+        draft_paths_.clear();
         review_->set_multiple(false);
         review_->transfer.reset();
         review_->clipboard = false;
@@ -931,9 +937,105 @@ private:
         }, true);
     }
 
+    void project_roots(std::string path) {
+        if (!CalcDocument::plain_path(path) || CalcDocument::folder(path) == "/")
+            return dialog_->present("No project folder", "Select a worksheet inside a project folder.", "OK", {});
+        project_.reset();
+        project_roots_.clear();
+        std::vector<ListEntry> rows;
+        for (auto root = CalcDocument::folder(path); root != "/"; root = CalcDocument::folder(root)) {
+            project_roots_.push_back(root);
+            rows.push_back({root, "Keep relative path: " + path.substr(root.size() + 1), {}});
+        }
+        show_review(std::move(rows), "Select the former project folder", "New folder…", "", "");
+        actions_[1]->set_enabled(false);
+        actions_[2]->set_enabled(false);
+    }
+
+    void choose_project(size_t row) {
+        if (row >= project_roots_.size()) return;
+        picker_ = std::make_shared<FilePicker>("Select the moved project folder", false, "", window());
+        picker_->choose_directory().connect([this, root = project_roots_[row]](const std::string &path, file_version_t approved) {
+            if (project_roots_.empty()) return;
+            command([this, root, path, approved](CalcDocument::Draft &) -> Action {
+                Recent list;
+                auto error = list.update();
+                if (list.pending.version) error = "Resume the pending repair in Recent first.";
+                if (!error.empty()) return [this, error] { dialog_->present("Project repair", error, "OK", {}); };
+                CalcDocument::ProjectPlan plan;
+                plan.build(list, root, path, approved);
+                return [this, plan = std::move(plan)]() mutable {
+                    if (plan.moves.empty()) return dialog_->present("Project repair",
+                        "No matching entries or the chosen folder changed. Choose again.", "OK", {});
+                    project_ = std::move(plan);
+                    project_preview(0);
+                };
+            });
+        });
+        picker_->show();
+    }
+
+    void project_preview(int row) {
+        using CalcDocument::MoveState;
+        std::vector<ListEntry> rows;
+        size_t selected = 0;
+        for (const auto &move : project_->moves) {
+            std::string label = move.selected ? "[x] " : move.eligible() ? "[ ] " : "— ";
+            label += move.draft.version ? "Draft" : move.pinned ? "Pinned" : "Recent";
+            switch (move.state) {
+            case MoveState::Ready: label += " · Same file"; break;
+            case MoveState::Changed: label += " · Changed, keep old base"; break;
+            case MoveState::Unavailable: label += " · Unavailable"; break;
+            case MoveState::Ambiguous: label += " · Ambiguous link"; break;
+            case MoveState::Foreign: label += " · Different file"; break;
+            case MoveState::Occupied: label += " · Already in Recent"; break;
+            case MoveState::Damaged: label += " · Damaged undo history"; break;
+            }
+            if (!move.detail.empty()) label += " · " + move.detail;
+            rows.push_back({label + " · " + move.from.path, "→ " + move.to.path, {}});
+            selected += move.selected;
+        }
+        auto heading = "Repair bindings · " + std::to_string(selected) + " selected";
+        if (project_->skipped) heading += " · " + std::to_string(project_->skipped) + " not scanned";
+        show_review(std::move(rows), heading, "Apply", "Toggle", "Folders…");
+        review_->set_selected(row);
+        actions_[0]->set_enabled(selected != 0);
+    }
+
+    void repair_project(std::vector<CalcDocument::ProjectMove> selected = {}) {
+        command([this, selected = std::move(selected)](CalcDocument::Draft &) mutable {
+            auto result = CalcDocument::ProjectRepair::run(std::move(selected));
+            return [this, result] {
+                end_review();
+                auto message = result.error.empty() ? std::to_string(result.repaired) + " bindings repaired · " +
+                    std::to_string(result.skipped) + " stale or conflicting entries skipped." : result.error;
+                if (result.pending) message += "\nUse Recent → Resume project repair.";
+                dialog_->present("Project repair", message, "OK", {});
+            };
+        });
+    }
+
+    void project_action(int index) {
+        auto row = static_cast<size_t>(review_->selected());
+        if (!project_) return choose_project(row);
+        if (index == 2) return project_roots(project_->moves.front().from.path);
+        if (index == 1) {
+            if (row >= project_->moves.size()) return;
+            auto &move = project_->moves[row];
+            if (!move.eligible()) return dialog_->present("Cannot repair this binding",
+                "Choose a unique, readable original file. No existing binding will be replaced.", "OK", {});
+            move.selected = !move.selected;
+            return project_preview(row);
+        }
+        std::vector<CalcDocument::ProjectMove> selected;
+        for (const auto &move : project_->moves) if (move.selected) selected.push_back(move);
+        if (!selected.empty()) repair_project(std::move(selected));
+    }
+
     void recent_buttons(int row) {
         bool file = row >= 0 && static_cast<size_t>(row) < recent_->entries.size();
-        actions_[0]->set_text(file ? "Open" : recent_->enabled ? "Disable…" : "Enable");
+        actions_[0]->set_text(file ? "Open" : row > static_cast<int>(recent_->entries.size()) ? "Resume" :
+                             recent_->enabled ? "Disable…" : "Enable");
         actions_[1]->set_enabled(file);
         actions_[2]->set_enabled(file);
     }
@@ -958,6 +1060,7 @@ private:
             }
             rows.push_back({list.enabled ? "Disable worksheet history…" : "Enable worksheet history",
                             list.enabled ? "Clear all recent paths, including pins" : "Remember opened and saved worksheets", {}});
+            if (list.pending.version) rows.push_back({"Resume project repair", "Recheck and finish selected bindings", {}});
             return [this, list = std::move(list), files = std::move(files), rows = std::move(rows)]() mutable {
                 recent_failed_ = false;
                 refresh_title();
@@ -965,7 +1068,9 @@ private:
                 recent_ = std::move(list);
                 locations_ = std::move(files);
                 show_review(std::move(rows), "Recent worksheets", "Open", "Locate…", "Manage…");
-                recent_buttons(0);
+                int row = recent_->pending.version ? static_cast<int>(recent_->entries.size() + 1) : 0;
+                review_->set_selected(row);
+                recent_buttons(row);
             };
         });
     }
@@ -983,10 +1088,11 @@ private:
         using Change = Recent::Change;
         auto row = static_cast<size_t>(review_->selected());
         if (recent_source_) {
-            if (index == 2) return recent();
+            if (index == 2) return project_roots(recent_source_->path);
             if (index == 1 || row >= locations_.size()) return choose_location();
             return reopen(locations_[row], *recent_source_);
         }
+        if (!index && recent_->pending.version && row == recent_->entries.size() + 1) return repair_project();
         if (row == recent_->entries.size()) {
             if (index) return;
             if (!recent_->enabled) return recent(Change::Enable);
@@ -1012,7 +1118,7 @@ private:
                     rows.push_back({match.path, match.version->changes == source.version->changes ?
                         "Same file" : "Same file · contents changed", {}});
                 rows.push_back({found.status, "Previous path: " + source.path, {}});
-                show_review(std::move(rows), "Locate recent worksheet", "Relink…", "Browse…", "Recent");
+                show_review(std::move(rows), "Locate recent worksheet", "Relink…", "Browse…", "Project…");
                 actions_[0]->set_enabled(!locations_.empty());
             };
         });
@@ -1023,9 +1129,14 @@ private:
     }
 
     Action scan_drafts(bool startup) {
+        Recent registry;
+        if (startup && registry.update().empty() && registry.pending.version)
+            return [this] { dialog_->present("Interrupted project repair", "Resume the selected bindings? Drafts remain available from Drafts.",
+                "Resume", [this] { repair_project(); }, "Drafts", [this] { drafts(false); }); };
         std::vector<CalcDocument::Target> files;
         if (!CalcDocument::Draft::scan(files)) return [this] { report("Cannot access private drafts folder."); };
         std::vector<CalcDocument::Target> candidates;
+        std::vector<std::string> paths;
         std::vector<ListEntry> entries;
         for (auto &file : files) {
             CalcDocument::Draft probe;
@@ -1046,14 +1157,16 @@ private:
             if (detail.size() > 128) detail.resize(Utf8::previous(detail, 128));
             entries.push_back({label, detail, {}});
             candidates.push_back(std::move(file));
+            paths.push_back(snapshot.target.path);
         }
-        return [this, startup, candidates = std::move(candidates), entries = std::move(entries)]() mutable {
+        return [this, startup, paths = std::move(paths), candidates = std::move(candidates), entries = std::move(entries)]() mutable {
             if (entries.empty()) {
                 if (!startup) report("No available drafts.");
                 return;
             }
             candidates_ = std::move(candidates);
-            show_review(std::move(entries), "Recover worksheets", "Restore", "Save copy…", "Discard…");
+            draft_paths_ = std::move(paths);
+            show_review(std::move(entries), "Recover worksheets", "Restore", "Save copy…", "Manage…");
         };
     }
 
@@ -1730,6 +1843,7 @@ private:
     void review_action(int index) {
         if (busy()) return;
         if (index == 3) return end_review();
+        if (!project_roots_.empty()) return project_action(index);
         if (!versions_.empty()) return version_action(index);
         if (recent_) return recent_action(index);
         if (batch_) return sheet_action(index);
@@ -1769,7 +1883,8 @@ private:
             if (selected < 0 || static_cast<size_t>(selected) >= candidates_.size()) return;
             auto file = candidates_[selected];
             if (index == 2) {
-                dialog_->present("Discard selected draft?", "This permanently removes this recovery snapshot.",
+                dialog_->present("Manage draft", "Repair project bindings or permanently discard this snapshot?",
+                                 "Project…", [this, selected] { project_roots(draft_paths_[selected]); },
                                  "Discard", [this, file] {
                     end_review();
                     command([this, file](CalcDocument::Draft &) -> Action {

@@ -17,6 +17,8 @@ struct Recent {
     static constexpr size_t limit = 24;
     std::vector<Entry> entries;
     bool enabled = true;
+    Target pending{};
+    using Repair = std::function<std::string(Recent &, Target &, int)>;
 
     static bool remember(const Target &target, const Target &from = {}) {
         Recent latest;
@@ -25,7 +27,8 @@ struct Recent {
 
     // Serialize read-modify-publish on a stable sibling, never on the inode
     // replaced by save_sheet. No UI or worksheet parsing under this lock.
-    std::string update(Change change = Change::Read, const Target &target = {}, const Target &from = {}) {
+    std::string update(Change change = Change::Read, const Target &target = {}, const Target &from = {},
+                       const Repair &repair = {}) {
         const char *home = std::getenv("HOME");
         const char *unavailable = "Cannot access private worksheet history.";
         if (!home || *home != '/') return unavailable;
@@ -54,6 +57,14 @@ struct Recent {
             if (!decode(bytes)) return "Invalid worksheet history. Registry left untouched.";
         } else if (errno != ENOENT) return unavailable;
 
+        pending = {dir + "/relocation", file.parent, std::nullopt};
+        if (!szpont_lversion(pending.path.c_str(), &id)) {
+            if (lstat(pending.path.c_str(), &st) || !private_file()) return "Unsafe project journal.";
+            pending.version = id;
+        } else if (errno != ENOENT) return unavailable;
+        if (repair) return repair(*this, file, parent.fd);
+        if (pending.version && change != Change::Read)
+            return "Finish the pending project repair before changing worksheet history.";
         if (change == Change::Read || (!enabled && change != Change::Enable)) return {};
         if (change == Change::Disable || change == Change::Enable) {
             enabled = change == Change::Enable;
@@ -89,6 +100,10 @@ struct Recent {
                 item->pinned = change == Change::Pin;
             }
         }
+        return publish(file);
+    }
+
+    std::string publish(Target &file) const {
         bool published = false;
         Descriptor staged(-1);
         return save_sheet(file, encode(), published, &staged);
