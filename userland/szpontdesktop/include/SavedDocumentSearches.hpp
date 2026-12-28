@@ -45,7 +45,11 @@ public:
         }
     };
 
-    enum class Edit { Create, Update, Rename, Remove };
+    enum class Edit { Create, Update, Rename, Remove, Import, Restore };
+    struct Revision { Edit action; Entry entry; };
+    using History = std::vector<Revision>;
+    static constexpr size_t history_limit = 64;
+    const History &history() const { return history_; }
     using Save = SzpontUI::ProfileSave;
     using List = std::vector<Entry>;
     static constexpr size_t limit = 32;
@@ -65,6 +69,7 @@ public:
     }
 
     Save edit(Edit action, int index, Entry value) {
+        if (action == Edit::Import || action == Edit::Restore) return Save::Failed;
         if ((action == Edit::Rename || action == Edit::Remove) &&
             (index < 0 || size_t(index) >= entries_.size())) return Save::Conflict;
         unsigned long revision{};
@@ -108,7 +113,6 @@ public:
             if (result != Save::Saved) return result;
             intent.action = uint64_t(action);
             intent.revision = revision;
-            intent.data = encode(next);
             return Save::Saved;
         };
         auto result = transact(false, plan);
@@ -117,33 +121,61 @@ public:
         if (unresolved_ && !intent_ && loaded_parent_.filesystem) {
             List next = entries_;
             Journal::Intent fallback{loaded_parent_, loaded_version_, 0, 0, {}};
-            if (plan(next, fallback) == Save::Saved) intent_ = std::move(fallback);
+            if (plan(next, fallback) == Save::Saved) {
+                fallback.data = replacement(entries_, next, action);
+                intent_ = std::move(fallback);
+            }
         }
         return result;
     }
 
-    Save import_selected(List batch, file_version_t preview) {
+    Save import_selected(List batch, file_version_t preview, std::vector<unsigned long> replace = {},
+                         bool restoring = false) {
         if (temporary_ || pending() || batch.empty()) return Save::Failed;
         return transact(false, [&](List &next, SearchProfileJournal::Intent &plan) {
-            if (batch.size() > limit - next.size()) return Save::Failed;
+            if (batch.size() > limit || (!replace.empty() && replace.size() != batch.size())) return Save::Failed;
             auto roots = DocumentSearch::account_roots();
-            for (auto &e : batch) {
+            for (size_t i = 0; i < batch.size(); ++i) {
+                auto &e = batch[i];
+                if (restoring) {
+                    auto old = std::find_if(history_.begin(), history_.end(), [&](const Revision &r) {
+                        return r.entry.revision == e.revision;
+                    });
+                    if (old == history_.end()) return Save::Conflict;
+                    // Only the name and an explicitly remapped folder are editable.
+                    auto original = old->entry;
+                    original.name = e.name;
+                    if (!original.location.empty()) {
+                        if (e.location.empty()) return Save::Failed;
+                        original.location = e.location;
+                        original.directory = e.directory;
+                    }
+                    e = std::move(original);
+                }
+                auto expected = replace.empty() ? 0 : replace[i];
+                if (expected) {
+                    auto found = std::find_if(next.begin(), next.end(), [&](const Entry &active) {
+                        return active.revision == expected && search_key(active.name) == search_key(e.name);
+                    });
+                    if (found == next.end()) return Save::Conflict;
+                    next.erase(found);
+                }
                 if (duplicate(next, e.name)) return Save::Conflict;
+                if (next.size() >= limit) return Save::Failed;
                 if (!e.valid() || !e.location_current() ||
                     (!e.location.empty() && !roots.includes(e.scope, e.location)) ||
                     getentropy(&e.revision, sizeof(e.revision)) || !e.revision) return Save::Failed;
                 next.push_back(std::move(e));
             }
-            // A batch is a single append-only Create intent, including on replay.
-            plan.action = uint64_t(Edit::Create);
+            plan.action = uint64_t(restoring ? Edit::Restore : Edit::Import);
             plan.revision = next.back().revision;
-            plan.data = encode(next);
             return Save::Saved;
         }, &preview);
     }
 
 private:
     List entries_;
+    History history_;
     using Journal = SearchProfileJournal;
     std::optional<Journal::Intent> intent_;
     file_version_t loaded_parent_{}, loaded_version_{};
@@ -188,7 +220,7 @@ public:
     static bool load(int fd, std::string &data) {
         struct stat st{};
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
-            (st.st_mode & 0077) || st.st_size < 3 || st.st_size > 40960) return false;
+            (st.st_mode & 0077) || st.st_size < 3 || st.st_size > off_t(Journal::max_bytes)) return false;
         data.resize(st.st_size);
         return Journal::read_bytes(fd, data.data(), data.size());
     }
@@ -228,6 +260,38 @@ public:
     }
 
 private:
+    // The v2 envelope keeps the v1 catalog codec. Each historical row is
+    // independent: multiple revisions can legitimately share a name.
+    std::string replacement(const List &before, const List &after, Edit action) const {
+        std::string data = "v2\n" + encode(after) + "history\n";
+        size_t count = 0;
+        auto append = [&](Edit reason, const Entry &e) {
+            if (count++ < history_limit)
+                data += std::to_string(unsigned(reason)) + '\t' + encode({e}).substr(3);
+        };
+        for (const auto &e : before)
+            if (std::none_of(after.begin(), after.end(), [&](const Entry &n) { return n.revision == e.revision; }))
+                append(action, e);
+        for (const auto &r : history_) append(r.action, r.entry);
+        return data;
+    }
+
+    static bool decode_profile(const std::string &data, List &active, History &history) {
+        if (data.compare(0, 3, "v2\n")) return decode(data, active);
+        auto split = data.find("\nhistory\n", 3);
+        if (split == data.npos || !decode(data.substr(3, split - 2), active)) return false;
+        for (size_t pos = split + 9; pos < data.size();) {
+            auto end = data.find('\n', pos);
+            List row;
+            if (history.size() >= history_limit || end == data.npos || end < pos + 3 ||
+                data[pos] < '1' || data[pos] > '5' || data[pos + 1] != '\t' ||
+                !decode("v1\n" + data.substr(pos + 2, end - pos - 1), row) || row.size() != 1) return false;
+            history.push_back({Edit(data[pos] - '0'), std::move(row.front())});
+            pos = end + 1;
+        }
+        return true;
+    }
+
     Save transact(bool discard, const std::function<Save(List &, Journal::Intent &)> &edit,
                   const file_version_t *preview = nullptr) {
         using namespace SzpontUI;
@@ -249,11 +313,13 @@ private:
         bool present = state == ProfileRead::Loaded;
         std::string data;
         List snapshot;
+        History previous;
         auto read = file.snapshot([&](int fd, const std::string &name) {
-            return name == path && !fversion(fd, &current) && load(fd, data) && decode(data, snapshot);
+            return name == path && !fversion(fd, &current) && load(fd, data) && decode_profile(data, snapshot, previous);
         });
         if (read != ProfileRead::Loaded && read != ProfileRead::Missing) return Save::Indeterminate;
-        // An import may only append to the exact catalog reviewed by the user.
+        history_ = std::move(previous);
+        // Import and restore require the exact catalog reviewed by the user.
         // Leave another session's pending publication to normal recovery.
         if (preview && (present || !Journal::same(*preview, current))) {
             entries_ = std::move(snapshot);
@@ -295,6 +361,7 @@ private:
                 unresolved_ = false;
                 return result;
             }
+            prepared.data = replacement(snapshot, next, Edit(prepared.action));
             intent_ = std::move(prepared);
         }
         entries_ = std::move(snapshot);
@@ -305,7 +372,8 @@ private:
             const auto &plan = *intent_;
             if (!Journal::same(current, plan.base)) return Save::Conflict;
             List next;
-            if (!decode(plan.data, next) || (plan.action != uint64_t(Edit::Remove) &&
+            History next_history;
+            if (!decode_profile(plan.data, next, next_history) || (plan.action != uint64_t(Edit::Remove) &&
                 (next.empty() || next.back().revision != plan.revision))) return Save::Indeterminate;
             if (plan.action == uint64_t(Edit::Create) && next.size() <= entries_.size()) return Save::Indeterminate;
             if (!present) {
@@ -318,6 +386,17 @@ private:
                 return fwrite(plan.data.data(), plan.data.size(), 1, out) == 1;
             }, [&](const std::string &name, int) {
                 if (name != path || !stable() || !journal.present()) return false;
+                if (plan.action == uint64_t(Edit::Import) || plan.action == uint64_t(Edit::Restore)) {
+                    auto roots = DocumentSearch::account_roots();
+                    for (const auto &e : next) {
+                        if (std::any_of(entries_.begin(), entries_.end(), [&](const Entry &old) {
+                            return old.revision == e.revision;
+                        })) continue;
+                        if (!e.location_current() || (!e.location.empty() && !roots.includes(e.scope, e.location)))
+                            return false;
+                    }
+                    return true;
+                }
                 if (plan.action == uint64_t(Edit::Create)) {
                     auto first = next.begin() + entries_.size();
                     if (!std::all_of(first, next.end(), [](const Entry &e) { return e.location_current(); })) return false;
@@ -337,6 +416,7 @@ private:
             });
             if (result == Save::Saved || result == Save::PublishedUnsynced) {
                 entries_ = std::move(next);
+                history_ = std::move(next_history);
                 loaded_version_ = current;
             }
             if (result != Save::Saved) return result;

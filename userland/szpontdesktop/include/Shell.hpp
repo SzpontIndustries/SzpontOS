@@ -7,6 +7,7 @@
 #include <optional>
 #include "XdgApp.hpp"
 #include "SearchTransfer.hpp"
+#include <map>
 #include "PinnedDocumentRelocation.hpp"
 #include "PinnedDocumentClipboard.hpp"
 #include "SearchFailureJournal.hpp"
@@ -231,7 +232,18 @@ private:
     void rename_transfer();
     void choose_transfer_folder();
     void finish_transfer();
-    std::shared_ptr<SearchTransfer> transfer_;
+    struct TransferDraft : SearchTransfer {
+        bool restoring{};
+        int comparing{-1};
+        std::vector<unsigned long> replace;
+        DocumentSearch::AccountRoots roots;
+        std::map<std::string, file_version_t> folders;
+        void prepare_history(const SavedDocumentSearches &profile);
+    };
+    std::shared_ptr<TransferDraft> transfer_;
+    std::shared_ptr<SzpontUI::Button> revisions_button_;
+    void browse_revisions();
+    void replace_transfer();
     std::vector<std::string> transfer_folders_;
     int mapping_row_{-1};
     std::shared_ptr<SzpontUI::TextBox> transfer_path_;

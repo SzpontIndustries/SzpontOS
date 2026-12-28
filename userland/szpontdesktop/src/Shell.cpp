@@ -1137,7 +1137,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     transfer_path_ = std::make_shared<TextBox>();
     add_child(transfer_path_);
     for (auto *button : {&saved_button_, &save_button_, &rename_button_, &delete_button_, &update_button_,
-                         &import_searches_, &export_searches_}) {
+                         &import_searches_, &export_searches_, &revisions_button_}) {
         *button = std::make_shared<Button>();
         add_child(*button);
     }
@@ -1147,6 +1147,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
         else start_transfer(true);
     });
     export_searches_->on_click.connect([this] { start_transfer(false); });
+    revisions_button_->on_click.connect([this] { browse_revisions(); });
     saved_button_->on_click.connect([this] { toggle_saved(); });
     update_button_->on_click.connect([this] { update_saved(); });
     save_button_->on_click.connect([this] {
@@ -1159,7 +1160,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
         else edit_saved(Edit::Rename);
     });
     delete_button_->on_click.connect([this] {
-        if (transfer_) choose_transfer_folder();
+        if (transfer_) replace_transfer();
         else if (searches_pending()) recover_searches(true);
         else edit_saved(Edit::Remove);
     });
@@ -1992,6 +1993,7 @@ void LauncherWindow::recover_searches(bool discard) {
 void LauncherWindow::toggle_saved() {
     if (!files_) return;
     if (transfer_) {
+        if (transfer_->comparing >= 0) return show_transfer(transfer_->comparing);
         if (mapping_row_ >= 0) return show_transfer(mapping_row_);
         return show_saved();
     }
@@ -2044,7 +2046,7 @@ void LauncherWindow::start_transfer(bool importing) {
         transfer_path_->set_focus();
         return update();
     }
-    auto draft = std::make_shared<SearchTransfer>();
+    auto draft = std::make_shared<TransferDraft>();
     int index = importing ? 0 : std::max(0, list_->selected());
     run_saved([draft, importing, path, index](auto &profile) {
         bool ok = importing ? draft->read_file(path, profile.version()) : draft->prepare_export(profile.entries(), index);
@@ -2056,21 +2058,142 @@ void LauncherWindow::start_transfer(bool importing) {
     }, false);
 }
 
+void LauncherWindow::TransferDraft::prepare_history(const SavedDocumentSearches &profile) {
+    importing = restoring = true;
+    preview = profile.version();
+    roots = DocumentSearch::account_roots();
+    for (const auto *paths : {&roots.standard, &roots.bookmarks}) {
+        for (const auto &path : *paths) {
+            SearchCriteria candidate;
+            candidate.location = path;
+            if (!szpont_lversion(path.c_str(), &candidate.directory) && candidate.location_current())
+                folders[path] = candidate.directory;
+        }
+    }
+    for (const auto &revision : profile.history()) {
+        auto e = revision.entry;
+        auto source = e.location.empty() ? "ALL" : e.location;
+        if (!e.location.empty() && (!roots.includes(e.scope, e.location) || !e.location_current())) {
+            e.location.clear();
+            e.directory = {};
+        }
+        rows.push_back({std::move(e), source, false});
+    }
+}
+
+static std::string search_description(const SavedDocumentSearches::Entry &e) {
+    const char *kinds[] = {shell_text("Any", "Wszystko"), shell_text("Folders", "Katalogi"),
+        shell_text("Files", "Pliki"), shell_text("Text", "Tekst"), shell_text("Images", "Obrazy"), shell_text("Content", "Treść")};
+    std::string detail = e.scope == DocumentScope::Standard ? "XDG" : e.scope == DocumentScope::Bookmarks ?
+        shell_text("Bookmarks", "Zakładki") : shell_text("Both", "Oba zakresy");
+    return detail + " · " + kinds[unsigned(e.kind)];
+}
+
+void LauncherWindow::browse_revisions() {
+    if (!browsing_saved_ || searches_pending()) return;
+    if (!transfer_) {
+        auto draft = std::make_shared<TransferDraft>();
+        return run_saved([draft](auto &profile) {
+            auto result = profile.refresh();
+            if (result == Save::Saved) draft->prepare_history(profile);
+            return result;
+        }, [this, draft](Save result) {
+            if (result != Save::Saved) return show_saved(search_status());
+            if (draft->rows.empty()) return show_saved(shell_text("No previous versions", "Brak poprzednich wersji"));
+            transfer_ = draft;
+            show_transfer(0);
+        }, false);
+    }
+    int index = list_->selected();
+    if (index < 0 || mapping_row_ >= 0 || size_t(index) >= transfer_->rows.size()) return;
+    transfer_->comparing = index;
+    std::vector<ListEntry> items;
+    auto describe = [&](const char *title, const SearchCriteria &e) {
+        items.push_back({title, e.revision ? "#" + std::to_string(e.revision) : "", {}});
+        auto field = [&](const char *label, std::string_view text) {
+            do {
+                size_t n = std::min<size_t>(36, text.size());
+                while (n < text.size() && (text[n] & 0xc0) == 0x80) --n;
+                items.push_back({label, n ? std::string(text.substr(0, n)) : "—", {}});
+                text.remove_prefix(n);
+                label = "…";
+            } while (!text.empty());
+        };
+        field(shell_text("Name", "Nazwa"), e.name);
+        field(shell_text("Query", "Zapytanie"), e.query);
+        field(shell_text("Scope / type", "Zakres / typ"), search_description(e));
+        field(shell_text("Folder", "Katalog"), e.location);
+        field(shell_text("Size", "Rozmiar"), e.minimum + " … " + e.maximum);
+        field(shell_text("Modified", "Modyfikacja"), e.from + " … " + e.to);
+    };
+    const auto &candidate = transfer_->rows[index].entry;
+    if (transfer_->restoring) describe(shell_text("Previous", "Poprzednia"), saved_->history()[index].entry);
+    else describe(shell_text("Import", "Import"), candidate);
+    auto key = search_key(candidate.name);
+    auto &active = saved_->entries();
+    auto it = std::find_if(active.begin(), active.end(), [&](const auto &e) { return search_key(e.name) == key; });
+    if (it != active.end()) {
+        const auto &old = transfer_->restoring ? saved_->history()[index].entry : candidate;
+        std::string changes;
+        auto difference = [&](bool differs, const char *label) {
+            if (!differs) return;
+            if (!changes.empty()) changes += ", ";
+            changes += label;
+        };
+        difference(old.name != it->name, shell_text("name", "nazwa"));
+        difference(old.query != it->query, shell_text("query", "zapytanie"));
+        difference(old.scope != it->scope, shell_text("scope", "zakres"));
+        difference(old.kind != it->kind, shell_text("type", "typ"));
+        difference(old.location != it->location || (!old.location.empty() &&
+                   !DocumentLaunch::same_object(old.directory, it->directory)), shell_text("folder", "katalog"));
+        difference(old.minimum != it->minimum || old.maximum != it->maximum, shell_text("size", "rozmiar"));
+        difference(old.from != it->from || old.to != it->to, shell_text("dates", "daty"));
+        items.insert(items.begin(), ListEntry{shell_text("Differences", "Różnice"),
+                     changes.empty() ? shell_text("None", "Brak") : changes, {}});
+        describe(shell_text("Current", "Bieżąca"), *it);
+    } else items.push_back({shell_text("Name available", "Nazwa dostępna"), candidate.name, {}});
+    saved_status_ = shell_text("Compare versions", "Porównanie wersji");
+    list_->set_entries(std::move(items));
+    list_->set_selected(0);
+    update_button();
+    layout_controls();
+    list_->set_focus();
+    update();
+}
+
+void LauncherWindow::replace_transfer() {
+    int i = list_->selected();
+    if (searches_pending() || mapping_row_ >= 0 || transfer_->comparing >= 0 || i < 0 || size_t(i) >= transfer_->rows.size()) return;
+    auto &row = transfer_->rows[i];
+    for (const auto &e : saved_->entries()) {
+        if (search_key(e.name) != search_key(row.entry.name)) continue;
+        auto &expected = transfer_->replace[i];
+        expected = expected ? 0 : e.revision;
+        row.selected = expected != 0;
+        return show_transfer(i);
+    }
+}
+
 void LauncherWindow::show_transfer(int index) {
+    transfer_->comparing = -1;
+    transfer_->replace.resize(transfer_->rows.size());
     mapping_row_ = -1;
     saved_name_->set_text({});
     std::vector<ListEntry> items;
     for (const auto &row : transfer_->rows) {
         const auto &e = row.entry;
         std::string name = row.selected ? "[x] " : "[ ] ";
-        if (transfer_->importing && transfer_->conflict(items.size(), saved_->entries()))
-            name += shell_text("Rename: ", "Zmień nazwę: ");
+        if (transfer_->replace[items.size()]) name += shell_text("Replace: ", "Zastąp: ");
+        else if (transfer_->importing && transfer_->conflict(items.size(), saved_->entries()))
+            name += shell_text("Conflict: ", "Konflikt: ");
         if (row.missing()) name += shell_text("Folder? ", "Katalog? ");
-        const char *kinds[] = {shell_text("Any", "Wszystko"), shell_text("Folders", "Katalogi"),
-            shell_text("Files", "Pliki"), shell_text("Text", "Tekst"), shell_text("Images", "Obrazy"), shell_text("Content", "Treść")};
-        std::string detail = e.scope == DocumentScope::Standard ? "XDG" : e.scope == DocumentScope::Bookmarks ?
-            shell_text("Bookmarks", "Zakładki") : shell_text("Both", "Oba zakresy");
-        detail += std::string(" · ") + kinds[unsigned(e.kind)];
+        auto detail = search_description(e);
+        if (transfer_->restoring) {
+            const char *reasons[] = {"", shell_text("Updated", "Zmieniono"), shell_text("Renamed", "Zmieniono nazwę"),
+                shell_text("Deleted", "Usunięto"), shell_text("Import", "Import"), shell_text("Restore", "Przywrócenie")};
+            name += std::string(reasons[unsigned(saved_->history()[items.size()].action)]) + " · ";
+            detail = "#" + std::to_string(e.revision).substr(0, 8) + " · " + detail;
+        }
         if (!e.minimum.empty() || !e.maximum.empty()) detail += " · " + e.minimum + "…" + e.maximum;
         if (!e.from.empty() || !e.to.empty()) detail += " · " + e.from + "…" + e.to;
         if (!e.query.empty()) detail += " · " + e.query;
@@ -2079,7 +2202,8 @@ void LauncherWindow::show_transfer(int index) {
     list_->set_entries(std::move(items));
     list_->set_visible(true);
     list_->set_selected(index);
-    saved_status_ = transfer_->importing ? shell_text("Import preview", "Podgląd importu") :
+    saved_status_ = transfer_->restoring ? shell_text("History · newest first", "Historia · od najnowszych") :
+                    transfer_->importing ? shell_text("Import preview", "Podgląd importu") :
                                          shell_text("Export to a new file", "Eksport do nowego pliku");
     update_button();
     layout_controls();
@@ -2089,14 +2213,21 @@ void LauncherWindow::show_transfer(int index) {
 
 void LauncherWindow::select_transfer(int index) {
     if (searches_pending() || index < 0) return;
+    if (transfer_->comparing >= 0) return show_transfer(transfer_->comparing);
     if (mapping_row_ >= 0) {
         if (size_t(index) >= transfer_folders_.size()) return;
-        transfer_->map(transfer_->rows[mapping_row_], transfer_folders_[index]);
+        auto &row = transfer_->rows[mapping_row_];
+        const auto &path = transfer_folders_[index];
+        if (transfer_->restoring) {
+            row.entry.location = path;
+            row.entry.directory = transfer_->folders.at(path);
+        } else transfer_->map(row, path);
         return show_transfer(mapping_row_);
     }
     if (size_t(index) >= transfer_->rows.size()) return;
     auto &row = transfer_->rows[index];
     row.selected = !row.selected;
+    if (!row.selected) transfer_->replace[index] = 0;
     show_transfer(index);
 }
 
@@ -2106,6 +2237,9 @@ void LauncherWindow::choose_transfer_folder() {
     const auto &row = transfer_->rows[index];
     if (row.source == "ALL") return;
     transfer_folders_ = transfer_->choices(row);
+    if (transfer_->restoring)
+        for (const auto &[path, version] : transfer_->folders)
+            if (transfer_->roots.includes(row.entry.scope, path)) transfer_folders_.push_back(path);
     if (transfer_folders_.empty()) {
         saved_status_ = shell_text("No folders in scope; skip entry", "Brak katalogów w zakresie; pomiń wpis");
         return update();
@@ -2132,24 +2266,32 @@ void LauncherWindow::rename_transfer() {
         return update();
     }
     transfer_->rows[index].entry.name = candidate.name;
+    transfer_->replace[index] = 0;
+    transfer_->rows[index].selected = true;
     show_transfer(index);
 }
 
 void LauncherWindow::finish_transfer() {
     if (searches_pending() || mapping_row_ >= 0) return;
     SavedDocumentSearches::List batch;
+    std::vector<unsigned long> replace;
+    size_t total = saved_->entries().size();
     for (size_t i = 0; i < transfer_->rows.size(); ++i) {
         const auto &row = transfer_->rows[i];
         if (!row.selected) continue;
-        if (transfer_->importing && (row.missing() || transfer_->conflict(i, saved_->entries()))) {
+        auto expected = transfer_->replace[i];
+        if (transfer_->importing && (row.missing() || transfer_->conflict(i, {}) ||
+            (!expected && SavedDocumentSearches::duplicate(saved_->entries(), row.entry.name)))) {
             show_transfer(int(i));
             saved_status_ = row.missing() ? shell_text("Choose a folder or skip", "Wybierz katalog lub pomiń") :
-                                            shell_text("Rename or skip", "Zmień nazwę lub pomiń");
+                                            shell_text("Rename, replace or skip", "Zmień nazwę, zastąp lub pomiń");
             return update();
         }
         batch.push_back(row.entry);
+        replace.push_back(expected);
+        if (!expected) ++total;
     }
-    if (batch.empty() || (transfer_->importing && batch.size() + saved_->entries().size() > SavedDocumentSearches::limit)) {
+    if (batch.empty() || (transfer_->importing && total > SavedDocumentSearches::limit)) {
         saved_status_ = batch.empty() ? shell_text("Select searches", "Zaznacz wyszukiwania") :
                                         shell_text("Limit: 32 searches", "Limit: 32 wyszukiwania");
         return update();
@@ -2158,9 +2300,14 @@ void LauncherWindow::finish_transfer() {
     auto path = transfer_path_->text();
     saved_name_->set_text({});
     show_saved();
-    run_saved([draft, path, batch = std::move(batch)](auto &profile) mutable {
-        return draft->importing ? profile.import_selected(std::move(batch), draft->preview) : draft->write_file(path);
+    run_saved([draft, path, batch = std::move(batch), replace = std::move(replace)](auto &profile) mutable {
+        return draft->importing ? profile.import_selected(std::move(batch), draft->preview, std::move(replace), draft->restoring) : draft->write_file(path);
     }, [this, draft](Save result) {
+        if (draft->restoring && result == Save::Saved) {
+            if (std::count_if(draft->rows.begin(), draft->rows.end(), [](const auto &r) { return r.selected; }) == 1)
+                return apply_saved(saved_->entries().back());
+            return show_saved(shell_text("Searches restored", "Przywrócono wyszukiwania"));
+        }
         if (result == Save::Saved) return show_saved(draft->importing ? shell_text("Imported", "Zaimportowano") :
                                                                         shell_text("Exported", "Wyeksportowano"));
         if (!draft->importing && result == Save::Failed) {
@@ -2170,7 +2317,7 @@ void LauncherWindow::finish_transfer() {
             transfer_path_->set_focus();
             return update();
         }
-        show_saved(result == Save::Conflict ? shell_text("Profile changed; import again", "Profil zmieniony; ponów import") :
+        show_saved(result == Save::Conflict ? shell_text("Profile changed; review again", "Profil zmieniony; sprawdź ponownie") :
                    result == Save::Failed ? shell_text("Check folders and retry", "Sprawdź katalogi i ponów") : search_status());
     }, false);
 }
@@ -3462,6 +3609,7 @@ void LauncherWindow::update_button() {
     transfer_path_->set_visible(browsing_saved_ && (!transfer_ || !transfer_->importing));
     import_searches_->set_visible(browsing_saved_ && (!transfer_ || transfer_->importing));
     export_searches_->set_visible(browsing_saved_ && !transfer_);
+    revisions_button_->set_visible(browsing_saved_ && (!transfer_ || (transfer_->importing && mapping_row_ < 0 && transfer_->comparing < 0)));
     for (auto &b : {save_button_, rename_button_, delete_button_}) b->set_visible(browsing_saved_);
     bool editing = files_ && !browsing_saved_ && editing_ && marked_.empty();
     update_button_->set_visible(editing);
@@ -3517,6 +3665,8 @@ void LauncherWindow::update_button() {
         export_searches_->set_text(shell_text("Select for export", "Wybierz do eksportu"));
         import_searches_->set_enabled(!searches_pending() && !saved_->temporary());
         export_searches_->set_enabled(!searches_pending() && !saved_->entries().empty());
+        revisions_button_->set_text(transfer_ ? shell_text("Compare", "Porównaj") : shell_text("History", "Historia"));
+        revisions_button_->set_enabled(!searches_pending() && !saved_->temporary() && (!transfer_ || index >= 0));
         saved_name_->set_placeholder(shell_text("New search name", "Nowa nazwa wyszukiwania"));
         save_button_->set_text(copy_draft_ ? shell_text("Save copy", "Zapisz kopię") : shell_text("Save current", "Zapisz bieżące"));
         rename_button_->set_text(shell_text("Rename", "Zmień nazwę"));
@@ -3526,6 +3676,13 @@ void LauncherWindow::update_button() {
         save_button_->set_enabled(!saved_job_);
         saved_name_->set_enabled(!searches_pending());
         if (transfer_) {
+            if (transfer_->comparing >= 0) {
+                for (auto &b : {save_button_, rename_button_, delete_button_, import_searches_}) b->set_visible(false);
+                saved_name_->set_visible(false);
+                actions_->set_text(shell_text("Back to selection", "Wróć do wyboru"));
+                saved_button_->set_text(shell_text("Back", "Wstecz"));
+                return;
+            }
             bool mapping = mapping_row_ >= 0;
             bool importing = transfer_->importing;
             int current = mapping ? mapping_row_ : index;
@@ -3534,14 +3691,19 @@ void LauncherWindow::update_button() {
             saved_button_->set_text(mapping ? shell_text("Back", "Wstecz") : shell_text("Cancel", "Anuluj"));
             actions_->set_text(mapping ? shell_text("Choose", "Wybierz") : row && row->selected ?
                 shell_text("Skip", "Pomiń") : shell_text("Include", "Uwzględnij"));
-            save_button_->set_text((importing ? shell_text("Import: ", "Importuj: ") : shell_text("Export: ", "Eksportuj: ")) + std::to_string(count));
+            save_button_->set_text((transfer_->restoring ? shell_text("Restore: ", "Przywróć: ") :
+                importing ? shell_text("Import: ", "Importuj: ") : shell_text("Export: ", "Eksportuj: ")) + std::to_string(count));
             save_button_->set_enabled(!mapping && count > 0);
             rename_button_->set_visible(importing && !mapping);
             saved_name_->set_visible(importing && !mapping);
-            delete_button_->set_visible(false);
+            delete_button_->set_visible(importing && !mapping);
+            delete_button_->set_enabled(row && SavedDocumentSearches::duplicate(saved_->entries(), row->entry.name));
+            delete_button_->set_text(row && transfer_->replace[current] ? shell_text("Undo replace", "Cofnij zamianę") : shell_text("Replace", "Zastąp"));
             if (row && importing) {
                 import_searches_->set_enabled(!mapping && row->source != "ALL");
                 import_searches_->set_text(row->source == "ALL" ? shell_text("All locations", "Wszystkie lokalizacje") :
+                    transfer_->restoring ? (row->missing() ? shell_text("Choose folder: ", "Wskaż katalog: ") + row->source :
+                        shell_text("Folder: ", "Katalog: ") + row->entry.location) :
                     shell_text("Folder: ", "Katalog: ") + row->source + " → " +
                     (row->missing() ? shell_text("Choose…", "Wybierz…") : row->entry.location));
             }
@@ -3857,20 +4019,25 @@ void LauncherWindow::layout_controls() {
     if (browsing_saved_) {
         saved_name_->set_bounds(search_->bounds());
         if (transfer_) {
-            if (!transfer_->importing || mapping_row_ >= 0) actions_->set_bounds({pad, pad + gap + row, width() - 2 * pad, row});
-            int half = (width() - 2 * pad - gap) / 2;
-            save_button_->set_bounds({pad, y, transfer_->importing ? half : width() - 2 * pad, row});
-            rename_button_->set_bounds({pad + half + gap, y, half, row});
+            if (!transfer_->importing || mapping_row_ >= 0 || transfer_->comparing >= 0)
+                actions_->set_bounds({pad, pad + gap + row, width() - 2 * pad, row});
+            int third = (width() - 2 * pad - 2 * gap) / 3;
+            save_button_->set_bounds({pad, y, transfer_->importing ? third : width() - 2 * pad, row});
+            rename_button_->set_bounds({pad + third + gap, y, third, row});
+            delete_button_->set_bounds({width() - pad - third, y, third, row});
             y += row + gap;
             transfer_path_->set_bounds({pad, y, width() - 2 * pad, row});
-            import_searches_->set_bounds(transfer_path_->bounds());
+            import_searches_->set_bounds({pad, y, width() - 2 * pad - tab - gap, row});
+            revisions_button_->set_bounds({width() - pad - tab, y, tab, row});
+            if (transfer_->comparing >= 0) y -= 2 * (row + gap);
         } else {
             int third = (width() - 2 * pad - 2 * gap) / 3;
             save_button_->set_bounds({pad, y, third, row});
             rename_button_->set_bounds({pad + third + gap, y, third, row});
             delete_button_->set_bounds({width() - pad - third, y, third, row});
             y += row + gap;
-            transfer_path_->set_bounds({pad, y, width() - 2 * pad, row});
+            transfer_path_->set_bounds({pad, y, width() - 2 * pad - tab - gap, row});
+            revisions_button_->set_bounds({width() - pad - tab, y, tab, row});
             y += row + gap;
             int half = (width() - 2 * pad - gap) / 2;
             import_searches_->set_bounds({pad, y, half, row});

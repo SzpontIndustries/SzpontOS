@@ -5,8 +5,8 @@
 
 namespace SzpontDesktop {
 
-// Always lock the search profile first. The sidecar contains the exact v1
-// replacement, including the already allocated revision (even on retry).
+// Always lock the search profile first. The sidecar contains one exact
+// replacement (active entries and history), never a log of completed edits.
 class SearchProfileJournal {
     using Header = std::array<uint64_t, 13>;
     static constexpr uint64_t magic = 0x535a534541520001ULL;
@@ -22,6 +22,7 @@ class SearchProfileJournal {
     }
 
 public:
+    static constexpr size_t max_bytes = 3 * 40960; // 32 active + 64 previous versions
     struct Intent {
         file_version_t parent{}, base{};
         uint64_t action{}, revision{};
@@ -50,9 +51,9 @@ public:
         struct stat st{};
         Header h{};
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
-            (st.st_mode & 0077) || st.st_size < off_t(sizeof(h) + 3) || st.st_size > off_t(sizeof(h) + 40960) ||
+            (st.st_mode & 0077) || st.st_size < off_t(sizeof(h) + 3) || st.st_size > off_t(sizeof(h) + max_bytes) ||
             fversion(fd, &version_) || !version_.filesystem || !read_bytes(fd, h.data(), sizeof(h)) ||
-            h[0] != magic || h[1] != geteuid() || !h[2] || h[10] > 3 || !h[11]) return false;
+            h[0] != magic || h[1] != geteuid() || !h[2] || h[10] > 5 || !h[11]) return false;
         intent = {{h[2], h[3], h[4], h[5]}, {h[6], h[7], h[8], h[9]}, h[10], h[11], {}};
         intent.data.resize(st.st_size - sizeof(h));
         return read_bytes(fd, intent.data.data(), intent.data.size()) && h.back() == checksum(h, intent.data);
