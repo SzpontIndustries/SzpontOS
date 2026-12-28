@@ -10,6 +10,12 @@ namespace SzpontDesktop {
 class SavedDocumentSearches {
 public:
     using Translate = const char *(*)(const char *, const char *);
+    // Runtime only: a saved expression must survive changes of day and zone.
+    struct Calendar {
+        std::string zone;
+        std::optional<time_t> midnight, next_midnight;
+        bool current() const;
+    };
     struct Entry {
         std::string name, query;
         DocumentScope scope{};
@@ -21,7 +27,7 @@ public:
         unsigned long revision{};
 
         const char *parse_ranges(DocumentFilters &filters, Translate translate =
-            [](const char *en, const char *) { return en; }) const;
+            [](const char *en, const char *) { return en; }, Calendar *calendar = nullptr) const;
         bool location_current() const {
             if (location.empty()) return true;
             char resolved[PATH_MAX];

@@ -73,7 +73,21 @@ static bool parse_date(std::string_view text, bool inclusive_end, std::optional<
     return true;
 }
 
-static const char *parse_dates(std::string_view from, std::string_view to, DocumentFilters &filters, SavedDocumentSearches::Translate translate) {
+static const char *session_zone() {
+    const char *zone = getenv("TZ");
+    return zone ? zone : ":/etc/localtime";
+}
+
+bool SavedDocumentSearches::Calendar::current() const {
+    if (zone != session_zone()) return false;
+    if (!next_midnight) return true;
+    // Compare wall time on both sides: the clock can jump backwards too.
+    auto now = time(nullptr);
+    return now != -1 && now >= *midnight && now < *next_midnight;
+}
+
+static const char *parse_dates(std::string_view from, std::string_view to, DocumentFilters &filters,
+                               SavedDocumentSearches::Translate translate, SavedDocumentSearches::Calendar *calendar) {
     bool today = from == "today" || from == "dziś" || from == "dzis";
     if (today || (!from.empty() && from.back() == 'd')) {
         if (!to.empty()) return translate("Leave To empty for relative dates", "Dla dat względnych pozostaw pole Do puste");
@@ -89,6 +103,10 @@ static const char *parse_dates(std::string_view from, std::string_view to, Docum
         if (now == -1 || !localtime_r(&now, &local)) return translate("Clock unavailable", "Zegar niedostępny");
         filters.modified_from = day_start(local, 1 - int(days));
         filters.modified_before = day_start(local, 1);
+        if (calendar) {
+            calendar->midnight = day_start(local);
+            calendar->next_midnight = filters.modified_before;
+        }
     } else if (!parse_date(from, false, filters.modified_from) || !parse_date(to, true, filters.modified_before)) {
         return translate("Use YYYY-MM-DD, today or 7d", "Użyj RRRR-MM-DD, dziś lub 7d");
     }
@@ -97,12 +115,17 @@ static const char *parse_dates(std::string_view from, std::string_view to, Docum
     return nullptr;
 }
 
-const char *SavedDocumentSearches::Entry::parse_ranges(DocumentFilters &filters, Translate translate) const {
+const char *SavedDocumentSearches::Entry::parse_ranges(DocumentFilters &filters, Translate translate, Calendar *calendar) const {
+    if (calendar) *calendar = {session_zone(), {}, {}};
+    filters.min_size.reset();
+    filters.max_size.reset();
+    filters.modified_from.reset();
+    filters.modified_before.reset();
     if (!parse_size(minimum, filters.min_size) || !parse_size(maximum, filters.max_size))
         return translate("Enter whole sizes, e.g. 512 B, 2 MB or 1 GiB", "Podaj całkowity rozmiar, np. 512 B, 2 MB lub 1 GiB");
     if (filters.min_size && filters.max_size && *filters.min_size > *filters.max_size)
         return translate("Minimum exceeds maximum size", "Rozmiar minimalny przekracza maksymalny");
-    return parse_dates(from, to, filters, translate);
+    return parse_dates(from, to, filters, translate, calendar);
 }
 
 } // namespace SzpontDesktop

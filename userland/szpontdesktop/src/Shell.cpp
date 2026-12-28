@@ -1638,6 +1638,7 @@ void LauncherWindow::toggle_pins() {
     if (relocation_) return toggle_relocation();
     if (recent_ || reviewing_ || !action_app_.empty() || browsing_saved_ || choosing_location_) return;
     if (files_) {
+        if (!calendar_current()) return;
         int i = list_->selected();
         if (pin_job_ || pending_search_ || !documents_ || i < 0 || size_t(i) >= documents_->results.size()) return;
         const auto &hit = documents_->results[i];
@@ -2048,6 +2049,11 @@ void LauncherWindow::cancel_search() {
     marked_.clear();
     ++search_generation_;
     auto *app = Application::instance();
+    if (calendar_timer_ && app) app->cancel_timer(calendar_timer_);
+    calendar_timer_ = 0;
+    active_search_.reset();
+    restore_row_.reset();
+    restore_marks_.clear();
     if (debounce_ && app) app->cancel_timer(debounce_);
     debounce_ = 0;
     if (pending_search_) {
@@ -2621,10 +2627,37 @@ bool LauncherWindow::check_location() {
     return false;
 }
 
-void LauncherWindow::find_documents(std::u32string query) {
+bool LauncherWindow::calendar_current() {
+    if (!active_search_ || active_search_->calendar.current()) return true;
+    auto &active = *active_search_;
+    if (active.expression.from.empty() && active.expression.to.empty()) {
+        // Only the labels changed. Keep the cursor, page and running scan.
+        active.expression.parse_ranges(active.filters, shell_text, &active.calendar);
+        if (documents_) show_results(true);
+        return true;
+    }
+
+    auto expression = std::move(active.expression);
+    auto row = std::move(restore_row_);
+    auto marks = std::move(restore_marks_);
+    if (documents_) {
+        int index = list_->selected();
+        if (index >= 0 && size_t(index) < documents_->results.size()) row = documents_->results[index].file();
+        marks = std::move(marked_);
+    }
+    cancel_search();
+    restore_row_ = std::move(row);
+    restore_marks_ = std::move(marks);
+    find_documents(std::move(expression));
+    return false;
+}
+
+void LauncherWindow::find_documents(SearchCriteria expression) {
     visible_apps_.clear();
     list_->set_entries({});
-    DocumentFilters filters{scope_, kind_, location_};
+    auto query = search_key(expression.query);
+    DocumentFilters filters{expression.scope, expression.kind, expression.location};
+    SavedDocumentSearches::Calendar calendar;
     range_error_ = nullptr;
     if (choosing_location_) {
         if (editing_) filters.scope = picker_scope_;
@@ -2632,15 +2665,20 @@ void LauncherWindow::find_documents(std::u32string query) {
         filters.location.clear();
     } else {
         if (!check_location()) return;
-        filters.location_version = location_version_;
-        range_error_ = criteria().parse_ranges(filters, shell_text);
+        filters.location_version = expression.directory;
+        range_error_ = expression.parse_ranges(filters, shell_text, &calendar);
         if (kind_ == DocumentKind::Content && query.size() > DocumentContentSearch::max_query)
             range_error_ = shell_text("Use up to 512 characters", "Wpisz do 512 znaków");
     }
     if (!range_error_ && (choosing_location_ || !query.empty() || (kind_ != DocumentKind::Content && filters.has_range()))) {
+        if (!choosing_location_) {
+            active_search_ = ActiveSearch{std::move(expression), std::move(calendar), filters};
+            // A monotonic timer alone cannot predict session changes or clock corrections.
+            if (!calendar_timer_) calendar_timer_ = Application::instance()->set_interval(1000, [this] { calendar_current(); });
+        }
         debounce_ = Application::instance()->set_timeout(choosing_location_ ? 1 : 140,
             [this, generation = search_generation_, query = std::move(query), filters = std::move(filters)] {
-                if (generation != search_generation_) return;
+                if (generation != search_generation_ || !calendar_current()) return;
                 debounce_ = 0;
                 watch_search(DocumentSearch::start(query, filters));
             });
@@ -2650,7 +2688,7 @@ void LauncherWindow::find_documents(std::u32string query) {
 }
 
 void LauncherWindow::change_page(bool backward) {
-    if (!files_ || choosing_location_ || pending_search_ || !documents_ ||
+    if (!files_ || choosing_location_ || !calendar_current() || pending_search_ || !documents_ ||
         !(backward ? documents_->has_previous : documents_->has_next)) return;
     export_status_ = nullptr;
     ++search_generation_;
@@ -2670,8 +2708,14 @@ void LauncherWindow::watch_search(std::shared_ptr<DocumentSearch> job) {
     update();
 }
 
+static bool same_search_hit(const DocumentLaunch::File &file, const DocumentSearch::Match &hit) {
+    return file.path == hit.path() && file.line == hit.hit.line && file.column == hit.hit.column &&
+           DocumentLaunch::same_object(file.version, hit.version) && file.version.changes == hit.version.changes &&
+           DocumentLaunch::same_object(file.parent, hit.parent);
+}
+
 void LauncherWindow::finish_search() {
-    if (!pending_search_ || !pending_search_->done) return;
+    if (!pending_search_ || !pending_search_->done || !calendar_current()) return;
     auto job = std::move(pending_search_);
     Application::instance()->unwatch_fd(job->fd);
     if (job->failed && !choosing_location_ && !location_.empty()) {
@@ -2691,7 +2735,7 @@ void LauncherWindow::finish_search() {
         if (!job->failed && !job->partial) {
             // Restart the same query without discarding off-page approvals.
             documents_.reset();
-            return find_documents(search_key(search_->text()));
+            return find_documents(criteria());
         }
         search_failed_ = true;
         update_button();
@@ -2699,7 +2743,34 @@ void LauncherWindow::finish_search() {
         return;
     }
     documents_ = std::move(job);
+    const auto &results = documents_->results;
+    auto locate = [&](const DocumentLaunch::File &file) {
+        return std::find_if(results.begin(), results.end(), [&](const auto &hit) { return same_search_hit(file, hit); });
+    };
+    for (const auto &file : restore_marks_) {
+        if (auto hit = locate(file); hit != results.end()) {
+            marked_.push_back(hit->file());
+        } else if (documents_->has_next && active_search_) {
+            // Off-page approvals keep their order, but only for the original
+            // version in the original directory, within the new date range.
+            struct stat st{};
+            file_version_t version{}, parent{};
+            auto slash = file.path.rfind('/');
+            auto directory = file.path.substr(0, slash ? slash : 1);
+            if (!lstat(file.path.c_str(), &st) && S_ISREG(st.st_mode) && active_search_->filters.accepts(st) &&
+                !szpont_lversion(file.path.c_str(), &version) && DocumentLaunch::same_object(file.version, version) &&
+                version.changes == file.version.changes && !szpont_lversion(directory.c_str(), &parent) &&
+                DocumentLaunch::same_object(file.parent, parent)) marked_.push_back(file);
+        }
+    }
+    restore_marks_.clear();
     show_results(false);
+    if (restore_row_) {
+        auto hit = locate(*restore_row_);
+        list_->set_selected(hit == results.end() ? -1 : int(hit - results.begin()));
+        restore_row_.reset();
+        update_button();
+    }
 }
 
 static auto marked_file(std::vector<DocumentLaunch::File> &files, const DocumentSearch::Match &match) {
@@ -3040,12 +3111,13 @@ public:
         });
         save_->on_click.connect([this, &owner, job] {
             if (checking_ || job->result != Job::Result::Ready) return;
+            if (!owner.calendar_current() || job->generation != owner.search_generation_) return hide();
             job->omit_excluded = job->outside || job->name_only;
             std::string extension = job->positions ? ".positions0" : ".files0";
             auto picker = std::make_shared<FilePicker>(title(), true, "documents" + extension);
             picker->set_save_extension(extension);
             picker->on_save().connect([&owner, job](const FilePicker::SaveTarget &target) {
-                if (job->generation != owner.search_generation_ || owner.export_job_) return;
+                if (!owner.calendar_current() || job->generation != owner.search_generation_ || owner.export_job_) return;
                 job->target = target;
                 job->done = false;
                 if (pthread_create(&job->thread, nullptr, Job::run, job.get()))
@@ -3081,6 +3153,7 @@ public:
 
     void confirm_copy() {
         if (checking_ || !save_->is_enabled() || !is_visible()) return;
+        if (!owner_.calendar_current() || job_->generation != owner_.search_generation_) return hide();
         copy_retries_ = 0;
         job_->clipboard->confirmed = true;
         inspect({}, {}, false);
@@ -3088,7 +3161,7 @@ public:
 
     void review_copy() {
         const auto &copy = *job_->clipboard;
-        if (job_->generation != owner_.search_generation_) return hide();
+        if (!owner_.calendar_current() || job_->generation != owner_.search_generation_) return hide();
         if (job_->result == Job::Result::Failed) {
             status_ = shell_text("Cannot prepare files. Try a smaller selection.", "Nie można przygotować plików. Zaznacz mniej wyników.");
             return update();
@@ -3131,6 +3204,7 @@ public:
     }
 
     void poll() {
+        if (job_->generation != owner_.search_generation_ && (!checking_ || job_->done)) return hide();
         if (!checking_ || !job_->done) return;
         pthread_join(job_->thread, nullptr);
         checking_ = false;
@@ -3237,7 +3311,7 @@ std::vector<DocumentLaunch::File> LauncherWindow::export_snapshot() const {
 }
 
 void LauncherWindow::export_collection(bool clipboard) {
-    if (!is_visible() || !can_export(clipboard)) return;
+    if (!is_visible() || !calendar_current() || !can_export(clipboard)) return;
     if (!clipboard && marked_.size() > SearchCollectionExport::max_files) {
         export_status_ = shell_text("Select at most 512 files", "Zaznacz najwyżej 512 plików");
         return update();
@@ -3325,7 +3399,7 @@ void LauncherWindow::poll_export() {
 }
 
 void LauncherWindow::toggle_document(int index) {
-    if (!is_visible() || !files_ || choosing_location_ || !documents_ || pending_search_ ||
+    if (!is_visible() || !files_ || choosing_location_ || !calendar_current() || !documents_ || pending_search_ ||
         index < 0 || size_t(index) >= documents_->results.size()) return;
     const auto &match = documents_->results[index];
     if (match.kind == DocumentKind::Directory) return;
@@ -3390,7 +3464,7 @@ void LauncherWindow::show_results(bool preserve_view) {
 }
 
 void LauncherWindow::open_document(int index, bool open_parent) {
-    if (!is_visible() || pending_search_) return;
+    if (!is_visible() || !calendar_current() || pending_search_) return;
     if (!open_parent && kind_ == DocumentKind::Content && documents_) {
         if (marked_.empty() && (index < 0 || size_t(index) >= documents_->results.size())) return;
         auto files = marked_;
@@ -3613,8 +3687,8 @@ void LauncherWindow::filter(const std::string *restore_id) {
         edit_status_ = nullptr;
     }
     cancel_search();
+    if (files_) return find_documents(criteria());
     const auto query = recent_ ? std::u32string{} : search_key(search_->text());
-    if (files_) return find_documents(query);
     std::vector<std::u32string_view> terms;
     for (size_t start = 0; start < query.size();) {
         auto end = query.find(U' ', start);

@@ -357,7 +357,17 @@ private:
     std::vector<std::string> recent_ids_;
     std::shared_ptr<SzpontUI::Button> history_, remove_, remember_, pick_;
     void cancel_search();
-    void find_documents(std::u32string query);
+    struct ActiveSearch {
+        SearchCriteria expression;
+        SavedDocumentSearches::Calendar calendar;
+        DocumentFilters filters;
+    };
+    std::optional<ActiveSearch> active_search_;
+    SzpontUI::TimerId calendar_timer_{};
+    std::optional<DocumentLaunch::File> restore_row_;
+    std::vector<DocumentLaunch::File> restore_marks_;
+    bool calendar_current();
+    void find_documents(SearchCriteria expression);
     void change_page(bool backward);
     void watch_search(std::shared_ptr<DocumentSearch> job);
     void finish_search();
