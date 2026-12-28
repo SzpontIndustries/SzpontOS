@@ -388,6 +388,17 @@ public:
         rows->on_activated.connect([this](int row) {
             if (pending.comparison) return toggle_change();
             if (row < 0 || size_t(row) >= line_numbers.size()) return;
+            if (pending.usage) {
+                auto line = line_numbers[row];
+                auto index = line - usage_first;
+                if (index >= pending.usage->largest.size()) return retry->on_click();
+                auto &branch = pending.usage->largest[index];
+                branch.marked = !branch.marked;
+                lines[line][1] = branch.marked ? 'x' : ' ';
+                arrange(bounds());
+                update();
+                return;
+            }
             if (reviewing && (!pending.held.empty() || !pending.branch_rows.empty())) return discard->on_click();
             auto index = line_numbers[row] - 1;
             if (index >= pending.pending_transfers.size()) return;
@@ -431,7 +442,7 @@ public:
             std::vector<ListEntry> entries;
             for (auto &line : lines) entries.push_back({line, {}, {}});
             rows->set_entries(std::move(entries), true);
-        } else if (reviewing || !pending.pending_transfers.empty() || !groups.empty() || pending.comparison || pending.operation == Operation::FindLinks) {
+        } else if (pending.usage || reviewing || !pending.pending_transfers.empty() || !groups.empty() || pending.comparison || pending.operation == Operation::FindLinks) {
             int selected = rows->selected();
             auto line = selected >= 0 && size_t(selected) < line_numbers.size() ? line_numbers[selected] : size_t(-1);
             rows->set_entries(wrapped_rows(lines, w - 4 * pad, &line_numbers), true);
@@ -651,6 +662,7 @@ public:
     std::vector<std::string> lines;
     std::vector<FileOperations::DuplicateGroup> groups;
     std::vector<size_t> keepers, line_numbers;
+    size_t usage_first{}, trash_first{};
     bool reviewing{};
     std::vector<FileOperations::Comparison::Row *> changes;
     size_t page{};
@@ -1965,6 +1977,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     report_->folder->on_return_pressed.connect([this](const std::string &) { report_->redirect->on_click(); });
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
+        if (report_->pending.usage) return usage_action(false);
         if (report_->reviewing) {
             auto request = std::move(report_->pending);
             report_->reviewing = false; // Keep the X11 cut reservation across review.
@@ -2017,6 +2030,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         } else if (!request.items.empty()) run_trash_action(std::move(request));
     });
     report_->discard->on_click.connect([this] {
+        if (report_->pending.usage) return usage_action(true);
         if (report_->reviewing) {
             auto &job = report_->pending;
             auto row = report_->rows->selected();
@@ -2191,6 +2205,9 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     copy_btn_->on_click.connect([this]() { copy_selected(false); });
     duplicate_btn_->on_click.connect([this] { duplicate_selected(); });
     find_copies_.on_click.connect([this] { find_duplicates(false); });
+    usage_folder_.on_click.connect([this] { scan_usage(false); });
+    usage_selection_.on_click.connect([this] { scan_usage(true); });
+    purge_selected_.on_click.connect([this] { prepare_purge(); });
     compare_.on_click.connect([this] { choose_directory(); });
     find_selected_.on_click.connect([this] { find_duplicates(true); });
     import_list_.on_click.connect([this] { pick_manifest(false, false); });
@@ -5710,6 +5727,9 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
                        operation == Operation::Discard ? "Discard recovery record" :
                        operation == Operation::History || operation == Operation::Forget ? "Undo history" :
                        operation == Operation::Measure ? "Pomiar" :
+                       operation == Operation::Usage ? "Zajętość" :
+                       operation == Operation::PreparePurge ? "Sprawdzanie Kosza" :
+                       operation == Operation::Purge ? "Usuwanie z Kosza" :
                        operation == Operation::Inspect ? "Odczyt właściwości" :
                        operation == Operation::Permissions ? "Zmiana praw" :
                        operation == Operation::Duplicate ? "Duplikuj" :
@@ -5842,7 +5862,7 @@ void SzponterWindow::poll_operation() {
     // Suppress stale confirmations for single operations after navigation.
     if (!current && result.ok && result.report.empty() && !result.emptied.filesystem && !result.comparison &&
         active_operation_ != Operation::DiscardComparison && active_operation_ != Operation::SplitLink &&
-        active_operation_ != Operation::Restore && active_operation_ != Operation::Trash &&
+        active_operation_ != Operation::Restore && active_operation_ != Operation::Trash && !result.usage &&
         active_operation_ != Operation::Undo && active_operation_ != Operation::History &&
         active_operation_ != Operation::Resume && active_operation_ != Operation::Rollback &&
         active_operation_ != Operation::ResumeRename && active_operation_ != Operation::RollbackRename &&
@@ -6290,6 +6310,100 @@ void SzponterWindow::run_comparison(FileOperations::Request request) {
     });
 }
 
+void SzponterWindow::scan_usage(bool selection) {
+    if (request_ || closing_ || waiting_ || executor_.active() || editing_name() || recursive_ || manifest_ ||
+        report_->is_visible() || dialog_->is_visible() || protected_path(current_path_) || !current_directory()) return;
+    FileOperations::Request scan{Operation::Usage, current_path_, {}, {}, directory_};
+    scan.trash_root = trash_root_;
+    if (selection) {
+        if (selected_.empty() || selected_.size() > FileOperations::DiskUsage::selection_limit)
+            return paste_status("Wybierz od 1 do 4096 elementów.");
+        for (auto &[path, version] : selected_) scan.sources.push_back({path, version});
+    }
+    start_operation(std::move(scan), [this, path = current_path_, parent = directory_](auto result, auto, bool current) {
+        if (!current || closing_) return;
+        if (!result.usage) return paste_status(result.detail);
+        auto &usage = *result.usage;
+        result.detail = usage.errors ? "Zajętość · wyniki częściowe" : "Zajętość · " + file_size(usage.allocated);
+        result.report.insert(result.report.begin(), {
+            FileOperations::encode_path(path) + " · na dysku: " + file_size(usage.allocated) + " · logicznie: " + file_size(usage.logical),
+            "Błędy: " + std::to_string(usage.errors) + " · pominięte montowania: " + std::to_string(usage.mounts) +
+            " · powtórne nazwy bez bloków: " + std::to_string(usage.aliases)});
+        show_report(std::move(result), {Operation::Usage, path, {}, {}, parent});
+    });
+}
+
+void SzponterWindow::usage_action(bool move) {
+    if (closing_ || request_ || waiting_ || executor_.active() || dialog_->is_visible()) return;
+    auto &job = report_->pending;
+    auto &usage = *job.usage;
+    size_t row = report_->rows->selected();
+    size_t line = row < report_->line_numbers.size() ? report_->line_numbers[row] : size_t(-1);
+    size_t index = line - report_->usage_first;
+    if (!move) {
+        size_t bin = line - report_->trash_first;
+        bool trash = bin < usage.trashes.size();
+        if (!trash && index >= usage.largest.size()) return;
+        auto source = trash ? usage.trashes[bin] : usage.largest[index].source;
+        bool enter = trash || usage.largest[index].folder;
+        auto parent = job.directory;
+        if (!trash && protected_path(source.path)) return paste_status("Użyj wiersza Kosza dla tego woluminu.");
+        report_->done->on_click();
+        if (enter) {
+            load_directory(source.path);
+            request_->identity = source.version;
+        } else {
+            load_directory(DocumentManifest::folder(source.path), Route::Open, -1, source.path.substr(source.path.rfind('/') + 1));
+            request_->identity = parent;
+            request_->reveal = std::make_unique<FileItem>();
+            request_->reveal->full_path = source.path;
+            request_->reveal->version = source.version;
+        }
+        request_->opened = true;
+        return;
+    }
+    FileOperations::Request batch{Operation::Trash, job.source, trash_root_, {}, job.directory};
+    for (auto &branch : usage.largest) if (branch.marked) batch.items.push_back({branch.source});
+    if (batch.items.empty() && index < usage.largest.size()) batch.items.push_back({usage.largest[index].source});
+    if (batch.items.empty()) return;
+    for (auto &item : batch.items) if (protected_path(item.source.path)) return paste_status("Nie można przenieść Kosza.");
+    auto message = batch.items.size() == 1 ? FileOperations::encode_path(batch.items.front().source.path) :
+                   "Zaznaczone elementy: " + std::to_string(batch.items.size());
+    report_->done->on_click();
+    dialog_->present("Przenieść do Kosza?", message + "\nMiejsce zwolni się dopiero po usunięciu z Kosza.", "Przenieś",
+        [this, batch = std::move(batch), nav = navigation_]() mutable {
+            if (nav != navigation_ || request_ || current_path_ != batch.source || !same_version(batch.directory, directory_) ||
+                !current_directory()) return paste_status("Katalog zmienił się. Ponów analizę.");
+            run_trash_action(std::move(batch));
+        });
+}
+
+void SzponterWindow::prepare_purge() {
+    if (!in_trash() || unavailable_ || request_ || closing_ || executor_.active() || waiting_ || dialog_->is_visible() ||
+        selected_.empty()) return;
+    auto root = trash_for(current_path_);
+    FileOperations::Request preview{Operation::PreparePurge, {}, root, {}, directory_};
+    for (auto index : visible_) {
+        const auto &entry = files_[index];
+        auto it = selected_.find(entry.full_path);
+        if (it != selected_.end()) preview.items.push_back({{entry.full_path, it->second}, entry.restore});
+    }
+    if (preview.items.size() != selected_.size()) return refresh_operation("Zaznaczenie zmieniło się.");
+    auto count = preview.items.size();
+    start_operation(std::move(preview), [this, root, count, nav = navigation_, dir = directory_](auto result, auto plan, bool current) {
+        if (!current || closing_ || dialog_->is_visible()) return;
+        if (!result.ok || !plan) return paste_status(result.detail);
+        auto message = FileOperations::encode_path(root) + " · zaznaczono: " + std::to_string(count) +
+                       "\nŁącznie z zawartością: " + std::to_string(result.removal_objects) +
+                       " · szacunek: " + file_size(result.reclaimable_bytes) + ". Nie można cofnąć.";
+        dialog_->present("Usunąć trwale z Kosza?", message, "Usuń trwale", [this, root, nav, dir, plan] {
+            if (nav != navigation_ || request_ || !same_version(directory_, dir) || trash_for(current_path_) != root)
+                return paste_status("Kosz zmienił się. Ponów wybór.");
+            run_trash_action({Operation::Purge, {}, root, {}, dir, plan});
+        });
+    });
+}
+
 void SzponterWindow::find_duplicates(bool selection) {
     if (request_ || closing_ || waiting_ || executor_.active() || editing_name() || recursive_ ||
         report_->is_visible() || dialog_->is_visible() || protected_path(current_path_) || !current_directory()) return;
@@ -6389,6 +6503,17 @@ void SzponterWindow::prompt_trash_action(bool empty) {
 void SzponterWindow::show_report(FileOperations::Result result, FileOperations::Request retry) {
     terminal_plan_.reset();
     bool recovery = result.recovery.id != 0;
+    if (result.usage) {
+        auto &u = *result.usage;
+        std::string space = u.known ? "Dostępne: " + file_size(u.available) + " / " + file_size(u.total) : "Wolne miejsce nieznane";
+        if (u.known && u.measured_before) {
+            bool gain = u.available >= u.before;
+            space += std::string(" · zmiana: ") + (gain ? "+" : "−") +
+                     std::to_string(gain ? u.available - u.before : u.before - u.available) + " B";
+        }
+        result.report.insert(result.report.begin(), space);
+        if (!recovery) retry.usage = std::move(result.usage);
+    }
     report_->recheck = recovery && !result.ok && (!result.trash_recovery || !result.recovery.revision);
     if (recovery) {
         retry.operation = result.trash_recovery ? Operation::ResumeTrash : result.rename_recovery ? Operation::ResumeRename : Operation::Resume;
@@ -6545,6 +6670,28 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         report_->retry->set_visible(true);
         report_->discard->set_visible(true);
     }
+    if (report_->pending.usage) {
+        const auto &usage = *report_->pending.usage;
+        auto &lines = report_->lines;
+        report_->trash_first = lines.size();
+        for (auto &trash : usage.trashes)
+            lines.push_back("Kosz · " + FileOperations::encode_path(trash.path) + " · otwórz, aby usunąć wybrane trwale");
+        if (!usage.largest.empty()) {
+            lines.push_back("Największe: " + std::to_string(usage.largest.size()) + " / " + std::to_string(usage.branches) +
+                            " · na dysku / logicznie · Enter zaznacza do Kosza");
+        }
+        report_->usage_first = lines.size();
+        for (const auto &branch : usage.largest) {
+            const auto &path = branch.source.path;
+            lines.push_back("[ ] " + file_size(branch.allocated) + " / " + file_size(branch.logical) + " · " +
+                            FileOperations::encode_path(path.substr(path.rfind('/') + 1)) + (branch.folder ? "/" : "") +
+                            (branch.errors ? " · niepełne" : ""));
+        }
+        report_->retry->set_text("Otwórz lokalizację");
+        report_->retry->set_visible(!usage.largest.empty() || !usage.trashes.empty());
+        report_->discard->set_text("Do Kosza…");
+        report_->discard->set_visible(!usage.largest.empty());
+    }
     report_->arrange({0, 0, width(), height()});
     if (report_->reviewing) {
         auto &numbers = report_->line_numbers;
@@ -6674,6 +6821,13 @@ void SzponterWindow::run_trash_action(FileOperations::Request request) {
         std::string message;
         if (operation == Operation::Trash || operation == Operation::ResumeTrash || operation == Operation::StopTrash) refresh_trashes();
         undo_btn_->set_enabled(!undo_history_.empty() && !editing_name());
+        if (result.usage) {
+            if (request_) request_->rescan = true;
+            schedule_scan();
+            if (operation == Operation::Empty && result.ok) result.detail = "Kosz opróżniony";
+            if (result.detail.empty()) result.detail = "Wolne miejsce";
+            return show_report(std::move(result), {operation, {}, root, {}, directory});
+        }
         if (!result.report.empty()) {
             if (request_) request_->rescan = true;
             schedule_scan();
@@ -6760,10 +6914,18 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         add(new_document_btn_.get());
     }
     if (context && trash) add(empty_btn_.get());
+    if (trash && !selected_.empty()) {
+        purge_selected_.set_enabled(!executor_.active() && !waiting_ && !unavailable_);
+        add(&purge_selected_);
+    }
     if (writable_view) {
         clipboard_document_.set_enabled(!executor_.active() && !waiting_ && !unavailable_ && !manifest_);
         add(&clipboard_document_);
         find_copies_.set_enabled(!executor_.active() && !waiting_ && !unavailable_);
+        usage_folder_.set_enabled(find_copies_.is_enabled() && !manifest_);
+        usage_selection_.set_enabled(usage_folder_.is_enabled());
+        add(&usage_folder_);
+        if (!selected_.empty()) add(&usage_selection_);
         compare_.set_enabled(find_copies_.is_enabled() && !manifest_);
         add(&compare_);
         find_selected_.set_enabled(find_copies_.is_enabled() && !selected_.empty());

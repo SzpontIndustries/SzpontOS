@@ -295,6 +295,11 @@ private:
     SzpontUI::Button find_copies_{"Znajdź duplikaty w katalogu"};
     SzpontUI::Button find_selected_{"Duplikaty w zaznaczeniu"};
     void find_duplicates(bool selection);
+    SzpontUI::Button usage_folder_{"Zajętość katalogu…"}, usage_selection_{"Zajętość zaznaczenia…"};
+    SzpontUI::Button purge_selected_{"Usuń zaznaczone trwale…"};
+    void scan_usage(bool selection);
+    void usage_action(bool move);
+    void prepare_purge();
     SzpontUI::Button compare_{"Porównaj katalogi…"};
     void choose_directory();
     void run_comparison(FileOperations::Request request);

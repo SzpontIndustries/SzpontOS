@@ -2507,7 +2507,8 @@ Result prepare_purge(Progress &p, Request &req, const Trash &trash) {
             if (e.st.st_uid != geteuid()) return fail(EACCES, "selection contains another user's files");
             // Count storage only when the selection contains the last name.
             if (!S_ISDIR(e.st.st_mode) && ++names[version_key(e.source)] != e.st.st_nlink) continue;
-            size_t size = e.st.st_blocks > 0 ? size_t(e.st.st_blocks) * 512 : payload(e);
+            if (e.st.st_blocks > SIZE_MAX / 512) return fail(EOVERFLOW, "Trash block count");
+            size_t size = size_t(e.st.st_blocks) * 512;
             if (size > SIZE_MAX - bytes) return fail(EOVERFLOW, "Trash selection size");
             bytes += size;
         }
@@ -2516,6 +2517,46 @@ Result prepare_purge(Progress &p, Request &req, const Trash &trash) {
     auto result = ok();
     result.removal_objects = p.total_entries;
     result.reclaimable_bytes = bytes;
+    return result;
+}
+
+Result purge_selection(Progress &p, Removal &plan, const Trash &trash) {
+    if (plan.selected.empty()) return fail(EINVAL, "missing Trash selection");
+    UndoLinks links;
+    p.phase = Phase::Verifying;
+    for (auto &step : plan.selected) {
+        if (p.cancelled()) return cancelled();
+        if (step.root != trash.root || !same(step.item.files, trash.files.version) ||
+            !same(step.item.info, trash.info.version)) return fail(EAGAIN, "Trash changed");
+        auto &tree = step.removal.tree;
+        auto r = check(trash.metadata(step.removal.published), step.metadata);
+        if (r.ok) r = validate(p, tree, step.removal.published, false);
+        if (!r.ok) return r;
+        for (auto &e : tree) {
+            if (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1) links[version_key(e.source)].push_back(&e);
+            ++p.total_entries;
+            p.total_bytes += payload(e);
+        }
+    }
+    auto files = trash.files.version;
+    size_t done = 0;
+    auto result = ok();
+    for (auto &step : plan.selected) {
+        const auto &path = step.removal.published;
+        Source record{trash.metadata(path), step.metadata};
+        result = erase(p, step.removal.tree, path, false, {}, &files, false, nullptr, nullptr, &links, &record);
+        if (!result.ok) break;
+        ++files.changes;
+        ++done;
+        result = sync_folder(trash.files.path, files);
+        if (result.ok) cleanup(record, result, path);
+        if (result.ok) result = sync_folder(trash.info.path, trash.info.version);
+        if (!result.ok) break;
+    }
+    result.published |= done != 0;
+    result.partial |= !result.ok && result.published;
+    result.detail = "Usunięto z Kosza: " + std::to_string(done) + " / " + std::to_string(plan.selected.size()) +
+                    (result.ok ? "" : ". " + result.detail);
     return result;
 }
 
@@ -2604,6 +2645,7 @@ Result trash_operation(Progress &progress, Request &req, TrashBatch *batch = nul
     if (moving && batch) return move_to_trash(progress, req, trash, *batch);
     if (!same(req.directory, trash.files.version)) return fail(EAGAIN, "Trash changed");
     if (req.operation == Operation::PreparePurge) return prepare_purge(progress, req, trash);
+    if (req.operation == Operation::Purge && req.plan) return purge_selection(progress, *req.plan, trash);
     if (req.operation == Operation::PrepareEmpty) return prepare_empty(progress, req, trash);
     if (req.operation == Operation::Empty && req.plan) {
         r = empty_trash(progress, *req.plan, trash);
@@ -4219,10 +4261,12 @@ void Executor::cancel() {
 namespace {
 #include "DirectoryTreeCreation.inc"
 #include "ClipboardDocument.inc"
+#include "DiskUsage.inc"
 
 Result execute(Progress &progress, Request &request) {
     Result result;
     progress.journal.clear();
+    if (request.operation == Operation::Usage) return UsageScan{progress, request}.run();
     if (request.operation == Operation::FindDuplicates)
         result = DuplicateSearch::Scan(progress, request.trash_root).run(request.sources);
     else if (request.operation == Operation::ScanTemplates) result = scan_templates(progress, request.source);
@@ -4286,6 +4330,16 @@ int open_directory_tree(const Request &request) {
 void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
     const auto op = job.request_.operation;
+    VolumeSample volume;
+    const bool sampling = op == Operation::Purge || op == Operation::Empty ||
+                          (op == Operation::Trash && !job.request_.source.empty());
+    DiskUsage space;
+    if (sampling) {
+        volume.pin(op == Operation::Trash ? job.request_.source : job.request_.destination + "/files", job.request_.directory);
+        volume.sample(space);
+        space.measured_before = space.known;
+        space.before = space.available;
+    }
     const bool preview = (op == Operation::Copy || op == Operation::Move || op == Operation::Duplicate) &&
                          !job.request_.sources.empty() && job.request_.resume.empty() && job.request_.planned.empty();
     job.result_ = preview ? preview_collection(job.progress_, job.request_)
@@ -4295,6 +4349,12 @@ void *Executor::run(void *self) {
                    job.request_.operation == Operation::DiscardComparison) ? synchronize(job.progress_, job.request_)
                 : job.request_.operation == Operation::History ? journaled(job.progress_, job.request_)
                                                              : dispatch_journal(job.progress_, job.request_);
+    if (sampling) {
+        volume.sample(space);
+        if (op == Operation::Trash && volume.fd >= 0)
+            find_volume_trashes(space, job.request_.source, job.request_.directory.filesystem, job.request_.destination);
+        job.result_.usage = std::make_shared<DiskUsage>(std::move(space));
+    }
     job.progress_.phase = Phase::Finished;
     return nullptr;
 }

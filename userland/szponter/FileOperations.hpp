@@ -16,6 +16,20 @@ struct Source {
     file_version_t version{};
 };
 
+struct DiskUsage {
+    static constexpr size_t selection_limit = 4096;
+    struct Branch {
+        Source source;
+        size_t logical{}, allocated{}, errors{};
+        bool folder{}, marked{};
+    };
+    std::vector<Branch> largest;
+    std::vector<Source> trashes;
+    size_t logical{}, allocated{}, branches{}, errors{}, mounts{}, aliases{};
+    size_t available{}, total{}, before{};
+    bool known{}, measured_before{};
+};
+
 struct DirectoryLevel {
     std::string name;
     file_version_t identity{}; // Empty until a missing component is published.
@@ -199,6 +213,7 @@ struct Result {
     std::vector<LinkProposal> repairs{};
     std::vector<PendingTransfer> pending_transfers{};
     size_t deferred{};
+    std::shared_ptr<DiskUsage> usage{};
 };
 
 struct Transfer {
@@ -212,7 +227,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink, FindLinks, SplitLink, ClipboardDocument, PreviewProject, PreviewLinks, RepairLinks, PreparePurge, Purge };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink, FindLinks, SplitLink, ClipboardDocument, PreviewProject, PreviewLinks, RepairLinks, PreparePurge, Purge, Usage };
 
 std::string relative_link(const std::string &link, const std::string &target);
 std::string encode_path(const std::string &path);
@@ -303,6 +318,7 @@ struct Request {
     std::map<std::string, bool> expanded{}, included{};
     size_t review_focus{};
     std::vector<PendingTransfer> pending_transfers{};
+    std::shared_ptr<DiskUsage> usage{};
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||
                                   operation == Operation::CreateDocument || operation == Operation::CreateLink ||
                                   operation == Operation::ClipboardDocument; }

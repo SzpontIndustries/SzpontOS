@@ -350,7 +350,7 @@ Result journaled(Progress &p, Request &request) {
     if (op != Operation::History && op != Operation::Forget && op != Operation::Undo &&
         op != Operation::ResumeTrash && op != Operation::StopTrash && op != Operation::OpenTrash &&
         !transfer && !recovery && op != Operation::Rename && op != Operation::SplitLink && op != Operation::ClipboardDocument &&
-        op != Operation::RepairLink && op != Operation::RepairLinks && op != Operation::CreateLink && op != Operation::Trash && op != Operation::Restore && op != Operation::Empty)
+        op != Operation::RepairLink && op != Operation::RepairLinks && op != Operation::CreateLink && op != Operation::Trash && op != Operation::Restore && op != Operation::Empty && op != Operation::Purge)
         return execute(p, request);
 
     UndoJournal journal;
@@ -482,12 +482,12 @@ Result journaled(Progress &p, Request &request) {
         result = execute(p, request);
         bool changed = false;
         if (result.irreversible) { groups.clear(); changed = true; }
-        if (op == Operation::Empty) {
+        if (op == Operation::Empty || op == Operation::Purge) {
             for (auto &g : groups) {
                 auto &items = g.trash;
                 auto end = std::remove_if(items.begin(), items.end(), [&](const auto &item) {
                     if (!same_object(item.files, request.directory)) return false;
-                    return result.emptied.filesystem || (result.partial && expired(item));
+                    return result.emptied.filesystem || ((result.partial || result.published) && expired(item));
                 });
                 if (end == items.end()) continue;
                 items.erase(end, items.end());
