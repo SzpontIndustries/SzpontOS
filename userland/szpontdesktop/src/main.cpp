@@ -14,6 +14,7 @@
 #include "PlacementExitDialog.hpp"
 #include "StartupReview.hpp"
 #include "StartupDisable.hpp"
+#include "../../szpontapps/settings_startup_repair.hpp"
 #include "AutostartSchedule.hpp"
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
@@ -924,6 +925,23 @@ private:
                 using Choice = StartupReview::Choice;
                 if (logout_ != Logout::Idle || !autostarted_) return;
                 if (disable_job_ && choice != Choice::Later) return;
+                if (choice == Choice::Repair) {
+                    if (ids.size() != 1 || !AutostartProfile::valid_id(*ids.begin())) return;
+                    auto it = startup_failures_.find(*ids.begin());
+                    if (it == startup_failures_.end()) return;
+                    const auto &failure = it->second;
+                    auto reason = failure.reason();
+                    if (failure.error) reason += " · errno " + std::to_string(failure.error);
+                    auto startup = wm_.startup_context(true);
+                    auto pid = XdgApp::launch_command({"/usr/bin/szpontsettings", StartupRepair::option,
+                        it->first + ".desktop", reason, failure.reviewed ? StartupRepair::signature(*failure.reviewed) : ""},
+                        {}, XdgApp::LaunchMode::Inherit, &startup);
+                    if (pid <= 0) return panel_.report("Cannot open Settings", "Nie można otworzyć Ustawień");
+                    children_.push_back(pid);
+                    wm_.expect_launch(startup, pid, "szpontsettings");
+                    startup_prompt_->hide();
+                    return restore_focus();
+                }
                 if (choice == Choice::Disable) {
                     auto job = std::make_shared<StartupDisable>();
                     for (const auto &id : ids) {
@@ -956,10 +974,7 @@ private:
                 }
                 startup_prompt_->hide();
                 restore_focus();
-                if (choice == Choice::Settings) {
-                    panel_.report("Settings → Startup Apps", "Ustawienia → Autostart");
-                    launch("szpontsettings");
-                } else if (choice == Choice::Retry) {
+                if (choice == Choice::Retry) {
                     requested_ids_ = std::move(ids);
                     autostarted_ = false;
                     startup_retry_ = {};

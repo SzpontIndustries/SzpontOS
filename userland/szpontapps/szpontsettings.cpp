@@ -11,6 +11,7 @@
 #include <SzpontSession/session_settings.h>
 #include "szpontsettings_locale.hpp"
 #include "settings_catalog.hpp"
+#include "settings_startup_repair.hpp"
 #include "settings_effective_session.hpp"
 #include "settings_backup_journal.hpp"
 #include "settings_history_export.hpp"
@@ -61,6 +62,7 @@ using SzpontDesktop::XdgRegistry;
 namespace MimeHistory = SzpontDesktop::MimeHistory;
 namespace ClipboardPrefs = SzpontDesktop::ClipboardPreferences;
 using SzpontDesktop::StartupPreference;
+using SzpontDesktop::StartupRepair;
 using SzpontDesktop::StartupSchedule;
 using SzpontDesktop::TerminalChoice;
 using SzpontSession::FileSnapshot;
@@ -1520,8 +1522,9 @@ class SettingsCenter final : public Widget {
     // Construct the translation registry before any button() member initializer.
     std::vector<std::pair<std::shared_ptr<Button>, std::string>> buttons_;
 public:
-    SettingsCenter(Window &win, const SettingsJournal &startup, const WallpaperSource *proposal)
+    SettingsCenter(Window &win, const SettingsJournal &startup, const WallpaperSource *proposal, StartupRepair repair)
         : Widget("SettingsCenter"), window_(win), wallpaper_only_(proposal != nullptr) {
+        repair_ = std::move(repair);
         const char *recovery = startup.notice;
         dirs_path_ = startup.path(SETTINGS_DIRS);
         desktop_path_ = startup.path(SETTINGS_DESKTOP);
@@ -1686,7 +1689,8 @@ public:
             sync_appearance();
             mark_dirty();
         }
-        select_tab(proposal ? 0 : recovering() ? review_tab_ : backup_log_.filesystem ? presets_tab_ : 0);
+        select_tab(proposal ? 0 : recovering() ? review_tab_ : !repair_.id.empty() ? startup_tab_ : backup_log_.filesystem ? presets_tab_ : 0);
+        if (recovering() && !repair_.id.empty()) set_status(tr("Review the interrupted draft first.") + " · " + repair_.id);
         if (recovery) set_status(tr(recovery), true);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
@@ -3156,6 +3160,11 @@ private:
             current_app_->set_text(catalog_error_);
         if (catalog_view_ == CatalogView::Startup && startup_entries_.empty())
             startup_source_->set_text(catalog_error_);
+        if (catalog_view_ == CatalogView::Startup && !repair_.id.empty()) {
+            startup_valid_ = false;
+            show_startup();
+            repair_note_->set_text(catalog_error_);
+        }
         set_status(catalog_error_, true);
     }
 
@@ -3197,6 +3206,7 @@ private:
         }
         if (!overview && catalog_pending_ && view == catalog_view_ && discard == catalog_discard_) return;
         catalog_view_ = view;
+        if (view == CatalogView::Startup && !repair_.id.empty() && !startup_valid_) show_startup();
         if (view == CatalogView::Startup && !startup_valid_ && startup_entries_.empty())
             startup_source_->set_text(tr("Loading applications…"));
         if (!catalog_worker_) {
@@ -3279,16 +3289,26 @@ private:
         } else if (result.view == CatalogView::Startup) {
             if (active_tab_ != startup_tab_) return;
             if (result.discard) {
-                startup_drafts_.clear();
-                imported_startup_.clear();
+                if (!repair_.id.empty()) {
+                    startup_drafts_.erase(repair_.id);
+                    imported_startup_.erase(repair_.id);
+                    startup_choices_.erase(repair_.id);
+                } else {
+                    startup_drafts_.clear();
+                    imported_startup_.clear();
+                    startup_choices_.clear();
+                }
                 set_status(tr("Startup apps reloaded."));
             }
             auto &entries = result.data.startup;
+            repair_stale_ = false;
             // Retain the opaque CAS token and program of every edited row,
             // including a row removed externally since the edit.
             for (const auto &base : startup_entries_) {
                 if (!startup_drafts_.count(base.app.id)) continue;
                 auto it = std::find_if(entries.begin(), entries.end(), [&](const auto &e) { return e.app.id == base.app.id; });
+                if (base.app.id == repair_.id)
+                    repair_stale_ = it == entries.end() || !same_startup(base, *it) || !base.same_profile(*it);
                 if (it == entries.end()) entries.push_back(base);
                 else *it = base;
             }
@@ -3312,14 +3332,20 @@ private:
     void build_startup_tab() {
         startup_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("StartupPage");
-        auto card = std::make_shared<SectionCard>("At next sign-in",
-            "Reset restores the selected default. Reload discards all startup edits.");
+        auto card = std::make_shared<SectionCard>("At next sign-in", repair_.id.empty() ?
+            "Reset restores the selected default. Reload discards all startup edits." :
+            "Reset restores login defaults. Reload discards edits to this entry only.");
         startup_list_->on_selected.connect([this](int) { show_startup(); });
         startup_card_ = card;
         startup_switch_->on_toggled.connect([this](bool) { edit_startup(); });
         startup_order_->on_value_changed.connect([this](float) { edit_startup(); });
         startup_delay_->on_value_changed.connect([this](float) { edit_startup(); });
-        card->add_full_widget(startup_list_, 214);
+        if (!repair_.id.empty()) {
+            card->add_full_widget(repair_report_, 26);
+            card->add_full_widget(repair_note_, 26);
+            card->add_full_widget(repair_command_, 26);
+        }
+        card->add_full_widget(startup_list_, repair_.id.empty() ? 214 : 60);
         auto actions = std::make_shared<Widget>();
         auto layout = std::make_shared<HBoxLayout>();
         layout->set_spacing(ui_px(8));
@@ -3336,7 +3362,15 @@ private:
             show_startup_list();
             mark_dirty(false);
         });
-        for (auto button : {startup_up_, startup_down_, startup_defaults_}) layout->add_widget(button, 1);
+        if (repair_.id.empty()) {
+            for (auto button : {startup_up_, startup_down_, startup_defaults_}) layout->add_widget(button, 1);
+        } else {
+            auto review = button("Review changes");
+            review->on_click.connect([this] { select_tab(review_tab_); });
+            layout->add_widget(repair_reset_, 1);
+            layout->add_widget(review, 1);
+            repair_reset_->on_click.connect([this] { reset_startup(); });
+        }
         actions->set_layout(layout);
         card->add_full_widget(actions, 36);
         card->add_full_widget(startup_source_, 26);
@@ -3351,6 +3385,7 @@ private:
 
     const XdgRegistry::AutostartEntry *selected_startup() const {
         int i = startup_list_->selected();
+        if (!repair_.id.empty()) return i == 0 && !repair_stale_ ? find_startup(startup_entries_, repair_.id) : nullptr;
         return i >= 0 && size_t(i) < startup_entries_.size() ? &startup_entries_[i] : nullptr;
     }
 
@@ -3359,15 +3394,46 @@ private:
                " · " + std::to_string(value.schedule.delay) + " s";
     }
 
+    // An unavailable command was skipped, not disabled. XDG permits writing
+    // a Hidden mask in this case, but no schedule or command edits.
+    static bool disable_only(const StartupRepair::Entry &entry) {
+        return !entry.app.hidden && (entry.skip_reason == "TryExec unavailable" ||
+                                     entry.skip_reason == "Invalid or unavailable Exec");
+    }
+
+    static StartupPreference startup_saved(const StartupRepair::Entry &entry) {
+        return {entry.active() || disable_only(entry), entry.schedule};
+    }
+
+    void reset_startup() {
+        if (auto entry = selected_startup(); entry && entry->editable)
+            draft_startup({entry->default_enabled, entry->default_schedule});
+    }
+
     StartupPreference startup_value(const XdgRegistry::AutostartEntry &entry) const {
         auto it = startup_drafts_.find(entry.app.id);
-        return it == startup_drafts_.end() ? entry.preference() : it->second;
+        return it == startup_drafts_.end() ? startup_saved(entry) : it->second;
     }
 
     void show_startup() {
         auto entry = selected_startup();
-        bool editable = startup_valid_ && entry && entry->editable;
-        startup_switch_->set_enabled(editable);
+        bool ready = startup_valid_ && entry;
+        bool editable = ready && entry->editable;
+        startup_switch_->set_enabled(editable || (ready && disable_only(*entry)));
+        repair_reset_->set_enabled(editable);
+        if (!repair_.id.empty()) {
+            repair_report_->set_text(tr("Login report: ") + (repair_.reason.empty() ? repair_.id + ".desktop" : repair_.reason));
+            repair_command_->set_text(entry ? "Exec: " + startup_program(*entry).exec : "");
+            std::string note;
+            if (!startup_valid_) note = tr("Loading applications…") + " ";
+            else if (repair_stale_) note = tr("Entry changed or removed. Review the draft or reload.") + " ";
+            else if (auto reported = find_startup(startup_entries_, repair_.id)) {
+                if (!repair_.snapshot.empty() && repair_.snapshot != StartupRepair::signature(*reported))
+                    note = tr("Changed since login. Check the current entry: ");
+                else note = tr("Reported entry: ");
+            } else note = tr("Startup entry removed") + ": ";
+            repair_note_->set_text(note + repair_.id + ".desktop");
+        }
         startup_order_->set_enabled(editable);
         startup_delay_->set_enabled(editable);
         int index = startup_list_->selected();
@@ -3385,7 +3451,7 @@ private:
         startup_source_->set_color(current_theme().text_secondary());
         startup_state_->set_color(current_theme().text_primary());
         if (!entry) {
-            startup_source_->set_text(startup_entries_.empty() ? tr("No startup applications found") : tr("Select an application"));
+            startup_source_->set_text(!repair_.id.empty() ? "" : startup_entries_.empty() ? tr("No startup applications found") : tr("Select an application"));
             startup_state_->set_text({});
             startup_switch_->set_checked(false, false);
             return;
@@ -3393,30 +3459,35 @@ private:
         startup_switch_->set_checked(value.enabled, false);
         startup_source_->set_text(entry->app.desktop_file);
         std::string state = entry->active() ? tr("Active") : tr(entry->skip_reason);
-        if (!entry->editable) state += tr(" (read only)");
+        if (disable_only(*entry)) state += tr(" · Can be disabled for this account");
+        else if (!entry->editable) state += tr(" (read only)");
         if (!entry->system.desktop_file.empty()) state += tr("  •  Overrides ") + entry->system.desktop_file;
         startup_state_->set_text(state);
     }
 
     void show_startup_list(SettingsCatalog::Startup *loaded = nullptr) {
         auto current = selected_startup();
-        std::string id = current ? current->app.id : "";
+        std::string id = current ? current->app.id : repair_.id;
         if (loaded) startup_entries_ = std::move(*loaded);
         std::sort(startup_entries_.begin(), startup_entries_.end(), [this](const auto &a, const auto &b) {
             return SzpontDesktop::AutostartTimeline::earlier(startup_value(a).schedule, a.app.id,
                                                             startup_value(b).schedule, b.app.id);
         });
         std::vector<ListEntry> rows;
-        int selected = startup_entries_.empty() ? -1 : 0;
+        int selected = startup_entries_.empty() || !id.empty() ? -1 : 0;
         for (const auto &entry : startup_entries_) {
+            // Keep the complete catalog for recovery and the transaction,
+            // but never substitute a neighbouring row in the repair view.
+            if (!repair_.id.empty() && (entry.app.id != repair_.id || repair_stale_)) continue;
             if (entry.app.id == id) selected = static_cast<int>(rows.size());
             const auto &app = entry.app.name.empty() ? entry.system : entry.app;
             std::string detail = entry.user ? tr("User") : "System";
             if (!entry.system.desktop_file.empty()) detail += tr(" override");
             detail += "  •  " + (entry.active() ? tr("Active") : tr(entry.skip_reason));
             auto value = startup_value(entry);
-            if (entry.active() != value.enabled) detail += entry.active() ? tr(" → Disable") : tr(" → Enable");
-            detail = (entry.preference() != value ? "* #" : "#") + std::to_string(value.schedule.order) +
+            auto saved = startup_saved(entry);
+            if (saved.enabled != value.enabled) detail += saved.enabled ? tr(" → Disable") : tr(" → Enable");
+            detail = (saved != value ? "* #" : "#") + std::to_string(value.schedule.order) +
                      " · " + std::to_string(value.schedule.delay) + " s · " + detail;
             rows.push_back({app.name.empty() ? entry.app.id : app.name, detail + "  •  " + entry.app.id, app.icon});
         }
@@ -3434,7 +3505,7 @@ private:
         if (value == startup_value(entry)) return;
         imported_startup_.erase(entry.app.id);
         startup_choices_.erase(entry.app.id);
-        if (value == entry.preference()) startup_drafts_.erase(entry.app.id);
+        if (value == startup_saved(entry)) startup_drafts_.erase(entry.app.id);
         else startup_drafts_[entry.app.id] = value;
         if (catalog_discard_) invalidate_catalog();
     }
@@ -3477,7 +3548,9 @@ private:
 
     void draft_startup(StartupPreference value) {
         auto entry = selected_startup();
-        if (!startup_valid_ || !entry || !entry->editable || saving_ || pending_mode_ || !value.schedule.valid()) { show_startup(); return; }
+        if (!startup_valid_ || !entry ||
+            (!entry->editable && !(disable_only(*entry) && value.schedule == entry->schedule)) ||
+            saving_ || pending_mode_ || !value.schedule.valid()) { show_startup(); return; }
         if (value == startup_value(*entry)) return;
         stage_startup(*entry, value);
         show_startup_list();
@@ -5649,7 +5722,7 @@ private:
         size_t switches = 0;
         bool schedule = false;
         auto count = [&](const auto &base, StartupPreference value) {
-            switches += base.active() != value.enabled;
+            switches += startup_saved(base).enabled != value.enabled;
             schedule |= !(base.schedule == value.schedule);
         };
         for (const auto &[id, value] : startup_drafts_)
@@ -6951,8 +7024,7 @@ private:
             return;
         }
         if (active_tab_ == startup_tab_) {
-            if (auto entry = selected_startup()) draft_startup({entry->default_enabled, entry->default_schedule});
-            return;
+            return reset_startup();
         }
         if (active_tab_ == terminal_tab_) {
             terminal_.load(TerminalProfile{});
@@ -7164,7 +7236,7 @@ private:
         if (emulator_draft_) edits["emulator"] = {emulator_value(), *emulator_draft_, emulator_context()};
         for (const auto &[id, value] : startup_drafts_)
             if (auto entry = find_startup(startup_entries_, id))
-                edits["start:" + id] = {encode_startup(entry->preference()), encode_startup(value), startup_context(*entry)};
+                edits["start:" + id] = {encode_startup(startup_saved(*entry)), encode_startup(value), startup_context(*entry)};
         if (editor_draft_) edits["editor"] = {editor_draft_->base.values, editor_draft_->desired, {}};
         if (viewer_draft_) edits["viewer"] = {ViewerTransfer::bytes(viewer_draft_->base.values),
                                              ViewerTransfer::bytes(viewer_draft_->desired), {}};
@@ -7357,9 +7429,12 @@ private:
         for (const auto &entry : startup_entries_) {
             auto key = "start:" + entry.app.id;
             auto it = interrupted_.find(key);
-            if (!entry.editable || it == interrupted_.end() || !decode_startup(it->second.value)) continue;
+            if (it == interrupted_.end()) continue;
+            auto desired = decode_startup(it->second.value, entry.schedule);
+            if (!desired || (!entry.editable && !(disable_only(entry) && !desired->enabled && desired->schedule == entry.schedule))) continue;
+            auto saved = startup_saved(entry);
             offer(key, Startup, entry.app.id + " · " + startup_program(entry).exec,
-                  it->second.value.size() == 1 ? std::to_string(entry.active()) : encode_startup(entry.preference()), startup_context(entry));
+                  it->second.value.size() == 1 ? std::to_string(saved.enabled) : encode_startup(saved), startup_context(entry));
         }
         if (has_prefix("@") && PlacementStore::read_rules(interrupted_rules_)) {
             auto valid = [](const std::string &s) { return s.size() == 1 && s[0] >= '0' && s[0] <= '0' + int(Rules::count); };
@@ -7409,7 +7484,8 @@ private:
     void finish_recovery() {
         interrupted_.clear();
         candidates_.clear();
-        select_tab(review_tab_);
+        if (!repair_.id.empty()) startup_valid_ = false;
+        select_tab(repair_.id.empty() ? review_tab_ : startup_tab_);
         set_status(has_changes() ? tr("Fields copied to draft. Review changes before applying.") : tr("Changes reverted."));
         flush_draft();
         if (!deferred_backup_.empty()) open_backup(deferred_backup_);
@@ -7563,7 +7639,7 @@ private:
         }
         for (auto &[id, value] : startup_drafts_) {
             auto base = find_startup(startup_entries_, id);
-            add(Startup, id, base ? startup_label(base->preference()) : tr("(missing)"), startup_label(value));
+            add(Startup, id, base ? startup_label(startup_saved(*base)) : tr("(missing)"), startup_label(value));
         }
         for (auto &[mime, id] : app_drafts_) {
             if (auto it = repairs_.find(mime); it != repairs_.end()) {
@@ -8156,7 +8232,20 @@ private:
                         continue;
                     }
                 }
-                if (!base || !current || !current->editable) return conflict_startup(id);
+                if (!base || !current) return conflict_startup(id);
+                if (disable_only(*base)) {
+                    if (local.enabled || !(local.schedule == base->schedule)) return conflict_startup(id);
+                    if (pass == StartupPass::Verify) {
+                        if (!current->user || !current->app.hidden || current->preference() != local ||
+                            !same_program(base->app, base->user ? current->app : current->system, translated))
+                            return conflict_startup(id);
+                    } else {
+                        if (!same_startup(*base, *current) || !base->same_profile(*current)) return conflict_startup(id);
+                        if (pass == StartupPass::Write) switches.emplace_back(base, false);
+                    }
+                    continue;
+                }
+                if (!current->editable) return conflict_startup(id);
                 // Two windows may already agree. Adding/removing a mask changes
                 // the source path, so compare the program that would actually run.
                 if (current->preference() == local) {
@@ -9212,7 +9301,7 @@ private:
         if (current && !startup_program(*current).name.empty()) title += "  •  " + startup_program(*current).name;
         auto message = definition + "\n" + tr("Local: ") + startup_label(conflict.local) + tr("  •  Current: ") + external;
         auto accept = [decide] { decide(false); };
-        if (!current || !current->editable)
+        if (!current || !current->editable || conflict.id == repair_.id)
             mode_dialog_->present(title, message, tr("Use external"), accept);
         else
             mode_dialog_->present(title, message, tr("Keep mine"), [decide] { decide(true); },
@@ -9660,6 +9749,12 @@ private:
     }
 
     void apply_all(bool close_after = false) {
+        if (!close_after && active_tab_ == startup_tab_ && !repair_.id.empty()) {
+            // Other recovered edits are not visible in the single-entry view.
+            if (startup_drafts_.size() != 1 || !startup_drafts_.count(repair_.id) || repair_stale_ || !startup_valid_)
+                return select_tab(review_tab_);
+            return apply_sections(Startup, false);
+        }
         apply_sections(!close_after && active_tab_ == review_tab_ ? selected_sections() : ~0u, close_after);
     }
 
@@ -10021,6 +10116,11 @@ private:
     int region_tab_{-1};
     int apps_tab_{-1};
     int startup_tab_{-1};
+    StartupRepair repair_;
+    bool repair_stale_{};
+    std::shared_ptr<Label> repair_report_{std::make_shared<Label>()}, repair_note_{std::make_shared<Label>()};
+    std::shared_ptr<Label> repair_command_{std::make_shared<Label>()};
+    std::shared_ptr<Button> repair_reset_{button("Restore login defaults")};
     std::vector<XdgRegistry::AutostartEntry> startup_entries_;
     std::map<std::string, StartupPreference> startup_drafts_;
     bool syncing_startup_{};
@@ -10079,7 +10179,7 @@ int settings_console(int argc, char **argv) {
     else if (argc == 3 && !strcmp(argv[1], "--quarantine") && !strcmp(argv[2], "--confirm"))
         action = Action::Quarantine;
     else {
-        puts("szpontsettings [FILE.szsettings | --status | --recover | --quarantine --confirm]");
+        puts("szpontsettings [FILE.szsettings | --startup-entry ID.desktop | --status | --recover | --quarantine --confirm]");
         puts(tr("Opening a backup previews changes without applying them.").c_str());
         puts(tr("Quarantine archives a corrupt journal without restoring settings.").c_str());
         return argc == 2 && !strcmp(argv[1], "--help") ? 0 : 2;
@@ -10112,11 +10212,14 @@ int settings_console(int argc, char **argv) {
 } // namespace
 
 int main(int argc, char **argv) {
+    StartupRepair repair;
     std::string document;
     bool preview = argc == 4 && !strcmp(argv[1], WallpaperHandoff::option);
     std::string png;
     if (preview) {
         if (!WallpaperHandoff::receive(argv[2], argv[3], png)) png.clear();
+    } else if (argc > 1 && !strcmp(argv[1], StartupRepair::option)) {
+        if (!repair.parse(argc, argv)) return settings_console(argc, argv);
     } else if (argc == 2 && *argv[1] && *argv[1] != '-') document = argv[1];
     else if (argc > 1) return settings_console(argc, argv);
     SettingsJournal startup;
@@ -10141,7 +10244,7 @@ int main(int argc, char **argv) {
     }
     auto window = std::make_shared<Window>(Size{ui_px(860), ui_px(600)}, "System Settings");
     window->set_app_id("szpontsettings");
-    auto root = std::make_shared<SettingsCenter>(*window, startup, preview ? &proposal : nullptr);
+    auto root = std::make_shared<SettingsCenter>(*window, startup, preview ? &proposal : nullptr, std::move(repair));
     proposal = {};
     startup.release();
     window->set_root_widget(root);

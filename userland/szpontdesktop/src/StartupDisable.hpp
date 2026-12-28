@@ -74,7 +74,7 @@ struct StartupDisable {
                 !row.reviewed->same_profile(*current) || !(current->schedule == row.reviewed->schedule)) {
                 row.kind = Result::VerifyFailed;
                 row.error = error ? error : EAGAIN;
-            } else row.reviewed.reset();
+            } else row.reviewed = std::make_shared<Entry>(*current);
         }
     }
 
