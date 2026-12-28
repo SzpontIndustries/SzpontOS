@@ -7922,7 +7922,7 @@ void FileJob::run() {
             result = StoreResult::Conflict;
             break;
         }
-        if ((batch || nano) && !selection && !base->unresolved && !same_folder_metadata(folder(path), base->parent_info.identity)) {
+        if ((batch || nano || calc) && !selection && !base->unresolved && !same_folder_metadata(folder(path), base->parent_info.identity)) {
             result = StoreResult::Conflict;
             error = "Original folder or its permissions changed. Review before saving.";
             break;

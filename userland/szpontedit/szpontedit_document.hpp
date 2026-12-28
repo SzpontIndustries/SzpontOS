@@ -631,6 +631,7 @@ struct FileJob {
     bool recreate{false};
     bool confirm_prepared_split{}; // One live prompt, never restored from a journal.
     bool nano{}; // Bound save, reload or three-way comparison for the handoff.
+    bool calc{}; // Only the originating save may continue into import.
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;
     std::optional<SzpontUI::FilePicker::OpenFile> picked;

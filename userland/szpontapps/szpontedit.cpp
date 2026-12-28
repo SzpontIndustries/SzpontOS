@@ -34,6 +34,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <spawn.h>
+#include <strings.h>
 #include <string_view>
 #include <sys/inotify.h>
 #include <sys/stat.h>
@@ -1868,7 +1870,8 @@ public:
     void shutdown();
     void translate(bool language_changed);
     void add(std::optional<Buffer> fragment = {}, bool recovered = false, std::shared_ptr<RecoveryStore> nano = {});
-    void track_nano(pid_t pid, unsigned long owner);
+    enum class Launcher { Nano, Calc };
+    void track_launcher(pid_t pid, unsigned long owner, Launcher app);
     void reveal_active();
     void choose_source(Editor &target);
     void search_tabs(Editor &editor, bool preview);
@@ -2110,14 +2113,15 @@ private:
     size_t active_{};
     unsigned long serial_{}, negotiation_{};
     TimerId retry_{};
-    TimerId nano_timer_{};
-    std::vector<std::pair<pid_t, unsigned long>> launchers_;
+    TimerId launcher_timer_{};
+    struct LaunchRecord { pid_t pid; unsigned long owner; Launcher app; };
+    std::vector<LaunchRecord> launchers_;
     bool committing_{}, placeholder_{true};
 };
 
 class Editor final : public Widget {
     friend class EditorTabs;
-    enum class Transition { Idle, Close, Window, Batch, Nano };
+    enum class Transition { Idle, Close, Window, Batch, Nano, Calc };
     enum class PickerMode { Open, Insert, Save, Move, Copy, SpaceCopy, Compare, Patch, Locate, LocateRecent };
     struct SavePrompt {
         PickerMode mode;
@@ -2134,7 +2138,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id, BufferHistory::Budget &budget)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), history_(budget), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, undo_group_, redo_group_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, document_menu_, nano_, undo_, redo_, undo_group_, redo_group_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, recreate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, formats_, recent_, workspaces_,
@@ -2496,7 +2500,12 @@ public:
             io_.submit(request(Operation::CheckMove));
         });
         nano_->on_click.connect([this]() { edit_in_nano(); });
-        reveal_file_->on_click.connect([this]() { tabs_.reveal_active(); });
+        document_menu_->on_click.connect([this]() {
+            if (modal() || closing_) return;
+            dialog_->present("Document", "Open CSV or TSV in SzpontCalc (Ctrl+Shift+K) or show the file in its folder.",
+                             "Open in SzpontCalc", [this]() { open_in_calc(); },
+                             "Show in folder", [this]() { tabs_.reveal_active(); });
+        });
         undo_->on_click.connect([this]() { if (document_->preview) page(true); else history(false); });
         redo_->on_click.connect([this]() { if (document_->preview) page(false); else history(true); });
         undo_group_->on_click.connect([this]() { tabs_.replace_group(nullptr, false); });
@@ -2849,7 +2858,7 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, insert_, recent_, workspaces_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, undo_group_, redo_group_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
+        for (auto &button : {new_, open_, insert_, recent_, workspaces_, pair_, versions_, reload_, save_, save_as_, move_, document_menu_, nano_, undo_, redo_, undo_group_, redo_group_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
             int w = std::min(std::max(1, width() - 2 * pad), button->measure(bounds.size()).width);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
@@ -4514,6 +4523,58 @@ private:
         check_disk();
     }
 
+    static bool calc_path(const std::string &path) {
+        if (path.size() < 4) return false;
+        auto suffix = path.c_str() + path.size() - 4;
+        return !strcasecmp(suffix, ".csv") || !strcasecmp(suffix, ".tsv");
+    }
+
+    void launch_calc(SzpontDesktop::DocumentLaunch::File file) {
+        namespace Launch = SzpontDesktop::DocumentLaunch;
+        std::vector<std::string> args{"/usr/bin/szpontcalc", file.path};
+        file_version_t parent{}, version{};
+        // Publication changes the directory counter. Refresh it only for the
+        // pinned directory; never substitute a newer file at the same path.
+        if (!calc_path(file.path) || szpont_lversion(save_folder(file.path).c_str(), &parent) ||
+            !Launch::same_object(parent, file.parent) || szpont_lversion(file.path.c_str(), &version) ||
+            !Launch::same_object(version, file.version) || version.changes != file.version.changes ||
+            !Launch::attach(args, {{file.path, file.version, parent}}))
+            return status("File or folder changed. Review before importing again.", true);
+        char *argv[]{args[0].data(), args[1].data(), args[2].data(), nullptr};
+        pid_t pid;
+        if (posix_spawn(&pid, argv[0], nullptr, nullptr, argv, environ))
+            return status("Cannot start SzpontCalc.", true);
+        tabs_.track_launcher(pid, id_, EditorTabs::Launcher::Calc);
+        status(msg_id("Opening import preview: ") + display_path(file.path));
+    }
+
+    void open_in_calc() {
+        if (closing_ || modal()) return;
+        if (saving_ || nano_watch_ || document_->unresolved || document_->sync_pending || space_issue())
+            return status("Finish the pending save or nano session first.", true);
+        if (access("/usr/bin/szpontcalc", X_OK)) return status("Cannot start SzpontCalc.", true);
+        const bool table = calc_path(document_->path);
+        if (table && document_->inspect().change != DiskChange::Unchanged) {
+            check_disk();
+            return status("File or folder changed. Review before importing again.", true);
+        }
+        if (table && !dirty()) return launch_calc({document_->path, document_->version, document_->parent});
+        if (document_->preview) return status("Choose a CSV or TSV document.", true);
+        auto submit = [this, base = document_, revision = revision_, generation = generation_](bool copy) {
+            if (window_.editor != this || base != document_ || revision != revision_ || generation != generation_ ||
+                saving_ || closing_ || nano_watch_)
+                return status("Document changed. Start the import again.", true);
+            if (copy) choose_file(PickerMode::Copy, Transition::Calc);
+            else save_document(false, Transition::Calc);
+        };
+        auto copy = [submit]() { submit(true); };
+        if (!table && !document_->path.empty())
+            return dialog_->present("Import in SzpontCalc", "Save this buffer as a new UTF-8 CSV or TSV file?",
+                                    "Save copy…", copy);
+        dialog_->present("Import in SzpontCalc", "Save the current revision or create a separate UTF-8 CSV or TSV copy.",
+                         "Save", [submit]() { submit(false); }, "Save copy…", copy);
+    }
+
     void edit_in_nano() {
         if (saving_ || closing_ || modal()) return;
         if (nano_watch_) {
@@ -4638,7 +4699,7 @@ private:
         nano_watch_->transfer = std::move(transfer);
         nano_->set_accent(true);
         nano_->set_text("In nano");
-        tabs_.track_nano(pid, id_);
+        tabs_.track_launcher(pid, id_, EditorTabs::Launcher::Nano);
         status("Starting nano…");
     }
 
@@ -5012,7 +5073,7 @@ private:
         });
     }
 
-    static void nano_copy_format(Buffer &value) {
+    static void utf8_copy_format(Buffer &value) {
         value.encoding = value.text.compare(0, 3, "\xef\xbb\xbf") ? Encoding::Utf8 : Encoding::Utf8Bom;
     }
 
@@ -5045,7 +5106,7 @@ private:
             status(std::to_string(bytes) + msg_id(" bytes to save"));
             show_file(prompt.mode, prepared ? Transition::Idle : prompt.after, job->range, {}, 0, bytes, prepared);
         };
-        if (job->different_prepared && prompt.mode == PickerMode::Copy && prompt.after != Transition::Batch && prompt.after != Transition::Nano &&
+        if (job->different_prepared && prompt.mode == PickerMode::Copy && prompt.after == Transition::Idle &&
             current(*job) && window_.editor == this && !saving_ && !closing_ && !modal())
             return dialog_->present("Which revision should be copied?", "The current buffer differs from the interrupted save.",
                 "Current", [show]() { show(false); }, "Prepared", [show]() { show(true); });
@@ -5071,7 +5132,7 @@ private:
                         paused_save_->store != recovery_) return status("Document changed. Choose the file again.", true);
                     job->buffer = paused_save_->paused_submission();
                 } else job->buffer = buffer_;
-                if (mode == PickerMode::Copy && after == Transition::Nano) nano_copy_format(job->buffer);
+                if (mode == PickerMode::Copy && (after == Transition::Nano || after == Transition::Calc)) utf8_copy_format(job->buffer);
             }
             measuring_ = SavePrompt{mode, after, generation_, space_serial_};
             interactive_ = {generation_, job->op};
@@ -5096,7 +5157,14 @@ private:
                               copy && after == Transition::Nano ? "New UTF-8 copy for nano" :
                               copy && document_->preview ? "Export text range" :
                               copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
-        picker_ = std::make_shared<FilePicker>(caption, save, recent ? recent->path : copy ? document_->path + ".copy" : document_->path, &window_);
+        auto suggested = recent ? recent->path : copy ? document_->path + ".copy" : document_->path;
+        if (after == Transition::Calc) {
+            caption = ui_text("Save CSV or TSV for SzpontCalc");
+            suggested = document_->path.empty() ? "data.csv" : calc_path(document_->path) ?
+                document_->path.substr(0, document_->path.size() - 4) + ".copy" + document_->path.substr(document_->path.size() - 4) :
+                document_->path + ".csv";
+        }
+        picker_ = std::make_shared<FilePicker>(caption, save, suggested, &window_);
         if (!save) {
             picker_->set_multiple(true);
             picker_->on_paths.connect([this, mode, recent, observed, generation = generation_, revision = revision_,
@@ -5143,6 +5211,8 @@ private:
                                         revision = revision_, generation = generation_, serial = space_serial_](const FilePicker::SaveTarget &selected) {
                 if (revision != revision_ || generation != generation_ || base.lock() != document_ || saving_ || closing_ || window_.editor != this)
                     return status("Document changed. Choose the file again.", true);
+                if (after == Transition::Calc && (!calc_path(selected.path) || selected.version))
+                    return status("Choose an unused .csv or .tsv filename.", true);
                 if (mode == PickerMode::SpaceCopy) {
                     if (!paused_save_ || serial != space_serial_ || window_.editor != this || saving_ || closing_ ||
                         paused_save_->base != document_ || paused_save_->revision != revision_ || paused_save_->store != recovery_) return;
@@ -5198,7 +5268,7 @@ private:
                         (document_->unresolved && selected.path == document_->unresolved->target.path))
                         return status("Choose a new filename for the UTF-8 copy.", true);
                     Buffer fragment = buffer_;
-                    nano_copy_format(fragment);
+                    utf8_copy_format(fragment);
                     auto view = text_->view_state();
                     tabs_.add(std::move(fragment));
                     auto *tab = window_.editor;
@@ -5477,6 +5547,8 @@ private:
         job->recreate = external && external->change == DiskChange::Deleted && !copy;
         if (external && copy) job->rescue = true;
         job->nano = after == Transition::Nano;
+        job->calc = after == Transition::Calc;
+        if (job->calc && copy) utf8_copy_format(job->buffer);
         job->automatic = automatic;
         cancel_autosave();
         if (automatic) autosave_state_ = "saving";
@@ -5507,6 +5579,12 @@ private:
             if (pending.action == Transition::Batch) tabs_.save_result(*job);
             if (dirty()) schedule_recovery();
             if (!job->batch_error.empty()) return status(msg_id("Copy saved · ") + message_part(job->batch_error) + msg_id(" · Retry queue"), true);
+            if (job->result == StoreResult::Saved && pending.action == Transition::Calc && job->calc && job->copy_intent) {
+                if (job->owner != id_ || pending.revision != revision_ || job->revision != revision_ || closing_)
+                    return status("Document changed. Start the import again.", true);
+                const auto &copy = *job->copy_intent;
+                return launch_calc({copy.target.path, copy.staged, copy.target.parent});
+            }
             if (job->result == StoreResult::Saved) return status("Independent copy saved. Original tab kept.");
             return status(job->error, true);
         }
@@ -5562,6 +5640,12 @@ private:
                 tabs_.checkpoint();
                 remember_position(job->base->path == document_->path ? Operation::UpdateVersion : Operation::Remember,
                                   job->revision == revision_ ? nullptr : &job->entry, job.get());
+                if (pending.action == Transition::Calc) {
+                    if (!job->calc || job->owner != id_ || job->revision != revision_ || dirty() || closing_ || !job->batch_error.empty())
+                        return status("Document changed. Start the import again.", true);
+                    retire_session();
+                    return launch_calc({document_->path, document_->version, document_->parent});
+                }
                 if (pending.action != Transition::Idle && job->revision == revision_ && !dirty()) {
                     if (pending.action == Transition::Window || pending.action == Transition::Nano) retire_session();
                     status("Saved");
@@ -5960,7 +6044,7 @@ private:
     std::shared_ptr<Button> save_{std::make_shared<Button>("Save")};
     std::shared_ptr<Button> save_as_{std::make_shared<Button>("Save as")};
     std::shared_ptr<Button> move_{std::make_shared<Button>("Rename / Move…")};
-    std::shared_ptr<Button> reveal_file_{std::make_shared<Button>("Show in folder")};
+    std::shared_ptr<Button> document_menu_{std::make_shared<Button>("Document…")};
     std::shared_ptr<Button> nano_{std::make_shared<Button>("Edit in nano")};
     struct NanoWatch {
         std::unique_ptr<FileJob> transfer;
@@ -7449,6 +7533,10 @@ bool EditorTabs::shortcut(XKeyEvent key) {
         return true;
     }
     const bool ctrl = key.state & ControlMask;
+    if (ctrl && (key.state & ShiftMask) && !(key.state & Mod1Mask) && XLookupKeysym(&key, 0) == XK_k) {
+        editor->open_in_calc();
+        return true;
+    }
     if (ctrl && (key.state & Mod1Mask) && !(key.state & ShiftMask) && XLookupKeysym(&key, 0) == XK_o) {
         open_clipboard();
         return true;
@@ -7689,8 +7777,8 @@ static void reap_dispatcher(pid_t pid) {
 void EditorTabs::shutdown() {
     if (reveal_timer_) Application::instance()->cancel_timer(std::exchange(reveal_timer_, 0));
     if (reveal_pid_) reap_dispatcher(std::exchange(reveal_pid_, 0));
-    if (nano_timer_) Application::instance()->cancel_timer(std::exchange(nano_timer_, 0));
-    for (auto &launcher : launchers_) reap_dispatcher(launcher.first);
+    if (launcher_timer_) Application::instance()->cancel_timer(std::exchange(launcher_timer_, 0));
+    for (auto &launcher : launchers_) reap_dispatcher(launcher.pid);
     launchers_.clear();
     if (clipboard_scan_) clipboard_scan_->cancelled = true;
     X11Backend::instance().cancel_pastes(clipboard_.get());
@@ -7718,17 +7806,25 @@ bool EditorTabs::blocked() const {
                              tab->pending_.action == Editor::Transition::Window));
 }
 
-void EditorTabs::track_nano(pid_t pid, unsigned long owner) {
-    // Reap the short-lived dispatcher even when the originating tab is gone.
-    launchers_.emplace_back(pid, owner);
-    if (nano_timer_) return;
-    nano_timer_ = Application::instance()->set_interval(100, [this]() {
+void EditorTabs::track_launcher(pid_t pid, unsigned long owner, Launcher app) {
+    // Reap children even when the originating tab is gone.
+    launchers_.push_back({pid, owner, app});
+    if (launcher_timer_) return;
+    launcher_timer_ = Application::instance()->set_interval(100, [this]() {
         for (auto it = launchers_.begin(); it != launchers_.end();) {
             int code{};
-            pid_t result = waitpid(it->first, &code, WNOHANG);
+            pid_t result = waitpid(it->pid, &code, WNOHANG);
             if (!result || (result < 0 && errno == EINTR)) { ++it; continue; }
-            for (auto &tab : tabs_) {
-                if (tab->id_ != it->second || !tab->nano_watch_ || tab->nano_watch_->launcher != it->first) continue;
+            if (it->app == Launcher::Calc) {
+                if (auto *tab = source(it->owner)) {
+                    if (result < 0 || !WIFEXITED(code)) tab->status("SzpontCalc did not exit normally.", true);
+                    else if (WEXITSTATUS(code) == SzpontDesktop::DocumentLaunch::stale_result)
+                        tab->status("File or folder changed. Review before importing again.", true);
+                    else if (WEXITSTATUS(code) == 127) tab->status("Cannot start SzpontCalc.", true);
+                    else if (WEXITSTATUS(code)) tab->status("SzpontCalc reported an error.", true);
+                }
+            } else for (auto &tab : tabs_) {
+                if (tab->id_ != it->owner || !tab->nano_watch_ || tab->nano_watch_->launcher != it->pid) continue;
                 tab->nano_watch_->launcher = 0;
                 if (result > 0 && WIFEXITED(code) && WEXITSTATUS(code))
                     tab->finish_nano("Cannot launch nano. Check the file and terminal.");
@@ -7746,7 +7842,7 @@ void EditorTabs::track_nano(pid_t pid, unsigned long owner) {
             if (watch->transfer && watch->finished) tab->reconcile_nano(true);
             pending = pending || watch->fd >= 0 || watch->transfer;
         }
-        if (!pending) Application::instance()->cancel_timer(std::exchange(nano_timer_, 0));
+        if (!pending) Application::instance()->cancel_timer(std::exchange(launcher_timer_, 0));
     });
 }
 
