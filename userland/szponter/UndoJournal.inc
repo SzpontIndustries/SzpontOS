@@ -122,7 +122,7 @@ struct Archive {
             auto &r = *g.transfers[i];
             // 0/1 are the original transfer flags. Tag 2 carries a standalone
             // link receipt instead of a transfer tree; old readers fail closed.
-            size_t container = count, retained = r.independent.filesystem ? 3 : r.repair.version.filesystem ? 2 : r.retained;
+            size_t container = count, retained = r.empty_container ? 4 : r.independent.filesystem ? 3 : r.repair.version.filesystem ? 2 : r.retained;
             auto parent = r.original_parent;
             if (r.container) {
                 if (r.container->recreated.filesystem) parent = r.container->recreated;
@@ -131,7 +131,7 @@ struct Archive {
             }
             if (!path(r.published, true) || !path(r.original, true) || (r.published.empty() && r.original.empty()) ||
                 !version(r.parent, r.published.empty()) || !version(parent, r.original.empty()) ||
-                !number(r.folder_mode) || (r.folder_mode & ~0777) || !number(retained) || retained > 3 ||
+                !number(r.folder_mode) || (r.folder_mode & ~0777) || !number(retained) || retained > 4 ||
                 !number(container) || container <= i || container > count) return false;
             if (i + 1 < count && (retained == 2) != bool(g.transfers.back()->repair.version.filesystem)) return false;
             if (retained == 3) {
@@ -147,13 +147,15 @@ struct Archive {
                 continue;
             }
             if (reading) {
-                r.retained = retained;
+                r.empty_container = retained == 4;
+                r.retained = retained == 1;
                 r.original_parent = parent;
                 if (container != count) r.container = g.transfers[container];
             }
             if (container != count && (!r.container->published.empty() || parent_of(r.original) != r.container->original))
                 return false;
             if (!tree(r)) return false;
+            if (r.empty_container && (!r.original.empty() || r.tree.size() != 1 || !S_ISDIR(r.tree.front().st.st_mode))) return false;
         }
         return true;
     }
@@ -393,13 +395,15 @@ Result journaled(Progress &p, Request &request) {
         if ((starting || resuming) && journal.active.revision) result.pending_move = journal.active.id;
         if ((starting || resuming) && !journal.active.error) {
             for (const auto &item : journal.active.items)
-                if (!item.removing && item.plan->local_merge(true) && item.plan->has_publications())
+                if (item.plan->continuation && item.plan->steps.empty() && item.plan->tree.front().staged.filesystem)
+                    result.retained_folders.push_back(item.source);
+                else if (!item.removing && item.plan->local_merge(true) && item.plan->has_publications())
                     result.retained_folders.push_back(item.source);
         }
         // Reconciliation and resumed source removal can finish without
         // executing a transfer item, including after a late sync failure.
         if (resuming) for (const auto &item : journal.active.items)
-            if (item.removing && !item.remaining) result.published_paths.push_back(item.source.path);
+            if (!item.plan->subset && item.removing && !item.remaining) result.published_paths.push_back(item.source.path);
         p.log = nullptr;
         if (!journal.active.error) describe();
         return result;

@@ -1,3 +1,5 @@
+#include "TransferBranches.inc"
+
 Result writable_folder(const std::string &path) {
     struct statvfs fs{};
     if (!statvfs(path.c_str(), &fs) && (fs.f_flag & ST_RDONLY)) return fail(EROFS, "read-only volume");
@@ -63,7 +65,9 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
     if (!result.ok) return result;
     paths.insert(request.protected_sources.begin(), request.protected_sources.end());
     std::map<std::string, LogItem *> pending;
-    if (recovering) for (auto &item : log.items) pending.emplace(item.source.path, &item);
+    if (recovering) for (auto &item : log.items)
+        if (!item.plan->continuation || !item.plan->steps.empty() || item.plan->tree.front().staged.filesystem)
+            pending[item.source.path] = &item;
     std::map<unsigned long, VolumeBudget> volumes;
     std::set<std::string> reserved;
     p.count = request.sources.size();
@@ -119,6 +123,9 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                 if (r.ok) r = snapshot(p, plan.tree, source.path);
                 if (!r.ok) return r;
                 complete_tree = true;
+                r = select_branches(p, request, plan, result);
+                if (!r.ok) return r;
+                if (plan.subset) deferrable = false;
             }
             if (plan.tree.empty() || !same(plan.tree.front().source, source.version) ||
                 !same_object(plan.destination_parent.version, request.directory)) return fail(EAGAIN, "snapshot changed");
@@ -134,6 +141,7 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                 Source parent;
                 auto r = pin_parent(source.path, parent, plan.source_parent.version);
                 if (r.ok) r = validate_source(p, plan, source.path, moving);
+                if (r.ok && approved && plan.subset) r = validate(p, plan.later, source.path, false);
                 if (!r.ok) return r;
             }
             auto child = paths.lower_bound(target + "/");
@@ -147,12 +155,18 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                 }
             }
             if (record->skipped) return ok();
+            if (plan.subset) {
+                ++result.deferred;
+                if (std::any_of(plan.steps.begin(), plan.steps.end(), [](const auto &s) { return s.skipped; }))
+                    return fail(EINVAL, "Uncheck skipped branches before confirming");
+            }
             complete_plan = true;
             auto &root = plan.steps.front();
             // On recovery a changed target can turn a cheap rename into a
             // staged replacement. Resolve that choice before measuring it.
             // Staged branches retain their cleanup path in run_transfer_item.
             if (recovering && root.review_target && !root.ready && !root.folder.filesystem) {
+                if (plan.subset) return fail(EAGAIN, "shared destination changed");
                 auto r = resolve_target(p, request, source, target, protect, root, plan.source_parent.version, nullptr, true);
                 if (!r.ok) return r;
                 root.review_target = false;
@@ -240,8 +254,9 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                 "Replace" : plan.steps.front().naming == Naming::Alternate ? "Keep both" : moving ? "Move" : "Copy";
             status += " · " + std::to_string(plan.tree.size()) + " entries";
         }
-        result.report.push_back(std::string(held ? "[ ] " : plan.deferred || record->skipped ? "[-] " : "[x] ") +
-                                status + ": " + encode_path(source.path));
+        auto line = std::string(held ? "[ ] " : plan.deferred || record->skipped ? "[-] " : "[x] ") + status + ": " + encode_path(source.path);
+        if (!request.branch_rows.empty()) result.report.insert(result.report.begin(), line);
+        else result.report.push_back(line);
     }
     p.item = 0;
     for (const auto &[fs, volume] : volumes) {
@@ -267,7 +282,7 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
         result.detail = "Select at least one available root";
         return result;
     }
-    result.detail = result.error == ENOSPC ? (request.sources.size() > 1 ? "Insufficient space · toggle roots to fit" : "Insufficient space") :
+    result.detail = result.error == ENOSPC ? (!request.branch_rows.empty() ? "Insufficient space · toggle branches to fit" : request.sources.size() > 1 ? "Insufficient space · toggle roots to fit" : "Insufficient space") :
         !result.ok ? "Transfer blocked · review sources" : result.deferred ?
         "Leave " + std::to_string(result.deferred) + " pending in Undo history?" : "Review transfer";
     return result;
@@ -280,6 +295,9 @@ Result collection_review(Request &request, TransferLog &log, Result r) {
         for (const auto &source : request.sources) r.report.push_back(encode_path(source.path));
     }
     r.report.insert(r.report.begin(), "Destination: " + encode_path(request.destination));
+    if (request.branch_rows.size() >= r.report.size()) request.branch_rows.clear();
+    if (!request.branch_rows.empty())
+        r.report.insert(r.report.begin() + 1, "Enter or double-click to toggle a branch or expand folders. [~] = partial. Unchecked branches stay pending.");
     if (request.sources.size() > 1) {
         if (request.held.empty()) request.held.resize(request.sources.size());
         r.report.insert(r.report.begin() + 1, "Enter or double-click a root to toggle and recalculate. Unchecked roots stay pending.");

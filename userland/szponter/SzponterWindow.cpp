@@ -388,7 +388,7 @@ public:
         rows->on_activated.connect([this](int row) {
             if (pending.comparison) return toggle_change();
             if (row < 0 || size_t(row) >= line_numbers.size()) return;
-            if (reviewing && !pending.held.empty()) return discard->on_click();
+            if (reviewing && (!pending.held.empty() || !pending.branch_rows.empty())) return discard->on_click();
             auto index = line_numbers[row] - 1;
             if (index >= pending.pending_transfers.size()) return;
             auto &choice = pending.pending_transfers[index];
@@ -2020,7 +2020,22 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (report_->reviewing) {
             auto &job = report_->pending;
             auto row = report_->rows->selected();
-            if (row < 0 || size_t(row) >= report_->line_numbers.size() || job.sources.size() <= 1) return;
+            if (row < 0 || size_t(row) >= report_->line_numbers.size()) return;
+            if (!job.branch_rows.empty()) {
+                auto index = report_->line_numbers[row] - (report_->lines.size() - job.branch_rows.size());
+                if (index >= job.branch_rows.size()) return;
+                const auto &branch = job.branch_rows[index];
+                if (branch.disclosure) job.expanded[branch.suffix] = !branch.selected;
+                else {
+                    auto prefix = branch.suffix + "/";
+                    auto it = job.included.lower_bound(prefix);
+                    while (it != job.included.end() && it->first.rfind(prefix, 0) == 0) it = job.included.erase(it);
+                    job.included[branch.suffix] = !branch.selected;
+                }
+                job.review_focus = index;
+                return report_->recalculate->on_click();
+            }
+            if (job.sources.size() <= 1) return;
             auto index = report_->line_numbers[row] - (report_->lines.size() - job.sources.size());
             if (index >= job.sources.size()) {
                 report_->summary = "Select a source row to toggle";
@@ -6163,7 +6178,8 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
         if (!directory_version(parent, version)) return paste_status("Cannot identify move source folder.");
         parents.push_back(version);
     }
-    if (group.files.size() > 1 || !parents.empty() || merge_move) {
+    const bool folder_review = requested_name.empty() && !lstat(first.path.c_str(), &incoming) && S_ISDIR(incoming.st_mode);
+    if (group.files.size() > 1 || !parents.empty() || merge_move || folder_review) {
         FileOperations::Request batch{group.cut ? Operation::Move : Operation::Copy, {}, current_path_, {}, directory};
         batch.source_parents = parents;
         batch.snapshot_sources = !group.transaction && !group.cut;
@@ -6497,8 +6513,9 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         report_->recalculate->set_enabled(true);
         report_->retry->set_visible(true);
         report_->recalculate->set_visible(result.ok);
-        report_->discard->set_text("Toggle root");
-        report_->discard->set_visible(report_->pending.sources.size() > 1);
+        auto branches = !report_->pending.branch_rows.empty();
+        report_->discard->set_text(branches ? "Toggle row" : "Toggle root");
+        report_->discard->set_visible(branches || report_->pending.sources.size() > 1);
         report_->folder->set_visible(true);
         report_->redirect->set_visible(true);
     }
@@ -6531,7 +6548,8 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->arrange({0, 0, width(), height()});
     if (report_->reviewing) {
         auto &numbers = report_->line_numbers;
-        auto first = report_->lines.size() - report_->pending.sources.size() + report_->pending.review_focus;
+        auto count = report_->pending.branch_rows.size();
+        auto first = report_->lines.size() - (count ? count : report_->pending.sources.size()) + report_->pending.review_focus;
         report_->rows->set_selected(int(std::lower_bound(numbers.begin(), numbers.end(), first) - numbers.begin()));
     }
     if (history || report_->pending.operation == Operation::FindLinks) report_->rows->set_selected(0);

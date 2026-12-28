@@ -297,6 +297,9 @@ struct Request {
     std::vector<LinkProposal> repairs{};
     std::vector<std::shared_ptr<TransferPlan>> planned{}; // Ordered, approved source snapshots.
     std::vector<bool> held{}; // Whole roots retained for a later admission.
+    struct BranchRow { std::string suffix; bool disclosure{}, selected{}; };
+    std::vector<BranchRow> branch_rows{};
+    std::map<std::string, bool> expanded{}, included{};
     size_t review_focus{};
     std::vector<PendingTransfer> pending_transfers{};
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||
