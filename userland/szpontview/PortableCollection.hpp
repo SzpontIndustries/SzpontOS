@@ -48,6 +48,11 @@ public:
 
     const std::string &root() const { return root_; }
 
+    bool unchanged() const {
+        file_version_t now{};
+        return current() && !fversion(directory_, &now) && now.changes == identity_.changes;
+    }
+
     // Recovery also requires the user-supplied directory spelling to be link-free.
     bool direct_directory() const {
         if (directory_ < 0) return false;

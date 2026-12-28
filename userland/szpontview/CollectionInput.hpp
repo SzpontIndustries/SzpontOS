@@ -3,6 +3,7 @@
 #include "ViewerLocale.hpp"
 
 #include "PortableCollection.hpp"
+#include <SzpontUI/Widgets/Controls.hpp>
 #include <memory>
 
 #include <cerrno>
@@ -17,6 +18,11 @@ namespace SzpontView {
 
 struct CollectionInput {
     static constexpr size_t max_records = 4096, max_path = 4095, max_bytes = 512 * 1024;
+    struct Source {
+        SzpontUI::FilePicker::OpenFile file;
+        bool manifest;
+    };
+    std::vector<Source> sources;
     struct Record {
         std::string path;
         Message error;
@@ -24,6 +30,7 @@ struct CollectionInput {
         size_t source{};
         bool folder{}, retry{};
         file_version_t parent{}, image{};
+        size_t origin{};
 
         // Keep a single report line per record without splitting UTF-8 sequences.
         std::string display_path() const {
@@ -39,6 +46,8 @@ struct CollectionInput {
     };
     std::vector<Record> records;
     std::shared_ptr<PortableCollection> base;
+    size_t bytes{}; // One path budget across all manifests and explicit images.
+    bool truncated{};
 
     // Native sessions store an absolute, length-prefixed path followed by
     // version metadata. Never scan past the checksummed core into edit data.
@@ -59,7 +68,7 @@ struct CollectionInput {
     void read_from(int fd) {
         char block[4096];
         std::string path;
-        size_t bytes = 0;
+        const size_t first = records.size();
         bool overflow = false;
         auto reject = [&](Message reason) {
             records.push_back({std::move(path), std::move(reason)});
@@ -70,13 +79,19 @@ struct CollectionInput {
             if (n < 0) return reject(tr("List read failed: ") + viewer_error(errno));
             if (!n) {
                 if (!path.empty()) reject(tr("Incomplete record: missing final NUL"));
-                else if (records.empty()) reject(tr("Empty image list"));
+                else if (records.size() == first) reject(tr("Empty image list"));
                 return;
             }
             for (ssize_t i = 0; i < n; ++i) {
-                if (records.size() == max_records) return reject(tr("4096 record limit exceeded; rest omitted"));
+                if (records.size() == max_records) {
+                    truncated = true;
+                    return reject(tr("4096 record limit exceeded; rest omitted"));
+                }
                 if (block[i]) {
-                    if (bytes == max_bytes) return reject(tr("512 KiB path limit exceeded; rest omitted"));
+                    if (bytes == max_bytes) {
+                        truncated = true;
+                        return reject(tr("512 KiB path limit exceeded; rest omitted"));
+                    }
                     ++bytes;
                     if (path.size() == max_path) overflow = true;
                     else path += block[i];

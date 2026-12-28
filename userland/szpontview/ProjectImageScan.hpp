@@ -44,7 +44,7 @@ struct ProjectImageScan {
         visited = children = bytes = 0;
         folders = false;
         for (const auto &group : retained) for (const auto &row : group.second) {
-            if (!row.folder) continue;
+            if (!row.folder || !row.parent.filesystem) continue; // Only expanded children consume the scan budget.
             ++children;
             bytes += row.path.size();
         }
@@ -66,6 +66,12 @@ struct ProjectImageScan {
                 out.push_back(std::move(row));
             };
             if (!row.error.empty()) { out.push_back(std::move(row)); continue; }
+            // A separately approved image is never relative to a manifest
+            // base, nor may a replacement directory expand its approval.
+            if (!input.sources.empty() && !input.sources[row.origin].manifest) {
+                out.push_back(std::move(row));
+                continue;
+            }
             auto &path = row.path;
             while (path.size() > 1 && path.back() == '/') path.pop_back();
             std::string full = path;
@@ -79,6 +85,11 @@ struct ProjectImageScan {
                     full.resize(std::max<size_t>(1, full.size() - 2));
                 }
             } else if (path.front() != '/') {
+                if (!input.sources.empty()) {
+                    row.error = tr("Relative path requires a base folder");
+                    out.push_back(std::move(row));
+                    continue;
+                }
                 char cwd[PATH_MAX];
                 if (!getcwd(cwd, sizeof cwd)) { issue(viewer_error(errno)); continue; }
                 full = std::string(cwd) + (strcmp(cwd, "/") ? "/" : "") + path;
@@ -86,7 +97,11 @@ struct ProjectImageScan {
             if (full.size() >= PATH_MAX) { issue(viewer_error(ENAMETOOLONG)); continue; }
             struct stat st{};
             if (lstat(full.c_str(), &st)) { issue(viewer_error(errno)); continue; }
-            if (!S_ISDIR(st.st_mode)) { out.push_back(std::move(row)); continue; }
+            if (!S_ISDIR(st.st_mode)) {
+                if (!input.sources.empty() && !supported(path)) row.error = tr("Expected PNG, JPEG or BMP");
+                out.push_back(std::move(row));
+                continue;
+            }
             folders = row.folder = true;
             if (input.base && !input.base->current()) { issue(tr(PortableCollection::changed)); continue; }
             int fd = open_folder(full);
@@ -97,7 +112,7 @@ struct ProjectImageScan {
             if (fversion(fd, &parent) || !parent.filesystem || parent.inode != st.st_ino) {
                 issue(tr("Cannot verify image or parent folder")); continue;
             }
-            size_t first = out.size();
+            size_t first = out.size(), skipped = 0;
             Message problem;
             for (;;) {
                 if (cancelled()) return false;
@@ -107,14 +122,16 @@ struct ProjectImageScan {
                 if (!item) { if (errno) problem = viewer_error(errno); break; }
                 ++visited;
                 std::string name = item->d_name;
-                if (!supported(name) || name.find('/') != name.npos) continue;
+                if (name == "." || name == "..") continue;
+                if (!supported(name) || name.find('/') != name.npos) { ++skipped; continue; }
                 std::string child = path + (path == "/" ? "" : "/") + name;
                 if (children >= CollectionInput::max_records || child.size() > CollectionInput::max_bytes - bytes) {
                     problem = tr("Folder scan limit reached"); break;
                 }
                 Record result{child, {}, i, true, false, parent};
+                result.origin = row.origin;
                 if (fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) result.error = viewer_error(errno);
-                else if (!S_ISREG(st.st_mode)) continue;
+                else if (!S_ISREG(st.st_mode)) { ++skipped; continue; }
                 else {
                     auto absolute = full + (full == "/" ? "" : "/") + name;
                     if (absolute.size() >= PATH_MAX) result.error = viewer_error(ENAMETOOLONG);
@@ -136,6 +153,11 @@ struct ProjectImageScan {
             std::sort(out.begin() + first, out.end(), [](const Record &a, const Record &b) { return a.path < b.path; });
             if (problem) issue(problem);
             else if (first == out.size()) issue(tr("No readable PNG, JPEG or BMP in selection"));
+            else if (skipped && !input.sources.empty()) {
+                // Report omissions without letting unrelated files exhaust the image budget.
+                row.error = tr("Skipped ") + std::to_string(skipped) + " · " + tr("Expected PNG, JPEG or BMP");
+                out.push_back(std::move(row));
+            }
         }
         retained.clear();
         return true;

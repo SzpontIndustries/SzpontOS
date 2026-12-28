@@ -100,7 +100,17 @@ int main(int argc, char *argv[]) {
     else if (input || !selection.empty() || !documents.empty()) {
         if (compare || direct_compare) window->open_comparison(selection);
         else if (input) window->open_files0(std::move(*input));
-        else if (!selection.empty()) window->open_approved(selection);
+        else if (!selection.empty()) {
+            CollectionInput batch;
+            bool review = false;
+            for (const auto &file : selection) {
+                bool manifest = Launch::manifest(file.path) == Launch::Manifest::Files;
+                review |= manifest;
+                batch.sources.push_back({file, manifest});
+            }
+            if (review) window->open_files0(std::move(batch));
+            else window->open_approved(selection);
+        }
         else window->open_files(documents);
         window->start_session([&recovery] {
             recovery = std::make_shared<ImageViewerWindow>();
