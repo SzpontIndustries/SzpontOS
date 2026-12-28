@@ -3510,7 +3510,10 @@ bool RecoveryStore::stage_nano(FileJob &job) {
     if (ok) ok = append(fd_, {reinterpret_cast<const char *>(&binding), sizeof(binding)});
     if (fversion(fd_, &lease_)) ok = false;
     barrier_ = LeaseBarrier::File;
-    if (ok && publish(*job.base, job.buffer, error) && nano_current()) return true;
+    if (ok && publish(*job.base, job.buffer, error) && nano_current()) {
+        job.nano_base = std::make_shared<const Buffer>(std::move(job.buffer));
+        return true;
+    }
     if (error.empty()) recovery_error(error, "nano staging");
     std::string ignored;
     remove(ignored);
@@ -4219,11 +4222,33 @@ void prepare_review(FileJob &job, const Lines (&lines)[3]) {
     next->active = active.value_or(first_pending.value_or(0));
 }
 
+// Trim only whole code points. Ambiguous overlapping spans stay manual,
+// including two different insertions at the same gap.
+std::optional<std::string> merge_line(std::string_view base, std::string_view local, std::string_view nano) {
+    struct Span { size_t first, last; std::string_view replacement; };
+    auto span = [base](std::string_view text) {
+        size_t first = 0, end = base.size(), stop = text.size();
+        while (first < end && first < stop && base[first] == text[first]) ++first;
+        while (first && first < end && (base[first] & 0xc0) == 0x80) --first;
+        while (end > first && stop > first && base[end - 1] == text[stop - 1]) { --end; --stop; }
+        while (end < base.size() && (base[end] & 0xc0) == 0x80) { ++end; ++stop; }
+        return Span{first, end, text.substr(first, stop - first)};
+    };
+    auto a = span(local), b = span(nano);
+    if (std::tie(b.first, b.last) < std::tie(a.first, a.last)) std::swap(a, b);
+    if (a.last > b.first || (a.first == b.first && a.last == b.last)) return {};
+    std::string out(base.substr(0, a.first));
+    out.append(a.replacement).append(base.substr(a.last, b.first - a.last));
+    out.append(b.replacement).append(base.substr(b.last));
+    return out;
+}
+
 bool compare_text(FileJob &job) {
     Lines lines[3];
-    const bool pair = job.op == Operation::CompareDocument;
-    const Buffer *sources[] = {&job.base->baseline, &job.buffer, &job.document.baseline};
-    const char *labels[] = {"Base", pair ? "Target" : "Local", pair ? "Source" : "Disk"};
+    const bool pair = job.op == Operation::CompareDocument && !job.nano_base;
+    const Buffer *sources[] = {job.nano_base ? job.nano_base.get() : &job.base->baseline, &job.buffer, &job.document.baseline};
+    const char *labels[] = {job.nano_base ? "Before nano" : "Base", pair ? "Target" : "Local",
+                            job.nano_base ? "nano" : pair ? "Source" : "Disk"};
     for (size_t side = pair ? 1 : 0; side < 3; ++side) {
         if (!split_lines(*sources[side], lines[side])) return false;
     }
@@ -4300,6 +4325,7 @@ bool compare_text(FileJob &job) {
         fragment.source = changed[1] ? 1 : 2;
         fragment.title = changed[1] ? (changed[2] ? "Local + external" : "Local only") : "External only";
         if (pair) fragment.title = start == end ? "Insert" : !added[2] ? "Delete" : "Replace";
+        if (job.nano_base && changed[2]) fragment.title = changed[1] ? "Local + nano" : "nano only";
         size_t gap = start - cursor[0];
         for (size_t side = 0; side < 3; ++side) {
             cursor[side] += gap;
@@ -4349,11 +4375,19 @@ bool compare_text(FileJob &job) {
                 fragment.ending = local.ending == base.ending ? disk.ending : local.ending;
                 continue;
             }
+            if (job.nano_base && (local.ending == base.ending || disk.ending == base.ending || local.ending == disk.ending)) {
+                fragment.merged_line = merge_line(base.text, local.text, disk.text);
+                if (fragment.merged_line) {
+                    fragment.ending = local.ending == base.ending ? disk.ending : local.ending;
+                    continue;
+                }
+            }
         }
         fragment.title = "Conflict";
         fragment.resolution = Resolution::Pending;
     }
-    if (!pair) prepare_review(job, lines);
+    // Disk review fingerprints and choices belong only to the original file.
+    if (!pair && !job.nano_base) prepare_review(job, lines);
     return true;
 }
 
@@ -4398,7 +4432,8 @@ bool transfer(FileJob &job) {
 }
 
 bool assemble(FileJob &job) {
-    const auto &base = job.base->baseline, &local = job.buffer, &disk = job.reviewed->baseline;
+    const auto &base = job.nano_base ? *job.nano_base : job.base->baseline;
+    const auto &local = job.buffer, &disk = job.nano_base ? job.document.baseline : job.reviewed->baseline;
     Lines lines[3];
     if (!split_lines(base, lines[0]) || !split_lines(local, lines[1]) || !split_lines(disk, lines[2])) return false;
     Buffer out;
@@ -4432,7 +4467,10 @@ bool assemble(FileJob &job) {
         cursor = f.last[0];
         switch (f.resolution) {
         case Resolution::Pending: return false;
-        case Resolution::Automatic: append(f.source, f.first[f.source], f.last[f.source], f.ending); break;
+        case Resolution::Automatic:
+            if (f.merged_line) lines[1][f.first[1]].text = *f.merged_line;
+            append(f.source, f.first[f.source], f.last[f.source], f.ending);
+            break;
         case Resolution::Local: append(1, f.first[1], f.last[1]); break;
         case Resolution::Disk: append(2, f.first[2], f.last[2]); break;
         case Resolution::Both:
@@ -7202,7 +7240,8 @@ void FileJob::run() {
         if (!nano_store->stage_nano(*this) && error.empty()) error = "Cannot prepare private nano recovery files.";
         break;
     case Operation::ReadNano: {
-        const auto before = buffer.text;
+        buffer = *nano_base;
+        const auto &before = nano_base->text;
         if (!nano_store->read_nano(buffer, start_line, start_column, error) && error.empty())
             error = "nano file changed while reading. Recovery kept.";
         // nano can report a successful exit after the user abandons a
@@ -7215,7 +7254,10 @@ void FileJob::run() {
         break;
     }
     case Operation::ApplyDocument:
-        if (!(patch ? patch->apply(*this) : transfer(*this)) && error.empty()) error = "Cannot apply the selected changes.";
+        if (nano_base) {
+            if (!nano_store->nano_current()) error = "nano result changed. Recovery kept.";
+            else if (!assemble(*this) && error.empty()) error = "Resolve all conflicts and keep the merged file within 2 MiB.";
+        } else if (!(patch ? patch->apply(*this) : transfer(*this)) && error.empty()) error = "Cannot apply the selected changes.";
         break;
     case Operation::LoadPreferences:
     case Operation::SavePreferences:

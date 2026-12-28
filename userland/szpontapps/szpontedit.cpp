@@ -500,10 +500,16 @@ public:
         draft_status_ = job_->review ? "Saving draft…" : "";
         bool pair = job_->op == Operation::CompareDocument;
         for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!pair);
+        disk_->set_text(job_->nano_base ? "nano" : "Disk");
+        both_->set_text(job_->nano_base ? "Both (L+N)" : "Both (L+D)");
+        if (job_->nano_base) {
+            for (auto &button : {local_, disk_, both_, merge}) button->set_visible(true);
+            nano_notice(job_->inspection);
+        }
         copy->set_visible(!pair || job_->version_preview || job_->nano_store);
         copy->set_text(job_->nano_store ? "Keep both" :
                        job_->version_preview ? "Open copy" : "Save copy");
-        for (auto &button : {mark_, apply, group}) button->set_visible(pair && !job_->version_preview);
+        for (auto &button : {mark_, apply, group}) button->set_visible(pair && !job_->version_preview && !job_->nano_base);
         arrange(bounds());
         index_ = first_ = offset_ = 0;
         reload->set_enabled(true);
@@ -513,6 +519,10 @@ public:
         previous_->set_enabled(job_->fragments.size() > 1);
         next_->set_enabled(job_->fragments.size() > 1);
         if (job_->review) index_ = int(job_->review->active);
+        if (job_->nano_base) {
+            for (size_t i = 0; i < job_->fragments.size(); ++i)
+                if (job_->fragments[i].resolution == Resolution::Pending) { index_ = int(i); break; }
+        }
         refresh();
         set_visible(true);
         window()->set_focus_scope(this);
@@ -572,7 +582,12 @@ public:
     }
 
     void observe(const Inspection &disk) {
-        if (!job_ || job_->op == Operation::CompareDocument || job_->inspection == disk || !reload->is_enabled()) return;
+        if (!job_ || job_->inspection == disk || !reload->is_enabled()) return;
+        if (job_->nano_base) {
+            nano_notice(disk);
+            return update();
+        }
+        if (job_->op == Operation::CompareDocument) return;
         job_->overwrite_blocked = "Disk changed again. Esc, then F7 to refresh.";
         overwrite->set_enabled(false);
         patch->set_enabled(false);
@@ -685,6 +700,12 @@ private:
         refresh();
     }
     std::string patch_status_;
+    void nano_notice(const Inspection &disk) {
+        job_->inspection = disk;
+        patch_status_ = disk.change == DiskChange::Unchanged ?
+            "Keep both opens nano in a new tab. F7 reviews disk changes." :
+            "Disk changed. Merge updates only this buffer. Review disk separately with F7.";
+    }
     int saved_index_{};
     const std::vector<ChangeFragment> &parts() const { return (preview_ ? preview_ : job_)->fragments; }
     void refresh() {
@@ -705,7 +726,7 @@ private:
             return;
         }
         const auto &items = job_->fragments;
-        if (job_->op == Operation::CompareDocument) {
+        if (job_->op == Operation::CompareDocument && !job_->nano_base) {
             pending_ = 0;
             auto count = std::count_if(items.begin(), items.end(), [](const auto &f) { return f.selected; });
             mark_->set_enabled(!items.empty());
@@ -1963,7 +1984,10 @@ public:
         });
         review_->reload->on_click.connect([this]() { resolve(false); });
         review_->overwrite->on_click.connect([this]() { resolve(true); });
-        review_->merge->on_click.connect([this]() { merge_review(*end_review()); });
+        review_->merge->on_click.connect([this]() {
+            if (review_->review()->nano_base) return apply_changes(false);
+            merge_review(*end_review());
+        });
         query_->set_placeholder("Find");
         replacement_->set_placeholder("Replace with");
         search_visible(false);
@@ -3402,8 +3426,9 @@ private:
                 if (!nano_watch_ || !nano_watch_->transfer || nano_watch_->transfer->nano_store != job->nano_store) break;
                 // Keep the lease on the tab until the diff matches the live
                 // revision. Typing during comparison triggers a fresh read.
-                if (!current(*job) || modal() || closing_ || saving_ || !is_visible() ||
-                    !(document_->inspect() == job->inspection)) break;
+                if (!current(*job) || modal() || closing_ || saving_ || !is_visible()) break;
+                job->inspection = document_->inspect();
+                inspected(job->inspection);
                 stop_nano_watch();
             }
             if (job->generation != generation_ || modal() || closing_ || saving_) break;
@@ -3415,10 +3440,6 @@ private:
                         "Keep both", [this, item]() { keep_nano_copy(*item); });
                 }
                 return status(job->error, true);
-            }
-            if (job->nano_store && !(document_->inspect() == job->inspection)) {
-                check_disk();
-                return status("Document changed. nano recovery kept.", true);
             }
             if (job->op == Operation::ApplyDocument) commit_changes(*job);
             else review_->present(std::move(job));
@@ -3900,7 +3921,7 @@ private:
             if (!watch.finished || watch.reading || closing_ || saving_ || !is_visible() || modal() || interactive_ || deferred_ ||
                 batch_timer_ || !tabs_.autosave_ready()) return;
             auto job = request(Operation::ReadNano);
-            job->buffer = watch.transfer->buffer;
+            job->nano_base = watch.transfer->nano_base;
             job->path = watch.transfer->document.path;
             job->nano_store = watch.transfer->nano_store;
             watch.reading = true;
@@ -3987,7 +4008,7 @@ private:
         const bool emergency = job->nano_store->nano_emergency();
         const bool failed = watch.failed || emergency;
         const auto failure = emergency ? "nano emergency save found. Review before applying." : watch.result;
-        const bool unchanged = job->buffer.text == launch.buffer.text;
+        const bool unchanged = job->buffer.text == job->nano_base->text;
         const auto disk = document_->inspect();
         inspected(disk);
         const bool review = failed || job->confirm || launch.owner != id_ || !current(launch) ||
@@ -3996,11 +4017,12 @@ private:
         if (unchanged) {
             stop_nano_watch();
             if (!failed) discard_nano(job->nano_store);
-            return status(failed ? failure : "nano closed without changes.", failed);
+            return status(failed ? failure : disk.change == DiskChange::Unchanged ?
+                          "nano closed without changes." : "nano closed. Review disk changes.", failed);
         }
         if (review) {
-            // The source is a private snapshot, never the disk baseline. The
-            // pair review permits explicit splices but no reload or overwrite.
+            // Never substitute the launch snapshot for the saved document:
+            // F7 still needs the original baseline after this merge.
             if (dirty()) {
                 cancel_recovery();
                 publish();
@@ -4009,10 +4031,10 @@ private:
             auto pair = request(Operation::CompareDocument);
             pair->inspection = disk;
             pair->nano_store = job->nano_store;
+            pair->nano_base = job->nano_base;
             pair->document.baseline = std::move(job->buffer);
             pair->buffer = buffer_;
             pair->source_label = failed ? "nano (interrupted)" : job->confirm ? "nano (check for truncation)" : "nano (concurrent edits)";
-            pair->overwrite_blocked = "Keep both opens nano in a new tab. F7 reviews disk changes.";
             status(failed ? failure : "Review nano changes. Autosave paused.", true);
             return io_.submit(std::move(pair));
         }
@@ -4330,6 +4352,23 @@ private:
     }
 
     void commit_changes(FileJob &job) {
+        if (job.nano_base) {
+            autosave_paused_ = true;
+            cancel_autosave();
+            if (job.buffer.text != buffer_.text || job.buffer.endings != buffer_.endings) {
+                auto view = nano_view(text_->view_state(), buffer_.text, job.buffer.text);
+                replace_buffer(std::move(job.buffer));
+                text_->restore_view(view);
+            }
+            cancel_recovery();
+            // Publish retires the companion only after a durable checkpoint.
+            publish(false, job.nano_store);
+            const auto disk = document_->inspect();
+            inspected(disk);
+            if (disk.change == DiskChange::Contents || disk.change == DiskChange::Replaced) return compare();
+            return status(disk.change == DiskChange::Unchanged ? "Merged nano edits. Original unchanged." :
+                          "nano closed. Review disk changes.");
+        }
         // Feed one explicit range into the same transactional splice as regex
         // replacement. It records both newline maps and retains prior undo.
         if (query_->is_visible()) show_search(false);
@@ -4345,14 +4384,6 @@ private:
         if (!applied) return status("Cannot apply changes. Buffer kept.", true);
         if (!text_->set_cursor(job.start_line - 1)) text_->set_cursor(buffer_.endings.size());
         status("Changes applied. Ctrl+Z to undo.");
-        if (job.nano_store) {
-            cancel_recovery();
-            // Partial application still leaves a distinct recoverable source.
-            publish(false, buffer_.text == job.document.baseline.text ? job.nano_store : nullptr);
-            const auto disk = document_->inspect();
-            inspected(disk);
-            if (disk.change == DiskChange::Contents || disk.change == DiskChange::Replaced) compare();
-        }
     }
 
     void compare(std::unique_ptr<Document> expected = {}, bool nano = false, const DiskReview::Row *row = nullptr) {

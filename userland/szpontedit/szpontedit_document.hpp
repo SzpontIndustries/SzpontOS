@@ -351,6 +351,7 @@ struct ChangeFragment {
     size_t first[3]{}, last[3]{};
     size_t source{0}; // zero for the format summary
     std::optional<char> ending; // independent separator edit; zero means EOF
+    std::optional<std::string> merged_line; // disjoint UTF-8 edits within one line
 };
 
 // Ranges are identities only within this exact pair of immutable snapshots.
@@ -570,6 +571,7 @@ struct FileJob {
     std::shared_ptr<const Document> base;
     std::shared_ptr<RecoveryStore> store;
     std::shared_ptr<RecoveryStore> nano_store;
+    std::shared_ptr<const Buffer> nano_base; // launch revision, independent of the disk baseline
     std::string path, error;
     std::string source_label; // Presentation only; never use a message as a filesystem path.
     Buffer buffer;
