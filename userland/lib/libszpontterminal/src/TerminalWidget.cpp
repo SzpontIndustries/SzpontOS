@@ -300,6 +300,48 @@ struct TerminalWidget::ExportJob {
 
     ~ExportJob() { if (running) pthread_join(thread, nullptr); }
 
+    // The sibling is the final image, not an additional copy. Checkpoint
+    // replacement briefly needs both the manifest and its .new sibling.
+    // Recent history is updated separately, after durable publication.
+    static constexpr uint64_t checkpoint_bytes = sizeof(ExportJournal::Record);
+    FilePicker::SaveRequirements requirements() const {
+        return {text.size(), 2 * checkpoint_bytes};
+    }
+
+    // The picker cannot know which volume will be selected. Once the journal
+    // is locked, charge each file to its actual volume in whole blocks.
+    int check_space(int directory, bool staged_already) const {
+        const char *home = std::getenv("HOME");
+        if (!home || *home != '/') return EINVAL;
+        char root[256];
+        if (std::snprintf(root, sizeof(root), "%s/.szponterm-exports", home) >= int(sizeof(root)))
+            return ENAMETOOLONG;
+        file_version_t journal{};
+        if (szpont_lversion(root, &journal)) return errno;
+        const bool shared = journal.filesystem == target.parent.filesystem;
+        auto check = [&](const struct statvfs &fs, bool image, bool records) -> int {
+            if (fs.f_flag & ST_RDONLY) return EROFS;
+            uint64_t unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
+            if (!unit || !fs.f_blocks || fs.f_bavail > fs.f_blocks) return 0;
+            auto blocks = [unit](uint64_t bytes) { return bytes / unit + (bytes % unit != 0); };
+            uint64_t available = fs.f_bavail;
+            if (image) {
+                if (!available || blocks(text.size()) > available) return ENOSPC;
+                available -= blocks(text.size());
+            }
+            if (records && blocks(checkpoint_bytes) * (staged_already ? 1 : 2) > available) return ENOSPC;
+            return 0;
+        };
+        struct statvfs fs{};
+        if (!fstatvfs(directory, &fs)) {
+            if (int rc = check(fs, !staged_already, shared)) return rc;
+            if (shared) return 0;
+        } else if (!staged_already) {
+            if (int rc = ExportRecovery::capacity(folder, text.size())) return rc;
+        }
+        return statvfs(root, &fs) ? 0 : check(fs, shared && !staged_already, true);
+    }
+
     static bool same_object(const file_version_t &a, const file_version_t &b) {
         return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
     }
@@ -544,6 +586,7 @@ struct TerminalWidget::ExportJob {
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
             if (int rc = journal.verify(id, manifest)) return rc;
+            if (int rc = check_space(directory, true)) return rc;
             if (int rc = check_destination(directory, target.path.c_str() + target.path.rfind('/') + 1)) return rc;
             if (cancelled) return ECANCELED;
             outcome = Outcome::Ambiguous;
@@ -696,7 +739,11 @@ struct TerminalWidget::ExportJob {
             current.changes != target.parent.changes + 1)) result = EAGAIN;
         if (!result) {
             target.parent = current;
-            result = stage(out, staged);
+            // Journal initialization and exclusive creation may themselves
+            // consume the last free blocks. Recheck the pinned name as well.
+            result = check_space(directory, false);
+            if (!result) result = check_destination(directory, leaf);
+            if (!result) result = stage(out, staged);
         }
         if (result && !staged.filesystem) fversion(out, &staged);
         if (close(out) && !result) result = errno;
@@ -2266,12 +2313,17 @@ void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job) try {
     FilePicker::Filter filter = job->searches ? FilePicker::Filter{"Search bookmarks", {".szb"}} :
         job->positions ? FilePicker::Filter{"Document positions", {".positions0"}} :
         FilePicker::Filter{"Text", {".txt", ".md", ".log", ".csv"}};
-    export_picker_ = std::make_shared<FilePicker>(job->searches ? "Export search bookmarks" : job->positions ? "Export diagnostic positions" : job->append ? "Append to one text document" :
-        job->copy_only ? "Save a new copy" : "Export text", !job->append, job->append ? "" : name, window(),
+    // Open only to pin the prefix. Once prepared, the append goes through
+    // the same capacity-aware save picker as every other frozen image.
+    const bool select_prefix = job->append && !job->encoded;
+    const std::string initial = select_prefix ? "" : job->append ? job->target.path : name;
+    export_picker_ = std::make_shared<FilePicker>(job->searches ? "Export search bookmarks" : job->positions ? "Export diagnostic positions" :
+        select_prefix ? "Append to one text document" : job->append ? "Save appended document or new copy" :
+        job->copy_only ? "Save a new copy" : "Export text", !select_prefix, initial, window(),
         std::vector<FilePicker::Filter>{std::move(filter)});
     if (job->searches) export_picker_->set_save_extension(".szb");
-    if (!job->append) export_picker_->set_save_requirements({job->text.size()});
-    if (job->append) {
+    if (!select_prefix) export_picker_->set_save_requirements(job->requirements());
+    if (select_prefix) {
         export_picker_->set_multiple(true);
         export_picker_->on_paths.connect([weak = weak_from_this(), job](const std::vector<FilePicker::OpenFile> &files) {
             auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
@@ -2283,14 +2335,38 @@ void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job) try {
         });
     } else export_picker_->on_save().connect([weak = weak_from_this(), job](const FilePicker::SaveTarget &target) {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
-        if (!self || self->closing() || !job->belongs_to(*self)) return;
+        if (!self || self->closing() || self->exporting_ || !job->belongs_to(*self)) return;
         try {
-            if (job->copy_only && target.version) {
+            if (job->append && target.path == job->target.path) {
+                // Never substitute a fresh picker token for the version whose
+                // bytes supplied the prefix, even if the name is now absent.
+                if (!target.version || !job->target.version ||
+                    !ExportJob::matches(*target.version, *job->target.version) ||
+                    !ExportJob::same_object(target.parent, job->target.parent)) {
+                    job->error = EAGAIN;
+                    self->failed_export_ = job;
+                    return self->review_export();
+                }
+                job->confirmed = true;
+                if (job->split()) {
+                    self->exporting_ = job;
+                    return self->confirm_export();
+                }
+                return self->start_export(job);
+            }
+            if ((job->copy_only || job->append) && target.version) {
                 self->replace_dialog_->present("Copy already exists", "Choose a new name to keep both documents.",
                     "Choose name…", [weak, job] {
                         if (auto widget = std::static_pointer_cast<TerminalWidget>(weak.lock())) widget->pick_destination(job);
                     });
                 return;
+            }
+            if (job->append) {
+                // A new name receives the entire prepared image, never just
+                // the suffix or the permissions of the source document.
+                job->append = false;
+                job->copy_only = true;
+                job->selected = {};
             }
             job->target = target;
             if (job->positions) self->links_.reset();
@@ -2352,16 +2428,10 @@ void TerminalWidget::review_append(std::shared_ptr<ExportJob> job) {
             "Prepare again…", retry, "Save copy…", copy);
     } else {
         replace_dialog_->present("Append · " + job->format.label(),
-            (job->document.separator ? "Insert a line break before the fragment.\n" : "Keep all existing bytes.\n") + job->target.path,
-            "Append", [this, job] {
-                if (closing() || job->session.lock() != state_.session || exporting_) return;
-                job->confirmed = true;
-                if (job->split()) {
-                    exporting_ = job;
-                    return confirm_export();
-                }
-                start_export(job);
-            }, job->format.encoding == ExportFormat::Windows1250 ? "ISO-8859-2" : "Windows-1250",
+            (job->document.separator ? "Insert a line break. " : "Keep existing bytes. ") +
+                std::to_string(job->text.size()) + " bytes total.\n" + job->target.path,
+            "Append…", [this, job] { pick_destination(job); },
+            job->format.encoding == ExportFormat::Windows1250 ? "ISO-8859-2" : "Windows-1250",
             job->document.ambiguous ? std::function<void()>(toggle) : nullptr);
     }
 }
