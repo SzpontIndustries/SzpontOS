@@ -23,7 +23,8 @@ struct TextTransfer {
     void add(size_t line, Record row, std::string error = {}) {
         if (row.result.empty()) ++invalid;
         else if (!error.empty()) ++mismatches;
-        auto label = std::to_string(line) + " · " + (error.empty() ? "= " + display(row.result) : error);
+        auto label = error.empty() ? std::to_string(line) + " · = " + display(row.result) :
+                                     Msg::line() + std::to_string(line) + ": " + error;
         auto detail = row.result.empty() ? row.expression : display(row.expression);
         if (detail.size() > 256) {
             detail.resize(SzpontUI::Utf8::previous(detail, 256));
@@ -50,16 +51,16 @@ inline std::string decode_transfer(std::string &bytes, TextEncoding &encoding) {
     const bool automatic = encoding == E::Auto && bom == E::Auto;
     if (encoding == E::Auto) encoding = bom == E::Auto ? E::Utf8 : bom;
     if (bom != E::Auto && bom != encoding)
-        return std::string("File BOM indicates ") + encoding_name(bom) + ". Choose that encoding.";
+        return std::string(Msg::file_bom_indicates()) + encoding_name(bom) + Msg::choose_that_encoding();
 
     constexpr size_t limit = 2 * max_bytes; // Includes TSV quote escaping.
-    constexpr auto too_large = "Decoded text exceeds 2 MiB.";
+    const auto too_large = Msg::decoded_text_exceeds_2_mib();
     auto invalid = [&](std::string_view prefix, const char *reason) {
         size_t line = 1;
         for (size_t i = 0; i < prefix.size(); ++i)
             if (prefix[i] == '\r' || (prefix[i] == '\n' && (!i || prefix[i - 1] != '\r'))) ++line;
-        auto error = "Line " + std::to_string(line) + " · " + encoding_name(encoding) + ": " + reason;
-        if (automatic) error += " Choose the source encoding explicitly (Windows-1250, ISO-8859-2 or UTF-16).";
+        auto error = Msg::line() + std::to_string(line) + " · " + encoding_name(encoding) + ": " + reason;
+        if (automatic) error += Msg::choose_the_source_encoding_explicitly();
         return error;
     };
     if (encoding == E::Utf8) {
@@ -73,12 +74,12 @@ inline std::string decode_transfer(std::string &bytes, TextEncoding &encoding) {
                 if (!SzpontUI::Utf8::valid(view.substr(start, end - start)) || end == view.npos) break;
                 start = end + 1;
             }
-            return invalid(view.substr(0, start), "Invalid sequence or NUL byte.");
+            return invalid(view.substr(0, start), Msg::invalid_sequence_or_nul_byte());
         }
         for (size_t i = 0; i < bytes.size();) {
             auto start = i;
             if (!Wide::text_scalar(SzpontUI::StringUtils::decode_utf8(bytes, i)))
-                return invalid(view.substr(0, start), "Invalid text character.");
+                return invalid(view.substr(0, start), Msg::invalid_text_character());
         }
         return {};
     }
@@ -91,16 +92,16 @@ inline std::string decode_transfer(std::string &bytes, TextEncoding &encoding) {
     if (auto page = code_page(encoding)) {
         for (unsigned char byte : bytes) {
             auto c = page->decode(byte);
-            if (!c) return invalid(text, "Undefined byte or control character.");
+            if (!c) return invalid(text, Msg::undefined_byte_or_control_character());
             if (!emit(c)) return too_large;
         }
     } else if (encoding == E::Utf16LE || encoding == E::Utf16BE) {
         if (bom == E::Auto) bytes.insert(0, encoding == E::Utf16LE ? "\xff\xfe" : "\xfe\xff");
         if (!Wide::read_text(bytes, bytes.size(), emit)) {
             if (text.size() > limit) return too_large;
-            return invalid(text, "Incomplete code unit, invalid surrogate pair or forbidden character.");
+            return invalid(text, Msg::incomplete_code_unit_invalid_surrogate());
         }
-    } else return "Choose a source encoding.";
+    } else return Msg::choose_a_source_encoding();
     bytes.swap(text);
     return {};
 }
@@ -108,11 +109,11 @@ inline std::string decode_transfer(std::string &bytes, TextEncoding &encoding) {
 inline std::string encode_transfer(const std::string &text, TextEncoding encoding, std::string &bytes,
                                    bool utf8_bom = false) {
     using E = TextEncoding;
-    if (!SzpontUI::Utf8::valid(text)) return "Invalid UTF-8 in worksheet.";
+    if (!SzpontUI::Utf8::valid(text)) return Msg::invalid_utf_8_in_worksheet();
     const auto page = code_page(encoding);
     const bool little = encoding == E::Utf16LE;
     const bool wide = little || encoding == E::Utf16BE;
-    if (!page && !wide && encoding != E::Utf8) return "Choose an export encoding.";
+    if (!page && !wide && encoding != E::Utf8) return Msg::choose_an_export_encoding();
     std::string out;
     auto unit = [&](unsigned u) {
         out += static_cast<char>(little ? u : u >> 8);
@@ -125,12 +126,12 @@ inline std::string encode_transfer(const std::string &text, TextEncoding encodin
         size_t start = i;
         unsigned c = SzpontUI::StringUtils::decode_utf8(text, i);
         if (!SzpontDesktop::Utf16::text_scalar(c))
-            return "Export line " + std::to_string(line) + ": invalid worksheet character.";
+            return Msg::export_line() + std::to_string(line) + Msg::invalid_worksheet_character();
         if (c == '\n') ++line;
         if (page) {
             auto byte = page->encode(c);
-            if (!byte) return "Export line " + std::to_string(line) + ": cannot encode “" +
-                text.substr(start, i - start) + "” in " + encoding_name(encoding) + ". Choose UTF-8 or UTF-16.";
+            if (!byte) return Msg::export_line() + std::to_string(line) + Msg::cannot_encode() +
+                text.substr(start, i - start) + Msg::in_label() + encoding_name(encoding) + Msg::choose_utf_8_or_utf();
             out += static_cast<char>(byte);
         } else if (!wide) out.append(text, start, i - start);
         else if (c < 0x10000) unit(c);
@@ -172,10 +173,10 @@ inline std::string encode_text(const std::vector<Record> &rows, bool tsv) {
 
 inline std::string prepare_text(const std::vector<Record> &rows, bool tsv, TextEncoding encoding,
                                 bool bom, std::string &bytes) {
-    if (rows.empty()) return "Select calculations first.";
+    if (rows.empty()) return Msg::select_calculations_first();
     auto error = encode_transfer(encode_text(rows, tsv), encoding, bytes, bom);
     if (!error.empty()) return error;
-    if (bytes.size() > max_transfer_bytes) return "Export exceeds the import size limit.";
+    if (bytes.size() > max_transfer_bytes) return Msg::export_exceeds_the_import_size();
     return {};
 }
 
@@ -197,7 +198,8 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
         start = end == std::string::npos ? bytes.size() : end + 1;
         if (start < bytes.size() && bytes[end] == '\r' && bytes[start] == '\n') ++start;
         if ((line == 1 && text == header) || text.find_first_not_of(" \t") == std::string::npos) continue;
-        if (transfer.rows.size() >= max_rows) return "Too many nonblank lines for preview (4096 maximum).";
+        if (transfer.rows.size() >= max_rows)
+            return Msg::line() + std::to_string(line) + ": " + Msg::too_many_nonblank_lines_for();
 
         auto split = text.find(tsv ? '\t' : '=');
         std::string expression;
@@ -211,7 +213,7 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
                 expression += text[i++];
             }
             if (i == text.size() || (i + 1 < text.size() && text[i + 1] != '\t')) {
-                transfer.add(line, {text, {}}, "Invalid quoted field.");
+                transfer.add(line, {text, {}}, Msg::invalid_quoted_field());
                 continue;
             }
             split = i + 1 == text.size() ? text.npos : i + 1;
@@ -227,7 +229,7 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
                 saved = saved.substr(1, saved.size() - 2);
         }
         if (!canonicalize(expression) || !canonicalize(saved)) {
-            transfer.add(line, {std::move(text), {}}, "Expected digits after decimal separator.");
+            transfer.add(line, {std::move(text), {}}, Msg::expected_digits_after_decimal_separator());
             continue;
         }
         Record row{std::move(expression), {}};
@@ -237,18 +239,18 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
             // Exact exported results need no second floating-point conversion.
             auto normalized = number(saved);
             if (normalized.empty()) {
-                transfer.add(line, {std::move(text), {}}, "Invalid result field.");
+                transfer.add(line, {std::move(text), {}}, Msg::invalid_result_field());
                 continue;
             }
             if (normalized != row.result) {
                 row.corrected_line = line;
-                diagnostic = "Calculated " + display(row.result) + " · file " + display(saved.substr(0, 48));
+                diagnostic = Msg::calculated() + display(row.result) + Msg::file() + display(saved.substr(0, 48));
                 if (saved.size() > 48) diagnostic += "…";
             }
         }
         transfer.add(line, std::move(row), std::move(diagnostic));
     }
-    return transfer.rows.empty() ? "No nonblank lines to preview." : "";
+    return transfer.rows.empty() ? Msg::no_nonblank_lines_to_preview() : "";
 }
 
 } // namespace CalcDocument

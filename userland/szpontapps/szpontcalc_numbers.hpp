@@ -1,6 +1,7 @@
 /* Locale-independent worksheet numbers and session presentation. */
 #pragma once
 
+#include "szpontcalc_locale.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -28,14 +29,7 @@ using uint128_t = unsigned __int128;
 } // namespace
 
 inline bool polish_numbers() {
-    static const bool polish = [] {
-        for (auto key : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
-            const char *value = std::getenv(key);
-            if (value && *value) return std::string_view(value) == "pl_PL.UTF-8";
-        }
-        return false;
-    }();
-    return polish;
+    return polish();
 }
 
 // Only arithmetic is regional. Annotations (including punctuation and

@@ -62,7 +62,7 @@ struct SheetImport {
             for (const auto &row : source.rows) bytes += row.bytes();
             count += source.rows.size() + source.errors.count;
             if (bytes > 4 * max_bytes || count > 4 * max_rows)
-                return "Import exceeds 4 MiB or 16384 rows. Choose fewer sheets.";
+                return Msg::import_exceeds_4_mib_or();
         }
         return {};
     }
@@ -77,7 +77,7 @@ struct SheetImport {
             struct stat st{};
             if (lstat(file.path.c_str(), &st) || !current(file)) return failure(EAGAIN) + "\n" + file.path;
             if (st.st_size < 0 || static_cast<size_t>(st.st_size) > remaining)
-                return "Source files exceed 4 MiB. Choose fewer sheets.";
+                return Msg::source_files_exceed_4_mib();
             remaining -= st.st_size;
             auto &source = sources.emplace_back();
             source.target = std::move(file);
@@ -122,12 +122,12 @@ struct SheetImport {
             auto name = source.target.path.substr(source.target.path.rfind('/') + 1);
             if (source.errors.count) {
                 out.invalid += source.errors.count;
-                out.entries.push_back({"Invalid sheet · " + name, source.errors.first, {}});
+                out.entries.push_back({Msg::invalid_sheet() + name, source.errors.first, {}});
             }
             for (const auto &row : source.rows) {
                 bool skip = unique && !seen.insert(row.expression).second;
-                auto label = std::string(skip ? "Skip duplicate · " : "") + "= " + display(row.result);
-                if (row.corrected_line) label += " · corrected L" + std::to_string(row.corrected_line);
+                auto label = std::string(skip ? Msg::skip_duplicate() : "") + "= " + display(row.result);
+                if (row.corrected_line) label += Msg::corrected_l() + std::to_string(row.corrected_line);
                 label += " · " + name;
                 auto detail = display(row.expression);
                 if (detail.size() > 256) {

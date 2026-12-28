@@ -4,6 +4,7 @@
 #pragma once
 
 #include "szpontcalc_merge.hpp"
+#include "szpontcalc_locale.hpp"
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <cerrno>
 #include <cstdlib>
@@ -25,14 +26,14 @@ constexpr size_t max_transfer_bytes = 4 * max_bytes + 2;
 enum class TextEncoding { Auto, Utf8, Utf16LE, Utf16BE, Windows1250, Iso88592 };
 inline const char *encoding_name(TextEncoding encoding) {
     switch (encoding) {
-    case TextEncoding::Auto: return "Auto (BOM or UTF-8)";
+    case TextEncoding::Auto: return Msg::auto_bom_or_utf_8();
     case TextEncoding::Utf8: return "UTF-8";
     case TextEncoding::Utf16LE: return "UTF-16LE";
     case TextEncoding::Utf16BE: return "UTF-16BE";
     case TextEncoding::Windows1250: return "Windows-1250";
     case TextEncoding::Iso88592: return "ISO-8859-2";
     }
-    return "Unknown encoding";
+    return Msg::unknown_encoding();
 }
 constexpr size_t max_rows = 4096;
 constexpr char header[] = "SzpontCalc 1";
@@ -127,10 +128,10 @@ inline bool current(const Target &target) {
 
 inline std::string failure(int code) {
     switch (code) {
-    case ENOSPC: return "No space left. Free space or use Save As.";
-    case EACCES: case EPERM: case EROFS: return "Permission denied or read-only file.";
-    case EEXIST: case ENOENT: case EAGAIN: return "File or folder changed. Check the path.";
-    default: return "Worksheet I/O failed (error " + std::to_string(code) + ").";
+    case ENOSPC: return Msg::no_space_left_free_space();
+    case EACCES: case EPERM: case EROFS: return Msg::permission_denied_or_read_only();
+    case EEXIST: case ENOENT: case EAGAIN: return Msg::file_or_folder_changed_check();
+    default: return Msg::worksheet_i_o_failed_error() + std::to_string(code) + ").";
     }
 }
 
@@ -145,14 +146,14 @@ inline std::string read_sheet(Target &target, std::string &bytes, size_t limit =
     if (!current(target)) return failure(EAGAIN);
     struct stat st{};
     if (lstat(target.path.c_str(), &st)) return failure(errno);
-    if (!S_ISREG(st.st_mode)) return "Choose a regular worksheet file.";
+    if (!S_ISREG(st.st_mode)) return Msg::choose_a_regular_worksheet_file();
     Descriptor file(open(target.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     file_version_t opened{};
     if (file.fd < 0 || fversion(file.fd, &opened) || fstat(file.fd, &st)) return failure(errno);
     if (!S_ISREG(st.st_mode) || !same(opened, *target.version) || opened.changes != target.version->changes ||
         !current(target))
         return failure(EAGAIN);
-    if (st.st_size < 0 || st.st_size > static_cast<off_t>(limit)) return "Worksheet exceeds size limit.";
+    if (st.st_size < 0 || st.st_size > static_cast<off_t>(limit)) return Msg::worksheet_exceeds_size_limit();
     bytes.resize(st.st_size);
     for (size_t pos = 0; pos < bytes.size();) {
         auto n = read(file.fd, bytes.data() + pos, bytes.size() - pos);
@@ -198,7 +199,7 @@ inline std::string confirm_sync(const Target &target) {
     file_version_t id{};
     if (parent.fd < 0 || fversion(parent.fd, &id)) return failure(errno);
     if (!same(id, target.parent) || !current(target)) return failure(EAGAIN);
-    if (fsync(parent.fd)) return "Published, folder sync failed. Retry Save.";
+    if (fsync(parent.fd)) return Msg::published_folder_sync_failed_retry();
     return current(target) ? std::string{} : failure(EAGAIN);
 }
 
@@ -250,7 +251,7 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
     if (approved && (!target.version || draft_lock)) return failure(EINVAL);
     struct stat original{};
     if (target.version) {
-        if (!current(target)) return "File changed. Reopen it or use Save As.";
+        if (!current(target)) return Msg::file_changed_reopen_it_or();
         if (lstat(target.path.c_str(), &original)) return failure(errno);
         if (approved && !links->matches(target, id, original)) {
             links->state = LinkReview::State::Stale;
@@ -260,7 +261,7 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
         if (draft_lock && (original.st_uid != geteuid() || (original.st_mode & 0777) != 0600))
             return failure(EPERM);
         if (!S_ISREG(original.st_mode) || !original.st_nlink || !(original.st_mode & 0222) ||
-            (original.st_mode & 07000)) return "Protected file. Use Save As.";
+            (original.st_mode & 07000)) return Msg::protected_file_use_save_as();
         if (original.st_nlink > 1 && !approved) {
             if (links && !draft_lock && current(target)) {
                 links->target = target;
@@ -268,7 +269,7 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
                 links->metadata = original;
                 links->state = LinkReview::State::Ask;
             }
-            return "Multiple hard links. Use Save As.";
+            return Msg::multiple_hard_links_use_save();
         }
     }
     unsigned long nonce;
@@ -315,7 +316,7 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
         auto problem = preserve(target, staged);
         if (!problem.empty()) {
             publish(nullptr, nullptr);
-            return "Version history: " + problem;
+            return Msg::version_history() + problem;
         }
     }
     if (!error) error = publish(target.path.c_str(), target.version ? &*target.version : nullptr);
@@ -327,7 +328,7 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
     published = true;
     // Lock the new inode before it becomes visible; only now drop the old lease.
     if (draft_lock) std::swap(staging.fd, draft_lock->fd);
-    if (fsync(parent.fd)) return "Published, folder sync failed. Retry Save.";
+    if (fsync(parent.fd)) return Msg::published_folder_sync_failed_retry();
     return current(target) ? std::string{} : failure(EAGAIN);
 }
 } // namespace CalcDocument

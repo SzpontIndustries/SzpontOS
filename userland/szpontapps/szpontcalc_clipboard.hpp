@@ -17,8 +17,8 @@ inline std::string clipboard_sheets(const SzpontUI::X11Backend::SelectionData &d
     using SzpontUI::FileSelection;
     FileSelection selection;
     if (auto error = FileSelection::decode(data, 256, selection))
-        return *error == FileSelection::Error::TooMany ? "Copy at most 256 worksheets at a time."
-                                                        : "Invalid file selection or non-local URI.";
+        return *error == FileSelection::Error::TooMany ? Msg::copy_at_most_256_worksheets()
+                                                        : Msg::invalid_file_selection_or_non();
 
     std::vector<SzpontUI::FilePicker::OpenFile> checked;
     checked.reserve(selection.files.size());
@@ -27,13 +27,13 @@ inline std::string clipboard_sheets(const SzpontUI::X11Backend::SelectionData &d
         auto &path = source.path;
         char resolved[PATH_MAX];
         if (path.size() >= sizeof(resolved) || !realpath(path.c_str(), resolved) || path != resolved)
-            return "Choose an accessible local file without symbolic links.\n" + path;
+            return Msg::choose_an_accessible_local_file() + path;
         auto disk = observe(path);
-        if (disk.error) return "Cannot read worksheet.\n" + path;
+        if (disk.error) return Msg::cannot_read_worksheet() + path;
         if ((source.version.filesystem && (!same(source.version, disk.file) ||
                                            source.version.changes != disk.file.changes)) ||
             (!selection.parents.empty() && !same(selection.parents[i], disk.parent)))
-            return "File or folder changed. Copy the worksheets again.\n" + path;
+            return Msg::file_or_folder_changed_copy() + path;
         checked.push_back({std::move(path), disk.file, disk.parent});
     }
     files = std::move(checked);

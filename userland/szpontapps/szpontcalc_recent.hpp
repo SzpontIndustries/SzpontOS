@@ -30,7 +30,7 @@ struct Recent {
     std::string update(Change change = Change::Read, const Target &target = {}, const Target &from = {},
                        const Repair &repair = {}) {
         const char *home = std::getenv("HOME");
-        const char *unavailable = "Cannot access private worksheet history.";
+        const char *unavailable = Msg::cannot_access_private_worksheet_history();
         if (!home || *home != '/') return unavailable;
         std::string dir = std::string(home) + "/.szpontcalc";
         if (mkdir(dir.c_str(), 0700) && errno != EEXIST) return unavailable;
@@ -54,23 +54,23 @@ struct Recent {
             std::string bytes;
             if (lstat(file.path.c_str(), &st) || !private_file() || !read_sheet(file, bytes, 128 * 1024).empty())
                 return unavailable;
-            if (!decode(bytes)) return "Invalid worksheet history. Registry left untouched.";
+            if (!decode(bytes)) return Msg::invalid_worksheet_history_registry_left();
         } else if (errno != ENOENT) return unavailable;
 
         pending = {dir + "/relocation", file.parent, std::nullopt};
         if (!szpont_lversion(pending.path.c_str(), &id)) {
-            if (lstat(pending.path.c_str(), &st) || !private_file()) return "Unsafe project journal.";
+            if (lstat(pending.path.c_str(), &st) || !private_file()) return Msg::unsafe_project_journal();
             pending.version = id;
         } else if (errno != ENOENT) return unavailable;
         if (repair) return repair(*this, file, parent.fd);
         if (pending.version && change != Change::Read)
-            return "Finish the pending project repair before changing worksheet history.";
+            return Msg::finish_the_pending_project_repair();
         if (change == Change::Read || (!enabled && change != Change::Enable)) return {};
         if (change == Change::Disable || change == Change::Enable) {
             enabled = change == Change::Enable;
             if (!enabled) entries.clear();
         } else if (change == Change::Remember) {
-            if (!valid(target) || !current(target)) return "Worksheet changed before history update.";
+            if (!valid(target) || !current(target)) return Msg::worksheet_changed_before_history_update();
             bool pinned = false;
             if (from.version && from.path != target.path) {
                 auto old = find(from.path);
@@ -92,11 +92,11 @@ struct Recent {
             }
         } else {
             auto item = find(target.path);
-            if (item == entries.end() || !matches(item->target, target)) return "History changed. Reopen Recent.";
+            if (item == entries.end() || !matches(item->target, target)) return Msg::history_changed_reopen_recent();
             if (change == Change::Remove) entries.erase(item);
             else {
                 if (change == Change::Pin && !item->pinned && pins() >= limit / 2)
-                    return "Pin limit reached. Unpin another worksheet first.";
+                    return Msg::pin_limit_reached_unpin_another();
                 item->pinned = change == Change::Pin;
             }
         }

@@ -85,7 +85,7 @@ private:
 
     std::string load() {
         const auto home = std::getenv("HOME");
-        if (!home || *home != '/') return "No account home. Use Save As.";
+        if (!home || *home != '/') return Msg::no_account_home_use_save();
         auto dir = std::string(home) + "/.szpontcalc";
         if (mkdir(dir.c_str(), 0700) && errno != EEXIST) return failure(errno);
         Descriptor parent(open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
@@ -101,12 +101,12 @@ private:
         if (fstat(lease_.fd, &st) || fversion(lease_.fd, &id)) return failure(errno);
         if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
             (st.st_mode & 07777) != 0600) return failure(EPERM);
-        if (flock(lease_.fd, LOCK_EX | LOCK_NB)) return "Archive busy. Retry.";
+        if (flock(lease_.fd, LOCK_EX | LOCK_NB)) return Msg::archive_busy_retry();
         file_.version = id;
         std::string data;
         auto error = read_sheet(file_, data, budget);
         if (!error.empty()) return error;
-        if (!decode(data)) return "Damaged archive. Original kept. Use Save As.";
+        if (!decode(data)) return Msg::damaged_archive_original_kept_use();
         return {};
     }
 

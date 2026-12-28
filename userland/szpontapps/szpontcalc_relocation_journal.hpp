@@ -21,21 +21,21 @@ struct ProjectRepair {
             auto &journal = registry.pending;
             result.pending = journal.version.has_value();
             if (result.pending) {
-                if (!moves.empty()) return std::string("Resume the pending project repair first.");
+                if (!moves.empty()) return std::string(Msg::resume_the_pending_project_repair());
                 std::string bytes;
                 auto error = read_sheet(journal, bytes, max_size);
                 if (!error.empty()) return error;
-                if (!decode(bytes, moves)) return std::string("Invalid project repair journal. Kept for inspection.");
+                if (!decode(bytes, moves)) return std::string(Msg::invalid_project_repair_journal_kept());
                 error = confirm_sync(journal);
                 if (!error.empty()) return error;
             } else {
-                if (moves.empty()) return std::string("No pending project repair.");
+                if (moves.empty()) return std::string(Msg::no_pending_project_repair());
                 for (auto &move : moves) {
                     auto state = inspect_move(move);
                     if (state != move.state || !move.eligible())
-                        return std::string("A destination changed. Rebuild the project preview.");
+                        return std::string(Msg::a_destination_changed_rebuild_the());
                     if (!move.draft.version && (find(registry, move.to.path) != registry.entries.end() ||
-                        !has_source(registry, move))) return std::string("Worksheet history changed. Rebuild the preview.");
+                        !has_source(registry, move))) return std::string(Msg::worksheet_history_changed_rebuild_the());
                 }
                 auto bytes = encode(moves);
                 bool published;
@@ -64,10 +64,10 @@ struct ProjectRepair {
                 }
 
                 auto file = move.draft;
-                if (!Draft::owns_path(file)) return std::string("Private drafts folder changed. Repair paused.");
+                if (!Draft::owns_path(file)) return std::string(Msg::private_drafts_folder_changed_repair());
                 file_version_t now{};
                 if (szpont_lversion(file.path.c_str(), &now)) {
-                    if (errno != ENOENT) return std::string("Cannot inspect a private draft. Repair paused.");
+                    if (errno != ENOENT) return std::string(Msg::cannot_inspect_a_private_draft());
                     ++result.skipped;
                     continue;
                 }
@@ -77,7 +77,7 @@ struct ProjectRepair {
                 std::string bytes;
                 if (!lease.acquire(file, snapshot, &bytes)) {
                     if (!same_draft(file, move.draft)) { ++result.skipped; continue; }
-                    return std::string("A selected draft is busy or unavailable. Close it and resume the repair.");
+                    return std::string(Msg::a_selected_draft_is_busy());
                 }
                 if (same_binding(snapshot.target, move.binding())) {
                     auto error = confirm_sync(file);
@@ -86,7 +86,7 @@ struct ProjectRepair {
                     if (!same_draft(file, move.draft) || !same_binding(snapshot.target, move.from) ||
                         inspect_move(move) != move.state) { ++result.skipped; continue; }
                     if (!lease.rebind(std::move(bytes), move.from, move.binding()))
-                        return std::string("Cannot update a private draft. Resume to retry.");
+                        return std::string(Msg::cannot_update_a_private_draft());
                 }
                 ++result.repaired;
             }
@@ -104,11 +104,11 @@ struct ProjectRepair {
                 if (fversion(dir, &parent) || !same(parent, journal.parent)) break;
                 if (!szpont_publish_sibling(journal.path.c_str(), nullptr, &*journal.version, nullptr, &parent, epoch)) {
                     result.pending = false;
-                    return fsync(dir) ? std::string("Repair applied; journal cleanup could not be synced.") : std::string{};
+                    return fsync(dir) ? std::string(Msg::repair_applied_journal_cleanup_could()) : std::string{};
                 }
                 if (errno != EAGAIN) break;
             }
-            return std::string("Cannot clear the completed journal. Resume to retry cleanup.");
+            return std::string(Msg::cannot_clear_the_completed_journal());
         });
         return result;
     }

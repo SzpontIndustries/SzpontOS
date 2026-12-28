@@ -62,7 +62,7 @@ inline std::string check_export_target(const Target &dest, const Target &sheet) 
         file_version_t recovery{};
         auto path = std::string(home) + "/.szpontcalc-recovery";
         if (!szpont_lversion(path.c_str(), &recovery) && same(recovery, dest.parent))
-            return "Choose a destination outside the recovery folder.";
+            return Msg::choose_a_destination_outside_the();
     }
     if (sheet.path.empty()) return {};
     const auto leaf = [](const std::string &path) { return path.substr(path.rfind('/') + 1); };
@@ -73,7 +73,7 @@ inline std::string check_export_target(const Target &dest, const Target &sheet) 
     bool active_inode = dest.version && ((sheet.version && same(*dest.version, *sheet.version)) ||
         (!szpont_lversion(sheet.path.c_str(), &file) && same(*dest.version, file)));
     if (dest.path == sheet.path || active_name || active_inode)
-        return "Choose a destination other than the current worksheet.";
+        return Msg::choose_a_destination_other_than();
     return {};
 }
 
@@ -114,13 +114,13 @@ inline std::string expand_import(const std::vector<Target> &inputs, std::vector<
                                  std::vector<Target> &manifests) {
     constexpr size_t manifest_limit = 256 * 1024;
     size_t remaining = manifest_limit;
-    if (inputs.empty() || inputs.size() > max_import_files) return "Choose 1 to 256 files.";
+    if (inputs.empty() || inputs.size() > max_import_files) return Msg::choose_1_to_256_files();
     auto pin = [](Target &target) -> std::string {
-        if (!SzpontUI::Utf8::valid(target.path)) return "Invalid UTF-8 in file path.";
-        if (!local_import_path(target.path)) return "Choose an accessible local path without links.\n" + target.path;
+        if (!SzpontUI::Utf8::valid(target.path)) return Msg::invalid_utf_8_in_file();
+        if (!local_import_path(target.path)) return Msg::choose_an_accessible_local_path() + target.path;
         auto disk = observe(target.path);
         if (disk.error || (target.version && !disk.matches(target)))
-            return "File unavailable or changed. Select again.\n" + target.path;
+            return Msg::file_unavailable_or_changed_select() + target.path;
         target.parent = disk.parent;
         target.version = disk.file;
         return {};
@@ -128,32 +128,37 @@ inline std::string expand_import(const std::vector<Target> &inputs, std::vector<
     for (auto input : inputs) {
         if (auto error = pin(input); !error.empty()) return error;
         if (!import_suffix(input.path, ".files0")) {
-            if (files.size() >= max_import_files) return "Select at most 256 sources.";
+            if (files.size() >= max_import_files) return Msg::select_at_most_256_sources();
             files.push_back(std::move(input));
             continue;
         }
         std::string bytes;
         if (auto error = read_sheet(input, bytes, remaining); !error.empty()) return error + "\n" + input.path;
         remaining -= bytes.size();
-        if (bytes.empty() || bytes.back() != '\0') return "Expected NUL-terminated paths.\n" + input.path;
+        size_t record = 1;
+        auto problem = [&](const std::string &reason) {
+            return Msg::record() + std::to_string(record) + ": " + reason + input.path;
+        };
+        if (bytes.empty()) return problem(Msg::expected_nul_terminated_paths());
         auto base = folder(input.path);
         if (base != "/") base += '/';
-        for (size_t pos = 0; pos < bytes.size();) {
-            if (files.size() >= max_import_files) return "Select at most 256 sources.";
+        for (size_t pos = 0; pos < bytes.size(); ++record) {
+            if (files.size() >= max_import_files) return problem(std::string(Msg::select_at_most_256_sources()) + "\n");
             auto end = bytes.find('\0', pos);
-            if (end == pos || end - pos >= PATH_MAX) return "Empty or oversized path.\n" + input.path;
+            if (end == bytes.npos) return problem(Msg::expected_nul_terminated_paths());
+            if (end == pos || end - pos >= PATH_MAX) return problem(Msg::empty_or_oversized_path());
             auto name = bytes.substr(pos, end - pos);
             pos = end + 1;
             if (name.front() != '/') {
                 size_t start = 0;
                 while (!name.compare(start, 2, "./")) start += 2;
                 if (start == name.size() || name[start] == '/' || name.find("://") != name.npos)
-                    return "Expected a local filename.\n" + input.path;
+                    return problem(Msg::expected_a_local_filename());
                 name = base + name.substr(start);
             }
-            if (import_suffix(name, ".files0")) return "Nested collections are not supported.\n" + input.path;
+            if (import_suffix(name, ".files0")) return problem(Msg::nested_collections_are_not_supported());
             Target file{std::move(name), {}, std::nullopt};
-            if (auto error = pin(file); !error.empty()) return error;
+            if (auto error = pin(file); !error.empty()) return problem(error + "\n");
             files.push_back(std::move(file));
         }
         manifests.push_back(std::move(input));
@@ -171,11 +176,11 @@ inline BindingResult commit_import(Draft &draft, const Snapshot &next, const std
 // kept outside the snapshot until the user explicitly chooses Edit.
 template<class Sheet>
 std::string parse_template(const std::string &bytes, Sheet &next) {
-    if (bytes.size() > max_bytes) return "Template exceeds the worksheet limit.";
+    if (bytes.size() > max_bytes) return Msg::template_exceeds_the_worksheet_limit();
     size_t changed = 0;
     auto error = next.parse(bytes, changed);
     if (!error.empty()) return error;
-    if (changed) return "Saved result differs on line " + std::to_string(changed) + ". Use Open to review it.";
+    if (changed) return Msg::saved_result_differs_on_line() + std::to_string(changed) + Msg::use_open_to_review_it();
     next.base.reset();
     next.history.reset(true);
     return {};

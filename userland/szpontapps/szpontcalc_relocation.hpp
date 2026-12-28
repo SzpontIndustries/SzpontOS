@@ -20,17 +20,17 @@ inline Locations locate(const Target &source) {
     auto path = folder(source.path);
     file_version_t parent{};
     if (!source.version || szpont_lversion(path.c_str(), &parent) || !same(parent, source.parent))
-        return {{}, "Original folder missing or replaced"};
+        return {{}, Msg::original_folder_missing_or_replaced()};
     auto dir = opendir(path.c_str());
-    if (!dir) return {{}, "Cannot search original folder"};
+    if (!dir) return {{}, Msg::cannot_search_original_folder()};
     if (path != "/") path += '/';
-    result.status = "Search limit reached · use Locate for other files";
+    result.status = Msg::search_limit_reached_use_locate();
     for (size_t i = 0; i < 512 && result.matches.size() < 16; ++i) {
         errno = 0;
         auto entry = readdir(dir);
         if (!entry) {
-            result.status = errno ? "Folder search incomplete" : result.matches.empty() ?
-                "Original not found in this folder" : "Select the new name";
+            result.status = errno ? Msg::folder_search_incomplete() : result.matches.empty() ?
+                Msg::original_not_found_in_this() : Msg::select_the_new_name();
             break;
         }
         std::string name = entry->d_name;
@@ -140,9 +140,9 @@ struct ProjectPlan {
             ProjectMove move;
             move.from = snapshot.target;
             move.draft = file;
-            move.detail = std::to_string(snapshot.records.size()) + " rows · " + file.path.substr(file.path.rfind('/') + 1);
-            if (snapshot.review) move.detail = "Merge · " + move.detail;
-            if (snapshot.history_lost) move.detail += " · damaged undo history";
+            move.detail = Msg::row_count(snapshot.records.size()) + " · " + file.path.substr(file.path.rfind('/') + 1);
+            if (snapshot.review) move.detail = Msg::merge_detail() + move.detail;
+            if (snapshot.history_lost) move.detail += Msg::damaged_undo_history_detail();
             add(std::move(move));
         }
         file_version_t root{};
