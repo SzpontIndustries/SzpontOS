@@ -28,7 +28,7 @@ struct DocumentTarget {
 struct DocumentSetImport {
     static constexpr size_t byte_limit = 512 * 1024, record_limit = 1024;
     // Never approve a prefix: a binary tail or a later encoding error can
-    // change how the editor interprets the entire file. Charge retries too.
+    // change how the editor interprets the entire file.
     static constexpr size_t document_limit = 16 * 1024 * 1024;
     size_t read_budget = 64 * 1024 * 1024;
     enum class Result { Unattempted, Opened, Failed, Conflict };
@@ -39,11 +39,13 @@ struct DocumentSetImport {
         bool bom{}, in_editor{};
         file_version_t version{}, parent{};
         long line{}, column{};
-        bool selected{}, duplicate{};
+        bool selected{}, duplicate{}, another_position{}, verified{};
         Result result{Result::Unattempted};
         bool selectable(bool report) const {
-            return report ? result == Result::Failed : error.empty() && result == Result::Unattempted;
+            return verified && !duplicate && (report ? result == Result::Failed :
+                                              error.empty() && result == Result::Unattempted);
         }
+        bool nano_compatible() const { return verified && !bom && encoding == "UTF-8"; }
         auto key() const { return std::make_tuple(version.filesystem, version.inode, version.generation); }
     };
     DocumentTarget target;
@@ -51,6 +53,9 @@ struct DocumentSetImport {
     file_version_t version{}, list_parent{};
     SessionDirectory base;
     std::vector<Row> rows;
+    using Hits = std::vector<Row *>;
+    // Built only after parsing; rows never move during dispatch or a retry.
+    std::deque<Hits> editor_batches;
     size_t cursor{};
     bool report{}, editor{}, positioned{}, rooted{};
     std::atomic<bool> cancelled{}, done{};
@@ -105,7 +110,9 @@ struct DocumentSetImport {
         bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && !fversion(fd, &token) &&
                   token.filesystem && token.generation;
         close(fd);
-        return ok;
+        file_version_t named{};
+        return ok && !szpont_lversion(path.c_str(), &named) &&
+               SzpontDesktop::DocumentLaunch::same_object(token, named) && token.changes == named.changes;
     }
 
     std::string parse(std::string_view bytes, bool positions, bool rooted) {
@@ -178,7 +185,6 @@ struct DocumentSetImport {
         return rows.empty() ? "Empty document list." : "";
     }
 
-    using Hits = std::vector<Row *>;
     // Keep only the preceding 16 scalars and a short suffix per hit, even
     // for a single very long line. Visit equal positions in manifest order.
     struct Context {
@@ -236,96 +242,78 @@ struct DocumentSetImport {
     std::string scan(int fd, size_t size, const Hits &hits) {
         namespace Legacy = SzpontDesktop::LegacyText;
         const auto hint = hits.front()->encoding;
-        std::string encoding;
-        bool bom = false, retry = false, binary = false;
-        std::string failure;
-        size_t polish = 0, last_line = 0;
-        auto decode = [&](const Legacy::CodePage *page) {
-            if (cancelled || !failure.empty() || binary) return false;
-            if (size > read_budget) {
-                failure = "Document batch read limit reached";
-                return false;
-            }
-            const bool explicit_page = page && !hint.empty();
-            Szponter::DocumentDecoder decoder(explicit_page ? nullptr : page);
-            Context context(hits);
-            polish = 0;
-            encoding = !page ? "UTF-8" : page == &Legacy::windows1250 ? "Windows-1250" : "ISO-8859-2";
-            auto emit = [&](unsigned cp) {
-                if (!cp) return false;
-                if (page && cp >= 128 && std::u32string_view(U"ĄĆĘŁŃÓŚŹŻąćęłńóśźż").find(cp) != std::string_view::npos) ++polish;
-                if (positioned) context.push(cp);
-                return true;
-            };
-            size_t offset = 0;
-            do {
-                if (cancelled) return false;
-                auto data = decoder.data();
-                size_t n = std::min(size - offset, decoder.block_size - 2);
-                for (size_t got = 0; got < n;) {
-                    if (cancelled) return false;
-                    ssize_t count = pread(fd, data + got, n - got, offset + got);
-                    if (count < 0 && errno == EINTR) continue;
-                    if (count <= 0) { failure = "Not a readable file"; return false; }
-                    got += count;
-                    read_budget -= count;
-                }
-                size_t prefix = 0;
-                if (!offset) {
-                    std::string_view block(data, n);
-                    if (block.substr(0, 4) == std::string_view("\xff\xfe\0\0", 4) ||
-                        block.substr(0, 4) == std::string_view("\0\0\xfe\xff", 4)) {
-                        failure = "Unsupported encoding: UTF-32";
-                        return false;
-                    }
-                    bool wide = SzpontDesktop::Utf16::has_bom(block);
-                    bom = wide || block.substr(0, 3) == "\xef\xbb\xbf";
-                    if (page && bom) { failure = "Conflicting encodings"; return false; }
-                    if (wide) encoding = data[0] == '\xff' ? "UTF-16LE" : "UTF-16BE";
-                    else if (!bom && (hint == "UTF-16LE" || hint == "UTF-16BE")) {
-                        // The shared decoder expects a signature even for explicitly tagged raw UTF-16.
-                        encoding = hint;
-                        prefix = 2;
-                        memmove(data + 2, data, n);
-                        memcpy(data, hint == "UTF-16LE" ? "\xff\xfe" : "\xfe\xff", 2);
-                    }
-                    if (!hint.empty() && encoding != hint) { failure = "Conflicting encodings"; return false; }
-                }
-                offset += n;
-                if (encoding != "UTF-16LE" && encoding != "UTF-16BE" &&
-                    std::any_of(data, data + n, [](unsigned char c) {
-                        return c < 128 && !SzpontDesktop::Utf16::text_scalar(c);
-                    })) {
-                    binary = true;
-                    return false;
-                }
-                if (explicit_page) {
-                    for (unsigned char c : std::string_view(data, n)) if (!emit(page->decode(c))) return false;
-                } else if (!decoder.consume(n + prefix, offset == size, emit)) {
-                    retry = decoder.may_retry_legacy();
-                    return false;
-                }
-            } while (offset < size);
-            if (positioned) context.finish();
-            last_line = context.line;
+        if (size > read_budget) return "Document batch read limit reached";
+        // Never reinterpret a broken UTF-8 sequence as a Polish code page.
+        // Only versioned SZPOS1 metadata can authorize legacy conversion.
+        const auto *page = hint == "Windows-1250" ? &Legacy::windows1250 :
+                           hint == "ISO-8859-2" ? &Legacy::iso88592 : nullptr;
+        Szponter::DocumentDecoder decoder;
+        Context context(hits);
+        auto emit = [&](unsigned cp) {
+            if (positioned) context.push(cp);
             return true;
         };
-        bool valid = decode(hint == "Windows-1250" ? &Legacy::windows1250 :
-                            hint == "ISO-8859-2" ? &Legacy::iso88592 : nullptr);
-        if (!valid && retry && hint.empty()) {
-            bool windows = decode(&Legacy::windows1250);
-            auto score = polish;
-            valid = decode(&Legacy::iso88592);
-            if (windows && (!valid || score >= polish)) valid = decode(&Legacy::windows1250);
-        }
-        if (!failure.empty()) return failure;
-        if (binary) return "Binary data";
-        if (!valid) return "Unsupported encoding or malformed text";
+        size_t offset = 0;
+        bool wide = false, little = false;
+        do {
+            if (cancelled) return {};
+            auto data = decoder.data();
+            size_t n = std::min(size - offset, decoder.block_size - 2);
+            for (size_t got = 0; got < n;) {
+                if (cancelled) return {};
+                ssize_t count = pread(fd, data + got, n - got, offset + got);
+                if (count < 0 && errno == EINTR) continue;
+                if (count <= 0) return "Not a readable file";
+                got += count;
+                read_budget -= count;
+            }
+            const bool first = offset == 0;
+            offset += n;
+            if (first) {
+                std::string_view block(data, n);
+                if (block.substr(0, 4) == std::string_view("\xff\xfe\0\0", 4) ||
+                    block.substr(0, 4) == std::string_view("\0\0\xfe\xff", 4)) return "Unsupported encoding: UTF-32";
+                wide = SzpontDesktop::Utf16::has_bom(block);
+                bool bom = wide || block.substr(0, 3) == "\xef\xbb\xbf";
+                std::string encoding = bom || hint.empty() ? "UTF-8" : hint;
+                if (wide) encoding = data[0] == '\xff' ? "UTF-16LE" : "UTF-16BE";
+                if (!hint.empty() && encoding != hint) return "Conflicting encodings";
+                little = encoding == "UTF-16LE";
+                if (!bom && (little || encoding == "UTF-16BE")) {
+                    // Supply a signature to the decoder only, never to the receiver.
+                    wide = true;
+                    memmove(data + 2, data, n);
+                    memcpy(data, little ? "\xff\xfe" : "\xfe\xff", 2);
+                    n += 2;
+                }
+                for (auto row : hits) { row->encoding = encoding; row->bom = bom; }
+            }
+            if (!wide && std::any_of(data, data + n, [](unsigned char c) {
+                    return c < 128 && !SzpontDesktop::Utf16::text_scalar(c);
+                })) return "Binary data";
+            if (page) {
+                for (unsigned char c : std::string_view(data, n)) {
+                    auto cp = page->decode(c);
+                    if (!SzpontDesktop::Utf16::text_scalar(cp)) return "Malformed text";
+                    emit(cp);
+                }
+            } else if (!decoder.consume(n, offset == size, emit)) {
+                // All non-final reads are even-sized. Check complete units,
+                // not individual zero bytes in ordinary UTF-16 text.
+                if (wide) {
+                    for (size_t i = 0; i + 1 < n; i += 2) {
+                        unsigned a = (unsigned char)data[i], b = (unsigned char)data[i + 1];
+                        if (!SzpontDesktop::Utf16::text_scalar(little ? a + 256 * b : b + 256 * a)) return "Binary data";
+                    }
+                }
+                return "Malformed text";
+            }
+        } while (offset < size);
+        if (positioned) context.finish();
         for (auto row : hits) {
-            row->encoding = encoding;
-            row->bom = bom;
             if (positioned && !row->nano_column)
-                row->error = size_t(row->line) > last_line ? "Line outside document" : "Column outside line";
+                row->error = size_t(row->line) > context.line ? "Line outside document" : "Column outside line";
+            else row->verified = true;
         }
         return {};
     }
@@ -371,10 +359,12 @@ struct DocumentSetImport {
                 else if (!error.empty()) row->error = error;
             }
         }
-        std::set<decltype(rows.front().key())> seen;
+        std::map<decltype(rows.front().key()), std::set<std::pair<long, long>>> seen;
         for (auto &row : rows) if (row.error.empty()) {
-            row.duplicate = !seen.insert(row.key()).second;
-            row.selected = positioned || !row.duplicate;
+            auto &positions = seen[row.key()];
+            row.duplicate = !positions.emplace(row.line, row.column).second;
+            row.another_position = !row.duplicate && positions.size() > 1;
+            row.selected = row.selectable(false);
         }
     }
 };
