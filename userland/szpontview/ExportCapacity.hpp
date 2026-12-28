@@ -109,6 +109,15 @@ public:
         ++files;
         output.add(bytes);
     }
+    void backup(uint64_t bytes) {
+        auto &disk = shared ? output : profile;
+        disk.add(bytes);
+        disk.add(0); // private payload lock
+    }
+    bool insufficient() const {
+        return output.insufficient(output.blocks, output.nodes) ||
+               (!shared && profile.insufficient(profile.blocks, profile.nodes));
+    }
     std::string summary(bool originals = false) const {
         return std::to_string(files) + (originals ? " copies · est./free: " : " new PNG · est./free: ") + output.describe() +
                (unknown ? " · partial" : "");

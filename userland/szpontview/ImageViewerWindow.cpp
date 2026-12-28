@@ -1790,8 +1790,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::optional<Recipe> recipe;
     const std::optional<Preset> requested;
     std::optional<Preset> preset;
+    struct RetainedCopy {
+        std::string path;
+        file_version_t parent{}, previous{};
+        ExportUndoJournal backup;
+    };
     struct Row {
         enum State : uint8_t { Unpublished, Staged, Sync, Saved } state{};
+        file_version_t directory{};
+        std::optional<RetainedCopy> retained;
         enum Undo : uint8_t { Idle, Queued, Done } undo{};
         ExportUndoJournal backup;
         std::string restore_path;
@@ -1853,6 +1860,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
     Files choices;
     std::shared_ptr<Files> sources;
     std::vector<Row> rows;
+    std::vector<Row> prior_rows;
+    bool tight{};
+    file_version_t binding(const Row &row) const {
+        return row.directory.filesystem ? row.directory : parent;
+    }
     std::string folder;
     std::string estimate, log_estimate;
     std::shared_ptr<Label> capacity = std::make_shared<Label>();
@@ -1900,12 +1912,21 @@ struct ImageViewerWindow::BatchWindow final : Window {
         place(destination, 144, 10, 432);
         place(browse, 582, 10, 108);
         browse->on_click.connect([this] {
-            if (active || started || preview || (picker && picker->is_visible())) return;
-            picker = std::make_shared<FilePicker>("Choose output folder", false, destination->text(), this);
+            if (active || blocked || preview || (picker && picker->is_visible())) return;
+            picker = std::make_shared<FilePicker>(started ? "Redirect unfinished exports" : "Choose output folder",
+                                                  false, started ? "/" : destination->text(), this);
             picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
+                if (active || blocked || preview) return;
                 picked_folder = path;
                 picked_version = version;
                 destination->set_text(path);
+                if (started) {
+                    for (auto &row : rows) row.directory = binding(row);
+                    prior_rows = rows;
+                    folder = path;
+                    parent = version;
+                    prepare(false);
+                }
             });
             picker->show();
         });
@@ -2000,7 +2021,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             int index = list->selected();
             if (index < 0 || size_t(index) >= rows.size() || !rows[index].conflict)
                 return message->set_text("Select a changed source or output first.");
-            if (rows[index].backup.phase || rows[index].undo)
+            if (rows[index].backup.phase || rows[index].undo || rows[index].state != Row::Unpublished)
                 return message->set_text("Use New group to preserve this history and its backup.");
             if (individual && rows[index].source_changed)
                 return message->set_text("Restore the original source or start a new batch for the changed image.");
@@ -2013,6 +2034,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (active) return;
             if (started) {
                 if (preview) {
+                    if (!prior_rows.empty()) return load_record();
                     preview = false;
                     controls();
                     message->set_text("Adjust conflict handling, then preview unfinished items again.");
@@ -2060,6 +2082,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         load_record();
     }
     void load_record() {
+        prior_rows.clear();
         message->set_text("Looking for a saved batch…");
         operation = Operation::Load;
         blocked = running = preview = false;
@@ -2113,19 +2136,20 @@ struct ImageViewerWindow::BatchWindow final : Window {
         undo_marked->set_text("Undo selected");
         undo_all->set_text("Undo all");
         pending_consent.clear();
-        retry->set_text("Retry selected");
+        retry->set_text(prior_rows.empty() ? "Retry selected" : "Apply & retry");
         recheck->set_enabled(worker->started && !active && (blocked || started || preview));
         recheck->set_text(blocked ? "Reload record" : "Recheck space");
         confirm_forget = false;
         forget->set_text("Forget record");
-        forget->set_enabled(!active && recorded && !blocked);
-        replace->set_enabled(!active && started && !blocked);
+        forget->set_enabled(!active && recorded && !blocked && prior_rows.empty());
+        replace->set_enabled(!active && started && !blocked && prior_rows.empty());
         for (auto button : {open_results, reveal, save_paths}) button->set_enabled(!active && started && !blocked);
         retry->set_enabled(!active && started && preview && !blocked);
         list->set_enabled(!active);
         const bool editable = !active && !preview && !blocked;
         destination->set_enabled(editable && !started);
-        browse->set_enabled(editable && !started);
+        browse->set_enabled(editable);
+        browse->set_text(started ? "Redirect…" : "Browse…");
         replace_files->set_enabled(editable);
         const bool options = editable && !started && !preset;
         per_image->set_enabled(options);
@@ -2136,9 +2160,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
         copies->set_enabled(editable);
         cancel->set_text(active ? "Cancel" : "Close");
         back->set_enabled(!active && !blocked && (preview || (!started && !pages)));
-        back->set_text(started ? "Change policy" : pages ? "Change options" : preview ? "Change selection" : "Preview all");
+        back->set_text(!prior_rows.empty() ? "Discard redirect" : started ? "Change policy" : pages ? "Change options" : preview ? "Change selection" : "Preview all");
         action->set_enabled(!active && !blocked && (!pages || started || !choices.empty()));
-        action->set_text(preview ? (started ? "Resume all ready" : originals ? "Copy originals" : "Export PNG") :
+        action->set_text(preview ? (!prior_rows.empty() ? "Apply & resume" : started ? "Resume all ready" : originals ? "Copy originals" : "Export PNG") :
                          started ? "Verify batch" : pages ? "Preview pages" : "Preview selected");
         update();
     }
@@ -2213,8 +2237,32 @@ struct ImageViewerWindow::BatchWindow final : Window {
         operation = Operation::Begin;
         auto job = std::make_shared<Export>();
         job->batch_step = [this](Worker &, Export &task) {
+            if (task.cancelled) return ECANCELED;
+            if (!prior_rows.empty()) {
+                Snapshot current;
+                File dir(folder, O_DIRECTORY | O_NOFOLLOW);
+                if (!current.capture(dir.fd) || !current.matches_token(parent)) return EAGAIN;
+                for (size_t i = 0; i < prior_rows.size(); ++i) {
+                    auto &old = prior_rows[i];
+                    if (old.state == Row::Staged && rows[i].state == Row::Unpublished &&
+                        (!verify(old, task) || old.state != Row::Staged)) return EAGAIN;
+                }
+            }
             if (int error = checkpoint(&task.checkpoint_unchanged)) return error;
             journal.note(0, Failure::Clear);
+            // Only now may a superseded private stage be retired. Its final
+            // name and any replacement payload are never cleanup targets.
+            for (size_t i = 0; i < prior_rows.size() && !task.cancelled; ++i) {
+                auto &old = prior_rows[i];
+                if (old.state != Row::Staged || rows[i].state != Row::Unpublished ||
+                    !SingleExportJournal::stage_name(old.temporary)) continue;
+                auto epoch = szpont_tree_epoch();
+                Snapshot dir;
+                if (verify(old, task) && old.state == Row::Staged && journal.current() &&
+                    dir.lookup(parent_path(old.path), true) && dir.matches_token(old.directory) &&
+                    !szpont_publish_sibling(old.temporary.c_str(), nullptr, &old.staged, nullptr, &dir.version, epoch))
+                    sync_parent_directory(old.temporary);
+            }
             return 0;
         };
         submit(job);
@@ -2289,14 +2337,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 Snapshot pin;
                 if (task.cancelled) return ECANCELED;
                 if (row.state != Row::Saved || !verify(row, task, &pin)) return task.cancelled ? ECANCELED : EAGAIN;
-                results->files.push_back({{row.path, row.staged, parent}, pin});
+                results->files.push_back({{row.path, row.staged, binding(row)}, pin});
             }
             if (operation == Operation::List) {
                 results->include.assign(results->files.size(), true);
                 // Protect unselected outputs and original names too, including
                 // missing members, in the list writer's final epoch check.
                 for (const auto &row : rows) if (!row.path.empty())
-                    results->files.push_back({{row.path, row.staged, parent}, {}});
+                    results->files.push_back({{row.path, row.staged, binding(row)}, {}});
                 results->files.insert(results->files.end(), sources->begin(), sources->end());
                 results->include.resize(results->files.size(), false);
                 return results->save(engine.generation);
@@ -2364,7 +2412,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
         constexpr auto spp1 = BatchExportJournal::legacy_pages, spp2 = BatchExportJournal::pages_format;
         uint32_t magic = pages ? spp2 : originals ? spc1 : individual ? spb5 : preset ? spb4 : spb3, count = rows.size();
         uint8_t flags = keep | ((originals ? overwrite : nearest) << 1) | (recipe.has_value() << 2);
-        if (!io.scalar(magic) || (pages ? magic != spp1 && magic != spp2 : originals ? magic != spc1 :
+        magic |= BatchExportJournal::routed;
+        if (!io.scalar(magic)) return false;
+        bool routed = magic & BatchExportJournal::routed;
+        magic &= ~BatchExportJournal::routed;
+        if ((pages ? magic != spp1 && magic != spp2 : originals ? magic != spc1 :
             magic != spb1 && magic != spb2 && magic != spb3 && magic != spb4 && magic != spb5) ||
             !io.scalar(count) || !count || count > 4096 ||
             !io.scalar(flags) || flags > (magic == spb3 ? 7 : 3) || !io.scalar(longest) || longest < 0 || longest > PngSize::max_side ||
@@ -2392,6 +2444,20 @@ struct ImageViewerWindow::BatchWindow final : Window {
             auto &entry = (*sources)[i];
             auto &st = entry.pinned.info;
             auto &row = rows[i];
+            auto directory = binding(row);
+            if (routed && (!io.token(directory) || !directory.filesystem)) return false;
+            if (reading) row.directory = directory;
+            if (routed && originals) {
+                uint8_t retained = row.retained.has_value();
+                if (!io.scalar(retained) || retained > 1) return false;
+                if (retained) {
+                    if (reading) row.retained.emplace();
+                    auto &old = *row.retained;
+                    if (!io.path(old.path) || old.path.empty() || !io.token(old.parent) || !old.parent.filesystem ||
+                        !io.token(old.previous) || !old.previous.filesystem || !old.backup.transfer(io) ||
+                        old.backup.phase > ExportUndoJournal::Prepared) return false;
+                }
+            }
             if (!pages && (!io.path(entry.path, 4095) || entry.path.empty() || !io.token(entry.version) || !io.token(entry.parent) ||
                 !io.scalar(st.st_mode) || !io.scalar(st.st_size) || !io.scalar(st.st_mtime) || !io.scalar(st.st_mtim.tv_nsec) ||
                 !io.scalar(st.st_ctime) || !io.scalar(st.st_ctim.tv_nsec))) return false;
@@ -2412,7 +2478,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 auto previous = row.previous.value_or(file_version_t{});
                 if (!io.token(previous)) return false;
                 if (previous.filesystem) {
-                    if (row.path.empty() || row.path.substr(row.path.rfind('/') + 1) != entry.path.substr(entry.path.rfind('/') + 1)) return false;
+                    if (row.retained || row.path.empty() || row.path.substr(row.path.rfind('/') + 1) != entry.path.substr(entry.path.rfind('/') + 1)) return false;
                     row.previous = previous;
                 }
                 if (!row.path.empty() && (st.st_size <= 0 || image_extension(entry.path).empty() ||
@@ -2435,11 +2501,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     if (!size.valid() || (row.state != Row::Unpublished && uint64_t(row.proof.length) > size.png_bound())) return false;
                 } else if ((recipe || preset || individual) && row.state != Row::Unpublished) return false;
             }
-            if (!row.path.empty() && (parent_path(row.path) != folder || row.path.size() < 5 ||
+            if (!row.path.empty() && ((!routed && parent_path(row.path) != folder) || row.path.size() < 5 ||
                 (!originals && row.path.compare(row.path.size() - 4, 4, ".png")) || !names.insert(row.path).second ||
                 (!pages && (!S_ISREG(st.st_mode) || !has_choice(entry))))) return false;
             if (row.state != Row::Unpublished && (row.path.empty() || !row.staged.filesystem || row.proof.length <= 0 ||
-                parent_path(row.temporary) != folder || row.temporary.compare(row.temporary.rfind('/') + 1, 12, ".szpontview-"))) return false;
+                parent_path(row.temporary) != parent_path(row.path) || row.temporary.compare(row.temporary.rfind('/') + 1, 12, ".szpontview-"))) return false;
             if (!reading) continue;
             if (!pages) {
                 if (entry.version.filesystem) entry.pinned.version = entry.version;
@@ -2450,7 +2516,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         }
         // Old records end directly in a CRC. A legacy replacement has no
         // backup, so it can never authorize removal or restoration.
-        if (!pages && (!reading || bytes.size() - io.offset != sizeof(uint32_t))) {
+        if (!pages && (routed || !reading || bytes.size() - io.offset != sizeof(uint32_t))) {
             uint32_t tag = 0x31554842, slot = journal.index(); // BHU1
             if (!io.scalar(tag) || tag != 0x31554842 || !io.scalar(slot) || slot != journal.index()) return false;
             for (auto &row : rows) {
@@ -2464,7 +2530,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 if (row.undo && (row.state != Row::Saved || (row.previous && row.backup.phase != ExportUndoJournal::Prepared))) return false;
                 if (row.undo && row.previous && (!io.path(row.restore_path) || !io.token(row.restored) ||
                     (row.restore_path.empty() ? row.restored.filesystem || row.undo == Row::Done :
-                     !row.restored.filesystem || parent_path(row.restore_path) != folder ||
+                     !row.restored.filesystem || parent_path(row.restore_path) != parent_path(row.path) ||
                      !SingleExportJournal::stage_name(row.restore_path)))) return false;
                 if (reading && row.skipped) row.result = "Skipped";
             }
@@ -2559,7 +2625,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
             return;
         }
         std::string chosen;
-        int error = names.choose(folder, entry.path, keep, task.cancelled, chosen, true);
+        // The row's private backup slot cannot be reused for another target.
+        int error = names.choose(folder, entry.path, keep || (overwrite && row.retained), task.cancelled, chosen, true);
         if (!error) {
             row.path = std::move(chosen);
             row.ready = true;
@@ -2573,7 +2640,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         Snapshot disk;
         bool present = disk.capture(file.fd);
         if (present && disk.same_object(entry.pinned)) row.result = "Skipped: same file · " + leaf;
-        else if (!overwrite || names.reserved.count(path)) row.result = "Skipped: name conflict · " + leaf;
+        else if (!overwrite || row.retained || names.reserved.count(path)) row.result = "Skipped: name conflict · " + leaf;
         else if (!present || !replaceable(disk) || access(path.c_str(), W_OK)) row.result = "Skipped: protected · " + leaf;
         else if (disk.info.st_size <= 0 || disk.info.st_size > ExportUndoJournal::limit)
             row.result = "Skipped: backup requires 1 B–80 MiB · " + leaf;
@@ -2646,11 +2713,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
         row.conflict = target.conflict() != nullptr;
         row.ready = !row.conflict;
         row.result = row.conflict ? "Destination changed" : row.state == Row::Staged ? "Staged; publish" : "Ready";
+        if (row.ready && row.path.substr(row.path.rfind('/') + 1) != pages->name(i)) row.result += " · keep both";
     }
 
     // Source drift is independent of the proof for an already published PNG.
     void audit_source(size_t i) {
-        if (!individual) return;
+        if (pages) return;
         Snapshot named;
         rows[i].source_changed = (*sources)[i].audit(named) != Entry::Valid;
     }
@@ -2665,6 +2733,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (!target.version.filesystem) return EOPNOTSUPP;
         if (parent.filesystem && !target.matches_token(parent)) return EAGAIN;
         parent = target.version;
+        if (!prior_rows.empty() && access(folder.c_str(), W_OK | X_OK)) return errno;
         PngNames names;
         // Even a missing collection member must not be recreated as another
         // image's output. Compare directory identity as well as spelling.
@@ -2674,13 +2743,45 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (target.matches_token(entry.parent) || parent_path(entry.path) == folder)
                 names.reserved.insert(folder + (folder == "/" ? "" : "/") + entry.path.substr(entry.path.rfind('/') + 1));
         }
-        for (auto &row : rows) if (!row.path.empty()) names.reserved.insert(row.path);
+        for (auto &row : rows) {
+            if (task.cancelled) return ECANCELED;
+            // A staged intent may already have been renamed. Only a proven
+            // unpublished stage can be superseded by a different destination.
+            if (!prior_rows.empty() && !row.undo && (!target.matches_token(binding(row)) ||
+                (!row.path.empty() && parent_path(row.path) != folder)) &&
+                (row.state == Row::Unpublished || (row.state == Row::Staged && verify(row, task) && row.state == Row::Staged))) {
+                if (row.backup.phase)
+                    row.retained = RetainedCopy{row.path, binding(row), *row.previous, row.backup};
+                row.backup = {};
+                row.previous.reset();
+                row.path.clear();
+                row.temporary.clear();
+                row.staged = {};
+                row.proof = {};
+                row.failure = Failure::Clear;
+                row.state = Row::Unpublished;
+                row.skipped = false;
+                row.directory = parent;
+            }
+            if (row.path.empty()) continue;
+            names.reserved.insert(row.path);
+            if (target.matches_token(binding(row)))
+                names.reserved.insert(folder + (folder == "/" ? "" : "/") + row.path.substr(row.path.rfind('/') + 1));
+        }
         std::vector<size_t> pending_copies;
         for (size_t i = 0; i < rows.size(); ++i) {
             if (task.cancelled) return ECANCELED;
             auto &row = rows[i];
             row.ready = row.conflict = row.source_changed = false;
             if (row.undo) continue;
+            if (row.state == Row::Staged && !target.matches_token(binding(row))) {
+                verify(row, task);
+                if (row.state == Row::Staged) {
+                    row.conflict = true;
+                    row.result = "Reconnect original folder to check publication";
+                }
+                continue;
+            }
             if (pages) {
                 plan_page(i, names, engine, task);
                 continue;
@@ -2698,13 +2799,13 @@ struct ImageViewerWindow::BatchWindow final : Window {
             Snapshot file, dir_before, dir_after;
             auto path = parent_path(entry.path);
             if (!dir_before.lookup(path, true) || !file.lookup(entry.path) || !dir_after.lookup(path, true)) {
-                row.source_changed = individual;
-                row.result = strerror(errno);
+                row.source_changed = row.conflict = true;
+                row.result = "Source unavailable";
                 continue;
             }
             if (!S_ISREG(file.info.st_mode) || !dir_before.same_object(dir_after) ||
                 ((!resolve_this || individual) && !entry.accepts(file))) {
-                row.source_changed = individual;
+                row.source_changed = true;
                 row.conflict = true;
                 row.result = individual ? "Restore original" : "Source or folder changed";
                 continue;
@@ -2723,6 +2824,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     continue;
                 }
                 Row replacement;
+                replacement.retained = row.retained;
                 if (individual) {
                     replacement.source = row.source;
                     replacement.edit = row.edit;
@@ -2750,6 +2852,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
             row.ready = !error;
             row.skipped = error == EEXIST;
             row.result = !error ? "Ready" : error == EEXIST ? "Skipped: name conflict" : strerror(error);
+            if (!error) {
+                auto leaf = entry.path.substr(entry.path.rfind('/') + 1);
+                auto dot = leaf.rfind('.');
+                if (dot && dot != std::string::npos) leaf.resize(dot);
+                if (row.path.substr(row.path.rfind('/') + 1) != leaf + ".png") row.result = "Collision: keep both";
+            }
         }
         // Pin every input first: a later selection may alias an earlier
         // replacement candidate through a different directory or symlink.
@@ -2770,6 +2878,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 continue;
             }
             if (originals) {
+                if (rows[i].previous && rows[i].backup.phase == ExportUndoJournal::Preparing) {
+                    file_version_t payload{};
+                    if (szpont_lversion(backup_path(i).c_str(), &payload) && errno == ENOENT)
+                        disk.backup(rows[i].backup.previous.length);
+                }
                 if (rows[i].previous && !rows[i].backup.phase) {
                     Snapshot previous;
                     if (!previous.lookup(rows[i].path) || !ExportUndoJournal::same(previous.version, *rows[i].previous) ||
@@ -2779,7 +2892,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                         rows[i].result = "Cannot preserve previous version";
                         continue;
                     }
-                    disk.journal(previous.info.st_size, previous.info.st_size);
+                    disk.backup(previous.info.st_size);
                     journal_bytes += sizeof(file_version_t) + sizeof(PngProof) + 1;
                 }
                 disk.original((*sources)[i].pinned.info.st_size);
@@ -2818,6 +2931,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         }
         if (journal_bytes > BatchExportJournal::maximum) return EFBIG;
         disk.journal(journal_bytes, journal.size());
+        tight = disk.insufficient();
         estimate = disk.summary(originals);
         log_estimate = disk.log(originals);
         return 0;
@@ -2869,7 +2983,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     int forget_group(Export &task) {
         auto root = ProfileIO::profile_directory();
         for (size_t i = 0; i < rows.size(); ++i) {
-            auto &backup = rows[i].backup;
+            auto &backup = rows[i].retained ? rows[i].retained->backup : rows[i].backup;
             if (!backup.phase) continue;
             auto path = backup_path(i);
             auto expected = backup;
@@ -2940,6 +3054,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         submit(job);
     }
     int undo_row(Worker &engine, Export &task, Row &row) {
+        const auto parent = binding(row);
+        const auto folder = parent_path(row.path);
         if (task.cancelled || !journal.current()) return EAGAIN;
         // A reload may have observed an intent whose directory barrier failed.
         if (!sync_parent_directory(backup_path(cursor))) return EIO;
@@ -3006,9 +3122,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
         return task.reconcile();
     }
     void restore(const Row &row, Export &output) {
-        output.target = {row.path, parent, row.previous};
-        output.folder = folder;
-        output.directory = std::make_unique<File>(folder, O_DIRECTORY | O_NOFOLLOW);
+        output.target = {row.path, binding(row), row.previous};
+        output.folder = parent_path(row.path);
+        output.directory = std::make_unique<File>(output.folder, O_DIRECTORY | O_NOFOLLOW);
         output.temporary = row.temporary;
         output.staged = row.staged;
         output.outcome = row.state == Row::Staged ? Export::Unknown : Export::Published;
@@ -3028,7 +3144,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
             Snapshot source;
             if (!source.lookup(entry.path) || !entry.accepts(source)) return EAGAIN;
         }
-        if (!directory.capture(output.directory->fd) || !directory.matches_token(parent) || output.target.conflict()) return EAGAIN;
+        if (!directory.capture(output.directory->fd) || !directory.matches_token(output.target.parent) ||
+            !journal.current() || output.target.conflict()) return EAGAIN;
         if (output.target.version) {
             Snapshot disk;
             if (!overwrite || !journal.current() || !backup_current(cursor) || !disk.lookup(output.target.path) || !replaceable(disk) ||
@@ -3081,7 +3198,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         return error;
     }
     int convert(Worker &engine, Export &output) {
-        output.target = {rows[cursor].path, parent, rows[cursor].previous};
+        output.target = {rows[cursor].path, binding(rows[cursor]), rows[cursor].previous};
         output.before_publish = [this, &output] {
             auto &row = rows[cursor];
             row.temporary = output.temporary;
@@ -3210,12 +3327,22 @@ struct ImageViewerWindow::BatchWindow final : Window {
             return;
         }
         if (operation == Operation::Begin) {
+            prior_rows.clear();
             recorded = started = running = true;
             if (job->cancelled) return report(true);
             return advance();
         }
         if (!running) {
             if (job->error || job->cancelled) {
+                if (!prior_rows.empty()) {
+                    preview = true;
+                    for (auto &row : rows) row.ready = false;
+                    estimate.clear();
+                    log_estimate.clear();
+                    report(false);
+                    return message->set_text(job->cancelled ? "Cancelled. Discard redirect to restore the saved plan." :
+                        std::string("Discard redirect or recheck: ") + strerror(job->error));
+                }
                 controls();
                 return message->set_text(job->cancelled ? "Preview cancelled" :
                     job->error == EAGAIN ? "Output folder changed" : strerror(job->error));
@@ -3242,7 +3369,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         ++cursor;
         if (row.failure == Failure::Space || row.failure == Failure::Quota) {
             report(true);
-            return message->set_text(std::string(BatchExportJournal::describe(row.failure)) + ". Free space, recheck and resume.");
+            return message->set_text(std::string(BatchExportJournal::describe(row.failure)) + ". Redirect unfinished items or free space and recheck.");
         }
         if (job->cancelled) return report(true);
         advance();
@@ -3299,8 +3426,16 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 ++changed;
                 prefix += "Source changed or missing · ";
             }
-            items.push_back({prefix + reason + row.result + dimensions + "   " + row.path.substr(row.path.rfind('/') + 1),
-                             (*sources)[pages ? pages->first(i) : i].path, {}});
+            auto source = (*sources)[pages ? pages->first(i) : i].path;
+            auto mapping = row.path;
+            if (!prior_rows.empty() && row.state == Row::Unpublished) {
+                auto from = prior_rows[i].path;
+                if (from.empty()) from = pages ? pages->name(i) : source;
+                mapping = from.substr(from.rfind('/') + 1) + " → " + (row.path.empty() ? "—" : row.path.substr(row.path.rfind('/') + 1));
+                source = from + " → " + row.path;
+                prefix = "Pending · " + prefix;
+            } else if (row.state >= Row::Sync && !prior_rows.empty()) prefix = "Existing · " + prefix;
+            items.push_back({prefix + reason + row.result + "   " + mapping + dimensions, source, {}});
         }
         list->set_multiple(started);
         list->set_entries(std::move(items));
@@ -3316,6 +3451,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
             std::string(stopped ? "Stopped · " : "") + "Ctrl/Shift: select files. Verify batch to retry.");
         action->set_enabled(!blocked && (!preview || pending != 0));
         retry->set_enabled(!blocked && started && preview && pending != 0);
+        if (preview && tight) message->set_text("Space may be insufficient. Retry fewer rows or choose another folder.");
+        else if (!prior_rows.empty()) message->set_text("Apply redirects all pending names. Only ready items will be written.");
+        else if (started && !preview && unfinished) message->set_text("Redirect… chooses another folder for unfinished items. Verify batch to retry here.");
         if (!preview && has_queued()) message->set_text("Undo incomplete. Retry undo rechecks pending files and backups.");
     }
 };

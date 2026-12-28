@@ -38,6 +38,9 @@ class BatchExportJournal {
     }
 public:
     static constexpr size_t maximum = 24u << 20;
+    // Orthogonal to the recipe version: paths carry their own directory
+    // identity, and a redirected copy may still own its old private payload.
+    static constexpr uint32_t routed = 0x80000000u;
     static constexpr uint32_t legacy_pages = 0x31505053; // SPP1: one edited index
     static constexpr uint32_t pages_format = 0x32505053; // SPP2: optional frame per input
     explicit BatchExportJournal(bool originals = false, bool pages = false)
