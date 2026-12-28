@@ -7,6 +7,8 @@
 #include <ctime>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/statvfs.h>
+#include <tuple>
 #include <unistd.h>
 #include <zlib.h>
 #include <X11/keysym.h>
@@ -108,7 +110,8 @@ bool private_file(int fd);
 } // namespace
 
 // Store individual scalars, never struct stat padding or pixel buffers.
-bool ImageViewerWindow::Session::encode(std::string &data, const Files *selection) const {
+bool ImageViewerWindow::Session::encode(std::string &data, const Files *selection,
+                                        const std::vector<uint32_t> *originals) const {
     static_assert(SessionEdit::record_size(SessionEdit::limit) <= 1024);
     const auto &files = selection ? *selection : this->files;
     if (files.size() > max_files || (!files.empty() && active >= files.size()) ||
@@ -126,9 +129,20 @@ bool ImageViewerWindow::Session::encode(std::string &data, const Files *selectio
     put(nonce); put(uint32_t(files.size())); put(uint32_t(active));
     put(uint8_t(view.fit)); put(view.zoom); put(view.pan_x); put(view.pan_y);
     std::string cwd;
+    if (originals && originals->size() != files.size()) return false;
+    size_t index = 0;
     for (const auto &entry : files) {
         auto path = entry.path;
         if (path.empty() || path.find('\0') != std::string::npos) return false;
+        // Project records carry a single relative leaf and a content stamp;
+        // device, inode and directory identities never travel between volumes.
+        if (originals) {
+            if (path.size() > NAME_MAX || path.find('/') != path.npos) return false;
+            put(uint32_t(path.size())); data += path;
+            put(entry.pinned.info.st_size); put((*originals)[index++]);
+            if (data.size() > max_bytes - 4) return false;
+            continue;
+        }
         if (path.front() != '/') {
             if (cwd.empty()) {
                 char buffer[max_path + 1];
@@ -163,7 +177,7 @@ bool ImageViewerWindow::Session::encode(std::string &data, const Files *selectio
     return true;
 }
 
-bool ImageViewerWindow::Session::decode(const std::string &data, bool full) {
+bool ImageViewerWindow::Session::decode(const std::string &data, bool full, std::vector<uint32_t> *originals) {
     if (data.size() < sizeof(uint32_t) || data.size() > (full ? max_draft : max_session)) return false;
     const auto bound = full ? SessionEdit::full_limit : SessionEdit::limit;
     const bool history = !data.compare(0, 4, "SVW3");
@@ -195,7 +209,19 @@ bool ImageViewerWindow::Session::decode(const std::string &data, bool full) {
     view.fit = fit;
     files.clear();
     files.resize(count);
+    if (originals) originals->clear();
     for (auto &entry : files) {
+        if (originals) {
+            uint32_t length, digest;
+            if (!get(length) || !length || length > NAME_MAX || length > end - pos) return false;
+            entry.path.assign(data, pos, length);
+            pos += length;
+            if (entry.path.front() == '.' || entry.path.find('/') != entry.path.npos ||
+                entry.path.find('\0') != entry.path.npos || !get(entry.pinned.info.st_size) ||
+                entry.pinned.info.st_size <= 0 || !get(digest)) return false;
+            originals->push_back(digest);
+            continue;
+        }
         if (!CollectionInput::read_saved_path(data, pos, end, entry.path)) return false;
         auto &st = entry.pinned.info;
         if (!token(entry.version) || !token(entry.parent) || !get(st.st_mode) || !get(st.st_size) ||
@@ -1358,7 +1384,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
     std::shared_ptr<Label> hint = std::make_shared<Label>("");
 
     LibraryWindow(ImageViewerWindow &owner, std::vector<NamedList> catalog, unsigned unreadable, bool trash)
-        : Window({ui_px(540), ui_px(trash ? 398 : 444)}, trash ? "Collection trash" : "Image collections"),
+        : Window({ui_px(540), ui_px(trash ? 398 : 488)}, trash ? "Collection trash" : "Image collections"),
           viewer(owner), rows(std::move(catalog)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int width, int height = 32) {
@@ -1456,6 +1482,20 @@ struct ImageViewerWindow::LibraryWindow : Window {
         });
         place(paste, 12, 398, 400);
         place(switch_list, 420, 398, 108);
+        auto pack = std::make_shared<Button>("Export project…");
+        pack->on_click.connect([this] {
+            int i = list->selected();
+            if (i < 0 || size_t(i) >= rows.size() || !rows[i].count)
+                return hint->set_text("Select a saved collection to export with its originals.");
+            close();
+            viewer.export_project(rows[i]);
+        });
+        place(pack, 12, 442, 174);
+        for (bool import : {false, true}) {
+            auto control = std::make_shared<Button>(import ? "Import project…" : "Open project…");
+            control->on_click.connect([this, import] { close(); viewer.choose_project(import); });
+            place(control, import ? 362 : 194, 442, import ? 166 : 160);
+        }
         set_focused_widget(name.get());
     }
 
@@ -1953,6 +1993,325 @@ template<class Byte> int transfer(int fd, Byte *data, size_t length) {
     return 0;
 }
 } // namespace
+
+struct ImageViewerWindow::Project {
+    static constexpr const char *manifest = "manifest.svproject";
+    NamedList row;
+    FilePicker::SaveTarget target;
+    Base base;
+    bool importing{};
+    uint64_t ticket{};
+    std::atomic<ListExport::Phase> phase{ListExport::Reviewing};
+    std::shared_ptr<Session> session = std::make_shared<Session>();
+    std::string message, manifest_path;
+    file_version_t manifest_version{};
+
+    // Only remove files we created, using their last descriptor versions.
+    struct Stage {
+        std::string root;
+        file_version_t identity{};
+        Handle directory{-1};
+        std::vector<std::pair<std::string, file_version_t>> created;
+        ~Stage() {
+            if (!identity.filesystem) return;
+            for (auto i = created.rbegin(); i != created.rend(); ++i)
+                if (i->second.filesystem) szpont_publish_file(i->first.c_str(), nullptr, 0, &i->second, nullptr);
+            file_version_t now{};
+            if (!szpont_lversion(root.c_str(), &now) && same(identity, now))
+                szpont_publish_tree(root.c_str(), nullptr, &now, nullptr, 0);
+        }
+        template<class Write> int add(const std::string &leaf, Write write) {
+            created.emplace_back(root + '/' + leaf, file_version_t{});
+            int fd = openat(directory.fd, leaf.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) return errno;
+            int error = write(fd);
+            if (!error && fsync(fd)) error = errno;
+            if (fversion(fd, &created.back().second) && !error) error = errno;
+            if (::close(fd) && !error) error = errno;
+            return error;
+        }
+    };
+
+    int stream(int in, int out, off_t size, uint32_t &crc) const {
+        unsigned char buffer[32768];
+        crc = 0;
+        while (size > 0) {
+            if (phase == ListExport::Cancelled) return ECANCELED;
+            size_t n = std::min<off_t>(size, sizeof buffer);
+            if (int error = transfer(in, buffer, n)) return error;
+            crc = crc32(crc, buffer, n);
+            if (out >= 0) {
+                if (int error = transfer(out, static_cast<const unsigned char *>(buffer), n)) return error;
+            }
+            size -= n;
+        }
+        return 0;
+    }
+
+    bool current(const Session &list) const {
+        if (!base->matches(manifest_path, manifest_version)) return false;
+        for (const auto &entry : list.files)
+            if (phase == ListExport::Cancelled || !base->matches(entry.path, entry.version)) return false;
+        return base->current();
+    }
+
+    // Use the same strict reader for a moved project and for stage readback.
+    int load(const std::string *expected = nullptr) {
+        message = "Missing or invalid project manifest";
+        if (!base->resolve(manifest, manifest_path)) return EINVAL;
+        Handle input{base->open_image(manifest_path)};
+        Snapshot stamp;
+        if (!stamp.capture(input.fd) || stamp.info.st_size < 10 || stamp.info.st_size > off_t(max_named)) return EINVAL;
+        manifest_version = stamp.version;
+        std::string bytes(stamp.info.st_size, '\0');
+        if (int error = transfer(input.fd, bytes.data(), bytes.size())) return error;
+        if (expected && bytes != *expected) return EIO;
+        uint32_t crc;
+        memcpy(&crc, bytes.data() + bytes.size() - 4, 4);
+        size_t length = uint8_t(bytes[4]);
+        if (bytes.compare(0, 4, "SVJ1") || length + 9 >= bytes.size() || crc != checksum(bytes, bytes.size() - 4))
+            return EINVAL;
+        auto &list = *session;
+        list.named.name = bytes.substr(5, length);
+        std::vector<uint32_t> digests;
+        if (!valid_name(list.named.name) || !list.decode(bytes.substr(5 + length, bytes.size() - length - 9), false, &digests) ||
+            list.damaged_edits || list.files.empty()) return EINVAL;
+        list.lease = 0;
+        list.named.count = list.files.size();
+        list.named.position = list.active;
+        Snapshot folder;
+        if (!folder.lookup(base->root(), true) || !base->current()) return EAGAIN;
+        std::map<std::string, size_t> seen;
+        for (size_t i = 0; i < list.files.size(); ++i) {
+            if (phase == ListExport::Cancelled) return ECANCELED;
+            auto &entry = list.files[i];
+            auto leaf = entry.path;
+            if (leaf == manifest || !base->resolve(leaf, entry.path)) return EINVAL;
+            message = "Missing, linked or damaged original: " + leaf;
+            off_t size = entry.pinned.info.st_size;
+            auto [it, first] = seen.emplace(leaf, i);
+            if (first) {
+                Handle file{base->open_image(entry.path)};
+                if (!entry.pinned.capture(file.fd) || size != entry.pinned.info.st_size) return EINVAL;
+                uint32_t digest;
+                if (int error = stream(file.fd, -1, size, digest)) return error;
+                if (digest != digests[i]) return EIO;
+            } else {
+                entry.pinned = list.files[it->second].pinned;
+                if (size != entry.pinned.info.st_size || digests[i] != digests[it->second]) return EINVAL;
+            }
+            entry.version = entry.pinned.token();
+            entry.parent = folder.token();
+            entry.base = base;
+        }
+        message.clear();
+        return current(list) ? 0 : EAGAIN;
+    }
+
+    int save() {
+        ProfileTask read;
+        read.operation = Library::Open;
+        read.session->named = row;
+        message = "Saved collection changed or damaged; reopen Collections";
+        if (int error = read.run()) return error;
+        auto &source = *read.session;
+        if (source.damaged_edits) return EINVAL;
+        message.clear();
+        if (target.version) return EEXIST;
+        if (target.conflict()) return EAGAIN;
+        auto folder = folder_of(target.path);
+        Handle parent{open(folder.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
+        file_version_t parent_stamp{};
+        if (parent.fd < 0 || fversion(parent.fd, &parent_stamp) || !same(parent_stamp, target.parent)) return EAGAIN;
+        struct statvfs fs{};
+        bool known = !fstatvfs(parent.fd, &fs);
+        uint64_t unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
+        uint64_t available = fs.f_bavail;
+        auto fits = [&](uint64_t size) {
+            if (!known || !unit || !fs.f_blocks) return true;
+            auto blocks = size / unit + (size % unit != 0);
+            if (blocks > available) return false;
+            available -= blocks;
+            return true;
+        };
+        Files records = source.files;
+        std::vector<uint32_t> digests(records.size());
+        Stage stage;
+        uint64_t nonce;
+        if (getentropy(&nonce, sizeof nonce)) return errno;
+        stage.root = folder + (folder == "/" ? "" : "/") + ".sv-project-" + std::to_string(nonce);
+        // Both the verification and the final name must fit VFS path[256].
+        size_t longest = std::max(stage.root.size(), target.path.size());
+        if (longest + 1 + strlen(manifest) >= 256) return ENAMETOOLONG;
+        size_t leaf_limit = 254 - longest;
+        std::map<std::tuple<uint64_t, uint64_t, uint64_t>, size_t> unique;
+        std::vector<size_t> owners;
+        for (size_t i = 0; i < records.size(); ++i) {
+            if (phase == ListExport::Cancelled) return ECANCELED;
+            auto &record = records[i];
+            Snapshot now;
+            if (record.audit(now) != Entry::Valid || now.info.st_size <= 0) {
+                message = "Missing or changed original: " + record.path;
+                return EAGAIN;
+            }
+            record.pinned = now;
+            auto token = now.token();
+            auto [it, first] = unique.emplace(std::make_tuple(token.filesystem, token.inode, token.generation), i);
+            owners.push_back(it->second);
+            if (!first) {
+                if (!records[it->second].pinned.matches(now)) return EAGAIN;
+                record.path = records[it->second].path;
+                continue;
+            }
+            if (!fits(now.info.st_size)) return ENOSPC;
+            auto leaf = record.path.substr(record.path.rfind('/') + 1);
+            auto prefix = std::to_string(i + 1) + "-";
+            if (leaf.size() + prefix.size() > leaf_limit) leaf.erase(0, leaf.size() + prefix.size() - leaf_limit);
+            record.path = prefix + leaf;
+        }
+        std::string bytes;
+        if (!source.encode(bytes, &records, &digests)) return E2BIG;
+        if (!fits(bytes.size() + row.name.size() + 9) || (known && fs.f_files && unique.size() + 2 > fs.f_favail)) return ENOSPC;
+        if (stage.root == target.path || target.conflict()) return EAGAIN;
+        if (szpont_stage(stage.root.c_str(), nullptr, &stage.identity)) return errno;
+        stage.directory.fd = open(stage.root.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        file_version_t directory{};
+        if (stage.directory.fd < 0 || fversion(stage.directory.fd, &directory) || !same(directory, stage.identity)) return EAGAIN;
+        for (size_t i = 0; i < records.size(); ++i) {
+            if (phase == ListExport::Cancelled) return ECANCELED;
+            if (owners[i] != i) { digests[i] = digests[owners[i]]; continue; }
+            const auto &entry = source.files[i];
+            Handle in{open(entry.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY)};
+            Snapshot before, after;
+            if (!before.capture(in.fd) || !records[i].pinned.matches(before)) return EAGAIN;
+            int error = stage.add(records[i].path, [&](int fd) { return stream(in.fd, fd, before.info.st_size, digests[i]); });
+            if (error) return error;
+            if (!after.capture(in.fd) || !before.matches(after)) return EAGAIN;
+        }
+        if (!source.encode(bytes, &records, &digests)) return EINVAL;
+        bytes.insert(0, "SVJ1" + std::string(1, char(row.name.size())) + row.name);
+        auto crc = checksum(bytes, bytes.size());
+        bytes.append(reinterpret_cast<const char *>(&crc), sizeof crc);
+        if (int error = stage.add(manifest, [&](int fd) { return transfer(fd, bytes.c_str(), bytes.size()); })) return error;
+        if (fsync(stage.directory.fd)) return errno;
+        base = std::make_shared<PortableCollection>();
+        if (!base->pin(stage.root, &stage.identity)) return EAGAIN;
+        if (int error = load(&bytes)) return error;
+
+        // Bind the short final identity sweep to a no-replace directory rename.
+        auto epoch = szpont_tree_epoch();
+        if (fversion(parent.fd, &parent_stamp) || !same(parent_stamp, target.parent) ||
+            fversion(stage.directory.fd, &directory) || !same(directory, stage.identity)) return EAGAIN;
+        for (const auto &entry : source.files) {
+            if (phase == ListExport::Cancelled) return ECANCELED;
+            Snapshot now;
+            if (entry.audit(now) != Entry::Valid) return EAGAIN;
+        }
+        for (const auto &file : stage.created) {
+            if (phase == ListExport::Cancelled) return ECANCELED;
+            if (!base->matches(file.first, file.second)) return EAGAIN;
+        }
+        auto expected = ListExport::Reviewing;
+        if (!phase.compare_exchange_strong(expected, ListExport::Publishing)) return ECANCELED;
+        if (szpont_publish_tree(stage.root.c_str(), target.path.c_str(), &directory, &parent_stamp, epoch)) return errno;
+        stage.identity = {};
+        phase = ListExport::Published;
+        return fsync(parent.fd) ? errno : 0;
+    }
+};
+
+void ImageViewerWindow::cancel_project() {
+    auto expected = ListExport::Reviewing;
+    project_->phase.compare_exchange_strong(expected, ListExport::Cancelled);
+}
+
+void ImageViewerWindow::export_project(const NamedList &row) {
+    stop_slides();
+    if (!worker_available() || profile_busy_ || refresh_blocked()) return;
+    picker_ = std::make_shared<FilePicker>("Export saved project · New folder name", true, "Photos.svproject", this);
+    picker_->on_save().connect([this, row](const FilePicker::SaveTarget &target) {
+        if (target.version) return (void)fail(target.path, "Choose a new project folder name");
+        auto job = std::make_shared<Project>();
+        job->row = row;
+        job->target = target;
+        run_project(job);
+    });
+    picker_->show();
+}
+
+void ImageViewerWindow::choose_project(bool import) {
+    stop_slides();
+    if (!worker_available() || profile_busy_ || refresh_blocked()) return;
+    picker_ = std::make_shared<FilePicker>(import ? "Import project folder into Collections" : "Open project folder",
+                                           false, directory_, this);
+    picker_->choose_directory().connect([this, import](const std::string &path, file_version_t token) {
+        auto job = std::make_shared<Project>();
+        job->base = std::make_shared<PortableCollection>();
+        if (!job->base->pin(path, &token)) return (void)fail(path, PortableCollection::changed);
+        job->importing = import;
+        run_project(job);
+    });
+    picker_->show();
+}
+
+void ImageViewerWindow::open_project(const std::string &directory, bool import) {
+    read_profile(false, true);
+    auto job = std::make_shared<Project>();
+    job->base = std::make_shared<PortableCollection>();
+    if (!job->base->pin(directory)) return (void)fail(directory, PortableCollection::changed);
+    job->importing = import;
+    run_project(job);
+}
+
+void ImageViewerWindow::run_project(const std::shared_ptr<Project> &job) try {
+    if (closing_ || profile_busy_ || project_ || !worker_available()) return (void)fail("Project", "Viewer busy");
+    if (pending_profile_) return resolve_profile(false);
+    job->ticket = worker_ticket();
+    const bool exporting = job->row.slot >= 0;
+    dispatch([job, exporting] {
+        if (exporting) return job->save();
+        if (int error = job->load()) return error;
+        if (job->importing) {
+            std::string bytes;
+            if (!job->session->encode(bytes)) return E2BIG;
+        }
+        return 0;
+    }, [this, job, exporting](int error) {
+        project_.reset();
+        update();
+        if (job->phase == ListExport::Cancelled) { notice_ = "Project operation cancelled"; return; }
+        if (error) {
+            fail(exporting ? job->target.path : job->base->root(), job->phase == ListExport::Published ?
+                 "Project published; folder sync failed" : !job->message.empty() ? job->message :
+                 error == EAGAIN ? "Original or project folder changed; retry" :
+                 error == ENOSPC ? "Not enough space for project" :
+                 error == E2BIG ? "Project exceeds collection limits" : strerror(error));
+            return;
+        }
+        if (exporting) { notice_ = "Project exported: " + job->target.path; return; }
+        if (!session_current(job->ticket) || refresh_blocked() || profile_busy_ || pending_profile_)
+            return (void)fail("Project", "View changed; retry");
+        auto list = job->session;
+        if (job->importing) {
+            auto task = std::make_shared<ProfileTask>();
+            task->action = ProfileTask::Action::Save;
+            task->operation = Library::Create;
+            task->session = list;
+            task->ticket = job->ticket;
+            task->revision = worker_revision();
+            task->validate_tree = [job](const Session &candidate) { return job->current(candidate); };
+            submit_profile(task);
+            return;
+        }
+        list->named.slot = temporary_selection;
+        auto files = std::make_shared<Files>(std::move(list->files));
+        start_open((*files)[list->active].path, files, list->active, OpenMode::Resume, 1, 0, {}, nullptr, false, list);
+    });
+    project_ = job;
+    status_.clear();
+    notice_.clear();
+    update();
+} catch (const std::bad_alloc &) { fail("Project", "Not enough memory for project"); }
 
 int ImageViewerWindow::ListExport::save(const std::atomic<uint64_t> &generation) {
     auto cancelled = [&] { return phase == Cancelled || generation != ticket; };

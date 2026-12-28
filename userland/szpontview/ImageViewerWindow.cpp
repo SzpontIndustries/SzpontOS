@@ -1338,6 +1338,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (sheet_window_ && sheet_window_->is_visible()) return false;
         if (transfer_window_ && transfer_window_->is_visible()) return false;
         if (writing_list_) { writing_list_->cancel(); return false; }
+        if (project_) { cancel_project(); return false; }
         if (library_window_ && library_window_->is_visible()) return false;
         if (confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
             (resize_options_ && resize_options_->is_visible())) return false;
@@ -8244,7 +8245,7 @@ void ImageViewerWindow::check_collection(bool notified) {
 
 bool ImageViewerWindow::refresh_blocked() const {
     if (relocating_) return true;
-    if (writing_list_ || transfer_busy_ || (transfer_window_ && transfer_window_->is_visible())) return true;
+    if (project_ || writing_list_ || transfer_busy_ || (transfer_window_ && transfer_window_->is_visible())) return true;
     return comparison_ || closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
            (sheet_window_ && sheet_window_->is_visible()) || (library_window_ && library_window_->is_visible()) ||
            (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible());
@@ -8883,6 +8884,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     if (caption.empty()) caption = recovery_error_;
     if (caption.empty() && checking_png_) caption = "Checking PNG recovery…";
     if (caption.empty() && png_count_ && notice_.empty()) caption = "PNG log · replacement history and export recovery";
+    if (caption.empty() && project_) caption = "Processing project… Esc to cancel";
     if (caption.empty() && profile_busy_) caption = "Processing saved collection…";
     if (caption.empty()) caption = defaults_error_;
     if (caption.empty()) caption = notice_;
@@ -9036,6 +9038,7 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     uint32_t sym = event.keysym();
     if (confirm_->is_visible()) return;
     if (sym == XK_Escape && writing_list_) { writing_list_->cancel(); return; }
+    if (sym == XK_Escape && project_) { cancel_project(); return; }
     if (comparison_) {
         switch (sym) {
         case XK_Left: case XK_Page_Up: step_export_pair(-1); break;

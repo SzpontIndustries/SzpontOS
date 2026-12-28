@@ -29,6 +29,7 @@ public:
     bool open_approved(const Collection &files);
     bool open_comparison(const Collection &files);
     bool open_files0(CollectionInput input);
+    void open_project(const std::string &directory, bool import);
     // Explicit launches keep their document; create a recovery window only
     // when the worker actually finds an abandoned image.
     using RecoveryWindow = std::function<ImageViewerWindow *()>;
@@ -174,8 +175,9 @@ private:
         std::vector<Match> changes;
         uint64_t ticket{}, lease{}, profile_generation{}, edit_generation{};
         bool inspected{}, damaged_edits{};
-        bool encode(std::string &data, const Files *selection = nullptr) const;
-        bool decode(const std::string &data, bool full = false);
+        bool encode(std::string &data, const Files *selection = nullptr,
+                    const std::vector<uint32_t> *originals = nullptr) const;
+        bool decode(const std::string &data, bool full = false, std::vector<uint32_t> *originals = nullptr);
         void inspect(const std::atomic<uint64_t> &generation);
         bool probe(size_t index, const std::string &path, const file_version_t *folder = nullptr);
         int locate(const SzpontUI::FilePicker::OpenFile &choice, bool group);
@@ -241,6 +243,12 @@ private:
     uint64_t worker_ticket() const;
     uint64_t worker_revision() const;
     struct LibraryWindow;
+    struct Project;
+    std::shared_ptr<Project> project_;
+    void cancel_project();
+    void choose_project(bool import);
+    void export_project(const NamedList &row);
+    void run_project(const std::shared_ptr<Project> &job);
     struct MergePlan;
     struct MergeWindow;
     struct MergeLayout {
