@@ -37,7 +37,7 @@ class Store {
     std::string active, committed, trash;
 
     struct Intent {
-        // Empty source means create; empty destination means retire.
+        // Empty source means create; empty destination means retire; equal names replace.
         std::string from, to, bytes;
         file_version_t version{};
 
@@ -70,7 +70,7 @@ class Store {
             from = body.substr(0, a);
             to = body.substr(a + 1, b - a - 1);
             bytes = body.substr(b + 1);
-            return from != to && (from.empty() || valid_name(from)) && (to.empty() || valid_name(to)) &&
+            return (!from.empty() || !to.empty()) && (from.empty() || valid_name(from)) && (to.empty() || valid_name(to)) &&
                    bool(version.filesystem) == !from.empty() && bytes.size() <= limit && encode(directory) == data;
         }
     };
@@ -89,7 +89,13 @@ class Store {
         bool deleting = op.to.empty();
         if ((confirmed && !deleting) || (!op.from.empty() && !capture(path(op.from), src)) ||
             !capture(deleting ? trash : path(op.to), dst)) return Result::Pending;
-        if (dst.base.filesystem) {
+        if (op.from == op.to) {
+            // After a crash the new inode may already be visible. Only retry
+            // against the original revision, never against a later edit.
+            file_version_t published{};
+            if (!dst.base.filesystem || (dst.data != op.bytes &&
+                !SzpontSession::replace_text(dst.path, op.bytes, 0600, op.version, published))) return Result::Pending;
+        } else if (dst.base.filesystem) {
             if (src.base.filesystem || dst.data != op.bytes || (!op.from.empty() && !dst.matches(op.version)))
                 return Result::Pending;
         } else if (op.from.empty()) {
@@ -131,7 +137,8 @@ class Store {
 
     Result publish(const Intent &op, const file_version_t &expected) const {
         file_version_t log{}, absent{};
-        if (!current(expected) || !settings_matches((op.to.empty() ? trash : path(op.to)).c_str(), &absent) ||
+        if (!current(expected) || !settings_matches((op.to.empty() ? trash : path(op.to)).c_str(),
+                op.from == op.to ? &op.version : &absent) ||
             !SzpontSession::replace_text(active, op.encode(expected), 0600, {}, log)) return Result::Rejected;
         if (!sync()) return Result::Pending;
         return finish(op, log, false);
@@ -149,12 +156,14 @@ public:
                generation.changes == expected.changes && settings_matches(root.c_str(), &expected);
     }
 
-    bool open(bool create) {
+    enum class Collection { Session, Regional };
+    bool open(bool create, Collection collection = Collection::Session) {
         const char *home = getenv("HOME");
         if (fd >= 0 || !home || *home != '/' || strlen(home) > 200 || getuid() != geteuid()) return false;
         struct stat st{};
         if (lstat(home, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022)) return false;
-        root = (strcmp(home, "/") ? std::string(home) : std::string{}) + "/.config/szpontos/presets";
+        root = (strcmp(home, "/") ? std::string(home) : std::string{}) + "/.config/szpontos/" +
+               (collection == Collection::Regional ? "regions" : "presets");
         if (!settings_config_root(home, root.c_str(), create ? SETTINGS_CREATE : SETTINGS_EXISTING)) return false;
         active = root + "/.preset.journal";
         committed = root + "/.preset.committed";
@@ -206,6 +215,14 @@ public:
         if (!read(from, fresh) || fresh.path != source.path || !fresh.matches(source.base) || fresh.data != source.data)
             return Result::Rejected;
         return publish({from, name, fresh.data, fresh.base}, expected);
+    }
+
+    Result update(const std::string &name, const FileSnapshot &source, const std::string &bytes,
+                  const file_version_t &expected) const {
+        FileSnapshot fresh;
+        if (bytes.size() > limit || !read(name, fresh) || fresh.path != source.path ||
+            !fresh.matches(source.base) || fresh.data != source.data) return Result::Rejected;
+        return publish({name, name, bytes, fresh.base}, expected);
     }
 
     bool retains(const std::string &image, const struct stat &object) const {

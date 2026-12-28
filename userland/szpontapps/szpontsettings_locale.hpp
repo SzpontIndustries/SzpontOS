@@ -11,6 +11,22 @@ struct Message {
 };
 
 inline constexpr Message messages[] = {
+    {"Regional profiles", "Profile regionalne"},
+    {"Compare two profiles", "Porównaj dwa profile"},
+    {"Pin this profile, then select another", "Przypnij ten profil i wybierz drugi"},
+    {"Saved (draft) → Profile. Keyboard: 15 s trial. Open apps: sign in again.", "Zapisane (szkic) → Profil. Próba klawiatury: 15 s. Otwarte aplikacje: zaloguj się ponownie."},
+    {"No regional profiles.", "Brak profili regionalnych."},
+    {"New profile name", "Nazwa nowego profilu"}, {"1–64 bytes", "1–64 bajty"},
+    {"Save from draft", "Zapisz ze szkicu"}, {"Off: use saved account settings", "Wyłącz, aby użyć zapisanych ustawień konta"},
+    {"Create regional profile", "Utwórz profil regionalny"},
+    {"Update selected profile", "Aktualizuj wybrany profil"},
+    {"Delete selected profile", "Usuń wybrany profil"},
+    {"Replace regional profile?", "Zastąpić profil regionalny?"},
+    {"Delete regional profile?", "Usunąć profil regionalny?"},
+    {"Reset regional draft to saved settings", "Przywróć zapisane ustawienia regionalne w szkicu"},
+    {"Undo last regional save", "Cofnij ostatni zapis ustawień regionalnych"},
+    {"No earlier save in this window. Check restore points.", "Brak wcześniejszego zapisu w tym oknie. Sprawdź punkty przywracania."},
+    {"Input restored. Draft not applied.", "Przywrócono ustawienia klawiatury. Nie zastosowano szkicu."},
     {"Export document sets", "Eksportuj zestawy dokumentów"},
     {"Selected names and paths are saved unencrypted.", "Wybrane nazwy i ścieżki zostaną zapisane bez szyfrowania."},
     {"Include / exclude set", "Dodaj / pomiń zestaw"},
