@@ -204,6 +204,7 @@ public:
         folders = conflict.folders;
         title = folders ? "Merge folders? Keep existing items and ask on conflicts." :
             conflict.keep_only ? "A file appeared during transfer. Keep both or skip." :
+            conflict.reversible_move ? "Replace and keep the previous document for Undo?" :
             conflict.changed ? "Changed! Replace is permanent and clears undo history." :
                                "Replace is permanent and clears undo history.";
         buttons[3]->set_text(folders ? "Merge" : "Replace");
@@ -5628,12 +5629,15 @@ void SzponterWindow::release_cut(const FileOperations::Result &result) {
     for (const auto &item : result.transfers)
         if (!item.source_retained && (item.state == FileOperations::TransferState::Published ||
             item.state == FileOperations::TransferState::PartialMerge)) consumed.insert(item.source.path);
-    const bool update_offer = !consumed.empty() || (!cut_parents_.empty() && result.pending_move);
+    const bool update_offer = !consumed.empty() || !result.retained_folders.empty() || (!cut_parents_.empty() && result.pending_move);
     if (update_offer) {
         auto &files = cut_offer_.files;
         size_t kept = 0;
         for (size_t i = 0; i < files.size(); ++i) {
             if (consumed.count(files[i].path)) continue;
+            for (const auto &folder : result.retained_folders)
+                if (folder.path == files[i].path && same_object(files[i].version, folder.version))
+                    files[i].version = folder.version;
             if (kept != i) {
                 files[kept] = std::move(files[i]);
                 if (!cut_parents_.empty()) cut_parents_[kept] = cut_parents_[i];
@@ -6147,7 +6151,19 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
             (group.cut || group.files.size() == 1))
             return paste_status("Cannot identify source: " + file.path);
     }
-    if (group.files.size() > 1 || !parents.empty()) {
+    struct stat incoming{}, existing{};
+    const auto &first = group.files.front();
+    const auto target = (current_path_ == "/" ? "" : current_path_) + first.path.substr(first.path.find_last_of('/'));
+    const bool merge_move = group.cut && requested_name.empty() && first.version.filesystem == directory.filesystem &&
+        first.path != target && !lstat(first.path.c_str(), &incoming) && S_ISDIR(incoming.st_mode) &&
+        !lstat(target.c_str(), &existing) && S_ISDIR(existing.st_mode);
+    if (merge_move && parents.empty() && group.files.size() == 1) {
+        auto parent = first.path.substr(0, std::max<size_t>(1, first.path.rfind('/')));
+        file_version_t version{};
+        if (!directory_version(parent, version)) return paste_status("Cannot identify move source folder.");
+        parents.push_back(version);
+    }
+    if (group.files.size() > 1 || !parents.empty() || merge_move) {
         FileOperations::Request batch{group.cut ? Operation::Move : Operation::Copy, {}, current_path_, {}, directory};
         batch.source_parents = parents;
         batch.snapshot_sources = !group.transaction && !group.cut;
@@ -6589,7 +6605,7 @@ void SzponterWindow::recover_operation(Operation action) {
         return dialog_->present("Discard interrupted transfer?", "Keep all files but forget transfer progress and undo steps.",
                                 "Discard record", run);
     if (action == Operation::Rollback)
-        return dialog_->present("Undo confirmed steps?", "Stop this transfer and undo verified publications. Replacements cannot be undone.",
+        return dialog_->present("Undo confirmed steps?", "Undo verified steps and restore protected documents. Permanent replacements remain.",
                                 "Undo", run);
     run();
 }

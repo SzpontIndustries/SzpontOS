@@ -27,10 +27,22 @@ Result transfer_access(Progress &p, const LogItem &item, bool moving) {
     };
     if (plan.steps.empty()) return readable(0, plan.tree.size());
     for (const auto &step : plan.steps) {
-        if (step.done || step.skipped || step.folder.filesystem) continue;
+        if (step.done || step.skipped) continue;
+        if (step.folder.filesystem) {
+            if (plan.local_merge(moving) && step.cleanup == Cleanup::Pending) {
+                r = writable_folder(item.source.path + plan.tree[step.index].suffix);
+                if (!r.ok) return r;
+            }
+            continue;
+        }
         if (step.index) {
             r = writable_folder(parent_of(branch_path(item, step)));
             if (!r.ok) return r;
+        }
+        if (plan.local_merge(moving)) {
+            if (step.replace.filesystem && !fits(parent_of(branch_path(item, step)) + "/.szponter-undo-18446744073709551615"))
+                return fail(ENAMETOOLONG, "undo name");
+            continue;
         }
         r = readable(step.index + step.ready, step.end);
         if (!r.ok) return r;
@@ -121,7 +133,7 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
             if (approved || recovering) {
                 Source parent;
                 auto r = pin_parent(source.path, parent, plan.source_parent.version);
-                if (r.ok) r = validate(p, plan.tree, source.path, false);
+                if (r.ok) r = validate_source(p, plan, source.path, moving);
                 if (!r.ok) return r;
             }
             auto child = paths.lower_bound(target + "/");
@@ -171,6 +183,8 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                     file_version_t v{};
                     if (szpont_lversion(path.c_str(), &v)) return fail(errno, "inspect merge folder");
                     if (!same_object(v, step.folder)) return fail(EAGAIN, "merge folder replaced");
+                    if (approved && plan.local_merge(moving) && !same(v, step.folder))
+                        return fail(EAGAIN, "reviewed merge folder changed");
                     plan.tree[step.index].staged = v;
                 } else {
                     if (approved && step.naming == Naming::Ask) {
@@ -178,7 +192,10 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                         if (!retry([&] { return lstat(path.c_str(), &existing); })) return fail(EAGAIN, "destination appeared");
                         if (errno != ENOENT) return fail(errno, "inspect destination");
                     }
-                    if (step.replace.filesystem && !step.review_target) {
+                    if (step.protected_target) {
+                        auto r = check(step.backup, step.replace);
+                        if (!r.ok) return r;
+                    } else if (step.replace.filesystem && !step.review_target) {
                         auto r = check(path, step.replace);
                         if (!r.ok) return r;
                     }

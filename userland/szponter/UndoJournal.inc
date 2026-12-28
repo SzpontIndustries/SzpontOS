@@ -11,7 +11,8 @@ struct UndoGroup {
         if (!trash.empty()) label = "Trash: " + trash.front().target.original;
         else {
             auto &r = *transfers.front();
-            label = r.independent.filesystem ? "Rozdzielenie: " + r.published + " ← " + r.original :
+            label = transfers.back()->published.empty() ? "Merge: " + transfers.back()->original :
+                    r.independent.filesystem ? "Rozdzielenie: " + r.published + " ← " + r.original :
                     r.repair.version.filesystem ? (transfers.size() > 1 ? "Repair links: " : "Repair link: ") + r.published :
                     r.original.empty() ? "Copy: " + r.published : "Move: " + r.original + " → " + r.published;
         }
@@ -390,6 +391,11 @@ Result journaled(Progress &p, Request &request) {
             (op == Operation::Resume || !request.resume.empty()) && journal.active.operation == Operation::Move;
         result = transfer_journal(p, request, journal);
         if ((starting || resuming) && journal.active.revision) result.pending_move = journal.active.id;
+        if ((starting || resuming) && !journal.active.error) {
+            for (const auto &item : journal.active.items)
+                if (!item.removing && item.plan->local_merge(true) && item.plan->has_publications())
+                    result.retained_folders.push_back(item.source);
+        }
         // Reconciliation and resumed source removal can finish without
         // executing a transfer item, including after a late sync failure.
         if (resuming) for (const auto &item : journal.active.items)

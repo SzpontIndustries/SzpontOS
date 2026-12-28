@@ -3,6 +3,7 @@
 // directory lock and compare-and-publish cover checkpoints and promotion.
 using LogItem = TransferLog::Item;
 using LogStep = TransferPlan::Step;
+using Cleanup = LogStep::Cleanup;
 
 // An intent with an exact final name but no publication acknowledgement
 // straddles rename. Only reconciliation may classify that outcome.
@@ -108,10 +109,28 @@ bool archive_transfer(Archive &a, TransferLog &log) {
             s.skipped = state == PublicationState::Skipped;
             s.done = state == PublicationState::Confirmed;
             s.sync_failed = state == PublicationState::NeedsSync;
-            unsigned review = s.review_target;
+            // High bits distinguish local merge intents from legacy review
+            // flags. Older readers reject them rather than replaying a move.
+            unsigned review = s.review_target | (!s.backup.empty() << 1) | (s.protected_target << 2) |
+                              (static_cast<unsigned>(s.cleanup) << 3);
             if (a.mutation_intents && (!a.number(s.mutation) || !a.number(s.alias_owner) ||
-                !a.number(s.initial_mode) || !a.number(review) || review > 1)) return false;
-            s.review_target = review;
+                !a.number(s.initial_mode) || !a.number(review) || review > 31)) return false;
+            s.review_target = review & 1;
+            s.protected_target = review & 4;
+            s.cleanup = static_cast<Cleanup>(review >> 3);
+            const bool local = p.local_merge(log.operation == Operation::Move);
+            if ((!local && review > 1) || (s.protected_target && !(review & 2)) ||
+                (s.cleanup != Cleanup::Pending && !s.folder.filesystem)) return false;
+            if (local && (p.source_parent.version.filesystem != item.source.version.filesystem ||
+                !s.temporary.empty() || (s.folder.filesystem && s.folder.filesystem != item.source.version.filesystem) ||
+                (s.replace.filesystem && (!next || s.replace.filesystem != item.source.version.filesystem ||
+                 !S_ISREG(p.tree[next].st.st_mode) || (!s.published_name.empty() && !s.protected_target))))) return false;
+            if (review & 2) {
+                if (!s.replace.filesystem || s.skipped || !a.path(s.backup) ||
+                    parent_of(s.backup) != parent_of(branch_path(item, s)) ||
+                    s.backup.find(parent_of(branch_path(item, s)) + "/.szponter-undo-") != 0 ||
+                    s.backup == branch_path(item, s)) return false;
+            }
             if (s.mutation) {
                 if (s.mutation <= next || s.mutation > s.end || s.temporary.empty() || !s.scratch.empty() ||
                     state != PublicationState::Before) return false;
@@ -138,11 +157,12 @@ bool archive_transfer(Archive &a, TransferLog &log) {
                     !same(e.staged, p.tree[e.staged_owner].staged) || !same(e.source, p.tree[e.staged_owner].source)) return false;
             }
             if (!s.published_name.empty()) {
-                if (s.folder.filesystem || (s.temporary.empty() ? log.operation != Operation::Move || next ||
-                    s.replace.filesystem : s.ready != s.end - next)) return false;
+                if (s.folder.filesystem || (s.temporary.empty() ? log.operation != Operation::Move ||
+                    (!local && (next || s.replace.filesystem)) : s.ready != s.end - next)) return false;
                 const auto path = branch_path(item, s);
                 for (size_t j = next; j < s.end; ++j) {
                     const auto &e = p.tree[j];
+                    if (local && !same(renamed_version(e, j == next), e.staged)) return false;
                     if (path + e.suffix.substr(p.tree[next].suffix.size()) !=
                         (next ? item.target : path) + e.destination_suffix()) return false;
                 }
@@ -169,8 +189,6 @@ bool archive_transfer(Archive &a, TransferLog &log) {
 // Ext2 version keys incorporate the volume UUID. Ramfs/tmpfs mount numbers
 // and generations can repeat after boot. Bind such plans to a private token
 // on the kernel's volatile /tmp, shared by all windows of this account.
-bool persistent_volume(const file_version_t &v) { return v.filesystem >> 63; }
-
 Result guard_boot(TransferLog &log, bool creating) {
     for (const auto &item : log.items) {
         if (log.operation == Operation::Move && persistent_volume(item.source.version) &&
@@ -271,11 +289,13 @@ Result before_publish(TransferLog &log, const Tree &tree, const std::string &dst
     auto &step = *log.step;
     step.temporary = temporary;
     step.ready = temporary.empty() ? 0 : tree.size();
-    step.naming = naming;
+    if (!step.index || !temporary.empty()) step.naming = naming;
     step.published_name = dst.substr(dst.find_last_of('/') + 1);
     for (size_t i = 0; i < tree.size(); ++i) {
         auto &e = item.plan->tree[step.index + i];
         e.staged = temporary.empty() ? tree[i].source : tree[tree[i].staged_owner].staged;
+        if (temporary.empty() && !i) e.staged = renamed_version(tree[i], step.index ||
+            !same_object(item.plan->source_parent.version, item.plan->destination_parent.version));
         e.staged_owner = step.index + (temporary.empty() ? i : tree[i].staged_owner);
         if (step.index) e.merged_suffix = dst.substr(item.target.size()) + tree[i].suffix;
     }
@@ -289,10 +309,17 @@ Result awaiting_sync(TransferLog &log) {
     return checkpoint(log);
 }
 
+void account_rename(LogItem &item, const LogStep &step) {
+    if (!step.index) { item.removing = true; return; }
+    auto &tree = item.plan->tree;
+    ++tree[tree[step.index].parent].source.changes;
+    item.source.version = tree.front().source;
+}
+
 Result published_step(TransferLog &log, bool renamed) {
     log.step->sync_failed = false;
     log.step->done = true;
-    if (renamed) log.current->removing = true;
+    if (renamed) account_rename(*log.current, *log.step);
     auto r = checkpoint(log);
     if (r.ok) index_copies(log, *log.current, *log.step);
     return r;
@@ -360,6 +387,9 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
 
 bool needs_removal(const TransferLog &log, const LogItem &item) {
     const auto &plan = *item.plan;
+    if (plan.local_merge(log.operation == Operation::Move))
+        return !item.skipped && !plan.unfinished() && (plan.steps.front().cleanup == Cleanup::Pending ||
+                                                     plan.steps.front().cleanup == Cleanup::Removing);
     return log.operation == Operation::Move && !item.skipped && !plan.steps.empty() && !plan.unfinished() &&
         (!item.removing || item.remaining) &&
         std::none_of(plan.steps.begin(), plan.steps.end(), [](auto &s) { return s.skipped; });
@@ -512,8 +542,62 @@ Result reconcile_staging(Progress &p, TransferPlan &plan, LogStep &s) {
     return ok();
 }
 
-Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
+void account_folder(LogItem &item, LogStep &step) {
+    step.cleanup = Cleanup::Removed;
+    account_rename(item, step);
+}
+
+// A reverse pass touches containers only. No recursive deletion, even if
+// an unexpected child was inserted between validation and the syscall.
+Result cleanup_local_merge(Progress &p, TransferLog &log, LogItem &item) {
     auto &plan = *item.plan;
+    std::set<size_t> kept;
+    auto result = ok();
+    for (auto it = plan.steps.rbegin(); it != plan.steps.rend(); ++it) {
+        auto &s = *it;
+        const auto &e = plan.tree[s.index];
+        if (s.skipped || kept.count(s.index) || s.cleanup == Cleanup::Retained) {
+            if (s.index) kept.insert(e.parent);
+            if (s.folder.filesystem) s.cleanup = Cleanup::Retained;
+            continue;
+        }
+        if (!s.folder.filesystem || s.cleanup == Cleanup::Removed) continue;
+        p.gate = Gate::Open;
+        if (p.stop) return cancelled();
+        s.cleanup = Cleanup::Removing;
+        auto r = checkpoint(log);
+        if (!r.ok) return r;
+        auto path = item.source.path + e.suffix;
+        auto epoch = szpont_tree_epoch();
+        Source parent, destination;
+        const auto &expected = s.index ? plan.tree[e.parent].source : plan.source_parent.version;
+        r = pin_parent(path, parent, expected);
+        if (r.ok && s.index && !same(parent.version, expected)) return fail(EAGAIN, "merge parent changed");
+        if (r.ok) r = check(path, e.source);
+        if (r.ok) r = directories(branch_path(item, s), destination);
+        if (!r.ok) return r;
+        if (!same_object(destination.version, s.folder)) return fail(EAGAIN, "merge destination replaced");
+        if (!p.commit()) return cancelled();
+        p.phase = Phase::Removing;
+        if (szpont_publish_tree(path.c_str(), nullptr, &e.source, &parent.version, epoch))
+            return fail(errno, "remove empty merge folder");
+        account_folder(item, s);
+        result.published = true;
+        r = sync_folder(parent.path, parent.version);
+        if (!r.ok) { r.sync_failed = true; return r; }
+        r = checkpoint(log);
+        if (!r.ok) return r;
+    }
+    if (plan.steps.front().cleanup == Cleanup::Retained) {
+        auto saved = checkpoint(log);
+        if (!saved.ok) return saved;
+    }
+    return result;
+}
+
+Result reconcile(Progress &p, TransferLog &log, LogItem &item, bool rollback = false) {
+    auto &plan = *item.plan;
+    const bool local = plan.local_merge(log.operation == Operation::Move);
     Source parent;
     auto r = pin_parent(item.target, parent, plan.destination_parent.version);
     // A project never mutates the source. Validate it in run_transfer_item
@@ -531,12 +615,34 @@ Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
         if (step.folder.filesystem) {
             if (!same_object(v, step.folder)) return fail(EAGAIN, "merge folder replaced");
             root.staged = v;
+            if (step.cleanup == Cleanup::Removing) {
+                auto src = item.source.path + root.suffix;
+                if (szpont_lversion(src.c_str(), &v)) {
+                    if (errno != ENOENT) return fail(errno, "inspect merge removal");
+                    r = sync_folder(parent_of(src), step.index ? plan.tree[root.parent].source : plan.source_parent.version);
+                    if (!r.ok) return r;
+                    account_folder(item, step);
+                } else if (!same(v, root.source)) return fail(EAGAIN, "merge source changed");
+            }
             continue;
+        }
+        if (!step.backup.empty()) {
+            file_version_t saved{};
+            if (!szpont_lversion(step.backup.c_str(), &saved)) {
+                if (!same(saved, step.replace) || (!step.protected_target && exists && same(v, saved)))
+                    return fail(EAGAIN, "undo document changed");
+                if (!step.protected_target) {
+                    r = sync_folder(parent_of(path), plan.tree[root.parent].staged);
+                    if (!r.ok) return r;
+                    step.protected_target = true;
+                }
+            } else if (errno != ENOENT || step.protected_target) return fail(EAGAIN, "undo document missing");
+            else step.backup.clear();
         }
         if (!step.published_name.empty() && same(v, root.staged)) {
             // Never infer a commit from a matching name or file size.
             const bool rename = step.temporary.empty();
-            auto &old = rename ? item.source.path : step.temporary;
+            auto old = rename ? item.source.path + root.suffix : step.temporary;
             if ((!step.done || rename) && (!szpont_lversion(old.c_str(), &v) || errno != ENOENT))
                 return fail(EAGAIN, "ambiguous publication");
             for (size_t i = step.index; i < step.end; ++i) {
@@ -548,14 +654,19 @@ Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
                 step.sync_failed = true;
                 const auto &folder = step.index ? plan.tree[root.parent].staged : plan.destination_parent.version;
                 r = sync_folder(parent_of(path), folder);
-                if (r.ok && rename) r = sync_folder(plan.source_parent.path, plan.source_parent.version);
+                if (r.ok && rename) r = sync_folder(parent_of(old), step.index ? plan.tree[root.parent].source : plan.source_parent.version);
                 if (!r.ok) return r;
                 step.sync_failed = false;
+                if (rename) account_rename(item, step);
             }
             step.done = true;
-            if (rename) item.removing = true;
         } else {
             if (step.done || step.sync_failed) return fail(EAGAIN, "published destination changed");
+            if (step.protected_target) {
+                if (exists && !rollback) return fail(EAGAIN, "protected destination occupied");
+                step.published_name.clear();
+                continue;
+            }
             if (log.project) step.review_target = exists;
             else step.review_target |= step.replace.filesystem ? !same(v, step.replace) :
                 exists && (step.naming != Naming::Alternate || !step.published_name.empty());
@@ -565,6 +676,7 @@ Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
             if (!r.ok) return r;
         }
     }
+    if (local) return rollback ? ok() : validate_source(p, plan, item.source.path, true);
     if (!log.project && (pending_item(log, item) || item.removing)) {
         Tree rest;
         r = remaining_source(p, item, rest);
@@ -574,6 +686,7 @@ Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
 }
 
 Result resume_removal(Progress &p, TransferLog &log, LogItem &item) {
+    if (item.plan->local_merge(log.operation == Operation::Move)) return cleanup_local_merge(p, log, item);
     Tree tree;
     auto r = remaining_source(p, item, tree);
     if (!r.ok || tree.empty()) return r;
@@ -607,21 +720,39 @@ Receipts confirmed(const TransferLog &log, bool &irreversible) {
     for (const auto &item : log.items) {
         auto &plan = *item.plan;
         const bool moving = log.operation == Operation::Move;
+        const bool local = plan.local_merge(moving);
         const bool removed = item.removing && !item.remaining;
         std::map<size_t, std::shared_ptr<Receipt>> folders;
         for (const auto &s : plan.steps) {
             const auto &root = plan.tree[s.index];
-            if (s.folder.filesystem && removed) {
+            if (s.folder.filesystem && (local ? s.cleanup == Cleanup::Removed : removed)) {
                 auto folder = std::make_shared<Receipt>();
                 folder->original = item.source.path + root.suffix;
                 folder->original_parent = plan.source_parent.version;
                 folder->folder_mode = root.st.st_mode & 0777;
-                if (s.index) folder->container = folders.at(root.parent);
+                if (s.index) {
+                    if (folders.count(root.parent)) folder->container = folders.at(root.parent);
+                    else folder->original_parent = plan.tree[root.parent].source;
+                }
                 folders.emplace(s.index, folder);
+            }
+            if (s.protected_target) {
+                // Receipts run backwards: vacate the publication before
+                // restoring its predecessor. Both moves are no-clobber.
+                auto backup = std::make_shared<Receipt>();
+                backup->published = s.backup;
+                backup->original = item.target + root.suffix;
+                backup->parent = backup->original_parent = plan.tree[root.parent].staged;
+                Entry entry{};
+                entry.source = s.replace;
+                entry.st.st_mode = S_IFREG;
+                entry.st.st_nlink = s.target_links;
+                backup->tree.push_back(entry);
+                receipts.push_back(std::move(backup));
             }
             if (!s.done) continue;
             auto path = branch_path(item, s);
-            if (s.replace.filesystem) {
+            if (s.replace.filesystem && !s.protected_target) {
                 irreversible = true;
                 receipts.erase(std::remove_if(receipts.begin(), receipts.end(), [&](auto &r) {
                     return r->published == path;
@@ -634,8 +765,8 @@ Receipts confirmed(const TransferLog &log, bool &irreversible) {
             if (moving) {
                 r->original = item.source.path + root.suffix;
                 r->original_parent = s.index ? plan.tree[root.parent].source : plan.source_parent.version;
-                r->retained = !removed;
-                if (removed && s.index) r->container = folders.at(root.parent);
+                r->retained = !local && !removed;
+                if (s.index && folders.count(root.parent)) r->container = folders.at(root.parent);
             }
             for (size_t i = s.index; i < s.end; ++i) {
                 auto &e = r->tree.emplace_back(plan.tree[i]);
@@ -672,6 +803,7 @@ Result promote(TransferLog &log, bool discard) {
 bool unstarted(const LogItem &item) {
     return !item.removing && !item.skipped && std::none_of(item.plan->steps.begin(), item.plan->steps.end(),
         [](const auto &s) { return s.done || s.skipped || s.sync_failed || !s.published_name.empty() ||
+                                  !s.backup.empty() || s.cleanup != Cleanup::Pending ||
                                   !s.temporary.empty() || s.mutation || s.ready || !s.scratch.empty(); });
 }
 
@@ -778,13 +910,20 @@ Result recovery_report(TransferLog &log, Result r) {
         r.report.push_back(encode_path(item.source.path) + " → " + encode_path(item.target));
         if (plan.steps.empty()) r.report.push_back("Not started");
         for (auto &s : plan.steps) {
-            if (s.folder.filesystem) continue;
+            if (s.folder.filesystem) {
+                if (s.cleanup == Cleanup::Removed) ++r.recovery.count;
+                continue;
+            }
             if (s.review_target) {
                 r.recovery_review = !log.project;
                 r.report.push_back((log.project ? "Free the project name before resuming: " :
                     "Destination changed; review before continuing: ") + item.target + plan.tree[s.index].suffix);
             }
-            if (s.done && !s.replace.filesystem) ++r.recovery.count;
+            if (s.protected_target) {
+                ++r.recovery.count;
+                r.report.push_back("Protected document: " + encode_path(s.backup));
+            }
+            if (s.done && (!s.replace.filesystem || s.protected_target)) ++r.recovery.count;
             auto state = publication_state(s);
             r.report.push_back(std::string(state == PublicationState::NeedsSync ? "Sync required: " :
                 state == PublicationState::Ambiguous ? "Unconfirmed: " : s.done ? "Published: " :
@@ -891,7 +1030,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
                 }
                 plan.deferred = 0;
             }
-            auto checked = reconcile(p, log, item);
+            auto checked = reconcile(p, log, item, rollback);
             if (!checked.ok) {
                 checked.detail += ": " + item.source.path + " → " + item.target;
                 return recovery_report(log, std::move(checked));
@@ -941,8 +1080,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
             }
             auto &plan = *item.plan;
             if (request.redirected && !selective) {
-                if (plan.has_publications() || std::any_of(plan.steps.begin(), plan.steps.end(),
-                    [](const auto &s) { return s.ready || s.skipped; }))
+                if (!unstarted(item))
                     return fail(EAGAIN, "cannot redirect a staged or partially published transfer");
                 item.target = request.destination;
                 if (log.batch) item.target += (item.target == "/" ? "" : "/") +
@@ -998,6 +1136,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
     if (log.error || r.sync_failed || r.cleanup_failed || (r.error && (r.published || r.error != EEXIST)) || pending()) {
         const bool subset = r.ok && !recovering && std::any_of(request.held.begin(), request.held.end(), [](bool held) { return held; });
         if (!recovering && !log.batch && !r.published && r.error == EEXIST && !r.cleanup_failed && !log.error &&
+            !log.items.front().plan->local_merge(log.operation == Operation::Move) &&
             (!log.project || !log.items.front().plan->steps.front().ready)) {
             auto saved = promote(log, true);
             if (!saved.ok) return saved;

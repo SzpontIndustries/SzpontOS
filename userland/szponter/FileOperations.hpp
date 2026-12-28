@@ -92,6 +92,7 @@ struct Conflict {
     std::string encoding{};
     std::vector<std::string> preview{};
     bool keep_only{};
+    bool reversible_move{};
 };
 
 struct RestoreTarget {
@@ -181,6 +182,7 @@ struct Result {
     std::shared_ptr<Request> review{}; // Read-only collection preview; no durable intent yet.
     std::vector<TransferOutcome> transfers{};
     unsigned long pending_move{};
+    std::vector<Source> retained_folders{}; // Predicted versions after partial local moves.
     bool history_loaded{};
     std::vector<HistoryEntry> history{};
     HistoryEntry recovery{};
