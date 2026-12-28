@@ -16,13 +16,24 @@ public:
         std::string label;
         DocumentLaunch::File file;
         bool folder{};
+        off_t size{}; // Live inspection only; pins persist identity, not content.
+
+        bool same_location(const Entry &other) const {
+            return file.path == other.file.path && DocumentLaunch::same_object(file.parent, other.file.parent);
+        }
+        bool replaced_by(const Entry &other) const {
+            return !folder && !other.folder && same_location(other) &&
+                   !DocumentLaunch::same_object(file.version, other.file.version);
+        }
 
         // Edits to an existing document and changes to directory contents
         // are allowed. Dispatch always carries newly sampled change counters.
         bool matches(const Entry &other) const {
-            return folder == other.folder && file.path == other.file.path &&
-                   DocumentLaunch::same_object(file.version, other.file.version) &&
-                   DocumentLaunch::same_object(file.parent, other.file.parent);
+            return folder == other.folder && same_location(other) &&
+                   DocumentLaunch::same_object(file.version, other.file.version);
+        }
+        bool same_revision(const Entry &other) const {
+            return matches(other) && file.version.changes == other.file.version.changes && size == other.size;
         }
         bool operator==(const Entry &other) const { return label == other.label && matches(other); }
     };
@@ -47,10 +58,12 @@ public:
             !realpath(path.c_str(), resolved) || path != resolved || lstat(path.c_str(), &st) ||
             (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) return {};
         e.folder = S_ISDIR(st.st_mode);
+        e.size = st.st_size;
         if (access(path.c_str(), e.folder ? R_OK | X_OK : R_OK) ||
             szpont_lversion(path.c_str(), &after) || !DocumentLaunch::same_object(after, e.file.version) ||
             after.changes != e.file.version.changes || szpont_lversion(parent.c_str(), &after) ||
             !DocumentLaunch::same_object(after, e.file.parent)) return {};
+        e.file.parent = after;
         return e;
     }
 
