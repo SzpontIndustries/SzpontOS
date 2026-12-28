@@ -504,6 +504,11 @@ public:
         patch->set_enabled(true);
         draft_status_ = job_->review ? "Saving draft…" : "";
         bool pair = job_->op == Operation::CompareDocument;
+        const bool project = bool(job_->project_patch);
+        all_->set_visible(project);
+        none_->set_visible(project);
+        all_->set_text(project ? "Mark matching in file" : "Select all");
+        none_->set_text(project ? "Clear file" : "Clear all");
         for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!pair);
         disk_->set_text(job_->nano_base ? "nano" : "Disk");
         both_->set_text(job_->nano_base ? "Both (L+N)" : "Both (L+D)");
@@ -538,7 +543,13 @@ public:
         update();
     }
 
-    bool uses_source(unsigned long id) const { return job_ && job_->source_tab == id; }
+    bool uses_source(unsigned long id) const {
+        if (!job_) return false;
+        if (job_->project_patch) {
+            for (const auto &file : job_->project_patch->files) if (file.id == id) return true;
+        }
+        return job_->source_tab == id;
+    }
 
     const FileJob *review() const { return job_.get(); }
     const FileJob *preview() const { return preview_.get(); }
@@ -643,7 +654,16 @@ protected:
     void on_key_down(KeyEvent &event) override {
         switch (event.keysym()) {
         case XK_Escape: keep->on_click(); break;
-        case XK_F3: step(event.modifiers().shift ? -1 : 1); break;
+        case XK_F3: {
+            int delta = event.modifiers().shift ? -1 : 1;
+            if (job_->project_patch && event.modifiers().ctrl) {
+                auto &files = job_->project_patch->files;
+                int file = int(parts()[index_].source);
+                delta = int(files[(file + int(files.size()) + delta) % files.size()].first) - index_;
+            }
+            step(delta);
+            break;
+        }
         case XK_Up: scroll(-1); break;
         case XK_Down: scroll(1); break;
         case XK_Page_Up: scroll(-page_); break;
@@ -674,7 +694,13 @@ protected:
             heading += ui_text(" — restored choices: ") + std::to_string(job_->restored_choices);
         if (pending_ && !preview_) heading += ui_text(" — unresolved: ") + std::to_string(pending_);
         if (!draft_status_.empty() && job_->overwrite_blocked.empty()) heading += " — " + render(draft_status_);
-        if (job_->op == Operation::CompareDocument) {
+        if (job_->project_patch) {
+            const auto &item = items[index_];
+            const auto &file = job_->project_patch->files[item.source];
+            heading = (item.mismatch ? ui_text("Context mismatch · ") : item.selected ? "[x] " : "[ ] ") +
+                display_path(file.relative) + "  " + std::to_string(index_ - file.first + 1) + "/" +
+                std::to_string(file.patch.hunks.size()) + " · " + render(item.title);
+        } else if (job_->op == Operation::CompareDocument) {
             if (items.empty()) heading = ui_text("No text differences");
             heading += ui_text(" — Source: ") + (job_->version_preview ?
                 ArchiveClock::current().caption(job_->selected_version.archived) + " · " + display_path(job_->selected_version.path) :
@@ -707,7 +733,12 @@ private:
     std::shared_ptr<Button> all_{std::make_shared<Button>("Select all")};
     std::shared_ptr<Button> none_{std::make_shared<Button>("Clear all")};
     void mark_patch(bool selected) {
-        for (auto &f : preview_->fragments) f.selected = selected;
+        if (preview_) {
+            for (auto &f : preview_->fragments) f.selected = selected;
+        } else if (job_ && job_->project_patch) {
+            for (auto &f : job_->fragments)
+                if (!f.mismatch && f.source == parts()[index_].source) f.selected = selected;
+        }
         refresh();
     }
     std::string patch_status_;
@@ -740,8 +771,25 @@ private:
         if (job_->op == Operation::CompareDocument && !job_->nano_base) {
             pending_ = 0;
             auto count = std::count_if(items.begin(), items.end(), [](const auto &f) { return f.selected; });
-            mark_->set_enabled(!items.empty());
-            apply->set_enabled(job_->version_preview || !items.empty());
+            bool applicable = !items.empty() && !items[index_].mismatch;
+            mark_->set_enabled(applicable);
+            apply->set_enabled(job_->version_preview || applicable);
+            if (job_->project_patch) {
+                size_t marked = 0, available = 0, conflicts = 0;
+                for (const auto &item : items) {
+                    if (item.mismatch) ++conflicts;
+                    else if (item.source == items[index_].source) {
+                        ++available;
+                        if (item.selected) ++marked;
+                    }
+                }
+                all_->set_enabled(marked < available);
+                none_->set_enabled(marked > 0);
+                patch_status_ = msg_id("File ") + std::to_string(items[index_].source + 1) + "/" +
+                    std::to_string(job_->project_patch->files.size()) + msg_id(" · selected: ") + std::to_string(marked) +
+                    "/" + std::to_string(available) + msg_id(" · conflicts: ") + std::to_string(conflicts) +
+                    msg_id(" · F3: hunk · Ctrl+F3: file");
+            }
             bool marked = !items.empty() && items[index_].selected;
             mark_->set_text(marked ? "Unmark" : "Mark");
             mark_->set_accent(marked);
@@ -1708,7 +1756,8 @@ public:
     void reveal_active();
     void choose_source(Editor &target);
     void search_tabs(Editor &editor, bool preview);
-    void replace_group(TabSearch *plan, bool redo);
+    void replace_group(TabSearch *plan, bool redo, const FileJob *patch = nullptr);
+    void project_patch(Editor &editor, std::unique_ptr<FileJob> job);
     void bookmarks(int direction, bool append = false);
     void positions_saved(unsigned long owner, const FileJob &job, const std::shared_ptr<const Document> &document);
     void toggle_bookmark();
@@ -3650,6 +3699,7 @@ private:
                 }
                 return status(job->error, true);
             }
+            if (job->project_patch) return tabs_.project_patch(*this, std::move(job));
             if (job->op == Operation::ApplyDocument) commit_changes(*job);
             else review_->present(std::move(job));
             break;
@@ -4588,6 +4638,10 @@ private:
         if (!current_pair(*job)) return status("Document changed or closed. Compare again (Shift+F7).", true);
         job->op = Operation::ApplyDocument;
         job->generation = ++generation_;
+        if (job->project_patch) {
+            for (auto &file : job->project_patch->files)
+                if (file.id == id_) file.generation = generation_;
+        }
         interactive_ = {generation_, job->op};
         status("Applying changes…");
         io_.submit(std::move(job));
@@ -6186,7 +6240,83 @@ void EditorTabs::finish_search(std::shared_ptr<TabSearch> plan) try {
     window_.editor->status("Out of memory", true);
 }
 
-void EditorTabs::replace_group(TabSearch *plan, bool redo) try {
+void EditorTabs::project_patch(Editor &editor, std::unique_ptr<FileJob> job) try {
+    auto &plan = *job->project_patch;
+    if (plan.root.empty()) {
+        auto picker = std::make_shared<FilePicker>(ui_text("Choose patch base folder"), false,
+            job->path.substr(0, job->path.rfind('/') + 1), &window_);
+        editor.picker_ = picker;
+        picker->choose_directory().connect([this, &editor, pending = std::shared_ptr<FileJob>(std::move(job))]
+                                           (const std::string &path, file_version_t version) {
+            if (!pending->project_patch || !editor.current_pair(*pending) || editor.closing_ || editor.saving_ || path.empty())
+                return editor.status("Document changed. Choose again.", true);
+            auto &plan = *pending->project_patch;
+            plan.root = path;
+            if (plan.root.size() > 1 && plan.root.back() == '/') plan.root.pop_back();
+            plan.directory = version;
+            project_patch(editor, std::make_unique<FileJob>(std::move(*pending)));
+        });
+        return picker->show();
+    }
+
+    const bool capture = job->fragments.empty();
+    size_t remaining = 32 * 1024 * 1024;
+    for (auto &file : plan.files) {
+        const auto path = (plan.root == "/" ? "" : plan.root) + "/" + file.relative;
+        Editor *target = nullptr;
+        for (auto &tab : tabs_) {
+            if (tab->document_->path != path) continue;
+            if (target) return editor.status(msg_id("Ambiguous alias") + ": " + display_path(path), true);
+            target = tab.get();
+        }
+        if (!target || target->closing_ || target->document_->preview || !target->document_->version.filesystem)
+            return editor.status(msg_id("Open the patch target first: ") + display_path(path), true);
+        for (auto &tab : tabs_)
+            if (tab.get() != target && tab->document_->same_identity(*target->document_))
+                return editor.status(msg_id("Ambiguous alias") + ": " + display_path(path), true);
+        if (capture) {
+            size_t bytes = target->buffer_.text.size() + target->buffer_.endings.size();
+            if (bytes > remaining) return editor.status("Patch exceeds comparison or size limits.", true);
+            remaining -= bytes;
+            file.id = target->id_;
+            file.base = target->document_;
+            file.generation = target->generation_;
+            file.revision = target->revision_;
+            file.watch = target->watch_serial_;
+            file.before = target->buffer_;
+        } else if (target->id_ != file.id || target->document_ != file.base || target->revision_ != file.revision ||
+                   target->generation_ != file.generation || target->watch_serial_ != file.watch) {
+            return editor.status("Tab or disk changed. Preview again.", true);
+        }
+    }
+    if (capture) {
+        editor.interactive_ = {job->generation, job->op};
+        editor.status("Checking unified diff…");
+        return editor.io_.submit(std::move(job));
+    }
+    if (job->op == Operation::CompareDocument) return editor.review_->present(std::move(job));
+
+    // Reuse the atomic multi-tab history boundary, including its recovery
+    // queue, memory accounting, disk preflight and guarded group replay.
+    TabSearch changes;
+    for (auto &file : plan.files) {
+        if (!file.selected) continue;
+        changes.count += file.selected;
+        changes.groups.push_back({file.id, file.generation, file.revision, file.watch, file.base,
+                                  std::move(file.before), {}, {}});
+        auto &doc = changes.groups.back();
+        doc.hits.push_back({0, uint32_t(doc.buffer.text.size())});
+        doc.edit.text = std::move(file.after.text);
+        doc.edit.lengths.push_back(uint32_t(doc.edit.text.size()));
+        doc.edit.metadata = {doc.buffer.endings, std::move(file.after.endings)};
+    }
+    if (!changes.count) return editor.status("Cannot apply the selected changes.", true);
+    replace_group(&changes, true, job.get());
+} catch (const std::bad_alloc &) {
+    editor.status("Out of memory", true);
+}
+
+void EditorTabs::replace_group(TabSearch *plan, bool redo, const FileJob *patch) try {
     auto *editor = window_.editor;
     if (blocked()) return;
     if (searching_ || batch_ != Batch::Idle || restoring_ || (watch_fd_ >= 0 && !drain_events()))
@@ -6255,7 +6385,7 @@ void EditorTabs::replace_group(TabSearch *plan, bool redo) try {
             jobs.push_back(std::move(job));
         }
     }
-    auto message = plan ? msg_id("Replaced: ") + std::to_string(plan->count) + msg_id(". Ctrl+Alt+Z/Y: group undo/redo. Save manually.") :
+    auto message = plan ? msg_id(patch ? "Applied hunks: " : "Replaced: ") + std::to_string(plan->count) + msg_id(". Ctrl+Alt+Z/Y: group undo/redo. Save manually.") :
         redo ? msg_id("Group reapplied. Save manually.") : msg_id("Group undone. Save manually.");
     for (auto &member : members) {
         auto disk = member.doc->base->inspect();
@@ -6267,6 +6397,8 @@ void EditorTabs::replace_group(TabSearch *plan, bool redo) try {
     if (watch_fd_ >= 0 && !drain_events()) return editor->status("Workspace busy. Preview again.", true);
     for (auto &member : members)
         if (!current(member.tab, *member.doc)) return editor->status("Tab or disk changed. Preview again.", true);
+    if (patch && (!patch->project_patch->attached_to_root() || patch->document.inspect().change != DiskChange::Unchanged))
+        return editor->status("Patch, folder or document changed. Review again.", true);
 
     // No callbacks or allocations between the first and last model swaps.
     replacement_tabs_.swap(ids);
@@ -7349,7 +7481,7 @@ void EditorTabs::choose_source(Editor &target) {
     auto &panel = *target.recents_;
     panel.sources = {0, 0};
     std::vector<ListEntry> rows{{msg_id("Choose a file…"), msg_id("Read an independent snapshot"), ":file"},
-                                {msg_id("Review patch…"), msg_id("Apply selected unified diff hunks to this tab"), ":file"}};
+                                {msg_id("Review patch…"), msg_id("Apply selected unified diff hunks to open documents"), ":file"}};
     for (const auto &tab : tabs_) {
         if (tab.get() == &target || tab->closing_ || tab->document_->preview) continue;
         auto path = tab->document_->path;

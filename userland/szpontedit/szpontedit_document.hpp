@@ -357,6 +357,7 @@ struct ChangeFragment {
     size_t source{0}; // zero for the format summary
     std::optional<char> ending; // independent separator edit; zero means EOF
     std::optional<std::string> merged_line; // disjoint UTF-8 edits within one line
+    bool mismatch{};
 };
 
 // Ranges are identities only within this exact pair of immutable snapshots.
@@ -377,12 +378,29 @@ struct UnifiedPatch {
         size_t begin{}, end{}, line{}, ending_end{};
         std::string replacement, endings;
     };
-    bool logical_lines{}, reverse{};
+    bool logical_lines{}, reverse{}, preserve_eof{};
     std::string target;
     std::vector<Hunk> hunks;
 
-    bool parse(FileJob &job);
+    bool parse(FileJob &job, std::string_view section = {});
     bool apply(FileJob &job, bool preview = false) const;
+};
+
+struct ProjectPatch {
+    struct File {
+        std::string relative, section;
+        unsigned long id{}, generation{}, revision{}, watch{};
+        std::shared_ptr<const Document> base;
+        Buffer before, after;
+        UnifiedPatch patch;
+        size_t first{}, selected{};
+    };
+    std::vector<File> files;
+    std::string root;
+    file_version_t directory{};
+    bool attached_to_root() const;
+    bool prepare(FileJob &job);
+    bool apply(FileJob &job);
 };
 
 struct SessionTab;
@@ -627,6 +645,7 @@ struct FileJob {
     std::shared_ptr<const ConflictReview> review;
     bool closing_review{};
     std::optional<UnifiedPatch> patch;
+    std::unique_ptr<ProjectPatch> project_patch;
     std::optional<PatchSelection> patch_selection;
     std::shared_ptr<const std::string> patch_bytes;
     std::string overwrite_blocked;
