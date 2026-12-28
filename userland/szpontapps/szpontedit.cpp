@@ -480,7 +480,7 @@ public:
         patch_status_.clear();
         patch->set_visible(job_->op == Operation::Compare);
         patch->set_enabled(true);
-        draft_status_ = job_->review ? "Saving draft…" : "";
+        draft_status_ = job_->review ? ui_text("Saving draft…") : "";
         bool pair = job_->op == Operation::CompareDocument;
         for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!pair);
         copy->set_visible(!pair || job_->version_preview || job_->nano_store);
@@ -550,13 +550,13 @@ public:
 
     void draft_result(const FileJob &result) {
         if (!job_ || !result.review || result.review != job_->review) return;
-        draft_status_ = result.error.empty() ? "Draft saved" : "Draft not confirmed — retrying";
+        draft_status_ = result.error.empty() ? ui_text("Draft saved") : ui_text("Draft not confirmed — retrying");
         update();
     }
 
     void observe(const Inspection &disk) {
         if (!job_ || job_->op == Operation::CompareDocument || job_->inspection == disk || !reload->is_enabled()) return;
-        job_->overwrite_blocked = "Disk changed again. Esc, then F7 to refresh.";
+        job_->overwrite_blocked = ui_text("Disk changed again. Esc, then F7 to refresh.");
         overwrite->set_enabled(false);
         patch->set_enabled(false);
         patch_status_.clear();
@@ -583,7 +583,8 @@ public:
         int x = gap, y = gap;
         for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group, all_, none_, patch}) {
             if (!button->is_visible()) continue;
-            int w = ui_px(button == group || button == patch ? 146 : 100);
+            int w = ui_px(button == group && polish() ? 196 : button == group || button == patch ||
+                          (polish() && (button == keep || button == reload || button == copy)) ? 146 : 100);
             if (x > gap && x + w + gap > width()) { x = gap; y += row + gap; }
             button->set_bounds({x, y, w, row});
             x += w + gap;
@@ -591,13 +592,13 @@ public:
         top_ = y + row + gap;
     }
 
-    std::shared_ptr<Button> keep{std::make_shared<Button>("Keep local")};
-    std::shared_ptr<Button> copy{std::make_shared<Button>("Save copy")};
-    std::shared_ptr<Button> reload{std::make_shared<Button>("Reload")};
-    std::shared_ptr<Button> overwrite{std::make_shared<Button>("Overwrite")};
-    std::shared_ptr<Button> merge{std::make_shared<Button>("Merge")};
-    std::shared_ptr<Button> apply{std::make_shared<Button>("Apply this")};
-    std::shared_ptr<Button> group{std::make_shared<Button>("Apply marked")};
+    std::shared_ptr<Button> keep{std::make_shared<Button>(ui_text("Keep local"))};
+    std::shared_ptr<Button> copy{std::make_shared<Button>(ui_text("Save copy"))};
+    std::shared_ptr<Button> reload{std::make_shared<Button>(ui_text("Reload"))};
+    std::shared_ptr<Button> overwrite{std::make_shared<Button>(ui_text("Overwrite"))};
+    std::shared_ptr<Button> merge{std::make_shared<Button>(ui_text("Merge"))};
+    std::shared_ptr<Button> apply{std::make_shared<Button>(ui_text("Apply this"))};
+    std::shared_ptr<Button> group{std::make_shared<Button>(ui_text("Apply marked"))};
     std::shared_ptr<Button> patch{std::make_shared<Button>(polish() ? "Eksportuj łatę…" : "Export patch…")};
 
 protected:
@@ -624,22 +625,23 @@ protected:
         const int pad = ui_px(10), line = theme.mono_font().size() + ui_px(8);
         const int w = width() - 2 * pad;
         const auto &items = parts();
-        std::string heading = "No text differences — check file identity and permissions.";
-        if (!items.empty()) heading = "Change " + std::to_string(index_ + 1) + " / " +
+        std::string heading = ui_text("No text differences — check file identity and permissions.");
+        if (!items.empty()) heading = ui_text("Change ") + std::to_string(index_ + 1) + " / " +
             std::to_string(items.size()) + " — " + items[index_].title;
         if (choices_) heading = (polish() ? "Dokument wynikowy · wybrano " : "Result document · selected ") + items.front().title;
         else if (preview_) heading = (items[index_].selected ? "[x] " : "[ ] ") + heading +
             (polish() ? " · wybrano: " : " · selected: ") + std::to_string(selected_);
-        if (pending_ && !preview_) heading += " — unresolved: " + std::to_string(pending_);
+        if (job_->nano && !preview_) heading = ui_text("After nano · ") + heading;
+        if (pending_ && !preview_) heading += ui_text(" — unresolved: ") + std::to_string(pending_);
         if (!draft_status_.empty() && job_->overwrite_blocked.empty()) heading += " — " + draft_status_;
         if (job_->op == Operation::CompareDocument) {
-            if (items.empty()) heading = "No text differences";
-            heading += " — Source: " + job_->path;
+            if (items.empty()) heading = ui_text("No text differences");
+            heading += ui_text(" — Source: ") + job_->path;
         }
         painter.draw_text({pad, top_, w, line}, heading, theme.default_font(), theme.text_primary());
         auto &blocked = job_->overwrite_blocked;
         painter.draw_text({pad, height() - line - pad, w, line},
-            !patch_status_.empty() ? patch_status_ : blocked.empty() ? "F3 / Shift+F3: change    Arrows / PgUp / PgDn: scroll    Esc: keep local" : blocked,
+            !patch_status_.empty() ? patch_status_ : blocked.empty() ? ui_text("F3 / Shift+F3: change    Arrows / PgUp / PgDn: scroll    Esc: keep local") : blocked,
             theme.caption_font(), blocked.empty() ? theme.text_secondary() : theme.danger());
         if (items.empty()) return;
         const auto &rows = items[index_].rows;
@@ -648,7 +650,7 @@ protected:
         painter.push_clip({pad, top_ + line, w, page_ * line});
         for (int i = 0; i < page_ && first_ + i < int(rows.size()); ++i) {
             const auto &row = rows[first_ + i];
-            bool label = row[0] == 'B' || row[0] == 'L' || row[0] == 'D' || row[0] == 'T' || row[0] == 'S';
+            bool label = !row.empty() && row.front() != ' ' && row.compare(0, 3, "↪") && row.find(" @ ") != row.npos;
             int shift = label ? 0 : offset_;
             painter.draw_text({pad - shift, top_ + (i + 1) * line, w + shift, line}, row,
                 label ? theme.default_font() : theme.mono_font(), label ? theme.text_secondary() : theme.text_primary());
@@ -695,7 +697,7 @@ private:
             bool marked = !items.empty() && items[index_].selected;
             mark_->set_text(std::string(tr(marked ? "Unmark" : "Mark")));
             mark_->set_accent(marked);
-            group->set_text("Apply marked (" + std::to_string(count) + ")");
+            group->set_text(ui_text("Apply marked (") + std::to_string(count) + ")");
             group->set_enabled(count > 0);
             update();
             return;
@@ -716,7 +718,7 @@ private:
     std::string draft_status_;
     void remember() {
         if (!job_->review || !job_->overwrite_blocked.empty()) return;
-        draft_status_ = "Saving draft…";
+        draft_status_ = ui_text("Saving draft…");
         auto next = std::make_shared<ConflictReview>(*job_->review);
         next->active = index_;
         next->parts[index_].choice = job_->fragments[index_].resolution;
@@ -737,12 +739,12 @@ private:
         refresh();
     }
     void scroll(int delta) { first_ = std::max(0, first_ + delta); update(); }
-    std::shared_ptr<Button> previous_{std::make_shared<Button>("Previous")};
-    std::shared_ptr<Button> mark_{std::make_shared<Button>("Mark")};
-    std::shared_ptr<Button> next_{std::make_shared<Button>("Next")};
-    std::shared_ptr<Button> local_{std::make_shared<Button>("Local")};
-    std::shared_ptr<Button> disk_{std::make_shared<Button>("Disk")};
-    std::shared_ptr<Button> both_{std::make_shared<Button>("Both (L+D)")};
+    std::shared_ptr<Button> previous_{std::make_shared<Button>(ui_text("Previous"))};
+    std::shared_ptr<Button> mark_{std::make_shared<Button>(ui_text("Mark"))};
+    std::shared_ptr<Button> next_{std::make_shared<Button>(ui_text("Next"))};
+    std::shared_ptr<Button> local_{std::make_shared<Button>(ui_text("Local"))};
+    std::shared_ptr<Button> disk_{std::make_shared<Button>(ui_text("Disk"))};
+    std::shared_ptr<Button> both_{std::make_shared<Button>(ui_text("Both (L+D)"))};
     size_t pending_{0};
     std::unique_ptr<FileJob> job_;
     int index_{0}, first_{0}, offset_{0}, top_{0}, page_{1};
@@ -1025,7 +1027,7 @@ public:
         bool included{};
     };
     std::vector<Row> rows;
-    std::shared_ptr<Button> apply{std::make_shared<Button>("Save batch")}, stop{std::make_shared<Button>("Stop")};
+    std::shared_ptr<Button> apply{std::make_shared<Button>(ui_text("Save batch"))}, stop{std::make_shared<Button>(ui_text("Stop"))};
     SaveSelection() : Widget("SaveSelection") {
         add_child(list);
         for (auto b : {toggle, suggest, apply, stop}) add_child(b);
@@ -1056,12 +1058,12 @@ public:
         p.draw_text({ui_px(6), 0, width(), ThemeManager::instance().control_height()}, heading,
                     theme.default_font(), theme.text_primary());
         int h = ThemeManager::instance().control_height();
-        p.draw_text({ui_px(6), h, width(), h}, results.summary() + " · Stop keeps remaining edits",
+        p.draw_text({ui_px(6), h, width(), h}, results.summary() + ui_text(" · Stop keeps remaining edits"),
                     theme.default_font(), theme.text_primary());
     }
 private:
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> toggle{std::make_shared<Button>("Include / exclude")}, suggest{std::make_shared<Button>("Suggest batch")};
+    std::shared_ptr<Button> toggle{std::make_shared<Button>(ui_text("Include / exclude"))}, suggest{std::make_shared<Button>(ui_text("Suggest batch"))};
     std::string heading;
     void choose(size_t i) {
         if (i >= rows.size()) return;
@@ -1082,14 +1084,14 @@ private:
                 else if (!space.take(row.cost)) fits = false;
             }
             std::string title = row.included ? "[x] " : "[ ] ";
-            title += std::to_string(row.cost) + " B recovery" + (large ? " · Individual save only" : "");
+            title += std::to_string(row.cost) + ui_text(" B recovery") + (large ? ui_text(" · Individual save only") : "");
             entries.push_back({title, row.label, ":file"});
         }
-        heading = single ? "Save individually · Exceeds 32 MiB · Other tabs stay pending" :
-                  !fits ? "Selection exceeds batch limit · Exclude tabs or suggest a batch" :
-                  "Save All · " + std::to_string(space.count) + " of " + std::to_string(rows.size()) +
-                  " pending · " + std::to_string(space.remaining / 1024) + " KiB free of 32 MiB";
-        apply->set_text(single ? "Save individually" : "Save batch");
+        heading = single ? ui_text("Save individually · Exceeds 32 MiB · Other tabs stay pending") :
+                  !fits ? ui_text("Selection exceeds batch limit · Exclude tabs or suggest a batch") :
+                  ui_text("Save All · ") + std::to_string(space.count) + ui_text(" of ") + std::to_string(rows.size()) +
+                  ui_text(" pending · ") + std::to_string(space.remaining / 1024) + ui_text(" KiB free of 32 MiB");
+        apply->set_text(single ? ui_text("Save individually") : ui_text("Save batch"));
         apply->set_enabled(fits && (single || space.count));
         int i = list->selected();
         list->set_entries(std::move(entries), true);
@@ -1121,12 +1123,12 @@ class BatchReview final : public Widget {
     using Choice = SaveBatch::Choice;
     using State = SaveBatch::State;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> toggle{std::make_shared<Button>("Resume / review")};
-    std::shared_ptr<Button> guarded{std::make_shared<Button>("Recreate")};
-    std::shared_ptr<Button> copy{std::make_shared<Button>("Save as copy…")};
-    std::shared_ptr<Button> skip{std::make_shared<Button>("Skip")};
-    std::shared_ptr<Button> folder{std::make_shared<Button>("Rescue to folder…")};
-    std::shared_ptr<Button> browse{std::make_shared<Button>("Open folder")};
+    std::shared_ptr<Button> toggle{std::make_shared<Button>(ui_text("Resume / review"))};
+    std::shared_ptr<Button> guarded{std::make_shared<Button>(ui_text("Recreate"))};
+    std::shared_ptr<Button> copy{std::make_shared<Button>(ui_text("Save as copy…"))};
+    std::shared_ptr<Button> skip{std::make_shared<Button>(ui_text("Skip"))};
+    std::shared_ptr<Button> folder{std::make_shared<Button>(ui_text("Rescue to folder…"))};
+    std::shared_ptr<Button> browse{std::make_shared<Button>(ui_text("Open folder"))};
     std::shared_ptr<TextBox> name{std::make_shared<TextBox>()};
     std::shared_ptr<FilePicker> picker;
     bool editing{};
@@ -1146,8 +1148,8 @@ class BatchReview final : public Widget {
     }
     void dirty() {
         plan->ready_to_copy = false;
-        message = "Recheck names and space before publishing";
-        apply->set_text("Check plan");
+        message = ui_text("Recheck names and space before publishing");
+        apply->set_text(ui_text("Check plan"));
         update();
     }
 
@@ -1182,10 +1184,10 @@ class BatchReview final : public Widget {
             if (!e.base || e.choice == Choice::Keep || e.choice == Choice::Review) return;
             if (choice == Choice::Copy || (choice == Choice::Resume && e.base->path.empty() && !e.base->unresolved)) {
                 if (!e.output_bytes) {
-                    if (e.problem.empty()) e.problem = "Recheck the draft before choosing a destination.";
+                    if (e.problem.empty()) e.problem = ui_text("Recheck the draft before choosing a destination.");
                     return refresh();
                 }
-                picker = std::make_shared<FilePicker>(choice == Choice::Copy ? "Choose a new copy name" : "Name document",
+                picker = std::make_shared<FilePicker>(choice == Choice::Copy ? ui_text("Choose a new copy name") : ui_text("Name document"),
                                                       true, "", window);
                 picker->set_save_requirements({e.output_bytes});
                 picker->on_save().connect([this, i, choice, expected = std::weak_ptr(plan), revision = e.record.revision,
@@ -1195,14 +1197,14 @@ class BatchReview final : public Widget {
                     if (!entry.base || entry.base != base.lock() || entry.record.revision != revision || !entry.draft) return;
                     entry.selection = target;
                     entry.choice = choice;
-                    entry.problem = target.version ? "Choose a new, unused filename." : "Recheck new destination";
+                    entry.problem = target.version ? ui_text("Choose a new, unused filename.") : ui_text("Recheck new destination");
                     refresh();
                 });
                 return picker->show();
             }
             e.choice = choice;
             e.selection.reset();
-            e.problem = choice == Choice::Resume ? "Recheck original" : "";
+            e.problem = choice == Choice::Resume ? ui_text("Recheck original") : "";
             return refresh();
         }
         if (choice == Choice::Resume && e.state != State::Pending) choice = Choice::Review;
@@ -1225,19 +1227,19 @@ public:
         check.emit(Operation::MeasureRescue, false, {}, 0);
     }
     void pick_first_copy(const FileJob &job) {
-        message = "Choose a new name for the first copy or adjust the selection.";
+        message = ui_text("Choose a new name for the first copy or adjust the selection.");
         refresh();
         // Directory-only mode bypasses FilePicker's save preflight. Bind the
         // folder to a real output and review all names before publication.
         auto initial = plan->rescue_folder;
         if (!initial.empty() && initial.back() != '/') initial += '/';
         picker = std::make_shared<FilePicker>(polish() ? "Ratowanie dokumentów · Nazwa pierwszej kopii" :
-            "Rescue documents · Name the first copy", true, initial + job.path, window);
+            ui_text("Rescue documents · Name the first copy"), true, initial + job.path, window);
         picker->set_save_requirements({job.output_bytes, job.workspace_bytes});
         picker->on_save().connect([this, expected = std::weak_ptr(plan), i = job.batch_index](const FilePicker::SaveTarget &target) {
             if (!plan || plan != expected.lock() || busy || !rescuing) return;
             if (target.version) {
-                message = "Choose an unused filename. No file replaced.";
+                message = ui_text("Choose an unused filename. No file replaced.");
                 return update();
             }
             plan->rescue_folder = save_folder(target.path);
@@ -1249,10 +1251,10 @@ public:
     EditorWindow *window{};
     bool picking() const { return busy || (picker && picker->is_visible()); }
     int selected() const { return list->selected(); }
-    std::shared_ptr<Button> compare{std::make_shared<Button>("Compare")};
-    std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
+    std::shared_ptr<Button> compare{std::make_shared<Button>(ui_text("Compare"))};
+    std::shared_ptr<Button> cancel{std::make_shared<Button>(ui_text("Cancel"))};
     std::shared_ptr<SaveBatch> plan;
-    std::shared_ptr<Button> apply{std::make_shared<Button>("Apply choices")};
+    std::shared_ptr<Button> apply{std::make_shared<Button>(ui_text("Apply choices"))};
     BatchReview() : Widget("BatchReview") {
         add_child(list);
         add_child(folder);
@@ -1309,29 +1311,29 @@ public:
         skip->set_visible(!rescuing && !only);
         compare->set_visible(!rescuing && !only);
         copy->set_text(std::string(tr(rescuing ? "Change folder…" : "Save as copy…")));
-        cancel->set_text(rescuing && attempted ? "Done" : "Cancel");
-        compare->set_text(live ? "Compare" : "Decide later");
+        cancel->set_text(rescuing && attempted ? ui_text("Done") : ui_text("Cancel"));
+        compare->set_text(live ? ui_text("Compare") : ui_text("Decide later"));
         skip->set_text(std::string(tr(live ? "Skip" : "Keep in tab")));
         cancel->set_visible(true);
         toggle->set_text(std::string(tr(live ? "Original / Name…" : "Resume / review")));
         apply->set_text(std::string(tr(only ? "Retry queue" : live ? "Recheck & save" : "Apply choices")));
         if (rescuing) {
-            toggle->set_text("Include / exclude");
-            apply->set_text(plan->ready_to_copy ? "Publish copies" : "Check plan");
+            toggle->set_text(ui_text("Include / exclude"));
+            apply->set_text(plan->ready_to_copy ? ui_text("Publish copies") : ui_text("Check plan"));
         }
         std::vector<ListEntry> rows;
         for (auto &e : plan->entries) {
             if (rescuing) {
-                std::string title = e.record.saved ? "Saved" : e.record.skipped ? "Skipped" : !e.included ? "Excluded" :
-                                    e.copy_problem.empty() ? "Copy" : e.copy_problem;
-                std::string source = e.path.empty() ? "Untitled #" + std::to_string(rows.size() + 1) : display_path(e.path);
+                std::string title = e.record.saved ? ui_text("Saved") : e.record.skipped ? ui_text("Skipped") : !e.included ? ui_text("Excluded") :
+                                    e.copy_problem.empty() ? ui_text("Copy") : e.copy_problem;
+                std::string source = e.path.empty() ? ui_text("Untitled #") + std::to_string(rows.size() + 1) : display_path(e.path);
                 std::string target = e.record.saved ? e.destination : e.copy_name;
                 rows.push_back({title + " · " + display_path(target), "r" + std::to_string(e.record.revision) + " · " +
                                 encoding_name(Encoding(e.record.encoding)) + " · " + source, ":file"});
                 continue;
             }
             if (live && e.base && e.choice != Choice::Keep && e.choice != Choice::Review) {
-                std::string name = e.base->path.empty() ? "Untitled #" + std::to_string(rows.size() + 1) : display_path(e.base->path);
+                std::string name = e.base->path.empty() ? ui_text("Untitled #") + std::to_string(rows.size() + 1) : display_path(e.base->path);
                 if (e.base->path.empty() && !e.selection) {
                     std::string_view text = e.draft->buffer.text;
                     size_t end = std::min<size_t>(80, text.size());
@@ -1339,29 +1341,29 @@ public:
                     if (end) name += " · " + display_path(text.substr(0, end));
                 }
                 if (e.selection) name += " → " + display_path(e.selection->path);
-                std::string status = e.choice == Choice::Skip ? "Skip (keep draft)" : !e.problem.empty() ? e.problem :
-                                     e.choice == Choice::Recreate ? "Recreate only if still missing" :
-                                     e.choice == Choice::Split ? "Split this name · other names keep disk contents" :
-                                     e.choice == Choice::Copy ? "Ready to copy" : "Ready to save";
+                std::string status = e.choice == Choice::Skip ? ui_text("Skip (keep draft)") : !e.problem.empty() ? e.problem :
+                                     e.choice == Choice::Recreate ? ui_text("Recreate only if still missing") :
+                                     e.choice == Choice::Split ? ui_text("Split this name · other names keep disk contents") :
+                                     e.choice == Choice::Copy ? ui_text("Ready to copy") : ui_text("Ready to save");
                 status = tr(status);
                 if (e.record.target.links > 1 || e.recheck) status = std::string(tr("Names: ")) +
                     std::to_string(e.record.target.links) + " · " + status;
                 rows.push_back({status, name, ":file"});
                 continue;
             }
-            std::string title = e.state == State::Saved ? (e.splitting ? "Split saved" : e.recreation ? "Recreated" : "Saved") :
-                e.can_split ? "Linked file" :
-                e.can_recreate ? "Deleted · confirm Recreate" : e.state == State::Pending ? "Pending" :
-                e.state == State::Changed ? "Changed" : e.state == State::Skipped ? "Skipped" : "Unavailable";
-            if (e.draft) title += e.choice == Choice::Resume ? " → Resume" : e.choice == Choice::Copy ? " → Save copy" :
-                e.choice == Choice::Recreate ? " → Recreate" :
-                e.choice == Choice::Split ? " → Split this name only" :
-                e.choice == Choice::Review ? " → Open for review" : e.choice == Choice::Keep ? " → Keep in tab" : " → Decide later";
+            std::string title = e.state == State::Saved ? (e.splitting ? ui_text("Split saved") : e.recreation ? ui_text("Recreated") : ui_text("Saved")) :
+                e.can_split ? ui_text("Linked file") :
+                e.can_recreate ? ui_text("Deleted · confirm Recreate") : e.state == State::Pending ? ui_text("Pending") :
+                e.state == State::Changed ? ui_text("Changed") : e.state == State::Skipped ? ui_text("Skipped") : ui_text("Unavailable");
+            if (e.draft) title += e.choice == Choice::Resume ? ui_text(" → Resume") : e.choice == Choice::Copy ? ui_text(" → Save copy") :
+                e.choice == Choice::Recreate ? ui_text(" → Recreate") :
+                e.choice == Choice::Split ? ui_text(" → Split this name only") :
+                e.choice == Choice::Review ? ui_text(" → Open for review") : e.choice == Choice::Keep ? ui_text(" → Keep in tab") : ui_text(" → Decide later");
             if (e.record.target.links > 1 || e.recheck) title = std::string(tr("Names: ")) +
                 std::to_string(e.record.target.links) + " · " + title;
             title += " · r" + std::to_string(e.record.revision) + " · " + encoding_name(Encoding(e.record.encoding));
             title += e.record.ending == Buffer::crlf ? " · CRLF" : e.record.ending == Buffer::cr ? " · CR" : " · LF";
-            std::string label = e.path.empty() ? "Untitled" : display_path(e.path);
+            std::string label = e.path.empty() ? ui_text("Untitled") : display_path(e.path);
             if (!e.destination.empty() && e.destination != e.path) label += " → " + display_path(e.destination);
             rows.push_back({title, label, ":file"});
         }
@@ -1411,11 +1413,11 @@ public:
         }
         const bool linked = size_t(selected()) < plan->entries.size() && plan->entries[selected()].can_split;
         p.draw_text({ui_px(6), 0, width(), ThemeManager::instance().control_height()},
-                    plan->rescue_only ? "Recovery unavailable · Rescue journal in destination · Ctrl+Alt+R to reopen" :
+                    plan->rescue_only ? ui_text("Recovery unavailable · Rescue journal in destination · Ctrl+Alt+R to reopen") :
                     linked ? tr("Split changes only this name. Other names keep the old contents and need fresh approval.") :
                     plan->committed && live ? tr("Queue paused · Review the remaining names before saving.") :
-                    live ? "Save check · No files written · Compare leaves the queue · Esc cancels" :
-                           "Interrupted save · Choose an action per document · Changed files require review (F7) or a copy",
+                    live ? ui_text("Save check · No files written · Compare leaves the queue · Esc cancels") :
+                           ui_text("Interrupted save · Choose an action per document · Changed files require review (F7) or a copy"),
                     theme.default_font(), theme.text_primary());
     }
 };
@@ -1448,14 +1450,14 @@ public:
     };
     std::vector<Row> rows;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> apply{std::make_shared<Button>("Apply choices")}, cancel{std::make_shared<Button>("Cancel")};
+    std::shared_ptr<Button> apply{std::make_shared<Button>(ui_text("Apply choices"))}, cancel{std::make_shared<Button>(ui_text("Cancel"))};
     std::shared_ptr<FilePicker> picker;
     Signal<size_t> measure_copy;
     bool picking() const { return measuring || (picker && picker->is_visible()); }
     std::optional<std::pair<size_t, Row>> measuring;
 
     void pick_copy(size_t i, size_t bytes) {
-        picker = std::make_shared<FilePicker>("Save independent copy under a new name", true, "", window());
+        picker = std::make_shared<FilePicker>(ui_text("Save independent copy under a new name"), true, "", window());
         picker->set_save_requirements({bytes});
         picker->on_save().connect([this, i, bytes, expected = rows[i]](const FilePicker::SaveTarget &target) {
             if (i >= rows.size() || !rows[i].matches(expected)) return;
@@ -1485,19 +1487,19 @@ public:
         std::vector<ListEntry> entries;
         bool any = false;
         for (auto &r : rows) {
-            std::string title = r.base->preview ? "Preview" : r.base->unresolved ? "Save pending" :
-                                r.dirty ? "Modified" : "Clean";
+            std::string title = r.base->preview ? ui_text("Preview") : r.base->unresolved ? ui_text("Save pending") :
+                                r.dirty ? ui_text("Modified") : ui_text("Clean");
             title += " · ";
             switch (r.disk.change) {
-            case DiskChange::Unchanged: title += "Unchanged"; break;
-            case DiskChange::Contents: title += "Contents changed"; break;
-            case DiskChange::Metadata: title += "Metadata changed"; break;
-            case DiskChange::Replaced: title += "Replaced"; break;
-            case DiskChange::Deleted: title += "Deleted or moved"; break;
-            case DiskChange::Folder: title += "Folder changed"; break;
-            case DiskChange::Unavailable: title += "Unavailable"; break;
+            case DiskChange::Unchanged: title += ui_text("Unchanged"); break;
+            case DiskChange::Contents: title += ui_text("Contents changed"); break;
+            case DiskChange::Metadata: title += ui_text("Metadata changed"); break;
+            case DiskChange::Replaced: title += ui_text("Replaced"); break;
+            case DiskChange::Deleted: title += ui_text("Deleted or moved"); break;
+            case DiskChange::Folder: title += ui_text("Folder changed"); break;
+            case DiskChange::Unavailable: title += ui_text("Unavailable"); break;
             }
-            if (r.kept) title += " · Local kept";
+            if (r.kept) title += ui_text(" · Local kept");
             if (r.action != Skip) { title += " → "; title += label(r.action); any = true; }
             auto path = display_path(r.base->path);
             if (r.target) path += " → " + display_path(r.target->path);
@@ -1525,15 +1527,15 @@ public:
         auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
         p.draw_text({ui_px(6), 0, width(), ThemeManager::instance().control_height()},
-                    rows.empty() ? "Disk changes · No named documents" :
-                    "Disk changes · Reload clean files only · Merge non-overlapping edits, review conflicts",
+                    rows.empty() ? ui_text("Disk changes · No named documents") :
+                    ui_text("Disk changes · Reload clean files only · Merge non-overlapping edits, review conflicts"),
                     theme.default_font(), theme.text_primary());
     }
 private:
     std::vector<std::shared_ptr<Button>> buttons;
     static const char *label(Action a) {
-        static const char *names[] = {"Skip", "Reload", "Keep local", "Compare", "Merge", "Save copy…", "Recreate"};
-        return names[a];
+        static constexpr const char *names[] = {"Skip", "Reload", "Keep local", "Compare", "Merge", "Save copy…", "Recreate"};
+        return tr(names[a]).data();
     }
     void controls(int i) {
         for (size_t n = 0; n < buttons.size(); ++n)
@@ -1622,7 +1624,7 @@ private:
     void finish_workspace(WorkspaceTask &task);
     void hide_workspaces();
     bool can_replace_workspace() const;
-    std::shared_ptr<Button> disk_button_{std::make_shared<Button>("Disk (Ctrl+F7)")};
+    std::shared_ptr<Button> disk_button_{std::make_shared<Button>(ui_text("Disk (Ctrl+F7)"))};
     std::shared_ptr<DiskReview> disk_{std::make_shared<DiskReview>()};
     std::deque<DiskReview::Row> comparisons_;
     DiskReview::Row disk_row(const Editor &tab) const;
@@ -1737,10 +1739,10 @@ private:
     Batch batch_{Batch::Idle};
     SaveBatch::Results save_results_;
     bool stopping_{};
-    std::shared_ptr<Button> save_all_{std::make_shared<Button>("Save All (Ctrl+Alt+S)")};
-    std::shared_ptr<Button> skip_{std::make_shared<Button>("Skip")};
-    std::shared_ptr<Button> rescue_{std::make_shared<Button>("Rescue…")};
-    std::shared_ptr<Button> stop_{std::make_shared<Button>("Stop")};
+    std::shared_ptr<Button> save_all_{std::make_shared<Button>(ui_text("Save All (Ctrl+Alt+S)"))};
+    std::shared_ptr<Button> skip_{std::make_shared<Button>(ui_text("Skip"))};
+    std::shared_ptr<Button> rescue_{std::make_shared<Button>(ui_text("Rescue…"))};
+    std::shared_ptr<Button> stop_{std::make_shared<Button>(ui_text("Stop"))};
     void activate(size_t index, bool resume = true);
     void cycle(bool backwards);
     bool blocked() const;
@@ -1907,7 +1909,15 @@ public:
         review_->keep->on_click.connect([this]() {
             if (review_->publishing()) return;
             if (review_->preview()) return review_->back_patch();
-            end_review();
+            auto item = end_review();
+            if (item->nano && current(*item)) {
+                kept_local_ = true;
+                autosave_paused_ = true;
+                title();
+                cancel_recovery();
+                publish();
+                status("Local version kept as a draft. Original unchanged.");
+            }
         });
         review_->patch->on_click.connect([this]() { export_patch(); });
         review_->copy->on_click.connect([this]() {
@@ -2201,31 +2211,33 @@ public:
         const bool detached = !item->snapshot->detached_path.empty();
         const bool divergent = bool(item->snapshot->disk);
         const auto &intent = item->snapshot->document.unresolved;
-        auto label = item->path.empty() ? "Untitled" : display_path(item->path);
+        auto label = item->path.empty() ? ui_text("Untitled") : display_path(item->path);
         if (intent) {
             label = display_path(intent->target.path);
             label += intent->recreates() && item->snapshot->publication == StoreResult::NotPublished ?
-                     "\nSave recreates the file only if the name is free." :
+                     ui_text("\nSave recreates the file only if the name is free.") :
                      intent->splits_link() && item->snapshot->publication == StoreResult::NotPublished ?
-                     "\nSave asks again before splitting this name." :
-                     item->snapshot->publication == StoreResult::SyncPending ? "\nSave retries folder sync only." :
-                     item->snapshot->publication == StoreResult::NotPublished ? "\nSave finishes the prepared revision." :
-                     "\nOutcome unknown. Save checks both files again.";
-            label += " Save as writes a separate copy.";
+                     ui_text("\nSave asks again before splitting this name.") :
+                     item->snapshot->publication == StoreResult::SyncPending ? ui_text("\nSave retries folder sync only.") :
+                     item->snapshot->publication == StoreResult::NotPublished ? ui_text("\nSave finishes the prepared revision.") :
+                     ui_text("\nOutcome unknown. Save checks both files again.");
+            label += ui_text(" Save as writes a separate copy.");
         } else {
-            label += divergent && item->snapshot->review ? "\nResume review with matching choices only."
-                : divergent ? "\nCompare restores your edits as Local for merging."
+            label += divergent && item->snapshot->review ? ui_text("\nResume review with matching choices only.")
+                : divergent ? ui_text("\nCompare restores your edits as Local for merging.")
                 : item->op == Operation::Open && item->error.empty()
-                ? "\nCancel keeps the disk version and snapshot." : "\nCancel keeps the snapshot for later.";
+                ? ui_text("\nCancel keeps the disk version and snapshot.") : ui_text("\nCancel keeps the snapshot for later.");
         }
         if (item->snapshot->nano) label += item->store->nano_emergency()
-            ? "\nEmergency .save copy. The separate nano file is kept."
-            : "\nClose nano before restoring or discarding this result.";
-        dialog_->present(item->snapshot->nano ? "Recover private nano edits?" : intent ? "Recover interrupted save?" : divergent ? "Recover edits — disk changed" :
-                         detached ? "File changed — recover a copy?" : "Recover unsaved document?", label,
-            intent ? "Recover" : divergent ? "Compare" : detached ? "Restore copy" : "Restore", [this, item]() {
-                if (!current(*item)) return;
+            ? ui_text("\nEmergency .save copy. The separate nano file is kept.")
+            : ui_text("\nClose nano before restoring or discarding this result.");
+        dialog_->present(item->snapshot->nano ? ui_text("Recover private nano edits?") : intent ? ui_text("Recover interrupted save?") : divergent ? ui_text("Recover edits — disk changed") :
+                         detached ? ui_text("File changed — recover a copy?") : ui_text("Recover unsaved document?"), label,
+            intent ? ui_text("Recover") : divergent ? ui_text("Compare") : detached ? ui_text("Restore copy") : ui_text("Restore"), [this, item]() {
+                if (!current(*item) || closing_ || saving_) return;
                 auto &snapshot = *item->snapshot;
+                if (snapshot.nano && !item->store->nano_current())
+                    return status("nano result changed. Recovery kept.", true);
                 const auto &disk = snapshot.disk ? *snapshot.disk : snapshot.document;
                 if (!disk.path.empty() && disk.inspect().change != DiskChange::Unchanged)
                     snapshot.detach();
@@ -2253,7 +2265,7 @@ public:
                 } else if (!detached) tabs_.restore_marks(target);
                 tabs_.checkpoint();
                 if (target.document_->unresolved) target.pending_notice();
-                else target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — " + target.buffer_.format());
+                else target.status(detached ? ui_text("Recovered copy. Use Save as to choose a destination.") : ui_text("Recovered unsaved document — ") + target.buffer_.format());
                 if (item->verified_position) target.positions_.clear();
                 else if (!detached && item->op == Operation::Open && item->start_line) {
                     if (separate) target.positions_ = positions_;
@@ -2263,7 +2275,7 @@ public:
                 // retain the recovered text and its original session lease.
                 if (snapshot.disk) target.compare(std::move(snapshot.disk));
             },
-            "Discard", [this, item]() {
+            ui_text("Discard"), [this, item]() {
                 if (!current(*item)) return;
                 auto job = request(Operation::Remove);
                 job->store = item->store;
@@ -2274,7 +2286,7 @@ public:
 
     void pending_notice() {
         notice("Interrupted save. Save to finish or Save as for a separate copy.", false);
-        status("Pending: " + document_->unresolved->target.path + " — " + buffer_.format());
+        status(ui_text("Pending: ") + document_->unresolved->target.path + " — " + buffer_.format());
     }
 
     void check_disk() {
@@ -2303,7 +2315,7 @@ public:
         case DiskChange::Replaced: notice("File replaced on disk."); break;
         case DiskChange::Deleted:
             notice(document_->can_recreate(current) ? "File missing. Recreate from this buffer or locate the original."
-                   : "File missing. Check the pending save or save a copy.");
+                   : ui_text("File missing. Check the pending save or save a copy."));
             break;
         case DiskChange::Unavailable: notice("File unavailable or access denied."); break;
         case DiskChange::Metadata: notice("File metadata changed on disk."); break;
@@ -2548,7 +2560,7 @@ protected:
             const char *state = document_->sync_pending ? "sync pending" : document_->unresolved ? "uncertain" :
                                 observed_.change != DiskChange::Unchanged ? "conflict" : autosave_paused_ || nano_watch_ ? "paused" :
                                 !document_->can_autosave() ? "manual" : autosave_state_;
-            position = std::string("Auto: ") + state + "  ·  " + position;
+            position = std::string("Auto: ") + std::string(tr(state)) + "  ·  " + position;
         }
         if (!positions_.empty())
             position = std::to_string(position_index_ + 1) + "/" + std::to_string(positions_.size()) +
@@ -2964,7 +2976,7 @@ private:
                 !(observed_ == *job->external) || !(document_->inspect() == *job->external) ||
                 (job->op != Operation::Inspect && job->document.inspect().change != DiskChange::Unchanged)) {
                 check_disk();
-                return status(job->error.empty() ? "Review expired. Buffer kept (Ctrl+F7)." : job->error, true);
+                return status(job->error.empty() ? ui_text("Review expired. Buffer kept (Ctrl+F7).") : job->error, true);
             }
             if (job->op == Operation::Inspect) {
                 kept_local_ = true;
@@ -2981,7 +2993,7 @@ private:
                     return status("Reload skipped. Buffer kept.", true);
                 auto next = job->document.baseline;
                 adopt_disk(std::move(job->document), std::move(next));
-                return status("Reloaded — " + buffer_.format() + " · Ctrl+Z to undo");
+                return status(ui_text("Reloaded — ") + buffer_.format() + ui_text(" · Ctrl+Z to undo"));
             }
         }
         // A background result must never install a focus scope over another tab.
@@ -3222,12 +3234,13 @@ private:
                 return status(job->error, true);
             }
             // A notification may have arrived after the worker's final read.
-            if ((watch_id_ >= 0 && !tabs_.drain_events()) || job->watch_serial != watch_serial_) {
+            if ((watch_id_ >= 0 && !tabs_.drain_events()) || job->watch_serial != watch_serial_ ||
+                job->document.inspect().change != DiskChange::Unchanged) {
                 check_disk();
                 return status("Disk changed during merge. Review again (F7).", true);
             }
             adopt_disk(std::move(job->document), std::move(job->buffer));
-            status(dirty() ? "Merged. Save to publish changes." : "Merged. Buffer matches disk.");
+            status(dirty() ? ui_text("Merged. Save to publish changes.") : ui_text("Merged. Buffer matches disk."));
             break;
         case Operation::PreviewPatch:
         case Operation::ExportPatch: {
@@ -3243,7 +3256,7 @@ private:
                     review_->back_patch();
                 review_->patch_status(job->error.empty() ? "Export not confirmed. Check the destination." : job->error);
             } else if (!job->error.empty()) review_->patch_status(job->error);
-            else if (!current(*job) || !review_->reload->is_enabled()) review_->patch_status("Review expired. Compare again (F7).");
+            else if (!current(*job) || !review_->reload->is_enabled()) review_->patch_status(ui_text("Review expired. Compare again (F7)."));
             else review_->show_patch(std::move(job));
             break;
         }
@@ -3253,32 +3266,38 @@ private:
                 if (!nano_watch_ || !nano_watch_->transfer || nano_watch_->transfer->nano_store != job->nano_store) break;
                 // Keep the lease on the tab until the diff matches the live
                 // revision. Typing during comparison triggers a fresh read.
-                if (!current(*job) || modal() || closing_ || saving_ || !is_visible()) break;
+                if (!current(*job) || modal() || closing_ || saving_ || !is_visible() ||
+                    !(document_->inspect() == job->inspection)) break;
                 stop_nano_watch();
             }
             if (job->generation != generation_ || modal() || closing_ || saving_) break;
-            if (!current_pair(*job)) return status("Document changed or closed. Compare again (Shift+F7).", true);
+            if (!current_pair(*job)) return status(ui_text("Document changed or closed. Compare again (Shift+F7)."), true);
             if (!job->error.empty()) {
                 if (job->nano_store && job->op == Operation::CompareDocument) {
                     auto item = std::shared_ptr<FileJob>(std::move(job));
-                    return dialog_->present("Cannot compare nano edits", item->error + " Recovery kept.",
-                        "Keep both", [this, item]() { keep_nano_copy(*item); });
+                    return dialog_->present(ui_text("Cannot compare nano edits"), item->error + ui_text(" Recovery kept."),
+                        ui_text("Keep both"), [this, item]() { keep_nano_copy(*item); });
                 }
                 return status(job->error, true);
+            }
+            if (job->nano_store && !(document_->inspect() == job->inspection)) {
+                check_disk();
+                return status("Document changed. nano recovery kept.", true);
             }
             if (job->op == Operation::ApplyDocument) commit_changes(*job);
             else review_->present(std::move(job));
             break;
         case Operation::Compare:
             if (job->nano && (!nano_watch_ || job->base != document_ || closing_ || saving_)) break;
-            if (job->nano && (!current(*job) || modal())) {
+            if (job->nano && (!current(*job) || modal() || job->watch_serial != watch_serial_)) {
                 nano_watch_->handled = {};
                 break;
             }
-            if (job->generation != generation_ || modal()) break;
+            if (job->generation != generation_ || modal() || saving_ || closing_) break;
             if (!current(*job)) return status("Buffer changed. Compare again (F7).", true);
             if (job->nano && nano_watch_->finished) {
-                if (!(document_->inspect() == nano_watch_->handled)) {
+                if (!(document_->inspect() == nano_watch_->handled) || (job->error.empty() &&
+                    (!(job->inspection == nano_watch_->handled) || job->document.inspect().change != DiskChange::Unchanged))) {
                     nano_watch_->handled = {};
                     check_disk();
                     break;
@@ -3288,6 +3307,10 @@ private:
             if (!job->error.empty()) {
                 notice("Comparison unavailable. Keep local edits or save a copy.");
                 return status(job->error, true);
+            }
+            if (job->document.inspect().change != DiskChange::Unchanged || !(document_->inspect() == job->inspection)) {
+                check_disk();
+                return status("Disk changed again. Review again (F7).", true);
             }
             inspected(job->inspection);
             if (job->merge_requested && job->inspection.change != DiskChange::Replaced &&
@@ -3299,28 +3322,10 @@ private:
             break;
         case Operation::Open:
         case Operation::Reload:
-            if (job->nano) {
-                if (!nano_watch_ || job->base != document_ || closing_ || saving_) break;
-                if (!current(*job) || modal() || dirty() || (!is_visible() && !nano_watch_->finished) ||
-                    job->watch_serial != watch_serial_) {
-                    nano_watch_->handled = {};
-                    check_disk();
-                    break;
-                }
-                if (!job->error.empty()) {
-                    if (nano_watch_->finished) stop_nano_watch();
-                    return status(job->error + " Buffer kept.", true);
-                }
-                if (!(document_->inspect() == job->inspection) || job->document.inspect().change != DiskChange::Unchanged) {
-                    nano_watch_->handled = {};
-                    check_disk();
-                    break;
-                }
-                auto next = job->document.baseline;
-                adopt_disk(std::move(job->document), std::move(next));
-                if (nano_watch_ && nano_watch_->finished) stop_nano_watch();
-                status("Reloaded after nano — Ctrl+Z to undo");
-                break;
+            if (job->error.empty() && current(*job) &&
+                (closing_ || saving_ || job->document.inspect().change != DiskChange::Unchanged)) {
+                check_disk();
+                return status("Disk changed again. Review again (F7).", true);
             }
             if (current(*job) && !modal()) {
                 if (job->op == Operation::Reload && job->generation == selected_check_) {
@@ -3328,7 +3333,7 @@ private:
                     if (!job->error.empty()) {
                         status(job->error, true);
                         return dialog_->present("Cannot open recent document", job->error + "\n" + job->entry.path,
-                                                "Locate…", locate);
+                                                ui_text("Locate…"), locate);
                     }
                     auto selected = std::shared_ptr<FileJob>(std::move(job));
                     auto open = [this, selected]() { tabs_.open_recent(*selected); };
@@ -3338,7 +3343,7 @@ private:
                         return dialog_->present("Different document", "Open separately without transferring the original history?",
                                                 "Open separately", open, "Locate original…", locate);
                     return dialog_->present("Document contents changed", "Update history and open from the start without bookmarks?",
-                                            "Open current", open, "Locate…", locate);
+                                            ui_text("Open current"), open, ui_text("Locate…"), locate);
                 }
                 opened(*job);
                 if (job->op == Operation::Open) {
@@ -3356,7 +3361,7 @@ private:
         case Operation::Inspect:
             if (job->base == document_ && !saving_ && !closing_) {
                 // A poll queued before the PTY result cannot settle the handoff.
-                if (nano_watch_ && nano_watch_->finished && (!job->nano || job->watch_serial != watch_serial_)) {
+                if (job->watch_serial != watch_serial_ || (nano_watch_ && nano_watch_->finished && !job->nano)) {
                     check_disk();
                     break;
                 }
@@ -3417,16 +3422,22 @@ private:
                 job->review != conflict_ || closing_) break;
             review_->draft_result(*job);
             if (!job->error.empty()) {
-                if (!error_ || status_.find("Recovery ") == 0) status(job->error, true);
+                if (!error_ || recovery_status_) {
+                    status(job->error, true);
+                    recovery_status_ = true;
+                }
                 const bool conflict = job->recovery_state == RecoveryState::Conflict;
                 if (conflict && !saving_) recovery_ = std::make_shared<RecoveryStore>();
-                notice(job->recovery_state == RecoveryState::SyncPending
-                    ? "Recovery copy awaiting sync. Retrying…"
-                    : "Recovery unavailable. Save a copy to keep your edits.", false);
+                notice(conflict ? "Recovery changed elsewhere. Creating a new draft…" :
+                    job->recovery_state == RecoveryState::InspectPending ? ui_text("Checking recovery publication. Retrying…") :
+                    job->recovery_state == RecoveryState::SyncPending
+                    ? ui_text("Recovery copy awaiting sync. Retrying…")
+                    : ui_text("Recovery unavailable. Save a copy to keep your edits."), false);
+                recovery_notice_ = true;
                 schedule_recovery(conflict ? 900 : 5000);
             } else {
-                if (notice_.find("Recovery unavailable") == 0 || notice_.find("Recovery copy awaiting") == 0) notice({});
-                if (status_.find("Recovery ") == 0) status("Recovery copy saved");
+                if (recovery_notice_) notice({});
+                if (recovery_status_) status("Recovery copy saved");
             }
             break;
         case Operation::Remove:
@@ -3558,8 +3569,9 @@ private:
                               : "Source changed. Reload (Ctrl+R) to continue.";
             reviewable = false;
         }
-        notice_ = std::move(message);
-        locate_->set_text(observed_.change == DiskChange::Folder ? "Folder…" : "Locate…");
+        recovery_notice_ = false;
+        notice_ = tr(message);
+        locate_->set_text(observed_.change == DiskChange::Folder ? ui_text("Folder…") : ui_text("Locate…"));
         locate_->set_visible(missing && !notice_.empty() && !document_->path.empty());
         const bool can_recreate = !notice_.empty() && document_->can_recreate(observed_);
         recreate_->set_visible(can_recreate);
@@ -3680,7 +3692,7 @@ private:
         const auto &path = document_->path;
         std::string name = path.empty() ? "Untitled " + std::to_string(id_) : display_path(path.substr(path.find_last_of('/') + 1));
         if (document_->preview) name = "[Preview] " + name;
-        if (observed_.change != DiskChange::Unchanged) name += " [Disk change]";
+        if (observed_.change != DiskChange::Unchanged) name += ui_text(" [Disk change]");
         const bool modified = dirty();
         tab_->set_text((modified ? "* " : "") + name);
         if (window_.editor == this) window_.set_title(name + (modified ? " • Text Editor" : " — Text Editor"));
@@ -3690,6 +3702,7 @@ private:
         // FileJob errors are produced by the document worker; translate at
         // the UI boundary so the worker remains independent of session state.
         text = std::string(tr(text));
+        recovery_status_ = false;
         status_ = std::move(text);
         error_ = error;
         update(status_rect_);
@@ -3734,8 +3747,8 @@ private:
                                  regex_, selection_, all_tabs_, replace_, replace_all_}) button->set_enabled(!preview);
             replacement_->set_enabled(!preview);
             pair_->set_text(preview ? "Edit copy (Ctrl+E)" : "Compare (Shift+F7)");
-            save_->set_text(preview ? "Copy" : "Save");
-            save_as_->set_text(preview ? "Export…" : "Save as");
+            save_->set_text(preview ? ui_text("Copy") : ui_text("Save"));
+            save_as_->set_text(preview ? "Export…" : ui_text("Save as"));
             undo_->set_text(preview ? "‹ Page" : "Undo");
             redo_->set_text(preview ? "Page ›" : "Redo");
             text_->set_indent_mode(preview ? TextArea::IndentMode::Disabled : TextArea::IndentMode::Tabs);
@@ -3768,25 +3781,18 @@ private:
             const bool unchanged = observed_.change == DiskChange::Unchanged;
             const auto result = watch.result;
             stop_nano_watch();
-            return status(result.empty() ? (unchanged ? "nano closed without changes." : "nano closed. Review disk changes.")
+            return status(result.empty() ? (unchanged ? ui_text("nano closed without changes.") : ui_text("nano closed. Review disk changes."))
                                          : result, !unchanged || !result.empty());
         }
         if (observed_.change == DiskChange::Unchanged) nano_watch_->handled = {};
-        const bool review = dirty() || observed_.change == DiskChange::Replaced;
         if (!stable || watch.handled == observed_ ||
             (observed_.change != DiskChange::Contents && observed_.change != DiskChange::Replaced) ||
-            (!is_visible() && (review || !watch.finished)) || modal() || interactive_ || deferred_ || batch_timer_ || !tabs_.autosave_ready() ||
+            !is_visible() || modal() || interactive_ || deferred_ || batch_timer_ || !tabs_.autosave_ready() ||
             document_->unresolved || document_->sync_pending) return;
         nano_watch_->handled = observed_;
-        if (review) return compare({}, true);
-        ++generation_;
-        auto job = request(Operation::Reload);
-        job->nano = true;
-        job->watch_serial = watch_serial_;
-        job->inspection = observed_;
-        job->path = document_->path;
-        job->picked = FilePicker::OpenFile{job->path, observed_.version, document_->parent};
-        io_.submit(std::move(job));
+        // Even a clean tab may hold the last copy of the pre-nano text.
+        // Review the pinned disk image before advancing its baseline.
+        compare({}, true);
     }
 
     void discard_nano(std::shared_ptr<RecoveryStore> store) {
@@ -3845,7 +3851,7 @@ private:
         const auto &launch = *watch.transfer;
         const bool emergency = job->nano_store->nano_emergency();
         const bool failed = watch.failed || emergency;
-        const auto failure = emergency ? "nano emergency save found. Review before applying." : watch.result;
+        const auto failure = emergency ? ui_text("nano emergency save found. Review before applying.") : watch.result;
         const bool unchanged = job->buffer.text == launch.buffer.text;
         const auto disk = document_->inspect();
         inspected(disk);
@@ -3866,11 +3872,12 @@ private:
             }
             ++generation_;
             auto pair = request(Operation::CompareDocument);
+            pair->inspection = disk;
             pair->nano_store = job->nano_store;
             pair->document.baseline = std::move(job->buffer);
             pair->buffer = buffer_;
-            pair->path = failed ? "nano (interrupted)" : job->confirm ? "nano (check for truncation)" : "nano (concurrent edits)";
-            pair->overwrite_blocked = "Keep both opens nano in a new tab. F7 reviews disk changes.";
+            pair->path = failed ? ui_text("nano (interrupted)") : job->confirm ? ui_text("nano (check for truncation)") : ui_text("nano (concurrent edits)");
+            pair->overwrite_blocked = ui_text("Keep both opens nano in a new tab. F7 reviews disk changes.");
             status(failed ? failure : "Review nano changes. Autosave paused.", true);
             return io_.submit(std::move(pair));
         }
@@ -3881,13 +3888,13 @@ private:
             text_->set_cursor(buffer_.endings.size());
         cancel_recovery();
         publish(false, job->nano_store);
-        status("Imported nano edits — Ctrl+Z to undo, Ctrl+S to save");
+        status(ui_text("Imported nano edits — Ctrl+Z to undo, Ctrl+S to save"));
     }
 
     void stop_nano_watch() {
         nano_watch_.reset();
         nano_->set_accent(false);
-        nano_->set_text("Edit in nano");
+        nano_->set_text(ui_text("Edit in nano"));
         schedule_autosave();
         update(status_rect_);
     }
@@ -3899,7 +3906,7 @@ private:
         watch.failed = !error.empty();
         watch.result = std::move(error);
         watch.handled = {};
-        nano_->set_text("Checking…");
+        nano_->set_text(ui_text("Checking…"));
         if (!watch.transfer) check_disk();
     }
 
@@ -3912,24 +3919,24 @@ private:
         if (count == sizeof(message)) {
             if (!watch.started && message.event == Manual) {
                 watch.disconnect();
-                nano_->set_text("Stop watch");
+                nano_->set_text(ui_text("Stop watch"));
                 return status("Watching nano saves · Stop watching after closing nano");
             }
-            if (!watch.started && message.event == Failed) return finish_nano("Could not start nano in Szponterm.");
+            if (!watch.started && message.event == Failed) return finish_nano(ui_text("Could not start nano in Szponterm."));
             if (!watch.started && message.event == Started) {
                 watch.started = true;
                 return status("Editing in nano · Autosave paused");
             }
             if (watch.started && message.event == Exited) {
                 if (!message.code) return finish_nano();
-                return finish_nano("nano exited with code " + std::to_string(message.code) + ". Buffer kept.");
+                return finish_nano(ui_text("nano exited with code ") + std::to_string(message.code) + ui_text(". Buffer kept."));
             }
             if (watch.started && message.event == Signaled)
-                return finish_nano("nano terminated by signal " + std::to_string(message.code) + ". Buffer kept.");
+                return finish_nano(ui_text("nano terminated by signal ") + std::to_string(message.code) + ui_text(". Buffer kept."));
         }
         watch.disconnect();
         watch.lost = true;
-        nano_->set_text("Stop watch");
+        nano_->set_text(ui_text("Stop watch"));
         status("Lost contact with Szponterm. Verify nano has closed before resuming autosave.", true);
         check_disk();
     }
@@ -3938,28 +3945,38 @@ private:
         if (saving_ || closing_ || modal()) return;
         if (nano_watch_) {
             if (nano_watch_->fd >= 0 || nano_watch_->finished) return;
-            return dialog_->present("Watching for nano saves", "Automatic saving is paused. Close nano before resuming it.",
-                "Stop watching", [this]() {
+            return dialog_->present(ui_text("Watching for nano saves"), ui_text("Automatic saving is paused. Close nano before resuming it."),
+                ui_text("Stop watching"), [this]() {
                     if (!nano_watch_) return;
                     bool lost = std::exchange(nano_watch_->lost, false);
-                    finish_nano(lost ? "Terminal disconnected. Buffer kept; review any changes." :
-                                nano_watch_->transfer ? "Exit status unknown. Review nano edits." : "");
+                    finish_nano(lost ? ui_text("Terminal disconnected. Buffer kept; review any changes.") :
+                                nano_watch_->transfer ? ui_text("Exit status unknown. Review nano edits.") : "");
                 });
         }
         if (document_->preview) return status("Export a range or edit a copy before starting nano.", true);
-        auto copy = [this]() { choose_file(PickerMode::Copy, Transition::Nano); };
+        auto valid = [this, base = document_, generation = generation_, revision = revision_]() {
+            return base == document_ && revision == revision_ && generation == generation_ &&
+                   !closing_ && !saving_ && !nano_watch_ && window_.editor == this;
+        };
+        auto copy = [this, valid]() {
+            if (!valid()) return status("Document changed. Start nano again.", true);
+            choose_file(PickerMode::Copy, Transition::Nano);
+        };
         if (document_->unresolved || document_->sync_pending || (document_->recovered && !document_->path.empty()) ||
             (!document_->path.empty() && document_->inspect().change != DiskChange::Unchanged)) {
             check_disk();
-            return dialog_->present("Original not verified", "Review the original first or edit a new UTF-8 copy in nano.",
-                                    "UTF-8 copy…", copy);
+            return dialog_->present(ui_text("Original not verified"), ui_text("Review the original first or edit a new UTF-8 copy in nano."),
+                                    ui_text("UTF-8 copy…"), copy);
         }
         if (document_->path.empty() || dirty() || buffer_.encoding != Encoding::Utf8) {
-            return dialog_->present("Edit in nano", std::string(encoding_name(buffer_.encoding)) +
-                " · Return edits to this tab via private UTF-8, or create an independent file?",
-                "Return here", [this]() {
-                    if (nano_watch_ || closing_ || saving_ || document_->preview || document_->unresolved ||
-                        document_->sync_pending || document_->inspect().change != DiskChange::Unchanged) return;
+            return dialog_->present(ui_text("Edit in nano"), std::string(encoding_name(buffer_.encoding)) +
+                ui_text(" · Return edits to this tab via private UTF-8, or create an independent file?"),
+                ui_text("Return here"), [this, valid]() {
+                    if (!valid() || document_->preview || document_->unresolved || document_->sync_pending ||
+                        document_->inspect().change != DiskChange::Unchanged) {
+                        check_disk();
+                        return status("Document changed. Start nano again.", true);
+                    }
                     ++generation_;
                     auto job = request(Operation::StageNano);
                     interactive_ = {generation_, job->op};
@@ -3976,7 +3993,7 @@ private:
                     job->start_column = text_->column();
                     status("Preparing private UTF-8 document…");
                     io_.submit(std::move(job));
-                }, "UTF-8 copy…", copy);
+                }, ui_text("UTF-8 copy…"), copy);
         }
         launch_nano();
     }
@@ -3990,7 +4007,7 @@ private:
         };
         if (closing_ || saving_ || modal() || !is_visible() || doc.preview ||
             (!transfer && (doc.path.empty() || dirty() || (buffer_.encoding != Encoding::Utf8 && buffer_.encoding != Encoding::Utf8Bom))))
-            return fail("Document changed. Start nano again.");
+            return fail(ui_text("Document changed. Start nano again."));
         const auto &target = transfer ? transfer->document : doc;
         auto directory = target.path.substr(0, std::max<size_t>(1, target.path.rfind('/')));
         // nano counts screen cells with eight-column tabs, not UTF-8 bytes
@@ -3998,25 +4015,25 @@ private:
         const auto cursor = transfer ? transfer->cursor : text_->view_state().cursor;
         const auto &s = buffer_.text;
         if (cursor > s.size() || (cursor < s.size() && (s[cursor] & 0xc0) == 0x80))
-            return fail("Invalid cursor position.");
+            return fail(ui_text("Invalid cursor position."));
         size_t column = 0;
         for (size_t i = cursor ? s.rfind('\n', cursor - 1) + 1 : 0; i < cursor;) {
             auto cp = StringUtils::decode_utf8(s, i);
             if (cp == '\t') column += 8 - column % 8;
             else column += cp < 32 || cp == 127 ? 2 : std::max(0, wcwidth(cp));
         }
-        if (doc.inspect().change != DiskChange::Unchanged) {
+        if (doc.inspect().change != DiskChange::Unchanged || (transfer && !transfer->nano_store->nano_current())) {
             check_disk();
-            return fail("File or folder changed. Review before launching nano.");
+            return fail(ui_text("File or folder changed. Review before launching nano."));
         }
         int channel[2];
-        if (pipe2(channel, O_CLOEXEC | O_NONBLOCK) < 0) return fail("Cannot monitor nano.");
+        if (pipe2(channel, O_CLOEXEC | O_NONBLOCK) < 0) return fail(ui_text("Cannot monitor nano."));
         if (channel[1] <= STDERR_FILENO) {
             int writer = fcntl(channel[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
             close(channel[1]);
             if (writer < 0) {
                 close(channel[0]);
-                return fail("Cannot reserve nano notification channel.");
+                return fail(ui_text("Cannot reserve nano notification channel."));
             }
             channel[1] = writer;
         }
@@ -4040,14 +4057,14 @@ private:
         close(channel[1]);
         if (pid < 0) {
             close(channel[0]);
-            return fail("Cannot start xdg-open for nano.");
+            return fail(ui_text("Cannot start xdg-open for nano."));
         }
         reset_move();
         cancel_autosave();
         nano_watch_.emplace(doc.path, doc.parent, pid, channel[0]);
         nano_watch_->transfer = std::move(transfer);
         nano_->set_accent(true);
-        nano_->set_text("In nano");
+        nano_->set_text(ui_text("In nano"));
         tabs_.track_nano(pid, id_);
         status("Starting nano…");
     }
@@ -4074,14 +4091,14 @@ private:
                 keep_review_ = keep;
                 perform(action);
             };
-            return dialog_->present("Keep unfinished review?", "Keep the local buffer and choices for the next open, or discard both.",
-                "Keep draft", [close]() { close(true); }, "Discard", [close]() { close(false); });
+            return dialog_->present(ui_text("Keep unfinished review?"), ui_text("Keep the local buffer and choices for the next open, or discard both."),
+                ui_text("Keep draft"), [close]() { close(true); }, ui_text("Discard"), [close]() { close(false); });
         }
-        dialog_->present("Save changes before closing?", document_->unresolved ? "Save checks the prepared revision. Discard abandons it and all newer edits."
-                                                        : document_->sync_pending ? "Folder sync unconfirmed. Save again to confirm your changes."
-                                                        : "Discarding will lose your unsaved changes.",
-            "Save", [this, action]() { save_document(false, action); },
-            "Discard", [this, action, revision = revision_]() {
+        dialog_->present(ui_text("Save changes before closing?"), document_->unresolved ? ui_text("Save checks the prepared revision. Discard abandons it and all newer edits.")
+                                                        : document_->sync_pending ? ui_text("Folder sync unconfirmed. Save again to confirm your changes.")
+                                                        : ui_text("Discarding will lose your unsaved changes."),
+            ui_text("Save"), [this, action]() { save_document(false, action); },
+            ui_text("Discard"), [this, action, revision = revision_]() {
                 if (revision == revision_) perform(action);
                 else status("Document changed. New edits kept.");
             });
@@ -4098,7 +4115,7 @@ private:
     void export_patch() {
         const auto *review = review_->review();
         if (!review || review->op != Operation::Compare || !current(*review) || saving_ || closing_ ||
-            !review_->reload->is_enabled()) return review_->patch_status("Review expired. Compare again (F7).");
+            !review_->reload->is_enabled()) return review_->patch_status(ui_text("Review expired. Compare again (F7)."));
         const auto *selection = review_->preview();
         if (!selection || !selection->patch_bytes) {
             auto job = request(Operation::PreviewPatch);
@@ -4106,7 +4123,7 @@ private:
             job->buffer = buffer_;
             if (selection) {
                 if (!current(*selection) || !selection->patch_selection || !(selection->inspection == review->inspection))
-                    return review_->patch_status("Selection expired. Compare again (F7).");
+                    return review_->patch_status(ui_text("Selection expired. Compare again (F7)."));
                 job->patch_selection = selection->patch_selection;
                 auto &parts = job->patch_selection->parts;
                 for (size_t i = 0; i < parts.size(); ++i) parts[i].selected = selection->fragments[i].selected;
@@ -4116,7 +4133,7 @@ private:
             return io_.submit(std::move(job));
         }
         if (!current(*selection) || !(selection->inspection == review->inspection))
-            return review_->patch_status("Review expired. Compare again (F7).");
+            return review_->patch_status(ui_text("Review expired. Compare again (F7)."));
         picker_ = std::make_shared<FilePicker>(polish() ? "Zapisz łatę" : "Save unified diff", true,
                                                document_->path + ".patch", &window_);
         picker_->set_save_requirements({selection->patch_bytes->size()});
@@ -4124,7 +4141,7 @@ private:
             auto save = [this, bytes, target]() {
                 const auto *preview = review_->preview();
                 if (!preview || preview->patch_bytes != bytes || !current(*preview) || saving_ || closing_ ||
-                    !review_->reload->is_enabled()) return review_->patch_status("Review expired. Compare again (F7).");
+                    !review_->reload->is_enabled()) return review_->patch_status(ui_text("Review expired. Compare again (F7)."));
                 auto job = request(Operation::ExportPatch);
                 guard_picker_save(*job, bytes->size());
                 job->selection = target;
@@ -4168,7 +4185,7 @@ private:
         auto job = review_->dismiss(single);
         focus_editor();
         update();
-        if (!current_pair(*job)) return status("Document changed or closed. Compare again (Shift+F7).", true);
+        if (!current_pair(*job)) return status(ui_text("Document changed or closed. Compare again (Shift+F7)."), true);
         job->op = Operation::ApplyDocument;
         job->generation = ++generation_;
         interactive_ = {generation_, job->op};
@@ -4191,7 +4208,7 @@ private:
         text_->set_search({}, match_case_);
         if (!applied) return status("Cannot apply changes. Buffer kept.", true);
         if (!text_->set_cursor(job.start_line - 1)) text_->set_cursor(buffer_.endings.size());
-        status("Changes applied. Ctrl+Z to undo.");
+        status(ui_text("Changes applied. Ctrl+Z to undo."));
         if (job.nano_store) {
             cancel_recovery();
             // Partial application still leaves a distinct recoverable source.
@@ -4216,7 +4233,10 @@ private:
             job->merge_requested = row->action == DiskReview::Merge;
             job->picked = FilePicker::OpenFile{document_->path, row->disk.version, document_->parent};
         }
-        if (nano) job->picked = FilePicker::OpenFile{document_->path, observed_.version, document_->parent};
+        if (nano) {
+            job->watch_serial = watch_serial_;
+            job->picked = FilePicker::OpenFile{document_->path, observed_.version, document_->parent};
+        }
         if (document_->recovered) recovery_review_ = generation_;
         job->reviewed = std::move(expected);
         job->path = document_->path;
@@ -4228,7 +4248,7 @@ private:
     std::shared_ptr<FileJob> end_review() {
         auto job = review_->dismiss();
         status(job->version_preview ? "Buffer kept. F9 for versions." :
-               job->op == Operation::CompareDocument ? "Buffer kept. Shift+F7 to compare again." : "Buffer kept. F7 to compare again.");
+               job->op == Operation::CompareDocument ? ui_text("Buffer kept. Shift+F7 to compare again.") : ui_text("Buffer kept. F7 to compare again."));
         focus_editor();
         update();
         return job;
@@ -4253,19 +4273,24 @@ private:
     void resolve(bool overwrite) {
         auto item = end_review();
         const bool split = overwrite && item->offer_split;
-        dialog_->present(split ? "Save this name independently?" :
-            overwrite ? "Overwrite the reviewed file?" : "Reload the reviewed file?",
-            split ? std::to_string(item->document.identity.st_nlink) + " hard links: " + display_path(item->path) +
-                "\nOnly this name changes. Others keep the disk contents." :
-            overwrite ? "All external edits will be replaced by your buffer." : "Unsaved local edits will be discarded.",
-            split ? "Split and save" : overwrite ? "Overwrite" : "Reload", [this, item, overwrite, split]() {
+        dialog_->present(split ? ui_text("Save this name independently?") :
+            overwrite ? ui_text("Overwrite the reviewed file?") : ui_text("Reload the reviewed file?"),
+            split ? std::to_string(item->document.identity.st_nlink) + ui_text(" hard links: ") + display_path(item->path) +
+                ui_text("\nOnly this name changes. Others keep the disk contents.") :
+            overwrite ? ui_text("All external edits will be replaced by your buffer.") : ui_text("Unsaved local edits will be discarded."),
+            split ? ui_text("Split and save") : overwrite ? ui_text("Overwrite") : ui_text("Reload"), [this, item, overwrite, split]() {
                 if (!current(*item)) return status("Buffer changed. Compare again (F7).", true);
+                if (saving_ || closing_ || item->document.inspect().change != DiskChange::Unchanged ||
+                    !(document_->inspect() == item->inspection)) {
+                    check_disk();
+                    return status("Disk changed again. Review again (F7).", true);
+                }
                 ++generation_;
                 auto job = request(overwrite ? Operation::Save : Operation::Reload);
                 job->path = item->path;
                 if (!overwrite) {
-                    job->external = item->external;
-                    job->watch_serial = item->watch_serial;
+                    job->external = item->inspection;
+                    job->watch_serial = watch_serial_;
                 }
                 job->reviewed = std::make_unique<Document>(std::move(item->document));
                 if (overwrite) {
@@ -4274,7 +4299,7 @@ private:
                     saving_ = true;
                     job->buffer = std::move(item->buffer);
                 }
-                status(overwrite ? "Saving…" : "Reloading…");
+                status(overwrite ? ui_text("Saving…") : ui_text("Reloading…"));
                 io_.submit(std::move(job));
             });
     }
@@ -4287,20 +4312,28 @@ private:
             return;
         }
         ++generation_;
-        auto reload = [this, preview, interpretation]() {
+        auto reload = [this, preview, interpretation, base = document_, revision = revision_,
+                       generation = generation_, disk = document_->inspect()]() {
+            if (base != document_ || revision != revision_ || generation != generation_ || saving_ || closing_ ||
+                !(document_->inspect() == disk)) {
+                check_disk();
+                return status("Reload skipped. Buffer kept.", true);
+            }
             remember_position();
             auto job = request(Operation::Reload);
             job->path = document_->path;
+            if (disk.change == DiskChange::Unchanged || disk.version.filesystem)
+                job->picked = FilePicker::OpenFile{job->path, disk.version.filesystem ? disk.version : base->version, base->parent};
             job->preview_encoding = preview;
             job->interpretation = interpretation;
             status("Reloading…");
             io_.submit(std::move(job));
         };
         if (!dirty()) return reload();
-        dialog_->present("Discard changes and reload?",
-                         document_->sync_pending ? "Folder sync is unconfirmed. Reloading may\nlose changes. Save again to retry sync."
-                                                : "Reloading will discard unsaved edits.",
-                         "Reload", reload, "Save copy", [this]() { choose_file(PickerMode::Copy); });
+        dialog_->present(ui_text("Discard changes and reload?"),
+                         document_->sync_pending ? ui_text("Folder sync is unconfirmed. Reloading may\nlose changes. Save again to retry sync.")
+                                                : ui_text("Reloading will discard unsaved edits."),
+                         ui_text("Reload"), reload, ui_text("Save copy"), [this]() { choose_file(PickerMode::Copy); });
     }
 
     void check_recent(const RecentEntry &item, unsigned long observed, const FilePicker::OpenFile *file = nullptr) {
@@ -4354,9 +4387,9 @@ private:
     }
 
     void offer_utf8(std::shared_ptr<FileJob> job) {
-        status(job->error + " Choose UTF-8 to save without loss.", true);
+        status(job->error + ui_text(" Choose UTF-8 to save without loss."), true);
         if (!job->automatic && current(*job) && is_visible() && !modal() && !closing_) {
-            dialog_->present("File not saved", job->error + "\nSwitch to UTF-8, then save again?", "Use UTF-8",
+            dialog_->present(ui_text("File not saved"), job->error + ui_text("\nSwitch to UTF-8, then save again?"), ui_text("Use UTF-8"),
                 [this, job]() {
                     if (current(*job)) set_encoding(buffer_.text.compare(0, 3, "\xef\xbb\xbf") == 0 ?
                                                     Encoding::Utf8Bom : Encoding::Utf8);
@@ -4372,7 +4405,7 @@ private:
         auto show = [this, job, prompt](bool prepared) {
             if (!current(*job) || window_.editor != this || saving_ || closing_ || modal() ||
                 (prompt.mode == PickerMode::SpaceCopy && (!paused_save_ || prompt.space_serial != space_serial_)))
-                return status("Document changed. Choose the file again.", true);
+                return status(ui_text("Document changed. Choose the file again."), true);
             if (job->range && job->range->state == RangeExport::Cancelled) return status("Export cancelled.");
             if (!prepared && !job->error.empty()) {
                 if (job->result == StoreResult::Unrepresentable) return offer_utf8(job);
@@ -4384,8 +4417,8 @@ private:
         };
         if (job->different_prepared && prompt.mode == PickerMode::Copy && prompt.after != Transition::Batch && prompt.after != Transition::Nano &&
             current(*job) && window_.editor == this && !saving_ && !closing_ && !modal())
-            return dialog_->present("Which revision should be copied?", "The current buffer differs from the interrupted save.",
-                "Current", [show]() { show(false); }, "Prepared", [show]() { show(true); });
+            return dialog_->present(ui_text("Which revision should be copied?"), ui_text("The current buffer differs from the interrupted save."),
+                ui_text("Current"), [show]() { show(false); }, ui_text("Prepared"), [show]() { show(true); });
         show(false);
     }
 
@@ -4405,14 +4438,14 @@ private:
             else {
                 if (mode == PickerMode::SpaceCopy) {
                     if (!paused_save_ || paused_save_->base != document_ || paused_save_->revision != revision_ ||
-                        paused_save_->store != recovery_) return status("Document changed. Choose the file again.", true);
+                        paused_save_->store != recovery_) return status(ui_text("Document changed. Choose the file again."), true);
                     job->buffer = paused_save_->paused_submission();
                 } else job->buffer = buffer_;
                 if (mode == PickerMode::Copy && after == Transition::Nano) nano_copy_format(job->buffer);
             }
             measuring_ = SavePrompt{mode, after, generation_, space_serial_};
             interactive_ = {generation_, job->op};
-            status(range ? "Measuring export · Esc to cancel" : "Checking save size…");
+            status(range ? "Measuring export · Esc to cancel" : ui_text("Checking save size…"));
             return io_.submit(std::move(job));
         }
         show_file(mode, after, {}, recent, observed);
@@ -4430,9 +4463,9 @@ private:
                               mode == PickerMode::Patch ? "Review unified diff" :
                               mode == PickerMode::Compare ? "Compare with one document" :
                               mode == PickerMode::SpaceCopy ? (polish() ? "Zapisz kopię pod nową nazwą" : "Save independent copy under a new name") :
-                              copy && after == Transition::Nano ? "New UTF-8 copy for nano" :
+                              copy && after == Transition::Nano ? ui_text("New UTF-8 copy for nano") :
                               copy && document_->preview ? "Export text range" :
-                              copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
+                              copy ? ui_text("Save Copy As") : save ? ui_text("Save Document") : "Open Document";
         picker_ = std::make_shared<FilePicker>(caption, save, recent ? recent->path : copy ? document_->path + ".copy" : document_->path, &window_);
         if (!save) {
             picker_->set_multiple(true);
@@ -4583,7 +4616,7 @@ private:
         else if (!job.skip_position) tabs_.restore_marks(*this, job.recent_source ? &*job.recent_source : nullptr);
         if (view && !(job.view && job.reviewed)) apply_view(view->wrap, view->numbers);
         else if (!reload) apply_view(tabs_.preferences().wrap, tabs_.preferences().numbers);
-        status(reload ? "Reloaded — " + buffer_.format() : buffer_.format());
+        status(reload ? ui_text("Reloaded — ") + buffer_.format() : buffer_.format());
         if (document_->preview) {
             preview_status();
             if (job.start_line) start_position(job);
@@ -4629,6 +4662,8 @@ private:
         if (issue.publication == PublicationState::SyncPending)
             return title + (pl ? " · opublikowano, pozostała synchronizacja · " : " · published, sync only · ");
         switch (issue.phase) {
+        case SavePhase::FileSync: title += pl ? " · synchronizacja pliku" : " · file sync"; break;
+        case SavePhase::PrepareSync: title += pl ? " · synchronizacja przed publikacją" : " · pre-publication sync"; break;
         case SavePhase::Recovery: title += pl ? " · szkic" : " · recovery"; break;
         case SavePhase::Archive: title += pl ? " · historia wersji" : " · version history"; break;
         case SavePhase::Batch: title += pl ? " · kolejka" : " · save queue"; break;
@@ -4636,6 +4671,8 @@ private:
         }
         if (issue.publication == PublicationState::Uncertain)
             return title + (pl ? " · sprawdź publikację · " : " · publication uncertain · ");
+        if (issue.publication == PublicationState::Prepared)
+            return title + (pl ? " · przygotowano, ponów zapis · " : " · prepared, retry save · ");
         return title + (pl ? " · nie opublikowano · " : " · unpublished · ");
     }
 
@@ -4694,7 +4731,7 @@ private:
         }
         if (dirty()) schedule_recovery();
         if (job->revision != revision_ || (job->rescue && paused_save_ && !job->copy_intent))
-            return status(job->error + " · Local changes kept.", true);
+            return status(job->error + ui_text(" · Local changes kept."), true);
         job->base = document_;
         job->document = {};
         job->batch.reset(); // Only the live queue can grant a new batch token.
@@ -4713,13 +4750,13 @@ private:
         auto &job = *paused_save_;
         if (job.base != document_ || job.revision != revision_ || job.store != recovery_) {
             clear_space();
-            return status("Document changed. Save again to review the current revision.", true);
+            return status(ui_text("Document changed. Save again to review the current revision."), true);
         }
         if (job.issue.protected_destination() && job.issue.publication != PublicationState::SyncPending)
             return choose_file(PickerMode::SpaceCopy);
         job.generation = ++generation_;
         if (space_after_.action == Transition::Batch && !tabs_.resume_space(job))
-            return status("Queue changed. Resume from Save All.", true);
+            return status(ui_text("Queue changed. Resume from Save All."), true);
         job.automatic = false;
         job.resuming = true;
         job.batch_error.clear();
@@ -4728,7 +4765,7 @@ private:
         clear_space();
         saving_ = true;
         cancel_autosave();
-        status("Checking destination and publication…");
+        status(ui_text("Checking destination and publication…"));
         io_.submit(std::move(retry));
     }
 
@@ -4763,12 +4800,12 @@ private:
             if (buffer_.text != intent->submitted.text || buffer_.metadata() != intent->submitted.metadata())
                 return status("Prepared revision differs. Use Save as to keep your edits.", true);
             const auto &target = intent->target;
-            return dialog_->present("Save this name independently?",
-                std::to_string(target.expected.st_nlink) + " hard links: " + display_path(target.path) +
-                "\nOnly this name changes. Others keep the disk contents.", "Split and save",
+            return dialog_->present(ui_text("Save this name independently?"),
+                std::to_string(target.expected.st_nlink) + ui_text(" hard links: ") + display_path(target.path) +
+                ui_text("\nOnly this name changes. Others keep the disk contents."), ui_text("Split and save"),
                 [this, after, base = document_, revision = revision_, generation = generation_]() {
                     if (document_ != base || revision_ != revision || generation_ != generation || saving_)
-                        return status("Document changed. Review again.", true);
+                        return status(ui_text("Document changed. Review again."), true);
                     save_to(base->unresolved->target.path, after, false, nullptr, false, nullptr, {}, {}, true);
                 });
         }
@@ -4802,7 +4839,7 @@ private:
         const bool alternate = after == Transition::Batch && copy && selection && space_after_.action == Transition::Batch;
         if (alternate) job->batch_index = paused_save_->batch_index;
         if (after == Transition::Batch && !(alternate ? tabs_.resume_space(*job) : tabs_.bind_save(*job)))
-            return status("Save request expired. Buffer kept.", true);
+            return status(ui_text("Save request expired. Buffer kept."), true);
         job->path = destination;
         job->buffer = submission ? *submission : buffer_;
         if (alternate) clear_space();
@@ -4816,7 +4853,7 @@ private:
         may_confirm_ = destination != document_->path;
         pending_ = {after, revision_};
         saving_ = true;
-        status(automatic ? "Autosaving…" : "Saving…");
+        status(automatic ? ui_text("Autosaving…") : ui_text("Saving…"));
         io_.submit(std::move(job));
     }
 
@@ -4839,7 +4876,7 @@ private:
         if (job->rescue) {
             if (pending.action == Transition::Batch) tabs_.save_result(*job);
             if (dirty()) schedule_recovery();
-            if (!job->batch_error.empty()) return status("Copy saved · " + job->batch_error + " · Retry queue", true);
+            if (!job->batch_error.empty()) return status(ui_text("Copy saved · ") + job->batch_error + ui_text(" · Retry queue"), true);
             if (job->result == StoreResult::Saved) return status("Independent copy saved. Original tab kept.");
             return status(job->error, true);
         }
@@ -4861,8 +4898,8 @@ private:
             if (!current(*job)) return status("Document changed. Save again.", true);
             awaiting_replace_ = true;
             status("Waiting for replacement confirmation");
-            dialog_->present("Replace the existing file?", "Saving here will replace the previous contents.",
-                             "Replace file", [this, job, pending]() {
+            dialog_->present(ui_text("Replace the existing file?"), ui_text("Saving here will replace the previous contents."),
+                             ui_text("Replace file"), [this, job, pending]() {
                 if (!current(*job)) return status("Document changed. Save again.", true);
                 pending_ = pending;
                 saving_ = true;
@@ -4901,7 +4938,7 @@ private:
                     return perform(pending.action);
                 }
                 if (!dirty() && job->batch_error.empty()) retire_session();
-                if (!job->batch_error.empty()) return status(job->batch_error + ". File saved; draft kept.", true);
+                if (!job->batch_error.empty()) return status(job->batch_error + ui_text(". File saved; draft kept."), true);
                 if (again && again->revision != job->revision && document_->dirty(again->buffer)) {
                     again->base = document_;
                     again->store = recovery_;
@@ -4914,8 +4951,8 @@ private:
                 }
                 if (pending.action != Transition::Idle && dirty()) return transition(pending.action);
                 schedule_autosave();
-                status(dirty() ? "Earlier revision saved. New edits are unsaved." : split ? "Independent copy saved. Other links unchanged." :
-                       recreated ? "File recreated" : job->automatic ? "Autosaved" : "Saved");
+                status(dirty() ? ui_text("Earlier revision saved. New edits are unsaved.") : split ? ui_text("Independent copy saved. Other links unchanged.") :
+                       recreated ? ui_text("File recreated") : job->automatic ? ui_text("Autosaved") : ui_text("Saved"));
             } else {
                 status(job->error, job->result != StoreResult::SyncedEarlier);
                 if (pending.action == Transition::Window || pending.action == Transition::Close)
@@ -4944,7 +4981,7 @@ private:
                     notice("File missing. Choose Recreate or save a copy.");
                 else if (job->path == document_->path) notice("Save conflict. Review changes (F7).");
                 else notice("Destination changed. Choose another name.", false);
-                status("Save conflict: " + job->error, true);
+                status(ui_text("Save conflict: ") + job->error, true);
                 if (job->resuming && job->path == document_->path && !document_->unresolved && is_visible()) compare();
                 else if (job->resuming && job->compare_source && is_visible()) compare_document(0, &*job->compare_source);
             } else status(job->error, true);
@@ -5215,25 +5252,25 @@ private:
     std::shared_ptr<Button> crlf_{std::make_shared<Button>("All to CRLF")};
     std::shared_ptr<Button> cr_{std::make_shared<Button>("All to CR")};
     std::shared_ptr<Button> new_{std::make_shared<Button>("New")};
-    std::shared_ptr<Button> open_{std::make_shared<Button>("Open")};
+    std::shared_ptr<Button> open_{std::make_shared<Button>(ui_text("Open"))};
     std::shared_ptr<Button> insert_{std::make_shared<Button>("Insert (Ctrl+I)")};
     std::shared_ptr<Button> recent_{std::make_shared<Button>("Recent (Ctrl+Shift+O)")};
-    std::shared_ptr<Button> workspaces_{WorkspacePanel::button("Workspaces…")};
+    std::shared_ptr<Button> workspaces_{WorkspacePanel::button(ui_text("Workspaces…"))};
     std::shared_ptr<RecentPanel> recents_{std::make_shared<RecentPanel>()};
-    std::shared_ptr<Button> reload_{std::make_shared<Button>("Reload")};
-    std::shared_ptr<Button> keep_{std::make_shared<Button>("Keep buffer")};
-    std::shared_ptr<Button> locate_{std::make_shared<Button>("Locate…")};
-    std::shared_ptr<Button> recreate_{std::make_shared<Button>("Recreate")};
-    std::shared_ptr<Button> compare_{std::make_shared<Button>("Review (F7)")};
+    std::shared_ptr<Button> reload_{std::make_shared<Button>(ui_text("Reload"))};
+    std::shared_ptr<Button> keep_{std::make_shared<Button>(ui_text("Keep buffer"))};
+    std::shared_ptr<Button> locate_{std::make_shared<Button>(ui_text("Locate…"))};
+    std::shared_ptr<Button> recreate_{std::make_shared<Button>(ui_text("Recreate"))};
+    std::shared_ptr<Button> compare_{std::make_shared<Button>(ui_text("Review (F7)"))};
     std::shared_ptr<Button> pair_{std::make_shared<Button>("Compare (Shift+F7)")};
     std::shared_ptr<Button> versions_{std::make_shared<Button>("Versions (F9)")};
     std::shared_ptr<ReviewPanel> review_{std::make_shared<ReviewPanel>()};
-    std::shared_ptr<Button> copy_{std::make_shared<Button>("Save copy")};
-    std::shared_ptr<Button> save_{std::make_shared<Button>("Save")};
-    std::shared_ptr<Button> save_as_{std::make_shared<Button>("Save as")};
+    std::shared_ptr<Button> copy_{std::make_shared<Button>(ui_text("Save copy"))};
+    std::shared_ptr<Button> save_{std::make_shared<Button>(ui_text("Save"))};
+    std::shared_ptr<Button> save_as_{std::make_shared<Button>(ui_text("Save as"))};
     std::shared_ptr<Button> move_{std::make_shared<Button>("Rename / Move…")};
     std::shared_ptr<Button> reveal_file_{std::make_shared<Button>("Show in folder")};
-    std::shared_ptr<Button> nano_{std::make_shared<Button>("Edit in nano")};
+    std::shared_ptr<Button> nano_{std::make_shared<Button>(ui_text("Edit in nano"))};
     struct NanoWatch {
         std::unique_ptr<FileJob> transfer;
         bool reading{};
@@ -5341,6 +5378,7 @@ private:
     std::vector<Position> positions_;
     size_t position_index_{};
     bool error_{false}, allow_close_{false};
+    bool recovery_status_{}, recovery_notice_{};
     TimerId recovery_timer_{0};
     TimerId autosave_timer_{};
     bool autosave_paused_{};
@@ -5865,7 +5903,7 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
         const bool publish = op == Operation::PublishRescue;
         panel.busy = true;
         panel.attempted |= publish;
-        panel.message = publish ? "Publishing independent copies…" : "Checking names and free space…";
+        panel.message = publish ? ui_text("Publishing independent copies…") : ui_text("Checking names and free space…");
         panel.set_enabled(false);
         panel.update();
         auto job = std::make_unique<FileJob>(op, 0, 0);
@@ -5946,10 +5984,10 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
                     else if (e.included && !e.record.saved && !e.record.skipped) ++remaining;
                 }
                 panel.message = !job->error.empty() ? job->error : panel.plan->ready_to_copy ?
-                    (panel.plan->rescue_only ? "Review names · Rescue journal in destination · Ctrl+Alt+R to reopen" :
-                     "Review targets · Edit selected name below · Originals stay open") :
-                    std::to_string(copies) + " copies saved · " + std::to_string(remaining) + " pending" +
-                    (remaining ? " · Check plan to retry" : " · Originals unchanged");
+                    (panel.plan->rescue_only ? ui_text("Review names · Rescue journal in destination · Ctrl+Alt+R to reopen") :
+                     ui_text("Review targets · Edit selected name below · Originals stay open")) :
+                    std::to_string(copies) + ui_text(" copies saved · ") + std::to_string(remaining) + ui_text(" pending") +
+                    (remaining ? ui_text(" · Check plan to retry") : ui_text(" · Originals unchanged"));
                 panel.refresh();
                 continue;
             }
@@ -5958,7 +5996,7 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
                 progress_error_ = job->batch_error;
                 batch_ = progress_error_.empty() || stopping_ ? Batch::Ready : Batch::Manifest;
                 if (batch_ == Batch::Manifest) window_.editor->show_manifest(job->issue);
-                if (!progress_error_.empty()) window_.editor->status(progress_error_ + " · Retry queue", true);
+                if (!progress_error_.empty()) window_.editor->status(progress_error_ + ui_text(" · Retry queue"), true);
                 save_controls();
                 continue;
             }
@@ -5999,7 +6037,7 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
                 } else if (!job->batch_error.empty() && window_.editor) window_.editor->status(job->batch_error, true);
                 if (job->op == Operation::EndBatch && job->batch == plan_ && batch_ == Batch::Ending) {
                     if (plan_->committed || plan_->failed) {
-                        if (progress_error_.empty()) progress_error_ = "Previous batch still needs recovery";
+                        if (progress_error_.empty()) progress_error_ = ui_text("Previous batch still needs recovery");
                         stopping_ = true;
                     }
                     plan_.reset();
@@ -6156,7 +6194,7 @@ void EditorTabs::finish_profile(std::unique_ptr<FileJob> job) {
             if (!job->error.empty()) {
                 // The rename committed. Retry only durability, never the open.
                 job->op = Operation::RefreshRecent;
-                editor->status(job->error + " F10: review pending change.", true);
+                editor->status(job->error + ui_text(" F10: review pending change."), true);
                 queue.jobs.push_front(std::move(job));
             }
             finish_repair(false);
@@ -6183,7 +6221,7 @@ void EditorTabs::finish_profile(std::unique_ptr<FileJob> job) {
             if (startup_) scan(); // Recovery leases are independent of the workspace manifest.
             startup_ = false;
         }
-        if (editor) editor->status(job->error + " F10: review pending change.", true);
+        if (editor) editor->status(job->error + ui_text(" F10: review pending change."), true);
         queue.jobs.push_front(std::move(job));
     } else if (&queue == &session_queue_) {
         if (job->discard_profile) {
@@ -6199,7 +6237,7 @@ void EditorTabs::finish_profile(std::unique_ptr<FileJob> job) {
                 retry->profile_job = true;
                 retry->error = job->recovery_error;
                 queue.jobs.push_front(std::move(retry));
-                if (editor) editor->status(job->recovery_error + " F10: retry.", true);
+                if (editor) editor->status(job->recovery_error + ui_text(" F10: retry."), true);
             }
             arrivals_.push_back(std::move(job));
         } else if (job->op == Operation::ClearSession) {
@@ -6264,10 +6302,10 @@ void EditorTabs::review_profile(bool closing) {
             advance_profile(*queue);
         };
         bool keep = job.session || job.op == Operation::RecoverProfile || job.op == Operation::LoadPreferences;
-        editor->dialog_->present("Pending account change", job.error + (keep ?
-            "\nStop retries to leave recovery files on disk." :
-            "\nDiscard stops retries. Already published data may remain on disk."),
-            "Retry", [resolve]() { resolve(false); }, keep ? "Stop retries" : "Discard", [resolve]() { resolve(true); });
+        editor->dialog_->present(ui_text("Pending account change"), job.error + (keep ?
+            ui_text("\nStop retries to leave recovery files on disk.") :
+            ui_text("\nDiscard stops retries. Already published data may remain on disk.")),
+            ui_text("Retry"), [resolve]() { resolve(false); }, keep ? ui_text("Stop retries") : ui_text("Discard"), [resolve]() { resolve(true); });
         return;
     }
     editor->status("No pending profile errors.");
@@ -6346,7 +6384,7 @@ bool EditorTabs::shortcut(XKeyEvent key) {
     else if (sym == XK_s && (key.state & Mod1Mask) && !(key.state & ShiftMask)) save_all();
     else if (sym == XK_r && (key.state & Mod1Mask) && !(key.state & ShiftMask)) {
         if (batch_ != Batch::Idle || blocked() || restoring_ || (rescue_picker_ && rescue_picker_->is_visible())) return true;
-        rescue_picker_ = std::make_shared<FilePicker>("Open interrupted rescue folder", false, "", &window_);
+        rescue_picker_ = std::make_shared<FilePicker>(ui_text("Open interrupted rescue folder"), false, "", &window_);
         rescue_picker_->choose_directory().connect([this](const std::string &path, file_version_t parent) {
             auto job = std::make_unique<FileJob>(Operation::LoadBatch, 0, 0);
             job->batch = std::make_shared<SaveBatch>();
@@ -6593,7 +6631,7 @@ void EditorTabs::track_nano(pid_t pid, unsigned long owner) {
                 if (tab->id_ != it->second || !tab->nano_watch_ || tab->nano_watch_->launcher != it->first) continue;
                 tab->nano_watch_->launcher = 0;
                 if (result > 0 && WIFEXITED(code) && WEXITSTATUS(code))
-                    tab->finish_nano("Cannot launch nano. Check the file and terminal.");
+                    tab->finish_nano(ui_text("Cannot launch nano. Check the file and terminal."));
                 break;
             }
             it = launchers_.erase(it);
@@ -6723,7 +6761,7 @@ void EditorTabs::arrange(Rect bounds) {
     const bool compact = width() < ui_px(830);
     const int action = ui_px(batch_ == Batch::Idle ? (compact ? 76 : 178) : 96);
     const int disk_width = ui_px(compact ? 64 : 120);
-    if (batch_ == Batch::Idle) save_all_->set_text(compact ? "Save All" : "Save All (Ctrl+Alt+S)");
+    if (batch_ == Batch::Idle) save_all_->set_text(compact ? ui_text("Save All") : ui_text("Save All (Ctrl+Alt+S)"));
     disk_button_->set_text(compact ? "Disk…" : "Disk (Ctrl+F7)");
     disk_button_->set_visible(batch_ == Batch::Idle);
     const int extra = ui_px(58) + gap;
@@ -7810,7 +7848,7 @@ void EditorTabs::advance_restore() {
     relocating_ = false;
     if (!placeholder_) checkpoint();
     if (!session_queue_.jobs.empty() && !session_queue_.jobs.front()->error.empty())
-        window_.editor->status(session_queue_.jobs.front()->error + " F10: retry.", true);
+        window_.editor->status(session_queue_.jobs.front()->error + ui_text(" F10: retry."), true);
     if (std::exchange(missing_views_, false)) {
         repair_paths();
         if (repairing()) return;
@@ -7825,9 +7863,9 @@ void EditorTabs::save_controls() {
     skip_->set_visible(batch_ == Batch::Paused);
     rescue_->set_visible(batch_ == Batch::Paused && plan_);
     stop_->set_visible(batch_ != Batch::Idle && !stopping_);
-    save_all_->set_text(batch_ == Batch::Idle ? "Save All (Ctrl+Alt+S)" : stopping_ ? "Stopping…" :
-                        batch_ == Batch::Manifest ? "Retry queue" :
-                        batch_ == Batch::Preparing ? "Preparing…" : batch_ == Batch::Paused ? "Resume" : "Saving…");
+    save_all_->set_text(batch_ == Batch::Idle ? ui_text("Save All (Ctrl+Alt+S)") : stopping_ ? ui_text("Stopping…") :
+                        batch_ == Batch::Manifest ? ui_text("Retry queue") :
+                        batch_ == Batch::Preparing ? ui_text("Preparing…") : batch_ == Batch::Paused ? ui_text("Resume") : ui_text("Saving…"));
     arrange(bounds());
     update();
 }
@@ -7888,7 +7926,7 @@ void EditorTabs::propose_saves(bool first) {
             continue;
         }
         auto cost = SaveBatch::recovery_cost(*tab->document_, tab->buffer_);
-        auto label = tab->document_->path.empty() ? "Untitled #" + std::to_string(it->owner) : display_path(tab->document_->path);
+        auto label = tab->document_->path.empty() ? ui_text("Untitled #") + std::to_string(it->owner) : display_path(tab->document_->path);
         rows.push_back({"r" + std::to_string(it->revision) + " · " + label, cost, space.take(cost)});
         ++it;
     }
@@ -8025,8 +8063,8 @@ void EditorTabs::cancel_batch(bool compare) {
         for (auto &entry : batch_review_->plan->entries) if (entry.store) offered_.push_back(entry.store);
         batch_review_->plan.reset();
         window_.editor->focus_editor();
-        window_.editor->status(rescue_picker_ && batch_review_->rescuing ? "Rescue kept. Ctrl+Alt+R to reopen." :
-                               "Interrupted save kept for the next launch.");
+        window_.editor->status(rescue_picker_ && batch_review_->rescuing ? ui_text("Rescue kept. Ctrl+Alt+R to reopen.") :
+                               ui_text("Interrupted save kept for the next launch."));
         return retry_dispatch();
     }
     if (batch_review_->attempted) {
@@ -8095,7 +8133,7 @@ void EditorTabs::apply_batch() {
             if (entry.choice == SaveBatch::Choice::Review && entry.state == SaveBatch::State::Changed &&
                 !tab.document_->path.empty() && !tab.document_->unresolved)
                 batch_conflicts_.push_back(tab.id_);
-            tab.status(tab.document_->path.empty() ? "Recovered copy. Save as a new file." : "Recovered draft. F7: compare, or save a copy.", true);
+            tab.status(tab.document_->path.empty() ? ui_text("Recovered copy. Save as a new file.") : ui_text("Recovered draft. F7: compare, or save a copy."), true);
             continue;
         }
         participants_.push_back(tab.id_);
@@ -8269,11 +8307,11 @@ void EditorTabs::finish_saves(bool closing) {
             if (tabs_[i]->id_ == original_) target = i;
     }
     if (!closing && target != active_) activate(target, false);
-    auto summary = std::string(stopping_ ? "Stopped: " : collection_saves_ ? "Save selected: " : "Save All: ") + save_results_.summary();
-    if (unsaved) summary += ", " + std::to_string(unsaved) + " still unsaved";
+    auto summary = std::string(stopping_ ? ui_text("Stopped: ") : collection_saves_ ? ui_text("Save selected: ") : ui_text("Save All: ")) + save_results_.summary();
+    if (unsaved) summary += ", " + std::to_string(unsaved) + ui_text(" still unsaved");
     auto pending = saves_.size() + waiting_.size();
-    if (pending) summary += ", " + std::to_string(pending) + " pending";
-    if (!progress_error_.empty()) summary = std::exchange(progress_error_, {}) + ". Drafts kept. " + summary;
+    if (pending) summary += ", " + std::to_string(pending) + ui_text(" pending");
+    if (!progress_error_.empty()) summary = std::exchange(progress_error_, {}) + ui_text(". Drafts kept. ") + summary;
     window_.editor->go_error_.clear();
     window_.editor->status(summary, save_results_.skipped || unsaved || pending);
     saves_.clear();
@@ -8588,17 +8626,17 @@ void EditorTabs::dispatch() {
                 continue;
             }
             if (job->confirm || unavailable || (existing != tabs_.end() && job->snapshot && !job->reviewed)) {
-                const char *reason = "Older session — file identity unknown";
+                const char *reason = ui_text("Older session — file identity unknown");
                 switch (job->inspection.change) {
-                case DiskChange::Folder: reason = "Parent folder replaced"; break;
-                case DiskChange::Replaced: reason = "Document replaced"; break;
-                case DiskChange::Contents: reason = "Document edited outside SzpontEdit"; break;
-                case DiskChange::Metadata: reason = "Document permissions or ownership changed"; break;
+                case DiskChange::Folder: reason = ui_text("Parent folder replaced"); break;
+                case DiskChange::Replaced: reason = ui_text("Document replaced"); break;
+                case DiskChange::Contents: reason = ui_text("Document edited outside SzpontEdit"); break;
+                case DiskChange::Metadata: reason = ui_text("Document permissions or ownership changed"); break;
                 default: break;
                 }
-                if (unavailable) reason = "Cannot restore document";
-                else if (job->reviewed) reason = "File or folder changed again";
-                else if (existing != tabs_.end()) reason = "Document already open";
+                if (unavailable) reason = ui_text("Cannot restore document");
+                else if (job->reviewed) reason = ui_text("File or folder changed again");
+                else if (existing != tabs_.end()) reason = ui_text("Document already open");
                 auto pending = std::shared_ptr<FileJob>(std::move(job));
                 std::function<void()> copy;
                 if (pending->snapshot) {
@@ -8614,12 +8652,12 @@ void EditorTabs::dispatch() {
                     };
                 }
                 auto message = pending->path + "\n" + (unavailable ? pending->error :
-                    existing != tabs_.end() ? "Keep the open tab?" : "Open the current disk version?");
+                    existing != tabs_.end() ? ui_text("Keep the open tab?") : ui_text("Open the current disk version?"));
                 const bool interrupted = pending->snapshot && pending->snapshot->document.unresolved;
-                if (interrupted) message += "\nInterrupted save: " + pending->snapshot->document.unresolved->target.path;
-                message += "\nCancel skips this tab and keeps recovery data.";
+                if (interrupted) message += ui_text("\nInterrupted save: ") + pending->snapshot->document.unresolved->target.path;
+                message += ui_text("\nCancel skips this tab and keeps recovery data.");
                 window_.editor->dialog_->present(reason, message,
-                    unavailable ? "Retry" : existing != tabs_.end() ? "Keep tab" : "Open current",
+                    unavailable ? ui_text("Retry") : existing != tabs_.end() ? ui_text("Keep tab") : ui_text("Open current"),
                     [this, pending, unavailable]() {
                         advance_ = false;
                         pending->confirm = false;
@@ -8629,7 +8667,7 @@ void EditorTabs::dispatch() {
                         else pending->reviewed = std::make_unique<Document>(std::move(pending->document));
                         pending->document = {};
                         io_.submit(std::make_unique<FileJob>(std::move(*pending)));
-                    }, interrupted ? "Recover save" : "Restore copy", std::move(copy));
+                    }, interrupted ? ui_text("Recover save") : ui_text("Restore copy"), std::move(copy));
                 continue;
             }
             skipped_views_.pop_back();

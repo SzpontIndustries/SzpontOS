@@ -410,33 +410,32 @@ StoreResult sync_document(const Directory &dir, std::string &error, SaveIssue &i
         return StoreResult::Saved;
     }
     else issue.cause = EAGAIN;
-    error = "File replaced; folder sync failed. Save again to retry.";
+    error = ui_text("File replaced; folder sync failed. Save again to retry.");
     return StoreResult::SyncPending;
 }
 
 bool report_save_error(int cause, const char *operation, std::string &error) {
-    error = operation;
+    error = tr(operation);
     switch (cause) {
     case quota_error:
-        error += ": disk quota exceeded. Free space or save on another volume.";
+        error += ui_text(": disk quota exceeded. Free space or save on another volume.");
         break;
     case ENOSPC:
-        error += ": no space left. Free up space or use Save as elsewhere.";
+        error += ui_text(": no space left. Free up space or use Save as elsewhere.");
         break;
     case EROFS:
-        error += ": read-only filesystem. Use Save as on a writable disk.";
+        error += ui_text(": read-only filesystem. Use Save as on a writable disk.");
         break;
     case EACCES:
     case EPERM:
-        error += ": permission denied. The original was kept. Use Save as elsewhere.";
+        error += ui_text(": permission denied. The original was kept. Use Save as elsewhere.");
         break;
     case EIO:
-        error += ": I/O error. The original was kept. Use Save as on another disk.";
+        error += ui_text(": I/O error. The original was kept. Use Save as on another disk.");
         break;
     default:
-        error += ". The original was kept. Save again or use Save as.";
+        error += ui_text(". The original was kept. Save again or use Save as.");
     }
-    error = std::string(tr(error));
     return false;
 }
 
@@ -474,13 +473,13 @@ StoreResult reconcile(const Directory &dir, const Publication &attempt, std::str
                entry.before == attempt.contents;
     };
     if (stage.state == FileResult::Missing && matches(disk)) {
-        error = "File published after an error. Save again to sync the folder.";
+        error = ui_text("File published after an error. Save again to sync the folder.");
         return StoreResult::SyncPending;
     }
     if (!matches(stage)) return StoreResult::InspectPending;
     if (attempt.guarded_parent && (!same_folder_metadata(dir.path, *attempt.guarded_parent) ||
         (attempt.splits_link() && access(target.path.c_str(), W_OK)) || access(dir.path.c_str(), W_OK | X_OK))) {
-        error = "Folder changed or write access denied. Retry Save or save a copy.";
+        error = ui_text("Folder changed or write access denied. Retry Save or save a copy.");
         return StoreResult::InspectPending;
     }
     const bool original = disk.state == target.state && (disk.state == FileResult::Missing ||
@@ -489,22 +488,23 @@ StoreResult reconcile(const Directory &dir, const Publication &attempt, std::str
          disk.before == target.before));
     if (!original) {
         if (changed) *changed = true;
-        error = "Destination changed during publication. Review it or save a copy.";
+        error = ui_text("Destination changed during publication. Review it or save a copy.");
         return StoreResult::InspectPending;
     }
-    error = "Prepared version intact. Retry Save or use Save as for a copy.";
+    error = ui_text("Prepared version intact. Retry Save or use Save as for a copy.");
     return StoreResult::NotPublished;
 }
 
 std::string profile_error(const char *name, RecoveryState state, int cause) {
-    std::string message(name);
-    message += state == RecoveryState::Conflict ? ": changed elsewhere" :
-               state == RecoveryState::InspectPending ? ": publication uncertain" :
-               state == RecoveryState::SyncPending ? ": folder sync pending" : ": not saved";
-    if (cause == ENOSPC) message += " (ENOSPC: disk full)";
-    if (cause == quota_error) message += " (EDQUOT: quota exceeded)";
-    if (cause == EACCES || cause == EPERM) message += " (EACCES: permission denied)";
-    if (cause == EIO) message += " (EIO: I/O error)";
+    std::string message(tr(name));
+    message += state == RecoveryState::Conflict ? ui_text(": changed elsewhere") :
+               state == RecoveryState::InspectPending ? ui_text(": publication uncertain") :
+               state == RecoveryState::SyncPending ? ui_text(": folder sync pending") : ui_text(": not saved");
+    if (cause == ENOSPC) message += ui_text(" (ENOSPC: disk full)");
+    if (cause == quota_error) message += ui_text(" (EDQUOT: quota exceeded)");
+    if (cause == EACCES || cause == EPERM) message += ui_text(" (EACCES: permission denied)");
+    if (cause == EIO) message += ui_text(" (EIO: I/O error)");
+    if (cause == EROFS) message += ui_text(" (EROFS: read-only volume)");
     return message;
 }
 
@@ -541,12 +541,12 @@ StoreResult prepare_file(const Directory &dir, const Destination &target, const 
     if (fd < 0) {
         const int cause = errno;
         if (!dir.valid()) {
-            error = "Folder changed. Use Save as to choose a new location.";
+            error = ui_text("Folder changed. Use Save as to choose a new location.");
             return StoreResult::Conflict;
         }
         if (cause == EACCES || cause == EPERM) {
             if (issue) issue->cause = cause;
-            error = "No write permission in this folder. Use Save as in another folder.";
+            error = ui_text("No write permission in this folder. Use Save as in another folder.");
             std::printf("[SzpontEdit] Save rejected: temporary file permission denied\n");
         } else {
             failure(cause, "File creation failed");
@@ -572,7 +572,7 @@ StoreResult prepare_file(const Directory &dir, const Destination &target, const 
         if (fstat(fd, &written) != 0) return failure(errno, "File check failed");
         if (!exists || same_ownership(written, expected)) return true;
         if (issue) issue->cause = EACCES;
-        error = "Saving would change file ownership. Use Save as to keep your edits.";
+        error = ui_text("Saving would change file ownership. Use Save as to keep your edits.");
         std::printf("[SzpontEdit] Save rejected: temporary file ownership mismatch\n");
         return false;
     };
@@ -605,7 +605,7 @@ StoreResult prepare_file(const Directory &dir, const Destination &target, const 
         } else offset += static_cast<size_t>(n);
     }
     if (ok && exists && (written.st_mode & 07777) != permissions) {
-        error = "Temporary file permissions did not match. The original was kept. Save again to retry.";
+        error = ui_text("Temporary file permissions did not match. The original was kept. Save again to retry.");
         std::printf("[SzpontEdit] Save rejected: temporary file permissions mismatch\n");
         ok = false;
     }
@@ -617,11 +617,11 @@ StoreResult prepare_file(const Directory &dir, const Destination &target, const 
             // Diagnose only after rejection; this lookup never authorizes a rename.
             Destination now(path);
             auto reason = classify(now, target.before, exists ? &expected : nullptr);
-            if (!same_generation(now.parent, target.parent)) error = "Destination folder changed or unavailable.";
+            if (!same_generation(now.parent, target.parent)) error = ui_text("Destination folder changed or unavailable.");
             else if (exists && now.state == FileResult::Ok && !same_generation(now.version, target.version))
                 report_conflict(Conflict::Replaced, Phase::Destination, error);
             else if (!report_conflict(reason, Phase::Destination, error))
-                error = "File changed. Use Save as (Ctrl+Shift+S) to keep your edits.";
+                error = ui_text("File changed. Use Save as (Ctrl+Shift+S) to keep your edits.");
             return StoreResult::Conflict;
         }
         return StoreResult::Rejected;
@@ -988,14 +988,14 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
     if (text.size() > SzpontUI::max_text_bytes || !SzpontUI::Utf8::valid(text) ||
         text.find('\r') != text.npos || endings.find_first_not_of("LWC") != endings.npos ||
         endings.size() != size_t(std::count(text.begin(), text.end(), '\n'))) {
-        error = "Invalid text or line ending map.";
+        error = ui_text("Invalid text or line ending map.");
         return false;
     }
     bytes.clear();
     bytes.reserve(text.size() + 3);
     if (!continuation && encoding == Encoding::Utf8Bom) bytes += "\xef\xbb\xbf";
     if (!continuation && encoding == Encoding::Utf8 && text.compare(0, 3, "\xef\xbb\xbf") == 0) {
-        error = "Leading U+FEFF requires an encoding with BOM.";
+        error = ui_text("Leading U+FEFF requires an encoding with BOM.");
         return false;
     }
     size_t line = 0;
@@ -1030,7 +1030,8 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
                 if (!byte) {
                     if (unrepresentable) *unrepresentable = true;
                     char message[96];
-                    std::snprintf(message, sizeof(message), "%s cannot encode U+%04X.", encoding_name(encoding), c);
+                    std::snprintf(message, sizeof(message), polish() ? "%s nie obsługuje znaku U+%04X." :
+                                  "%s cannot encode U+%04X.", encoding_name(encoding), c);
                     error = message;
                     bytes.clear();
                     return false;
@@ -1039,7 +1040,7 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
                 continue;
             }
             if (!Utf16::text_scalar(c)) {
-                error = "Unsupported control character in UTF-16 text.";
+                error = ui_text("Unsupported control character in UTF-16 text.");
                 return false;
             }
             if (c < 0x10000) unit(c);
@@ -1052,7 +1053,7 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
         }
     }
     if (bytes.size() > SzpontUI::max_text_bytes) {
-        error = "File exceeds 2 MiB with this encoding and line ending format.";
+        error = ui_text("File exceeds 2 MiB with this encoding and line ending format.");
         return false;
     }
     return true;
@@ -1112,7 +1113,7 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
         if (fsync(dir.fd)) {
             issue.phase = SavePhase::PrepareSync;
             issue.cause = errno;
-            error = profile_error("Prepared file", RecoveryState::SyncPending, errno) + ". Retry Save or save a copy.";
+            error = profile_error("Prepared file", RecoveryState::SyncPending, errno) + ui_text(". Retry Save or save a copy.");
             return StoreResult::InspectPending;
         }
         if (!attempt->archived) {
@@ -1126,7 +1127,7 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
             if (!attempt->archive) attempt->archive.emplace();
             if (!RecoveryStore::stage_version(target, next, attempt->previous, *attempt->archive)) {
                 issue.account(SavePhase::Archive, errno, std::max(target.before.size(), attempt->archive->bytes.size()));
-                error = profile_error("Versions", attempt->archive->state, issue.cause) + ". Retry Save or save a copy.";
+                error = profile_error("Versions", attempt->archive->state, issue.cause) + ui_text(". Retry Save or save a copy.");
                 return StoreResult::InspectPending;
             }
             attempt->archive.reset();
@@ -1143,7 +1144,7 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
                 return StoreResult::InspectPending;
             }
             dir.publish(attempt->temporary, nullptr, attempt->staged);
-            error = "Document changed during save. Choose the destination again.";
+            error = ui_text("Document changed during save. Choose the destination again.");
             return StoreResult::Conflict;
         }
         if (access(dir.path.c_str(), W_OK | X_OK) ||
@@ -1160,7 +1161,7 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
         if (state == StoreResult::InspectPending) issue.publication = PublicationState::Uncertain;
         if (!renamed && state != StoreResult::SyncPending) issue.cause = cause;
         if (!renamed && state == StoreResult::NotPublished)
-            error = profile_error("Prepared file", RecoveryState::Unpublished, cause) + ". Retry Save or save a copy.";
+            error = profile_error("Prepared file", RecoveryState::Unpublished, cause) + ui_text(". Retry Save or save a copy.");
     }
     if (state != StoreResult::SyncPending || !attempt->archived) return StoreResult::InspectPending;
     // A missing stage and the exact successor at the destination require only
@@ -1184,7 +1185,7 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
     doc.recovered = doc.sync_pending = doc.publication_barrier = false;
     doc.unresolved.reset();
     if (doc.dirty(live)) {
-        error = "Earlier revision synced. Save again to write newer edits.";
+        error = ui_text("Earlier revision synced. Save again to write newer edits.");
         return StoreResult::SyncedEarlier;
     }
     error.clear();
@@ -1209,7 +1210,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     const bool sync_only_retry = job.resuming && issue.publication == PublicationState::SyncPending;
     issue = {0, SavePhase::Stage, folder(target.path), target.parent};
     if (preview) {
-        error = "Read-only preview. Export a selection to a new file.";
+        error = ui_text("Read-only preview. Export a selection to a new file.");
         return StoreResult::Rejected;
     }
     Directory dir(folder(target.path));
@@ -1217,18 +1218,18 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         (job.batch && job.batch->entries.at(job.batch_index).choice != SaveBatch::Choice::Recreate) ||
         path != target.path || target.state != FileResult::Missing || !same_generation(parent, target.parent) ||
         inspect().change != DiskChange::Deleted || access(dir.path.c_str(), W_OK | X_OK))) {
-        error = "Name no longer free, folder changed or access denied. Buffer kept.";
+        error = ui_text("Name no longer free, folder changed or access denied. Buffer kept.");
         return StoreResult::Conflict;
     }
     if (split_link && (rescue || unresolved || !can_split(target) ||
         !same_version(parent, dir.id) || !same_version(parent, target.parent) ||
         (job.batch && job.batch->entries.at(job.batch_index).choice != SaveBatch::Choice::Split))) {
-        error = "File, links, folder or write access changed. Review again (F7).";
+        error = ui_text("File, links, folder or write access changed. Review again (F7).");
         return StoreResult::Conflict;
     }
     if (unresolved && !rescue) {
         if (target.path != unresolved->target.path) {
-            error = "Finish the pending save or choose a new filename for a copy.";
+            error = ui_text("Finish the pending save or choose a new filename for a copy.");
             return StoreResult::Rejected;
         }
         const bool barrier_only = job.batch && unresolved->guarded_parent &&
@@ -1237,7 +1238,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         if (!job.batch && recovered && unresolved->splits_link() && !publication_barrier && !sync_only_retry &&
             (!job.confirm_prepared_split || job.superseded() || buffer.text != unresolved->submitted.text ||
              buffer.metadata() != unresolved->submitted.metadata())) {
-            error = "Prepared split requires a fresh confirmation of the same draft. Save a copy if edited.";
+            error = ui_text("Prepared split requires a fresh confirmation of the same draft. Save a copy if edited.");
             return StoreResult::Conflict;
         }
         return finish_publication(*this, dir, std::make_shared<Publication>(*unresolved), buffer, store, error, job,
@@ -1249,19 +1250,19 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         return unsupported ? StoreResult::Unrepresentable : StoreResult::Rejected;
     issue.needed = text.size();
     if (job.superseded() || (job.approved_bytes && *job.approved_bytes != text.size())) {
-        error = "Document changed. Choose the destination again.";
+        error = ui_text("Document changed. Choose the destination again.");
         return StoreResult::Conflict;
     }
     if (target.state == FileResult::Unavailable && target.read_error) {
         issue.cause = target.read_error;
         if (issue.protected_destination()) {
-            error = "Cannot inspect destination. Save a copy with a new name.";
+            error = ui_text("Cannot inspect destination. Save a copy with a new name.");
             return StoreResult::Rejected;
         }
     }
     if (!dir.valid() || !same_generation(dir.id, target.parent) ||
         (target.path == path && !same_generation(parent, dir.id))) {
-        error = "Folder changed or unavailable. Use Save as to choose a new location.";
+        error = ui_text("Folder changed or unavailable. Use Save as to choose a new location.");
         return StoreResult::Conflict;
     }
     if (target.path == path && !recreate) {
@@ -1272,20 +1273,20 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         if (report_conflict(conflict, Phase::OpenDocument, error))
             return conflict == Conflict::MultipleLinks ? StoreResult::MultipleLinks : StoreResult::Conflict;
         if (!same_version(target.version, version)) {
-            error = "The file changed since you opened it. Save as a new file to keep your edits.";
+            error = ui_text("The file changed since you opened it. Save as a new file to keep your edits.");
             return StoreResult::Conflict;
         }
         if (sync_only) {
             auto result = sync_document(dir, error, issue);
             if (inspect().change != DiskChange::Unchanged) {
-                error = "File changed during folder sync. Review before saving.";
+                error = ui_text("File changed during folder sync. Review before saving.");
                 return StoreResult::Conflict;
             }
             sync_pending = result == StoreResult::SyncPending;
             if (sync_pending) return result;
             publication_barrier = false;
             if (text != saved) {
-                error = "Earlier revision synced. Save again to write newer edits.";
+                error = ui_text("Earlier revision synced. Save again to write newer edits.");
                 return StoreResult::SyncedEarlier;
             }
             baseline = buffer;
@@ -1300,7 +1301,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     if (result != StoreResult::NotPublished) return result;
     if (job.superseded()) {
         dir.publish(attempt->temporary, nullptr, attempt->staged);
-        error = "Document changed during save. Choose the destination again.";
+        error = ui_text("Document changed during save. Choose the destination again.");
         return StoreResult::Conflict;
     }
     if (split_link || recreate) attempt->guarded_parent = parent_info.identity;
@@ -1314,7 +1315,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         // It can only create a new name and never consumes the pending save.
         if (job.superseded() || (job.selection && job.selection->conflict())) {
             dir.publish(attempt->temporary, nullptr, attempt->staged);
-            error = "Document or destination changed. Choose another name.";
+            error = ui_text("Document or destination changed. Choose another name.");
             return StoreResult::Conflict;
         }
         job.copy_intent = attempt;
@@ -1322,7 +1323,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         issue.needed = 0;
         if (target.state != FileResult::Missing || !dir.publish(attempt->temporary, target.path.c_str(), attempt->staged)) {
             issue.cause = errno;
-            error = "Copy not confirmed. Check the destination or choose another name.";
+            error = ui_text("Copy not confirmed. Check the destination or choose another name.");
             return StoreResult::Rejected;
         }
         auto synced = sync_document(dir, error, issue);
@@ -1402,7 +1403,24 @@ unsigned long checksum(const RecoveryHeader &header, const Document &doc, const 
 }
 
 bool recovery_error(std::string &error, const char *operation, int cause = errno) {
-    error = std::string("Recovery ") + operation + " failed: " + std::strerror(cause);
+    if (!cause) cause = EIO;
+    if (polish()) {
+        error = "Odzyskiwanie — ";
+        error += tr(operation);
+        error += ": ";
+        switch (cause) {
+        case ENOSPC: error += "brak miejsca na dysku"; break;
+        case quota_error: error += "przekroczono limit miejsca"; break;
+        case EACCES: case EPERM: error += "brak uprawnień"; break;
+        case EROFS: error += "dysk tylko do odczytu"; break;
+        case ENOENT: error += "brak pliku lub katalogu"; break;
+        case EAGAIN: case EBUSY: error += "dane zajęte lub zmienione, spróbuj ponownie"; break;
+        case EINVAL: error += "nieprawidłowe dane"; break;
+        case EFBIG: case EOVERFLOW: error += "przekroczono limit rozmiaru"; break;
+        case EIO: error += "błąd wejścia/wyjścia"; break;
+        default: error += "błąd systemu " + std::to_string(cause);
+        }
+    } else error = std::string("Recovery ") + operation + " failed: " + std::strerror(cause);
     errno = cause;
     return false;
 }
@@ -1623,7 +1641,7 @@ bool RecoveryStore::prepare(std::string &error) {
     if (!same_generation(folder, directory_->id) || (fd_ >= 0 &&
         (!same_version(locked, lease_) || !private_file(fd_)))) {
         state_ = RecoveryState::Conflict;
-        error = "Recovery folder or session changed. Use Save as to keep your edits.";
+        error = ui_text("Recovery folder or session changed. Use Save as to keep your edits.");
         return false;
     }
     if (!directory_->private_folder())
@@ -3434,7 +3452,7 @@ bool RecoveryStore::stage_nano(FileJob &job) {
     if (fd_ >= 0 || !job.base || job.base->preview || job.base->unresolved || job.base->sync_pending ||
         (!job.base->path.empty() && job.base->inspect().change != DiskChange::Unchanged) ||
         job.buffer.text.find('\0') != job.buffer.text.npos || !job.buffer.valid_edit(error)) {
-        if (error.empty()) error = "Document changed or cannot be represented in nano.";
+        if (error.empty()) error = ui_text("Document changed or cannot be represented in nano.");
         return false;
     }
     // A nano claim decodes the companion over its launch snapshot. Keep
@@ -3512,7 +3530,7 @@ bool RecoveryStore::read_nano(Buffer &buffer, size_t &line, size_t &column, std:
         !same_generation(parent, directory_->id) || st.st_uid != geteuid() || (st.st_mode & 077) || st.st_nlink != 1 ||
         version.inode != h.file.inode || ((!h.boot || !boot_token() || h.boot == boot_token()) &&
                                          !same_generation(version, h.file))) {
-        error = "Cannot verify nano result. Recovery files kept: " + file_ + ".txt";
+        error = ui_text("Cannot verify nano result. Recovery files kept: ") + file_ + ".txt";
         return false;
     }
     nano_file_ = version;
@@ -3523,7 +3541,7 @@ bool RecoveryStore::read_nano(Buffer &buffer, size_t &line, size_t &column, std:
         if (load_file(file_ + ".txt.save", data, st, emergency_, parent) != FileResult::Ok ||
             !same_version(rescue, emergency_) || !same_generation(parent, directory_->id) ||
             st.st_uid != geteuid() || (st.st_mode & 077) || st.st_nlink != 1) {
-            error = "Unverified nano emergency file kept: " + file_ + ".txt.save";
+            error = ui_text("Unverified nano emergency file kept: ") + file_ + ".txt.save";
             return false;
         }
     }
@@ -3533,13 +3551,13 @@ bool RecoveryStore::read_nano(Buffer &buffer, size_t &line, size_t &column, std:
         if (!data.empty() && data.back() == '\r') data.pop_back();
     }
     if (!nano_text(buffer, data)) {
-        error = "Invalid or unsupported nano text. Recovery kept: " + file_ + ".txt";
+        error = ui_text("Invalid or unsupported nano text. Recovery kept: ") + file_ + ".txt";
         return false;
     }
     line = h.line;
     column = h.column;
     if (nano_current()) return true;
-    error = "nano file changed while reading. Recovery kept: " + file_ + ".txt";
+    error = ui_text("nano file changed while reading. Recovery kept: ") + file_ + ".txt";
     return false;
 }
 
@@ -3608,7 +3626,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
             // A malformed sibling is never authorization to replace or delete it.
             if (valid && !staging) slots[slot] = before;
             if (!valid) {
-                if (!requested) error = "Invalid recovery snapshot; file kept.";
+                if (!requested) error = ui_text("Invalid recovery snapshot; file kept.");
             }
             else if (sequence > newest) {
                 if (staging) stage = before;
@@ -3800,7 +3818,7 @@ bool RecoveryStore::reconcile(std::string &error) {
     };
     auto conflict = [&]() {
         state_ = RecoveryState::Conflict;
-        error = "Recovery session changed. Existing files kept.";
+        error = ui_text("Recovery session changed. Existing files kept.");
         return false;
     };
     for (;;) {
@@ -4195,7 +4213,7 @@ bool compare_text(FileJob &job) {
     Lines lines[3];
     const bool pair = job.op == Operation::CompareDocument;
     const Buffer *sources[] = {&job.base->baseline, &job.buffer, &job.document.baseline};
-    const char *labels[] = {"Base", pair ? "Target" : "Local", pair ? "Source" : "Disk"};
+    const char *labels[] = {ui_text("Base"), pair ? ui_text("Target") : ui_text("Local"), pair ? ui_text("Source") : ui_text("Disk")};
     for (size_t side = pair ? 1 : 0; side < 3; ++side) {
         if (!split_lines(*sources[side], lines[side])) return false;
     }
@@ -4208,10 +4226,10 @@ bool compare_text(FileJob &job) {
     };
     if (job.version_preview || (!pair && (format_changed(*sources[1]) || format_changed(*sources[2])))) {
         auto &fragment = job.fragments.emplace_back();
-        fragment.title = "Encoding and line endings";
+        fragment.title = ui_text("Encoding and line endings");
         if (!pair && sources[1]->encoding != sources[0]->encoding && sources[2]->encoding != sources[0]->encoding &&
             sources[1]->encoding != sources[2]->encoding) {
-            fragment.title = "Encoding conflict: choose Local or Disk";
+            fragment.title = ui_text("Encoding conflict: choose Local or Disk");
             fragment.resolution = Resolution::Pending;
         }
         const size_t first = pair ? 1 : 0;
@@ -4227,7 +4245,7 @@ bool compare_text(FileJob &job) {
                 auto &base = sources[first]->endings;
                 size_t n = 0;
                 while (n < std::min(base.size(), source.endings.size()) && base[n] == source.endings[n]) ++n;
-                fragment.rows.push_back("  First difference at line " + std::to_string(n + 1) + ": " +
+                fragment.rows.push_back(ui_text("  First difference at line ") + std::to_string(n + 1) + ": " +
                     (n < base.size() ? ending_name(base[n]) : "EOF") + " → " +
                     (n < source.endings.size() ? ending_name(source.endings[n]) : "EOF"));
             }
@@ -4270,8 +4288,8 @@ bool compare_text(FileJob &job) {
         if (job.fragments.size() >= ConflictReview::limit) return false;
         auto &fragment = job.fragments.emplace_back();
         fragment.source = changed[1] ? 1 : 2;
-        fragment.title = changed[1] ? (changed[2] ? "Local + external" : "Local only") : "External only";
-        if (pair) fragment.title = start == end ? "Insert" : !added[2] ? "Delete" : "Replace";
+        fragment.title = changed[1] ? (changed[2] ? ui_text("Local + external") : ui_text("Local only")) : ui_text("External only");
+        if (pair) fragment.title = start == end ? ui_text("Insert") : !added[2] ? ui_text("Delete") : ui_text("Replace");
         size_t gap = start - cursor[0];
         for (size_t side = 0; side < 3; ++side) {
             cursor[side] += gap;
@@ -4280,7 +4298,7 @@ bool compare_text(FileJob &job) {
             fragment.last[side] = cursor[side] + count;
             if (pair && !side) { cursor[side] += count; continue; }
             fragment.rows.push_back(std::string(labels[side]) + " @ " + std::to_string(cursor[side] + 1) +
-                                    (count ? "" : " (empty)"));
+                                    (count ? "" : ui_text(" (empty)")));
             for (size_t k = 0; k < count; ++k) {
                 auto entry = lines[side][cursor[side]++];
                 auto line = entry.text;
@@ -4310,7 +4328,7 @@ bool compare_text(FileJob &job) {
         auto first = fragment.first;
         if (std::equal(lines[1].begin() + first[1], lines[1].begin() + cursor[1],
                        lines[2].begin() + first[2], lines[2].begin() + cursor[2])) {
-            fragment.title = "Identical changes";
+            fragment.title = ui_text("Identical changes");
             continue;
         }
         if (end == start + 1 && cursor[1] == first[1] + 1 && cursor[2] == first[2] + 1) {
@@ -4322,7 +4340,7 @@ bool compare_text(FileJob &job) {
                 continue;
             }
         }
-        fragment.title = "Conflict";
+        fragment.title = ui_text("Conflict");
         fragment.resolution = Resolution::Pending;
     }
     if (!pair) prepare_review(job, lines);
@@ -5638,6 +5656,13 @@ size_t SaveBatch::recovery_cost(const Document &doc, const Buffer &buffer) {
 }
 
 std::string SaveBatch::Results::summary() const {
+    if (polish()) {
+        auto text = "Zapisane wersje: " + std::to_string(saved);
+        if (copies) text += ", kopie: " + std::to_string(copies);
+        if (resolved) text += ", rozwiązane: " + std::to_string(resolved);
+        if (skipped) text += ", pominięte: " + std::to_string(skipped);
+        return text;
+    }
     auto text = std::to_string(saved) + (saved == 1 ? " revision saved" : " revisions saved");
     if (copies) text += ", " + std::to_string(copies) + (copies == 1 ? " separate copy" : " separate copies");
     if (resolved) text += ", " + std::to_string(resolved) + " resolved";
@@ -5665,7 +5690,7 @@ bool SaveBatch::acquire(bool loading, std::string &error) {
     lock = openat(dir.fd, "save-batch.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (lock < 0 || !private_file(lock)) return recovery_error(error, "batch lock");
     if (flock(lock, LOCK_EX | LOCK_NB)) {
-        if (!loading) error = "Another window owns the save queue.";
+        if (!loading) error = ui_text("Another window owns the save queue.");
         return false;
     }
     if (fversion(lock, &lease) || !attached(path + "/save-batch.lock", lease) ||
@@ -5683,8 +5708,8 @@ bool SaveBatch::acquire(bool loading, std::string &error) {
         return recovery_error(error, "batch manifest", EIO);
     if (!loading) {
         if (bytes.size() == 8) return true;
-        error = portable ? "Interrupted rescue here. Open it with Ctrl+Alt+R or choose another folder." :
-                           "An interrupted save is awaiting review. Reopen SzpontEdit first.";
+        error = portable ? ui_text("Interrupted rescue here. Open it with Ctrl+Alt+R or choose another folder.") :
+                           ui_text("An interrupted save is awaiting review. Reopen SzpontEdit first.");
         return false;
     }
     std::string_view rest(bytes.data() + 8, bytes.size() - 8);
@@ -5806,7 +5831,7 @@ void SaveBatch::prepare(std::string &error) {
         for (auto &e : entries) bytes += e.image.size();
         issue.account(phase, errno, bytes);
         rescue_only = needs_review = true;
-        for (auto &e : entries) e.problem = error + " · Rescue to another folder";
+        for (auto &e : entries) e.problem = error + ui_text(" · Rescue to another folder");
         error.clear();
     };
     if (!acquired) {
@@ -5819,7 +5844,7 @@ void SaveBatch::prepare(std::string &error) {
         const auto &buffer = e.draft->buffer;
         auto &r = e.record;
         if (!e.store->checkpoint(*e.base, buffer, error)) {
-            error = (e.base->path.empty() ? "Untitled" : e.base->path) + ": " + error;
+            error = (e.base->path.empty() ? ui_text("Untitled") : e.base->path) + ": " + error;
             return emergency(SavePhase::Recovery);
         }
         auto name = e.store->session_name();
@@ -5863,27 +5888,27 @@ void SaveBatch::preflight() {
         const bool split = e.choice == Choice::Split;
         if (split && (e.path != doc.path || e.record.target.compare(doc) != DiskChange::Unchanged ||
                       e.image != BatchJournal::freeze(doc, e.draft->buffer))) {
-            e.problem = "Split approval expired. Review the linked document again (F7).";
+            e.problem = ui_text("Split approval expired. Review the linked document again (F7).");
             continue;
         }
         if (!copy) e.can_recreate = false;
         const auto intent = copy ? nullptr : doc.unresolved;
         std::string path = e.selection ? e.selection->path : intent ? intent->target.path : doc.path;
         if (path.empty() || (copy && !e.selection)) {
-            e.problem = copy ? "Choose a new name for the copy." : "Choose a filename before saving.";
+            e.problem = copy ? ui_text("Choose a new name for the copy.") : ui_text("Choose a filename before saving.");
             continue;
         }
         normalize_path(path);
         Directory dir(folder(path));
         if (!dir.valid() || access(dir.path.c_str(), W_OK | X_OK)) {
-            e.problem = "Folder unavailable or not writable.";
+            e.problem = ui_text("Folder unavailable or not writable.");
             continue;
         }
         Destination disk(path);
         auto &target = targets.emplace_back(Target{&e, dir.id, disk.version, path.substr(path.rfind('/') + 1)});
         if (!same_generation(dir.id, disk.parent) || !dir.valid() ||
             (e.selection && !same_generation(dir.id, e.selection->parent))) {
-            e.problem = "Destination folder changed or unavailable.";
+            e.problem = ui_text("Destination folder changed or unavailable.");
             continue;
         }
         if (intent && intent->splits_link()) {
@@ -5895,12 +5920,12 @@ void SaveBatch::preflight() {
                 intent->submitted.text == e.draft->buffer.text &&
                 intent->submitted.metadata() == e.draft->buffer.metadata() &&
                 (!e.splitting || !e.staged.filesystem || same_version(e.staged, intent->staged));
-            if (!e.can_split) e.problem = "Prepared split changed. Review or save a copy.";
-            else if (!split) e.problem = "Confirm Split or save a copy.";
+            if (!e.can_split) e.problem = ui_text("Prepared split changed. Review or save a copy.");
+            else if (!split) e.problem = ui_text("Confirm Split or save a copy.");
             continue;
         }
         if (split && (intent || e.selection || path != e.path || !doc.can_split(disk))) {
-            e.problem = "File, links or folder changed. Review again or save a copy.";
+            e.problem = ui_text("File, links or folder changed. Review again or save a copy.");
             continue;
         }
         if (intent && intent->recreates()) {
@@ -5909,29 +5934,29 @@ void SaveBatch::preflight() {
             e.can_recreate = state == StoreResult::NotPublished && bytes == intent->contents && path == e.path &&
                              same_generation(dir.id, e.record.target.parent);
             if (state == StoreResult::SyncPending && !recreate && bytes == intent->contents) continue;
-            if (!e.can_recreate) e.problem = "Prepared recreation changed. Review or save a copy.";
-            else if (!recreate) e.problem = "Deleted · Confirm Recreate or save a copy.";
+            if (!e.can_recreate) e.problem = ui_text("Prepared recreation changed. Review or save a copy.");
+            else if (!recreate) e.problem = ui_text("Deleted · Confirm Recreate or save a copy.");
             continue;
         }
         if (intent) {
             std::string reason;
             auto state = reconcile(dir, *intent, reason);
             if (state == StoreResult::InspectPending) e.problem = reason;
-            else if (bytes != intent->contents) e.problem = "Finish the earlier revision first.";
+            else if (bytes != intent->contents) e.problem = ui_text("Finish the earlier revision first.");
             continue; // The temporary inode already exists.
         }
         if (!e.selection && (recreate || disk.state == FileResult::Missing)) {
             e.can_recreate = path == e.path && same_generation(dir.id, e.record.target.parent) &&
                 disk.state == FileResult::Missing && doc.can_recreate(doc.inspect());
             if (!e.can_recreate || !recreate) {
-                e.problem = e.can_recreate ? "Deleted · Choose Recreate, copy or skip." :
-                                            "Cannot recreate: name or original folder changed.";
+                e.problem = e.can_recreate ? ui_text("Deleted · Choose Recreate, copy or skip.") :
+                                            ui_text("Cannot recreate: name or original folder changed.");
                 continue;
             }
         } else if (e.selection) {
             if (e.selection->version || disk.state != FileResult::Missing || path == doc.path ||
                 (doc.unresolved && path == doc.unresolved->target.path)) {
-                e.problem = "Choose a new, unused filename.";
+                e.problem = ui_text("Choose a new, unused filename.");
                 continue;
             }
             if (auto reason = e.selection->conflict()) {
@@ -5940,12 +5965,12 @@ void SaveBatch::preflight() {
             }
         } else {
             if (!same_generation(dir.id, doc.parent) || !same_folder_metadata(dir.path, doc.parent_info.identity)) {
-                e.problem = "Original folder or its permissions changed.";
+                e.problem = ui_text("Original folder or its permissions changed.");
                 continue;
             }
             const bool sync = doc.sync_pending;
             if (!sync && disk.state == FileResult::Ok && disk.expected.st_nlink != doc.identity.st_nlink) {
-                e.problem = "Link count changed. Review again or save a copy.";
+                e.problem = ui_text("Link count changed. Review again or save a copy.");
                 continue;
             }
             const auto conflict = classify(disk, doc.saved, &doc.identity, sync);
@@ -5953,30 +5978,30 @@ void SaveBatch::preflight() {
                 e.record.target.compare(doc) == DiskChange::Unchanged) {
                 e.can_split = true;
                 if (!split) {
-                    e.problem = "Split only this name, save a copy or skip.";
+                    e.problem = ui_text("Split only this name, save a copy or skip.");
                     continue;
                 }
             } else if (report_conflict(conflict, Phase::OpenDocument, e.problem)) continue;
             if (!same_version(disk.version, doc.version)) {
-                e.problem = "File version changed on disk.";
+                e.problem = ui_text("File version changed on disk.");
                 continue;
             }
             if (sync) {
-                if (bytes != doc.saved) e.problem = "Sync the earlier revision first.";
+                if (bytes != doc.saved) e.problem = ui_text("Sync the earlier revision first.");
                 continue;
             }
             if (disk.expected.st_uid != geteuid() || disk.expected.st_gid != getegid()) {
-                e.problem = "Saving would change file ownership.";
+                e.problem = ui_text("Saving would change file ownership.");
                 continue;
             }
         }
         struct statfs fs{};
         if (fstatfs(dir.fd, &fs) || (!fs.f_frsize && !fs.f_bsize)) {
-            e.problem = "Cannot check free space in this folder.";
+            e.problem = ui_text("Cannot check free space in this folder.");
             continue;
         }
         if (fs.f_flags & ST_RDONLY) {
-            e.problem = "Read-only filesystem.";
+            e.problem = ui_text("Read-only filesystem.");
             continue;
         }
         // SzpontOS ramfs reports zero totals because it has no fixed pools.
@@ -6004,23 +6029,23 @@ void SaveBatch::preflight() {
             const bool aliases = t.entry->can_split && other.entry->can_split && same_version(t.file, other.file);
             if ((same_generation(t.parent, other.parent) && t.leaf == other.leaf) ||
                 (!aliases && t.file.filesystem && same_generation(t.file, other.file))) {
-                t.entry->problem = "Duplicate save destination. " + t.entry->problem;
+                t.entry->problem = ui_text("Duplicate save destination. ") + t.entry->problem;
                 break;
             }
         }
         if (!t.staged || !t.entry->problem.empty()) continue;
         for (const auto &v : volumes) {
             if (v.filesystem != t.parent.filesystem) continue;
-            if (v.blocks > v.available) t.entry->problem = "Not enough disk space: " +
-                std::to_string(v.blocks) + " blocks needed, " + std::to_string(v.available) + " free. ";
-            if (v.nodes > v.free_nodes) t.entry->problem += "Not enough inodes: " +
-                std::to_string(v.nodes) + " needed, " + std::to_string(v.free_nodes) + " free.";
+            if (v.blocks > v.available) t.entry->problem = ui_text("Not enough disk space: ") +
+                std::to_string(v.blocks) + ui_text(" blocks needed, ") + std::to_string(v.available) + ui_text(" free. ");
+            if (v.nodes > v.free_nodes) t.entry->problem += ui_text("Not enough inodes: ") +
+                std::to_string(v.nodes) + ui_text(" needed, ") + std::to_string(v.free_nodes) + ui_text(" free.");
         }
     }
     for (auto &e : entries) {
         if (e.choice == Choice::Split && !e.can_split) e.choice = Choice::Recheck;
         if (e.choice == Choice::Recheck && e.problem.empty())
-            e.problem = "Last name left. Choose Original to save, copy or skip.";
+            e.problem = ui_text("Last name left. Choose Original to save, copy or skip.");
     }
     needs_review = std::any_of(entries.begin(), entries.end(), [](const Entry &e) { return !e.problem.empty(); });
 }
@@ -6067,7 +6092,7 @@ static bool rescue_size(SaveBatch::Entry &e, Recovery &pin) {
     if (!BatchJournal::thaw(e, pin) || fingerprint(pin.buffer.text) != e.record.text ||
         unsigned(pin.buffer.encoding) != e.record.encoding || unsigned(pin.buffer.preferred) != e.record.ending ||
         fingerprint(pin.buffer.metadata()) != e.record.metadata) {
-        if (e.copy_problem.empty()) e.copy_problem = "Pinned revision unavailable";
+        if (e.copy_problem.empty()) e.copy_problem = ui_text("Pinned revision unavailable");
         return false;
     }
     e.output_bytes = pin.buffer.serialized_size(e.copy_problem);
@@ -6106,7 +6131,7 @@ void SaveBatch::rescue(FileJob &job) {
                     e.copy_name != "." && e.copy_name != "..") job.path = e.copy_name;
             }
         }
-        if (job.path.empty()) job.error = "Include at least one pending document.";
+        if (job.path.empty()) job.error = ui_text("Include at least one pending document.");
         // Only a portable journal is guaranteed to share the chosen volume.
         // The staged sibling becomes the output by rename, not by copying.
         if (rescue_only) job.workspace_bytes = rescue_workspace(*this, {}, 1);
@@ -6120,12 +6145,12 @@ void SaveBatch::rescue(FileJob &job) {
     const auto prefix = rescue_folder == "/" ? rescue_folder : rescue_folder + "/";
     if (!dir.valid() || !same_generation(dir.id, rescue_parent) || access(dir.path.c_str(), W_OK | X_OK) ||
         fstatfs(dir.fd, &fs) || (fs.f_flags & ST_RDONLY) || (!fs.f_frsize && !fs.f_bsize)) {
-        job.error = "Folder changed, inaccessible or read-only. Choose another folder.";
+        job.error = ui_text("Folder changed, inaccessible or read-only. Choose another folder.");
         return;
     }
     size_t overhead = rescue_only ? sizeof("/.szpontedit-rescue/.save-batch-XXXXXX") : sizeof("/.szpontedit-XXXXXX");
     if (dir.path.size() + overhead > PATH_MAX || (fs.f_namelen && fs.f_namelen < 18)) {
-        job.error = "Folder path too long for staging. Choose a shorter path.";
+        job.error = ui_text("Folder path too long for staging. Choose a shorter path.");
         return;
     }
     const size_t limit = std::min<size_t>({PATH_MAX - 1 - prefix.size(), fs.f_namelen ? fs.f_namelen : NAME_MAX, NAME_MAX});
@@ -6155,7 +6180,7 @@ void SaveBatch::rescue(FileJob &job) {
             }
             Directory old(folder(e.destination));
             if (!old.valid() || !same_generation(old.id, e.parent) || Destination(e.destination).state != FileResult::Missing) {
-                e.copy_problem = "Previous copy unconfirmed. Check its destination first.";
+                e.copy_problem = ui_text("Previous copy unconfirmed. Check its destination first.");
                 valid = false;
                 continue;
             }
@@ -6176,9 +6201,9 @@ void SaveBatch::rescue(FileJob &job) {
         const auto &name = e.copy_name;
         const auto path = prefix + name;
         if (name.empty() || name == "." || name == ".." || name.size() > limit || name.find('/') != name.npos || !valid_name(path))
-            e.copy_problem = "Invalid or too long filename";
+            e.copy_problem = ui_text("Invalid or too long filename");
         else if ((rescue_only && name == ".szpontedit-rescue") || reserved(path) || std::find(names.begin(), names.end(), name) != names.end())
-            e.copy_problem = "Duplicate or original name";
+            e.copy_problem = ui_text("Duplicate or original name");
         else if (auto reason = SzpontUI::FilePicker::SaveTarget{path, dir.id, std::nullopt}.conflict()) e.copy_problem = reason;
         names.push_back(name);
         valid &= e.copy_problem.empty();
@@ -6193,9 +6218,9 @@ void SaveBatch::rescue(FileJob &job) {
         nodes += (committed ? 2 : 3) + (create_directory ? 2 : 0);
     }
     const bool unlimited = !fs.f_blocks && !fs.f_files && fs.f_type == 0x858458f6;
-    capacity = std::to_string(blocks) + "/" + (unlimited ? "∞" : std::to_string(fs.f_bavail)) + " blocks · " +
-               std::to_string(nodes) + "/" + (unlimited ? "∞" : std::to_string(fs.f_ffree)) + " inodes (needed/free)";
-    if (!unlimited && (blocks > fs.f_bavail || nodes > fs.f_ffree)) job.error = "Insufficient space. Exclude items or change folder.";
+    capacity = std::to_string(blocks) + "/" + (unlimited ? "∞" : std::to_string(fs.f_bavail)) + ui_text(" blocks · ") +
+               std::to_string(nodes) + "/" + (unlimited ? "∞" : std::to_string(fs.f_ffree)) + ui_text(" inodes (needed/free)");
+    if (!unlimited && (blocks > fs.f_bavail || nodes > fs.f_ffree)) job.error = ui_text("Insufficient space. Exclude items or change folder.");
     if (!valid || !nodes || !job.error.empty()) return;
     if (!publish) { ready_to_copy = true; return; }
 
@@ -6229,7 +6254,7 @@ void SaveBatch::rescue(FileJob &job) {
     if (!write(job.error)) {
         if (!committed && !portable && !pending.journal.filesystem) {
             rescue_only = true;
-            job.error += ". Recheck to use a journal in the rescue folder (Ctrl+Alt+R).";
+            job.error += ui_text(". Recheck to use a journal in the rescue folder (Ctrl+Alt+R).");
         }
         return;
     }
@@ -6241,7 +6266,7 @@ void SaveBatch::rescue(FileJob &job) {
         Recovery pin;
         Destination target(e.destination);
         if (!BatchJournal::thaw(e, pin) || target.state != FileResult::Missing || !same_generation(dir.id, target.parent)) {
-            e.copy_problem = "Destination changed. Recheck before retrying.";
+            e.copy_problem = ui_text("Destination changed. Recheck before retrying.");
             break;
         }
         if (pin.document.save(target, pin.buffer, e.copy_problem, store, true, false, job) != StoreResult::Saved) break;
@@ -6521,11 +6546,11 @@ bool SaveBatch::bind_revision(FileJob &job) {
     auto &r = entry.record;
     if (entry.recheck || entry.choice == Choice::Recheck) {
         job.result = StoreResult::Conflict;
-        job.error = "Link count changed. Review again or save a copy.";
+        job.error = ui_text("Link count changed. Review again or save a copy.");
         return false;
     }
     if (r.saved || r.skipped) {
-        job.error = "Queue entry already completed.";
+        job.error = ui_text("Queue entry already completed.");
         errno = EALREADY;
         return false;
     }
@@ -6554,7 +6579,7 @@ bool SaveBatch::bind_revision(FileJob &job) {
             r.revision != job.revision || r.inode != job.store->session_inode() ||
             entry.image != BatchJournal::freeze(doc, job.buffer) || job.superseded()) {
             job.result = StoreResult::Conflict;
-            job.error = "Split approval expired. Review the linked document again (F7).";
+            job.error = ui_text("Split approval expired. Review the linked document again (F7).");
             return false;
         }
         // A generic Resume must never adopt a different revision for a split.
@@ -6564,7 +6589,7 @@ bool SaveBatch::bind_revision(FileJob &job) {
         doc.unresolved && doc.unresolved->recreates()));
     if (recreating && (entry.choice != Choice::Recreate || !entry.recreation || job.path != entry.path ||
         !same_generation(entry.parent, job.target->parent) || !same_generation(entry.parent, doc.parent))) {
-        job.error = "Recreation requires confirmation for the original folder.";
+        job.error = ui_text("Recreation requires confirmation for the original folder.");
         return false;
     }
     if (!failed && !entry.splitting && entry.recreation == recreating && r.copy == job.rescue &&
@@ -6579,7 +6604,7 @@ bool SaveBatch::bind_revision(FileJob &job) {
     for (const auto &other : entries) {
         if (other.record.saved || other.record.skipped) continue;
         if (!allowance.take(&other == &entry ? cost : other.cost)) {
-            job.error = "Revision exceeds batch recovery space. Skip and save separately.";
+            job.error = ui_text("Revision exceeds batch recovery space. Skip and save separately.");
             return false;
         }
     }
@@ -6629,7 +6654,7 @@ void SaveBatch::recheck_aliases(const Entry &published) {
         needs_review = true;
         e.choice = Choice::Recheck;
         e.can_split = false;
-        e.problem = "File, links or folder changed. Review again or save a copy.";
+        e.problem = ui_text("File, links or folder changed. Review again or save a copy.");
         // Never retarget a prepared temporary file. A fresh approval can
         // only cover the expected one-link decrement and identical bytes.
         if (e.staged.filesystem || !e.base || !e.draft || e.base->unresolved ||
@@ -6650,8 +6675,8 @@ void SaveBatch::recheck_aliases(const Entry &published) {
         e.splitting = false;
         e.recheck = true;
         e.can_split = e.base->can_split(now);
-        e.problem = r.target.links == 1 ? "Last name left. Choose Original to save, copy or skip." :
-                                         "Link count changed. Confirm Split again or save a copy.";
+        e.problem = r.target.links == 1 ? ui_text("Last name left. Choose Original to save, copy or skip.") :
+                                         ui_text("Link count changed. Confirm Split again or save a copy.");
     }
 }
 
@@ -6957,7 +6982,7 @@ static bool resume_save(FileJob &job) {
     const bool sync_only = issue.publication == PublicationState::SyncPending;
     issue.cause = 0;
     job.result = StoreResult::Conflict;
-    job.error = "Destination changed. Review before saving again.";
+    job.error = ui_text("Destination changed. Review before saving again.");
     auto &expected = *job.target;
     Directory dir(folder(job.path));
     if (!dir.valid() || !same_generation(dir.id, expected.parent)) return false;
@@ -6991,7 +7016,7 @@ static bool resume_save(FileJob &job) {
             if (intent->archive) discard_stage("versions", *intent->archive);
             job.detached_intent = true;
             job.document = std::move(draft);
-            job.error = "Destination changed. Local draft kept.";
+            job.error = ui_text("Destination changed. Local draft kept.");
             return false;
         }
         if (sync_only && state != StoreResult::SyncPending) return false;
@@ -6999,7 +7024,7 @@ static bool resume_save(FileJob &job) {
             issue = {0, SavePhase::Publish, dir.path, dir.id, 0, PublicationState::Prepared};
             if (state == StoreResult::NotPublished && (job.superseded() || access(dir.path.c_str(), W_OK | X_OK))) {
                 if (!job.superseded()) issue.cause = errno;
-                job.error = "Document or write access changed. Review the copy destination.";
+                job.error = ui_text("Document or write access changed. Review the copy destination.");
                 return false;
             }
             if (state == StoreResult::NotPublished && !dir.publish(intent->temporary, job.path.c_str(), intent->staged)) {
@@ -7043,13 +7068,13 @@ static bool resume_save(FileJob &job) {
 void FileJob::run() {
     if (superseded()) {
         result = StoreResult::Conflict;
-        error = "Document changed. Choose the destination again.";
+        error = ui_text("Document changed. Choose the destination again.");
         return;
     }
     if (op == Operation::Save && resuming && !resume_save(*this)) return;
     if (external && !(base->inspect() == *external)) {
         if (op == Operation::Save) result = StoreResult::Conflict;
-        error = "Disk changed again. Review disk changes again.";
+        error = ui_text("Disk changed again. Review disk changes again.");
         return;
     }
     if (discard_profile) {
@@ -7070,7 +7095,8 @@ void FileJob::run() {
             if (op == Operation::LoadPreferences || op == Operation::ListVersions || op == Operation::ListArchive ||
                 op == Operation::ReadVersion || op == Operation::RestoreVersion || version_preview || op == Operation::ListRecent ||
                 op == Operation::RefreshRecent)
-                error = std::string(name) + ": cannot read profile. " + std::strerror(errno ? errno : EIO);
+                error = polish() ? std::string(tr(name)) + ": nie można odczytać profilu. Błąd: " + std::to_string(errno ? errno : EIO)
+                                 : std::string(name) + ": cannot read profile. " + std::strerror(errno ? errno : EIO);
             else error = profile_error(name, profile.state, errno);
         }
     };
@@ -7108,7 +7134,7 @@ void FileJob::run() {
             batch->inspect();
             if (batch->write(error, true) && !batch->committed) batch->entries.clear();
         }
-        if (batch->portable && batch->entries.empty() && error.empty()) error = "No unfinished rescue found in this folder.";
+        if (batch->portable && batch->entries.empty() && error.empty()) error = ui_text("No unfinished rescue found in this folder.");
         break;
     case Operation::MeasureRescue:
     case Operation::CheckRescue:
@@ -7171,12 +7197,12 @@ void FileJob::run() {
         if (!RecoveryStore::versions(*this)) failed_profile("Versions");
         break;
     case Operation::StageNano:
-        if (!nano_store->stage_nano(*this) && error.empty()) error = "Cannot prepare private nano recovery files.";
+        if (!nano_store->stage_nano(*this) && error.empty()) error = ui_text("Cannot prepare private nano recovery files.");
         break;
     case Operation::ReadNano: {
         const auto before = buffer.text;
         if (!nano_store->read_nano(buffer, start_line, start_column, error) && error.empty())
-            error = "nano file changed while reading. Recovery kept.";
+            error = ui_text("nano file changed while reading. Recovery kept.");
         // nano can report a successful exit after the user abandons a
         // failed in-place write. Never auto-import a possible short write.
         if (error.empty()) {
@@ -7187,7 +7213,7 @@ void FileJob::run() {
         break;
     }
     case Operation::ApplyDocument:
-        if (!(patch ? patch->apply(*this) : transfer(*this)) && error.empty()) error = "Cannot apply the selected changes.";
+        if (!(patch ? patch->apply(*this) : transfer(*this)) && error.empty()) error = ui_text("Cannot apply the selected changes.");
         break;
     case Operation::LoadPreferences:
     case Operation::SavePreferences:
@@ -7245,14 +7271,14 @@ void FileJob::run() {
         }
         if (error.empty() && !session->save(layout, &relocations)) {
             recovery_state = session->state();
-            error = errno == EAGAIN ? "Session or directory changed. Preview again." :
+            error = errno == EAGAIN ? ui_text("Session or directory changed. Preview again.") :
                     profile_error("Session", recovery_state, errno);
         }
         break;
     }
     case Operation::LoadSession:
         if (!session->load(layout)) error = session->state() == RecoveryState::Ready ?
-            "Cannot read saved session." : profile_error("Session", session->state(), errno);
+            ui_text("Cannot read saved session.") : profile_error("Session", session->state(), errno);
         else if (session->state() != RecoveryState::Ready) {
             recovery_state = session->state();
             recovery_error = profile_error("Session", recovery_state, errno);
@@ -7291,18 +7317,18 @@ void FileJob::run() {
             !same_generation(base->parent, reviewed->parent) ||
             (base->recovered && !base->same_identity(*reviewed) && !reviewed_disk(review, *base, *reviewed)) ||
             metadata_conflict(reviewed->identity, base->identity) != Conflict::None) {
-            error = "File identity or permissions changed. Save a copy.";
+            error = ui_text("File identity or permissions changed. Save a copy.");
             break;
         }
         if (!assemble(*this)) {
-            if (error.empty()) error = "Resolve all conflicts and keep the merged file within 2 MiB.";
+            if (error.empty()) error = ui_text("Resolve all conflicts and keep the merged file within 2 MiB.");
             break;
         }
         [[fallthrough]];
     case Operation::CompareDocument:
         if (op == Operation::CompareDocument && (source_tab || version_preview || nano_store)) {
             if (version_preview && !RecoveryStore::versions(*this)) { failed_profile("Versions"); break; }
-            if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
+            if (!compare_text(*this)) error = ui_text("Comparison exceeds line or complexity limits.");
             break;
         }
         [[fallthrough]];
@@ -7320,27 +7346,27 @@ void FileJob::run() {
                                picked ? &*picked : nullptr, &document.parent_info);
         bool large = !compare_source && state == FileResult::TooLarge && document.identity.st_size > off_t(SzpontUI::max_text_bytes) &&
                      !nano && !external && (op == Operation::Open || op == Operation::Reload);
-        if (state == FileResult::TooLarge && !large) error = "The file exceeds the 2 MiB editor limit.";
-        else if (state == FileResult::Missing) error = "The file no longer exists.";
-        else if (state == FileResult::Unavailable) error = "File unavailable or access denied.";
+        if (state == FileResult::TooLarge && !large) error = ui_text("The file exceeds the 2 MiB editor limit.");
+        else if (state == FileResult::Missing) error = ui_text("The file no longer exists.");
+        else if (state == FileResult::Unavailable) error = ui_text("File unavailable or access denied.");
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
-            error = picked ? "File or folder changed. Select it again." : "File changed while reading. Try again.";
+            error = picked ? ui_text("File or folder changed. Select it again.") : ui_text("File changed while reading. Try again.");
         else if (nano && (!same_generation(base->parent, document.parent) ||
                  !same_folder_metadata(folder(path), base->parent_info.identity) ||
                  !same_ownership(base->identity, document.identity)))
-            error = "File ownership or folder changed. Review before reloading.";
+            error = ui_text("File ownership or folder changed. Review before reloading.");
         else if (!relocations.empty() && !relocations.front().matches(document))
             error = "Candidate changed since preview. Check again.";
         else if (previewed && match_base(*previewed, document) != 2)
             error = "File changed since the preview. Select it again.";
         else if (reviewed && !view && match_base(*reviewed, document) != 2)
-            error = reopen ? "File or folder changed again. Open it again to review the new version."
-                           : "Disk changed again. Review again (F7).";
+            error = reopen ? ui_text("File or folder changed again. Open it again to review the new version.")
+                           : ui_text("Disk changed again. Review again (F7).");
         else if (op == Operation::Merge) {
             document.baseline = std::move(reviewed->baseline);
             document.sync_pending = base->sync_pending && same_version(base->version, document.version);
             document.publication_barrier = document.sync_pending && base->publication_barrier;
-            if (document.inspect().change != DiskChange::Unchanged) error = "Disk changed during merge. Review again (F7).";
+            if (document.inspect().change != DiskChange::Unchanged) error = ui_text("Disk changed during merge. Review again (F7).");
         } else {
             Encoding input = Encoding::Utf8;
             if (op == Operation::Reload && !entry.path.empty()) {
@@ -7378,7 +7404,7 @@ void FileJob::run() {
                     preview_encoding = !windows_preview.empty() || !iso_preview.empty();
                     if (preview_encoding) break; // Claim recovery only after approval and a fresh identity check.
                 }
-                error = "Invalid text for this encoding or over the 2 MiB editor limit.";
+                error = ui_text("Invalid text for this encoding or over the 2 MiB editor limit.");
             }
         }
         if (previewed && !error.empty()) break;
@@ -7400,38 +7426,38 @@ void FileJob::run() {
         if (error.empty() && op == Operation::CompareDocument) {
             if (patch) {
                 if (!patch->parse(*this) && error.empty()) error = "Invalid, mismatched or oversized unified diff.";
-            } else if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
+            } else if (!compare_text(*this)) error = ui_text("Comparison exceeds line or complexity limits.");
             if (error.empty() && document.inspect().change != DiskChange::Unchanged)
                 error = "File changed during comparison. Select it again.";
         }
         if (error.empty() && op == Operation::Compare) {
             reviewed.reset(); // The fresh image now owns the review version.
             const bool replaced = base->recovered && !base->same_identity(document) && !reviewed_disk(review, *base, document);
-            if (!same_generation(base->parent, document.parent)) error = "Original folder changed. Save a copy.";
+            if (!same_generation(base->parent, document.parent)) error = ui_text("Original folder changed. Save a copy.");
             else if (!compare_text(*this)) {
                 fragments.clear();
-                error = "Comparison exceeds line or complexity limits. Save a copy.";
+                error = ui_text("Comparison exceeds line or complexity limits. Save a copy.");
             } else {
                 inspection = base->inspect();
                 if (document.inspect().change != DiskChange::Unchanged)
-                    error = "Disk changed during comparison. Try again.";
+                    error = ui_text("Disk changed during comparison. Try again.");
                 switch (metadata_conflict(document.identity, base->identity)) {
                 case Conflict::None: break;
-                case Conflict::Ownership: overwrite_blocked = "Ownership changed. Save a copy."; break;
-                case Conflict::Permissions: overwrite_blocked = "Permissions changed. Save a copy."; break;
+                case Conflict::Ownership: overwrite_blocked = ui_text("Ownership changed. Save a copy."); break;
+                case Conflict::Permissions: overwrite_blocked = ui_text("Permissions changed. Save a copy."); break;
                 case Conflict::MultipleLinks:
                     offer_split = base->same_identity(document) && !base->sync_pending && !base->unresolved &&
                                   document.identity.st_nlink > 1 && (document.identity.st_mode & 0222) &&
                                   !access(path.c_str(), W_OK) && !access(folder(path).c_str(), W_OK | X_OK);
                     overwrite_blocked = offer_split ? std::to_string(document.identity.st_nlink) +
-                        " hard links. Split saves only this name; other names keep the disk contents."
-                        : "Linked file replaced or not writable. Save a copy.";
+                        ui_text(" hard links. Split saves only this name; other names keep the disk contents.")
+                        : ui_text("Linked file replaced or not writable. Save a copy.");
                     break;
-                default: overwrite_blocked = "Protected or linked file. Save a copy."; break;
+                default: overwrite_blocked = ui_text("Protected or linked file. Save a copy."); break;
                 }
                 if (replaced) {
                     offer_split = false;
-                    overwrite_blocked = "Original file replaced. Save a copy.";
+                    overwrite_blocked = ui_text("Original file replaced. Save a copy.");
                 }
             }
         }
@@ -7446,7 +7472,7 @@ void FileJob::run() {
             if (picked) {
                 if (!error.empty()) break;
                 if (!approved()) {
-                    error = "File or folder changed. Select it again.";
+                    error = ui_text("File or folder changed. Select it again.");
                     break;
                 }
             }
@@ -7494,7 +7520,7 @@ void FileJob::run() {
                     }
                 }
                 if (picked && !approved()) {
-                    error = "File or folder changed. Select it again.";
+                    error = ui_text("File or folder changed. Select it again.");
                     break;
                 }
             }
@@ -7509,7 +7535,7 @@ void FileJob::run() {
             }
             if (error.empty() && (document.inspect().change != DiskChange::Unchanged ||
                                   (!relocations.empty() && !relocations.front().matches(document)))) {
-                error = "File changed while opening. Try again.";
+                error = ui_text("File changed while opening. Try again.");
                 if (picked) snapshot.reset();
                 else if (snapshot && !snapshot->document.path.empty()) snapshot->detach();
             }
@@ -7542,20 +7568,20 @@ void FileJob::run() {
         if (base->preview) { error = "Read-only preview. Export the selection instead."; break; }
         if (recreate && (!external || external->change != DiskChange::Deleted || path != base->path ||
                          automatic || nano || selection || copy || reviewed || target || split_link)) {
-            error = "Review the missing file again (Ctrl+F7).";
+            error = ui_text("Review the missing file again (Ctrl+F7).");
             result = StoreResult::Conflict;
             break;
         }
         if (split_link && (!reviewed || automatic || selection || copy || target ||
                            (batch && batch->entries.at(batch_index).choice != SaveBatch::Choice::Split) ||
                            !base->same_identity(*reviewed) || base->sync_pending)) {
-            error = "Review the linked document again (F7).";
+            error = ui_text("Review the linked document again (F7).");
             result = StoreResult::Conflict;
             break;
         }
         if ((batch || nano) && !selection && !base->unresolved && !same_folder_metadata(folder(path), base->parent_info.identity)) {
             result = StoreResult::Conflict;
-            error = "Original folder or its permissions changed. Review before saving.";
+            error = ui_text("Original folder or its permissions changed. Review before saving.");
             break;
         }
         if (automatic) {
@@ -7564,26 +7590,26 @@ void FileJob::run() {
             // against this same base and conditionally publishes the stage.
             normalize_path(path);
             if (!base->can_autosave() || path != base->path || reviewed || selection || copy || target) {
-                error = "Automatic save unavailable. Save manually.";
+                error = ui_text("Automatic save unavailable. Save manually.");
                 break;
             }
             inspection = base->inspect();
             if (inspection.change != DiskChange::Unchanged) {
                 result = StoreResult::Conflict;
-                error = "Disk changed or unavailable. Review changes (F7).";
+                error = ui_text("Disk changed or unavailable. Review changes (F7).");
                 break;
             }
             if (access(path.c_str(), W_OK) || access(folder(path).c_str(), W_OK | X_OK)) {
                 issue = {errno, SavePhase::Stage, folder(path), base->parent};
                 target = std::make_unique<Destination>(path);
-                error = "Automatic save paused. File or folder is not writable.";
+                error = ui_text("Automatic save paused. File or folder is not writable.");
                 break;
             }
         }
         if (selection) {
             if (const char *reason = selection->conflict()) {
                 result = StoreResult::Conflict;
-                error = std::string(reason) + " Choose the destination again.";
+                error = std::string(reason) + ui_text(" Choose the destination again.");
                 break;
             }
         }
@@ -7598,19 +7624,19 @@ void FileJob::run() {
                                     : target->state != FileResult::Missing))) {
                 result = StoreResult::Conflict;
                 auto reason = selection->conflict();
-                error = reason ? reason : "Cannot verify the selected file. Choose the destination again.";
+                error = reason ? reason : ui_text("Cannot verify the selected file. Choose the destination again.");
                 break;
             }
             rescue = copy || (base->unresolved && selection);
             if (rescue && (target->state != FileResult::Missing || path == base->path ||
                            (base->unresolved && path == base->unresolved->target.path))) {
-                error = "Choose a new filename for the independent copy.";
+                error = ui_text("Choose a new filename for the independent copy.");
                 break;
             }
             const bool inspecting = base->unresolved && path == base->unresolved->target.path;
             if (!inspecting && (copy || (base->recovered && path != base->path)) &&
                 (path == base->path || target->state != FileResult::Missing)) {
-                error = "Choose a new filename for the copy.";
+                error = ui_text("Choose a new filename for the copy.");
                 break;
             }
             if (!inspecting && path != base->path && target->state == FileResult::Ok) {
@@ -7619,7 +7645,7 @@ void FileJob::run() {
             }
         }
         if (reviewed && base->unresolved) {
-            error = "Finish the pending save or save a copy first.";
+            error = ui_text("Finish the pending save or save a copy first.");
             break;
         }
         if (reviewed) {
@@ -7632,7 +7658,7 @@ void FileJob::run() {
                 target->state != FileResult::Ok || !same_version(target->version, reviewed->version) ||
                 !same_metadata(target->expected, reviewed->identity) || target->before != reviewed->saved) {
                 result = StoreResult::Conflict;
-                error = "Disk changed again. Review before replacing.";
+                error = ui_text("Disk changed again. Review before replacing.");
                 break;
             }
             document = *reviewed;
@@ -7663,7 +7689,7 @@ void FileJob::run() {
         }
         break;
     case Operation::Publish:
-        if (base->preview) { error = "A preview cannot be a recovery snapshot."; break; }
+        if (base->preview) { error = ui_text("A preview cannot be a recovery snapshot."); break; }
         store->set_review(review);
         if (store->checkpoint(*base, buffer, error) && nano_store && !nano_store->nano_emergency())
             nano_store->remove(error);
