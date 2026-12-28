@@ -74,39 +74,102 @@ bool inventory(const string &base, unsigned long volume, Inventory &items, bool 
     return true;
 }
 
-bool capacity(const Migration &m, int fd, bool preview) {
+// Ext2 allocates pointer blocks by logical address, not by the number of
+// nonzero blocks. In ascending order only the last branch can be reused.
+struct Allocation {
+    unsigned long unit, blocks = 0, last = 0;
+    bool ext2;
+
+    void visit(unsigned long index, bool paid) {
+        unsigned long cost = 1, fanout = unit / 4;
+        if (ext2 && index >= 12) {
+            auto branch = (index - 12) / fanout;
+            if (last < 12 || (last - 12) / fanout != branch) ++cost;
+            if (branch && last < 12 + fanout) ++cost; // double-indirect root
+        }
+        last = index;
+        if (!paid) blocks += cost;
+    }
+};
+
+enum class CopyPass { Plan, Fill, Verify, Prefix };
+bool regular(const string &, const string &, const CopyEntry &, CopyPass, Allocation * = nullptr);
+
+bool capacity(Migration &m, int fd, bool preview, Allocation &layout) {
     struct statvfs fs{};
-    if (fstatvfs(fd, &fs)) return problem(m.to, errno);
+    struct statfs type{};
+    if (fstatvfs(fd, &fs) || fstatfs(fd, &type)) return problem(m.to, errno);
     auto unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
-    if (!unit) return problem(m.to, EIO);
-    unsigned long blocks = 2, inodes = 1; // container and parent directory growth
-    std::map<unsigned long, bool> seen;
-    std::map<string, unsigned long> directoryBytes;
-    for (const auto &[suffix, e] : m.copy.entries) {
+    if (unit < 512 || unit > 65536) return problem(m.to, EIO);
+    layout = {unit, 0, 0, type.f_type == 0xef53};
+    const bool tmpfs = type.f_type == 0x01021994;
+    auto &c = m.copy;
+    Inventory partial;
+    bool resume = c.container.filesystem != 0;
+    if (resume) {
+        if (!inventory(c.work(), m.targetParent.filesystem, partial, false)) return false;
+        if (!same(partial.at("").source, c.entries.at("").target, false)) return problem(c.work(), EAGAIN);
+        for (const auto &[suffix, item] : partial) {
+            auto it = c.entries.find(suffix);
+            if (it == c.entries.end() || (item.mode & S_IFMT) != (it->second.mode & S_IFMT) ||
+                item.size > it->second.size) return problem(c.work() + suffix, EAGAIN);
+            it->second.partial = item.source;
+        }
+    }
+    unsigned long blocks = resume || tmpfs ? 0 : 2, inodes = resume ? 0 : 1;
+    std::map<unsigned long, const CopyEntry *> seen;
+    struct Directory { unsigned long used = 24; Allocation space; };
+    std::map<string, Directory> directories;
+    for (const auto &[suffix, e] : c.entries) {
         if (m.copy.work().size() + suffix.size() >= 256 || m.to.size() + suffix.size() >= 256)
             return problem(m.to + suffix, ENAMETOOLONG);
         if (!suffix.empty()) {
             auto slash = suffix.rfind('/');
             auto length = suffix.size() - slash - 1;
             if (fs.f_namemax && length > fs.f_namemax) return problem(m.to + suffix, ENAMETOOLONG);
-            auto &used = directoryBytes[suffix.substr(0, slash)];
+            auto &dir = directories.at(suffix.substr(0, slash));
             auto record = (length + 11) & ~3UL;
-            if (used + record > unit) { ++blocks; used = 0; }
-            used += record;
+            if (dir.used + record > unit) {
+                dir.space.visit(dir.space.last + 1, e.partial.filesystem != 0);
+                dir.used = 0;
+            }
+            dir.used += record;
         }
-        if (S_ISDIR(e.mode)) directoryBytes[suffix] = 24; // . and ..
-        if (!seen.emplace(e.source.inode, true).second) continue;
-        ++inodes;
-        auto data = S_ISDIR(e.mode) ? 1UL : e.size / unit + (e.size % unit != 0);
-        // Ext2 stores twelve direct blocks, then blocks of 32-bit pointers.
-        if (data > 12 && unit >= 512) {
-            auto pointers = unit / 4;
-            auto indirect = (data - 13) / pointers + 1;
-            data += indirect;
-            if (indirect > 1) data += (indirect - 2) / pointers + 1;
+        auto [it, unique] = seen.emplace(e.source.inode, &e);
+        if (!unique) {
+            auto &first = *it->second;
+            if (S_ISDIR(e.mode) || !same(e.source, first.source) || first.size != e.size || first.mode != e.mode ||
+                (e.partial.filesystem && !same(e.partial, first.partial))) return problem(m.from + suffix, EAGAIN);
+            continue;
         }
-        if (data > ~0UL - blocks) return problem(m.to, EOVERFLOW);
-        blocks += data;
+        if (!e.partial.filesystem) ++inodes;
+        auto space = layout;
+        if (S_ISDIR(e.mode)) {
+            space.visit(0, e.partial.filesystem != 0);
+            directories.emplace(suffix, Directory{24, space});
+            continue;
+        }
+        if (S_ISREG(e.mode)) {
+            auto p = unit / 4;
+            if (layout.ext2 && (e.size > 0xffffffffUL || e.size > (12 + p + p * p) * unit))
+                return problem(m.to + suffix, EFBIG);
+            if (tmpfs) {
+                // tmpfs_reserve charges logical pages, even for holes.
+                auto pages = [unit](unsigned long n) { return n / unit + (n % unit != 0); };
+                space.blocks = pages(e.size);
+                if (e.partial.filesystem) {
+                    if (!regular(m.from + suffix, c.work() + suffix, e, CopyPass::Prefix)) return false;
+                    space.blocks -= pages(partial.at(suffix).size);
+                }
+            } else if (!regular(m.from + suffix, c.work() + suffix, e, CopyPass::Plan, &space)) return false;
+        } else if (!e.partial.filesystem && (!layout.ext2 || e.size > 60)) ++space.blocks;
+        if (space.blocks > ~0UL - blocks) return problem(m.to, EOVERFLOW);
+        blocks += space.blocks;
+    }
+    for (const auto &[suffix, dir] : directories) {
+        if (tmpfs) break;
+        if (dir.space.blocks > ~0UL - blocks) return problem(m.to, EOVERFLOW);
+        blocks += dir.space.blocks;
     }
     if (preview && printf("%zu entries; blocks (%lu bytes): %lu required, %lu available; inodes: %lu required, %lu available\n",
                           m.copy.entries.size(), unit, blocks, (unsigned long)fs.f_bavail,
@@ -124,69 +187,141 @@ bool link_text(const string &path, string &text) {
     return true;
 }
 
-// A partial regular file is an append-only checkpoint. Verify the entire
-// prefix first; never truncate, replace, or append through a second name.
-bool regular(const string &from, const string &to, const CopyEntry &e, bool fill, bool exists) {
+// Cache one extent per descriptor. Unsupported seeks turn the rest of the
+// file into a scan range; pread keeps the seek cursor out of the data path.
+struct DataRanges {
+    int fd;
+    unsigned long limit, data = 0, hole = 0;
+    bool scanning = false;
+
+    int advance(unsigned long pos) {
+        if (pos >= limit) { data = limit; return 0; }
+        if (pos < hole) { data = std::max(pos, data); return 0; }
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+        auto seek = [&](off_t offset, int whence) {
+            off_t n;
+            do n = lseek(fd, offset, whence); while (n < 0 && errno == EINTR);
+            return n;
+        };
+        auto start = seek(pos, SEEK_DATA);
+        if (start < 0 && errno == ENXIO) { data = hole = limit; return 0; }
+        if (start >= 0) {
+            if ((unsigned long)start < pos) return EIO;
+            if ((unsigned long)start >= limit) { data = hole = limit; return 0; }
+            auto end = seek(start, SEEK_HOLE);
+            if (end >= 0) {
+                if (end <= start) return EIO;
+                data = start;
+                hole = std::min(limit, (unsigned long)end);
+                return 0;
+            }
+        }
+        if (errno != EINVAL && errno != ENOTSUP && errno != ENOSYS && errno != ESPIPE) return errno;
+#endif
+        scanning = true;
+        data = pos;
+        hole = limit;
+        return 0;
+    }
+};
+
+int transfer_block(int fd, char *p, size_t len, off_t offset, bool writing = false) {
+    while (len) {
+        auto n = writing ? pwrite(fd, p, len, offset) : pread(fd, p, len, offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n ? errno : EIO;
+        p += n; len -= n; offset += n;
+    }
+    return 0;
+}
+
+bool regular(const string &from, const string &to, const CopyEntry &e, CopyPass pass, Allocation *space) {
+    bool fill = pass == CopyPass::Fill, plan = pass == CopyPass::Plan;
+    auto expected = pass == CopyPass::Verify ? e.target : e.partial;
+    bool exists = expected.filesystem != 0;
     Descriptor in{open(from.c_str(), copyRead)};
     file_version_t id{};
-    if (in.fd < 0 || fversion(in.fd, &id)) return problem(from, errno);
-    if (!same(id, e.source)) return problem(from, EAGAIN);
-    int flags = copyRead;
-    if (!exists) flags = O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW;
-    Descriptor out{open(to.c_str(), flags, 0600)};
-    struct stat st{};
+    struct stat src{}, st{};
+    if (in.fd < 0 || fversion(in.fd, &id) || fstat(in.fd, &src)) return problem(from, errno);
+    if (!same(id, e.source) || !S_ISREG(src.st_mode) || (unsigned long)src.st_size != e.size)
+        return problem(from, EAGAIN);
+    Descriptor out{-1};
     file_version_t start{};
-    if (out.fd < 0 || fstat(out.fd, &st) || fversion(out.fd, &start)) return problem(to, errno);
-    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (unsigned long)st.st_size > e.size ||
-        (!fill && (unsigned long)st.st_size != e.size)) return problem(to, EAGAIN);
+    if (exists || fill) {
+        int flags = exists ? copyRead : O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW;
+        out.fd = open(to.c_str(), flags, 0600);
+        if (out.fd < 0 || fstat(out.fd, &st) || fversion(out.fd, &start)) return problem(to, errno);
+        if ((exists && !same(start, expected)) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+            (unsigned long)st.st_size > e.size || (pass == CopyPass::Verify && (unsigned long)st.st_size != e.size))
+            return problem(to, EAGAIN);
+    } else if (!plan) return problem(to, EAGAIN);
     auto prefix = (unsigned long)st.st_size;
-    auto readAll = [](int fd, char *p, size_t len) {
-        while (len) {
-            auto n = read(fd, p, len);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return n ? errno : EIO;
-            p += n; len -= n;
-        }
-        return 0;
+    if (exists && prefix < e.size && (fill || plan) && (st.st_nlink != 1 || (st.st_mode & 07777) != 0600))
+        return problem(to, EPERM);
+    Descriptor writer{-1};
+    auto writable = [&]() {
+        if (!exists || writer.fd >= 0) return true;
+        writer.fd = open(to.c_str(), O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        file_version_t live{};
+        if (writer.fd < 0 || fversion(writer.fd, &live)) return problem(to, errno);
+        return same(live, start) || problem(to, EAGAIN);
     };
-    char a[16384], b[16384];
-    for (unsigned long pos = 0; pos < e.size;) {
-        auto end = pos < prefix ? prefix : e.size;
-        size_t count = end - pos > sizeof(a) ? sizeof(a) : end - pos;
-        if (int rc = readAll(in.fd, a, count)) return problem(from, rc);
-        if (pos < prefix) {
-            if (int rc = readAll(out.fd, b, count)) return problem(to, rc);
-            if (memcmp(a, b, count)) return problem(to + " content mismatch", EAGAIN);
-        } else {
-            if (pos == prefix && exists) {
-                if (st.st_nlink != 1 || (st.st_mode & 0777) != 0600) return problem(to, EPERM);
-                close(out.fd);
-                out.fd = open(to.c_str(), O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-                file_version_t live{};
-                if (out.fd < 0 || fversion(out.fd, &live)) return problem(to, errno);
-                if (!same(start, live)) return problem(to, EAGAIN);
-            }
-            for (size_t offset = 0; offset < count;) {
-                auto n = write(out.fd, a + offset, count - offset);
-                if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) return problem(to, n ? errno : EIO);
-                offset += n;
-            }
+    auto limit = pass == CopyPass::Prefix ? prefix : e.size;
+    auto unit = space ? space->unit : 16384UL;
+    string a(unit, '\0'), b(unit, '\0'), zero(unit, '\0');
+    DataRanges source{in.fd, limit}, target{out.fd, prefix};
+    for (unsigned long pos = 0; pos < limit;) {
+        if (int rc = source.advance(pos)) return problem(from, rc);
+        if (int rc = target.advance(pos)) return problem(to, rc);
+        // Skip only holes shared by both sides of a checkpoint. Otherwise
+        // even a single unexpected byte in a source hole must fail recovery.
+        auto next = std::min(source.data, pos < prefix && target.data < prefix ? target.data : limit);
+        if (next == limit) break;
+        pos = next - next % unit;
+        auto count = std::min(unit, limit - pos);
+        auto saved = pos < prefix ? std::min(count, prefix - pos) : 0UL;
+        if (int rc = transfer_block(in.fd, a.data(), count, pos)) return problem(from, rc);
+        if (saved) {
+            if (int rc = transfer_block(out.fd, b.data(), saved, pos)) return problem(to, rc);
+            if (memcmp(a.data(), b.data(), saved)) return problem(to + " content mismatch", EAGAIN);
+        }
+        bool paid = saved && (target.scanning ? memcmp(a.data(), zero.data(), saved) != 0 : target.data < pos + saved);
+        bool writeData = memcmp(a.data() + saved, zero.data(), count - saved) != 0;
+        if (plan && (paid || writeData)) space->visit(pos / unit, paid);
+        if (fill && writeData) {
+            if (!writable()) return false;
+            if (int rc = transfer_block(exists ? writer.fd : out.fd, a.data() + saved, count - saved, pos + saved, true))
+                return problem(to, rc);
         }
         pos += count;
+    }
+    if (!identity(from, e.source)) return false;
+    if (out.fd < 0) return true;
+    if (fill && prefix < e.size) {
+        if (!writable()) return false;
+        int fd = exists ? writer.fd : out.fd;
+        struct stat current{};
+        if (fstat(fd, &current)) return problem(to, errno);
+        if ((unsigned long)current.st_size > e.size) return problem(to, EAGAIN);
+        if ((unsigned long)current.st_size < e.size && ftruncate(fd, e.size)) return problem(to, errno);
     }
     if (fill && (st.st_mode & 07777) != (e.mode & 01777)) {
         if (st.st_nlink != 1 || (st.st_mode & 07777) != 0600) return problem(to, EPERM);
         if (fchmod(out.fd, e.mode & 01777)) return problem(to, errno);
     }
-    if (fill && !durable(out.fd, to)) return false;
-    int fd = out.fd;
-    out.fd = -1;
-    if (close(fd)) return problem(to, errno);
-    return identity(from, e.source);
+    file_version_t final{};
+    if (fversion(out.fd, &final) || fstat(out.fd, &st)) return problem(to, errno);
+    if (!same(start, final, !fill) || (unsigned long)st.st_size != (fill ? e.size : prefix)) return problem(to, EAGAIN);
+    if (fill && !durable(writer.fd >= 0 ? writer.fd : out.fd, to)) return false;
+    for (auto d : {&writer, &out}) {
+        int fd = d->fd;
+        d->fd = -1;
+        if (fd >= 0 && close(fd)) return problem(to, errno);
+    }
+    return identity(to, final) && identity(from, e.source);
 }
 
-bool populate(Migration &m) {
+bool populate(Migration &m, Allocation &layout) {
     auto &c = m.copy;
     const auto base = c.work();
     std::map<unsigned long, string> first;
@@ -217,7 +352,7 @@ bool populate(Migration &m) {
             string value;
             if (!link_text(from, value)) return false;
             if (!exists && szpont_stage(to.c_str(), value.c_str(), &made)) return problem(to, errno);
-        } else if (!regular(from, to, e, true, exists)) return false;
+        } else if (!regular(from, to, e, CopyPass::Fill, &layout)) return false;
     }
     for (auto it = c.entries.rbegin(); it != c.entries.rend(); ++it) {
         const auto &e = it->second;
@@ -250,9 +385,10 @@ bool seal_copy(Migration &m) {
         auto id = found->second.source;
         if (suffix.empty() && !same(id, e.target, false)) return problem(to, EAGAIN);
         e.target = id;
-        if (forward.emplace(e.source.inode, id.inode).first->second != id.inode ||
+        auto [mapping, first] = forward.emplace(e.source.inode, id.inode);
+        if (mapping->second != id.inode ||
             reverse.emplace(id.inode, e.source.inode).first->second != e.source.inode) return problem(to, EAGAIN);
-        if (S_ISREG(e.mode) && !regular(from, to, e, false, true)) return false;
+        if (first && S_ISREG(e.mode) && !regular(from, to, e, CopyPass::Verify)) return false;
         if (S_ISLNK(e.mode)) {
             string a, b;
             if (!link_text(from, a) || !link_text(to, b)) return false;
@@ -320,9 +456,8 @@ bool bind_partial(Migration &m) {
         if (suffix.empty() && !same(item.source, e.target, false)) return false;
         auto from = m.from + suffix, to = c.work() + suffix;
         if (S_ISREG(item.mode)) {
-            auto prefix = e;
-            prefix.size = item.size;
-            if (!regular(from, to, prefix, false, true)) return false;
+            e.partial = item.source;
+            if (!regular(from, to, e, CopyPass::Prefix)) return false;
         } else if (S_ISLNK(item.mode)) {
             string a, b;
             if (!link_text(from, a) || !link_text(to, b) || a != b) return false;
@@ -339,13 +474,12 @@ bool clean_tree(const Migration &m, bool rollback, const string &file, file_vers
     struct stat st{};
     if (lstat(base.c_str(), &st)) return errno == ENOENT || problem(base, errno);
     if (!identity(base, root, false)) return false;
-    std::map<unsigned long, size_t> links;
-    for (const auto &[suffix, e] : c.entries) ++links[e.source.inode];
+    std::map<unsigned long, bool> retired;
     for (auto it = c.entries.rbegin(); it != c.entries.rend(); ++it) {
         auto path = base + it->first;
         auto e = it->second;
         if (lstat(path.c_str(), &st)) {
-            if (errno == ENOENT) continue;
+            if (errno == ENOENT) { retired[e.source.inode] = true; continue; }
             return problem(path, errno);
         }
         file_version_t live{};
@@ -356,11 +490,12 @@ bool clean_tree(const Migration &m, bool rollback, const string &file, file_vers
         // Removing one hard link advances the shared inode version. Require
         // identical bytes again before retiring another name, even on resume.
         if (!S_ISDIR(e.mode) && !same(live, expected)) {
-            if (links[e.source.inode] < 2 || st.st_mode != e.mode) return problem(path, EAGAIN);
+            if (!retired[e.source.inode] || st.st_mode != e.mode) return problem(path, EAGAIN);
             auto from = m.from + it->first, to = (rollback ? base : m.to) + it->first;
             if (!rollback) e.source = live;
             if (S_ISREG(e.mode)) {
-                if (!regular(from, to, e, false, true)) return false;
+                if (rollback) e.target = live;
+                if (!regular(from, to, e, CopyPass::Verify)) return false;
             } else {
                 string a, b;
                 if (!link_text(from, a) || !link_text(to, b) || a != b) return problem(path, EAGAIN);
@@ -372,6 +507,7 @@ bool clean_tree(const Migration &m, bool rollback, const string &file, file_vers
             return identity(m.to, c.entries.at("").target, false) &&
                    identity(m.to + it->first, e.target, !it->first.empty());
         })) return false;
+        retired[e.source.inode] = true;
     }
     return true;
 }
@@ -387,6 +523,7 @@ bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profil
                identity(file, committed ? m.after : profile.version) &&
                (record.version.filesystem ? identity(journal, record.version) : missing(journal));
     };
+    Allocation layout{};
     if (!anchors()) return false;
     if (request.move) {
         c.active = true;
@@ -394,7 +531,7 @@ bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profil
         if (int rc = directory(m.from, false)) return problem(m.from, rc);
         if (!missing(m.to) || !inventory(m.from, m.sourceParent.filesystem, c.entries, true)) return false;
         m.tree = c.entries.at("").source;
-        if (!capacity(m, right, request.preview && !request.tsv)) return false;
+        if (!capacity(m, right, request.preview && !request.tsv, layout)) return false;
         for (auto path : {&src, &dst, &home, &config})
             if (access(path->c_str(), W_OK)) return problem(*path, errno);
         if (request.preview) return m.report("preview", request.tsv);
@@ -496,7 +633,8 @@ bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profil
     }
     if (!durable(root, home)) return false;
     if (!request.rollback && !c.sealed) {
-        if (!populate(m) || !seal_copy(m) || !durable(box.fd, c.box) || !checkpoint() || !durable(root, home))
+        if (!request.move && !capacity(m, right, false, layout)) return false;
+        if (!populate(m, layout) || !seal_copy(m) || !durable(box.fd, c.box) || !checkpoint() || !durable(root, home))
             return false;
     }
     if (!committed && (request.rollback ? published : !published)) {
@@ -519,7 +657,12 @@ bool migrate_copy(Migration &m, const Request &request, Profile &profile, Profil
         committed = true;
     }
     if (!durable(dir, config) || !anchors()) return false;
-    if (committed && !identity(m.to, tree, false)) return false;
+    if (committed) {
+        Profile installed;
+        if (!installed.load(file, home) || !same(installed.version, m.after) || installed.data != profile.data)
+            return problem(file, EAGAIN);
+        if (!published_tree(m, publishedRoot)) return false;
+    }
     bool keep = false;
     if (request.rollback && box.fd >= 0 && !c.sealed) {
         struct stat st{};

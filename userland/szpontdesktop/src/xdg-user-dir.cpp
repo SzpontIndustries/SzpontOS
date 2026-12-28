@@ -3,6 +3,7 @@ extern "C" {
 #include "xdg-user-dir-lookup.h"
 }
 #include <cerrno>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -268,6 +269,9 @@ bool stage(const string &config, const string &data, string &tmp, file_version_t
         if (n <= 0) { error = n ? errno : EIO; break; }
         offset += n;
     }
+    struct stat st{};
+    if (!error && fstat(fd, &st)) error = errno;
+    if (!error && size_t(st.st_size) != data.size()) error = EIO;
     if (!error) error = sync_fd(fd);
     if (fversion(fd, &staged) && !error) error = errno;
     if (close(fd) && !error) error = errno;

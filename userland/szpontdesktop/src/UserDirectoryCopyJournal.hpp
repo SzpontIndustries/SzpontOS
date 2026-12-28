@@ -6,6 +6,9 @@
 struct CopyEntry {
     file_version_t source{}, target{};
     unsigned long mode{}, size{};
+    // Bound by the current capacity pass only. Never trust a saved offset
+    // across a restart; verify the private file again before extending it.
+    file_version_t partial{};
 };
 
 struct CopyJournal {
@@ -74,7 +77,8 @@ struct CopyJournal {
             }
             CopyEntry e;
             if (!number(e.mode) || !number(e.size) || !token(e.source) || !token(e.target) ||
-                e.source.filesystem != tree.filesystem || e.mode > 0177777 ||
+                e.source.filesystem != tree.filesystem || e.mode > 0177777 || e.size > 0x7fffffffffffffffUL ||
+                (S_ISDIR(e.mode) && e.size) || (S_ISLNK(e.mode) && (!e.size || e.size >= 256)) ||
                 !(S_ISDIR(e.mode) || S_ISREG(e.mode) || S_ISLNK(e.mode)) ||
                 ((sealed || path.empty()) ? e.target.filesystem != parent.filesystem : e.target.filesystem != 0) ||
                 !entries.emplace(path, e).second) return false;
