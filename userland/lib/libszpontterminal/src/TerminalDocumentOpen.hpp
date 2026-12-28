@@ -6,9 +6,11 @@
 #include <charconv>
 #include <climits>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <strings.h>
 #include <sys/mman.h>
@@ -283,12 +285,17 @@ struct Diagnostic {
 };
 
 struct Diagnostics {
+    enum class Format { Verified, Automatic, Portable };
     static constexpr size_t max_bytes = 512 * 1024, max_records = 4096;
     std::vector<Diagnostic> items;
     std::string base;
     file_version_t version{};
     size_t eligible{};
-    std::shared_ptr<const std::string> approved;
+    std::shared_ptr<const std::string> approved, automatic, portable;
+
+    std::shared_ptr<const std::string> report(Format format) const {
+        return format == Format::Portable ? portable : format == Format::Automatic ? automatic : approved;
+    }
 
     bool base_current() const {
         file_version_t now{};
@@ -304,7 +311,7 @@ struct Diagnostics {
     }
 
     bool revalidate(const std::atomic<bool> &cancelled) const {
-        if (!approved || !base_current()) return false;
+        if (!eligible || !base_current()) return false;
         Diagnostic::Encodings cache;
         for (const auto &item : items)
             if (!item.skip) cache[item.key()].columns.emplace(item.source.line, 0);
@@ -315,7 +322,75 @@ struct Diagnostics {
         return current();
     }
 
-    // Both consumers use these exact SZPOS1 bytes, in occurrence order.
+    // The private checkpoint also pins aliases and the chosen base. Neither
+    // is recoverable from canonical report paths, especially in portable mode.
+    std::string checkpoint() const {
+        std::string bytes;
+        auto token = [&](const file_version_t &v) {
+            bytes.append(reinterpret_cast<const char *>(&v), sizeof(v));
+        };
+        bytes.append(base).push_back('\0');
+        token(version);
+        std::set<std::string_view> seen;
+        for (const auto &item : items) {
+            if (item.skip || !seen.insert(item.source.path).second) continue;
+            bytes.append(item.source.path).push_back('\0');
+            bytes.append(item.canonical).push_back('\0');
+            token(item.source.version);
+            token(item.source.parent);
+        }
+        return bytes;
+    }
+
+    // Only for checking an already staged inode, never for generating a report.
+    bool restore_checkpoint(std::string_view bytes) {
+        auto path = [&](std::string &out) {
+            auto n = bytes.find('\0');
+            if (n >= PATH_MAX || (n && bytes.front() != '/')) return false;
+            out = bytes.substr(0, n);
+            bytes.remove_prefix(n + 1);
+            return true;
+        };
+        auto token = [&](file_version_t &v) {
+            if (bytes.size() < sizeof(v)) return false;
+            std::memcpy(&v, bytes.data(), sizeof(v));
+            bytes.remove_prefix(sizeof(v));
+            return true;
+        };
+        if (!path(base) || !token(version)) return false;
+        while (!bytes.empty()) {
+            if (items.size() == max_records) return false;
+            auto &item = items.emplace_back();
+            if (!path(item.source.path) || item.source.path.empty() || !path(item.canonical) || item.canonical.empty() ||
+                !token(item.source.version) || !token(item.source.parent)) return false;
+            item.directory = item.canonical.substr(0, std::max<size_t>(1, item.canonical.rfind('/')));
+        }
+        return !items.empty();
+    }
+
+    // Never truncate or downgrade a report to fit. The editor and verified
+    // export share the same bytes; each other format has its own byte budget.
+    std::shared_ptr<const std::string> serialize(Format format) const {
+        std::string stream;
+        if (format != Format::Portable) stream.assign(Launch::position_header);
+        for (const auto &item : items) {
+            if (item.skip) continue;
+            const auto &file = item.source;
+            stream.append(item.canonical).push_back('\0');
+            stream.append(std::to_string(file.line)).push_back('\0');
+            stream.append(std::to_string(file.column)).push_back('\0');
+            if (format != Format::Portable) {
+                if (format == Format::Verified) stream.append(file.encoding);
+                stream.push_back(':');
+                const auto &v = file.version;
+                for (auto word : {v.filesystem, v.inode, v.generation, v.changes}) Launch::append_word(stream, word);
+                stream.push_back('\0');
+            }
+            if (stream.size() > max_bytes) return {};
+        }
+        return std::make_shared<const std::string>(std::move(stream));
+    }
+
     const char *review(const std::atomic<bool> &cancelled) {
         if (!base_current()) return "Base folder changed; choose it again";
         Diagnostic::Encodings cache;
@@ -324,7 +399,6 @@ struct Diagnostics {
             item.inspect(cache);
         }
         size_t documents = 0;
-        std::string stream(Launch::position_header);
         for (auto &item : items) {
             if (cancelled) return "Cancelled";
             if (item.skip) continue;
@@ -336,20 +410,17 @@ struct Diagnostics {
                 result.approved = true;
                 ++documents;
             }
-            const auto &file = item.source;
-            const auto &v = file.version;
-            stream.append(item.canonical).push_back('\0');
-            stream.append(std::to_string(file.line)).push_back('\0');
-            stream.append(std::to_string(file.column)).push_back('\0');
-            stream.append(file.encoding).push_back(':');
-            for (auto word : {v.filesystem, v.inode, v.generation, v.changes}) Launch::append_word(stream, word);
-            stream.push_back('\0');
-            if (++eligible > max_records || stream.size() > max_bytes || documents > 512)
+            if (++eligible > max_records || documents > 512)
                 return "Select fewer positions (512 tabs / 4096 records / 512 KiB)";
+        }
+        if (eligible) {
+            portable = serialize(Format::Portable);
+            if (!portable) return "Select fewer positions (max 4096 records / 512 KiB)";
+            automatic = serialize(Format::Automatic);
+            approved = serialize(Format::Verified);
         }
         if (cancelled) return "Cancelled";
         if (!current()) return "Source changed; press R to review again";
-        if (eligible) approved = std::make_shared<const std::string>(std::move(stream));
         return nullptr;
     }
 

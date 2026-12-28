@@ -41,12 +41,16 @@ class ExportJournal {
         return id.size() == 12 && id.find_first_not_of("0123456789abcdef") == std::string::npos;
     }
 
+    // A prepared positions export may carry private source pins after the
+    // fixed record. Empty tails preserve existing manifests and history.
+    static constexpr size_t max_pins = 18 * 1024 * 1024;
     template<class T>
-    static unsigned long digest(const T &record) {
+    static unsigned long digest(const T &record, std::string_view pins = {}) {
         unsigned long hash = 14695981039346656037UL;
         auto bytes = reinterpret_cast<const unsigned char *>(&record);
         for (size_t i = 0; i < offsetof(T, checksum); ++i)
             hash = (hash ^ bytes[i]) * 1099511628211UL;
+        for (unsigned char byte : pins) hash = (hash ^ byte) * 1099511628211UL;
         return hash;
     }
 
@@ -146,39 +150,50 @@ public:
 
 private:
     template<class T>
-    int read_private(const std::string &id, T &record, file_version_t &version) {
+    int read_private(const std::string &id, T &record, file_version_t &version, std::string *pins = nullptr) {
         File file{openat(directory_.fd, id.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
         if (int rc = private_file(file.fd)) return rc;
         file_version_t before{};
         if (fversion(file.fd, &before)) return errno;
         if (version.filesystem && !version_equal(before, version)) return EAGAIN;
         struct stat st{};
-        if (fstat(file.fd, &st) || st.st_size != sizeof(record)) return EINVAL;
-        for (size_t pos = 0; pos < sizeof(record);) {
-            auto n = read(file.fd, reinterpret_cast<char *>(&record) + pos, sizeof(record) - pos);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return n ? errno : EIO;
-            pos += n;
+        if (fstat(file.fd, &st) || st.st_size < off_t(sizeof(record)) ||
+            size_t(st.st_size) - sizeof(record) > (pins ? max_pins : 0)) return EINVAL;
+        auto read_all = [&](char *data, size_t size) {
+            for (size_t pos = 0; pos < size;) {
+                auto n = read(file.fd, data + pos, size - pos);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return n ? errno : EIO;
+                pos += n;
+            }
+            return 0;
+        };
+        if (int rc = read_all(reinterpret_cast<char *>(&record), sizeof(record))) return rc;
+        if (pins) {
+            pins->resize(size_t(st.st_size) - sizeof(record));
+            if (int rc = read_all(pins->data(), pins->size())) return rc;
         }
         file_version_t named{};
         if (szpont_lversion((root_ + "/" + id).c_str(), &named) || !version_equal(before, named)) return EAGAIN;
-        if (record.checksum != digest(record)) return EINVAL;
+        if (record.checksum != digest(record, pins ? std::string_view(*pins) : std::string_view{})) return EINVAL;
         version = before;
         return 0;
     }
 
 public:
-    int load(const std::string &id, Record &record, file_version_t &version) {
+    int load(const std::string &id, Record &record, file_version_t &version, std::string *sources = nullptr) {
         if (!valid_id(id)) return EINVAL;
         file_version_t before = version;
-        if (int rc = read_private(id, record, before)) return rc;
-        if (!record.valid_header() ||
+        std::string pins;
+        if (int rc = read_private(id, record, before, &pins)) return rc;
+        if (!record.valid_header() || (!pins.empty() && record.kind() != Kind::Positions) ||
             record.outcome > Outcome::HistoryPending || !record.staged.filesystem || !record.parent.filesystem ||
             record.path[0] != '/' || record.path[255]) return EINVAL;
         std::string path(record.path);
         if (path.back() == '/' || path.find("//") != std::string::npos ||
             (path + "/").find("/../") != std::string::npos || (path + "/").find("/./") != std::string::npos ||
             path.substr(path.rfind('/') + 1) == ".szponterm-" + id) return EINVAL;
+        if (sources) *sources = std::move(pins);
         version = before;
         return 0;
     }
@@ -222,14 +237,14 @@ public:
         return 0;
     }
 
-    int store(const std::string &id, Record record, file_version_t &version) {
-        if (!valid_id(id)) return EINVAL;
-        return write_private(id, record, version);
+    int store(const std::string &id, Record record, file_version_t &version, std::string_view pins = {}) {
+        if (!valid_id(id) || pins.size() > max_pins) return EINVAL;
+        return write_private(id, record, version, pins);
     }
 
 private:
     template<class T>
-    int write_private(const std::string &id, T &record, file_version_t &version) {
+    int write_private(const std::string &id, T &record, file_version_t &version, std::string_view pins = {}) {
         std::string path = root_ + "/" + id, tmp = path + ".new";
         if (id == "history" || version.filesystem) {
             // A crash during a prior update must not block future updates.
@@ -244,13 +259,16 @@ private:
         File file{openat(directory_.fd, (id + ".new").c_str(),
                          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
         if (int rc = private_file(file.fd)) return rc;
-        record.checksum = digest(record);
+        record.checksum = digest(record, pins);
         int rc = 0;
-        for (size_t pos = 0; pos < sizeof(record);) {
-            auto n = write(file.fd, reinterpret_cast<const char *>(&record) + pos, sizeof(record) - pos);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) { rc = n ? errno : EIO; break; }
-            pos += n;
+        for (auto part : {std::string_view(reinterpret_cast<const char *>(&record), sizeof(record)), pins}) {
+            while (!part.empty()) {
+                auto n = write(file.fd, part.data(), part.size());
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) { rc = n ? errno : EIO; break; }
+                part.remove_prefix(n);
+            }
+            if (rc) break;
         }
         file_version_t source{};
         if (!rc && fsync(file.fd)) rc = errno;

@@ -313,6 +313,7 @@ struct TerminalWidget::ExportJob {
     std::shared_ptr<const DocumentOpen::Diagnostics> diagnostics;
     std::shared_ptr<DocumentReview> position_review;
     bool stale_positions{};
+    bool legacy_positions{};
     bool searches{};
     bool belongs_to(const TerminalWidget &widget) const {
         return transcript || session.lock() == widget.state_.session;
@@ -687,13 +688,14 @@ struct TerminalWidget::ExportJob {
         ExportJournal journal;
         if (int rc = journal.acquire(false)) return rc;
         ExportJournal::Record r{};
+        std::string pins;
         bool scan = action == Action::Discover || (action == Action::Review && !manifest.filesystem);
         if (scan) {
             if (int rc = journal.next(id, r, manifest, action == Action::Discover)) return rc;
             if (action == Action::Discover) { outcome = r.outcome; return 0; }
         } else {
             // Never act on a stale dialog after another instance resolved it.
-            if (int rc = journal.load(id, r, manifest)) {
+            if (int rc = journal.load(id, r, manifest, &pins)) {
                 if (rc == ENOENT || rc == EAGAIN) manifest = {};
                 return rc;
             }
@@ -708,6 +710,18 @@ struct TerminalWidget::ExportJob {
         FileGuard guard{directory};
         if (journal.contains(directory)) return EACCES;
         if (int cause = inspect(directory)) return cause;
+        if (positions && outcome == Outcome::Unpublished && !diagnostics) {
+            if (scan) {
+                if (int rc = journal.load(id, r, manifest, &pins)) return rc;
+            }
+            legacy_positions = pins.empty();
+            if (!legacy_positions) {
+                auto batch = std::make_shared<DocumentOpen::Diagnostics>();
+                if (!batch->restore_checkpoint(pins)) return EINVAL;
+                diagnostics = std::move(batch);
+            }
+        }
+        if (diagnostics && outcome == Outcome::Unpublished && !diagnostics->current()) return EAGAIN;
         if (action == Action::Review) return 0;
         if (int rc = journal.sync()) return rc;
         if (outcome == Outcome::Unpublished) return publish(directory, journal, allow_split);
@@ -754,6 +768,9 @@ struct TerminalWidget::ExportJob {
             stale_positions = true;
             return EAGAIN;
         }
+        // Allocate before creating the staging file. The checkpoint is needed
+        // only until publication; subsequent sync/history records are compact.
+        auto pins = diagnostics ? diagnostics->checkpoint() : std::string{};
         if (append && !target.version) return EINVAL;
         if (!encoded && !append) {
             if (int rc = format.convert(text, unsupported, cancelled)) return rc;
@@ -830,12 +847,12 @@ struct TerminalWidget::ExportJob {
         if (close(out) && !result) result = errno;
 
         // A durable checkpoint must refer to a durable staging name.
-        if (!result && (append || split()) && fsync(directory)) result = errno;
+        if (!result && (append || split() || positions) && fsync(directory)) result = errno;
         if (!result && (append || split())) result = check_destination(directory, leaf);
         if (!result && cancelled) result = ECANCELED;
         if (!result) {
             id = temp.substr(temp.size() - 12);
-            result = journal.store(id, record(), manifest);
+            result = journal.store(id, record(), manifest, pins);
             if (result && manifest.filesystem) return result;
             if (!result) {
                 result = inspect(directory);
@@ -2443,7 +2460,7 @@ void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job, std::strin
         try {
             if (job->diagnostics && target.version) {
                 for (const auto &item : job->diagnostics->items) {
-                    if (item.skip || !ExportJob::same_object(item.source.version, *target.version)) continue;
+                    if (!ExportJob::same_object(item.source.version, *target.version)) continue;
                     self->present_dialog("Cannot replace a diagnostic source", "Choose a new name to keep both documents.",
                         "Choose name…", [weak, job] {
                             if (auto widget = std::static_pointer_cast<TerminalWidget>(weak.lock())) widget->pick_destination(job);
@@ -2721,6 +2738,16 @@ void TerminalWidget::review_export() {
     if (exporting_) return show_notice("Checking export…");
     cancel_paste();
     if (auto job = failed_export_) {
+        if (job->stale_positions && job->position_review) {
+            return present_dialog("Document or folder changed", Message::literal(job->target.path),
+                "R Recheck", [this, job] {
+                    if (failed_export_ != job || !job->belongs_to(*this)) return;
+                    failed_export_.reset();
+                    links_ = job->position_review;
+                    invalidate_diagnostics();
+                    document_key(XK_r);
+                }, "Retry…", [this, job] { retry_export(job, ExportRetry::SameName); });
+        }
         auto detail = (job->encoded ? job->label() : "UTF-8 fragment") + " · " +
             std::to_string(job->encoded ? job->image().size() : job->snapshot.size()) + " bytes\n" + job->target.path;
         present_dialog(export_error(job->error), detail,
@@ -2766,7 +2793,8 @@ void TerminalWidget::review_export() {
     present_dialog(split ? (job->append ? "Resume append to one name?" : "Resume and separate hard link?") :
         sync_pending ? "Export saved; sync pending" : ambiguous ? "Export status unknown" :
         job->error ? "Unfinished export" : "Resume export?",
-        split ? job->split_detail() : job->label() + " · " + detail + "\n" + job->target.path,
+        (prepared && job->legacy_positions ? Message("Legacy report: sources cannot be verified.\n") : Message{}) +
+            (split ? job->split_detail() : job->label() + " · " + detail + "\n" + job->target.path),
         split ? "Replace this name" : job->error ? "Recheck" : prepared ? "Resume" : "Retry sync", [this, job, split] {
             if (exporting_) return;
             job->split_approved = split;
@@ -2826,12 +2854,6 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         pthread_join(job->thread, nullptr);
         job->running = false;
         if (job->transcript || job->positions || job->searches) self->show_notice({});
-        if (job->stale_positions && job->position_review && job->id.empty() && job->belongs_to(*self)) {
-            self->failed_export_.reset();
-            self->unresolved_export_.reset();
-            self->links_ = job->position_review;
-            return self->invalidate_diagnostics();
-        }
         using Action = ExportJob::Action;
         if (job->action == Action::Recent) return self->present_recent(std::move(job));
         if (job->action == Action::Discover) {
@@ -4162,6 +4184,10 @@ struct TerminalWidget::DocumentReview {
         const bool valid_base = base_current();
         for (auto *item : occurrences) {
             if (!item->selected) continue;
+            if (ordered.size() == DocumentOpen::Diagnostics::max_records) {
+                message = "Select fewer positions (max 4096 records / 512 KiB)";
+                return;
+            }
             const auto &link = item->link;
             const auto file = path(link);
             item->skip = nullptr;
@@ -4379,11 +4405,15 @@ void TerminalWidget::scan_documents() try {
         return show_notice("History changed during scan; retry document review");
     }
     for (auto &link : sess.scan_documents(r.scan, 8192)) {
-        auto &entry = r.index[{DocumentReview::name(link), link.line, link.column}];
+        DocumentReview::Key key{DocumentReview::name(link), link.line, link.column};
+        if (r.index.size() == DocumentOpen::Diagnostics::max_records && !r.index.count(key)) {
+            r.limited = true;
+            break;
+        }
+        auto &entry = r.index[std::move(key)];
         r.occurrences.push_back(&entry);
         ++entry.hits;
         entry.link = std::move(link); // Prefer the most recent surviving occurrence.
-        if (r.index.size() >= 4096) { r.limited = true; break; }
     }
     if (!r.limited && r.scan.next < r.scan.stop) {
         Application::instance()->set_timeout(1, [weak = weak_from_this(), review = std::weak_ptr(links_)] {
@@ -4530,7 +4560,11 @@ void TerminalWidget::document_key(uint32_t key) try {
     if (r.exports) return export_selection(key);
     if (r.preview()) {
         if (key == XK_o || key == XK_O) {
-            if (r.diagnostics && r.diagnostics->eligible) return diagnostic_job(false);
+            if (r.diagnostics && r.diagnostics->approved) return diagnostic_job(false);
+            if (r.diagnostics && r.diagnostics->eligible) {
+                r.message = "Select fewer positions (max 4096 records / 512 KiB)";
+                return update();
+            }
             r.message = "No approved positions; R to check again";
             return update();
         }
@@ -4540,19 +4574,38 @@ void TerminalWidget::document_key(uint32_t key) try {
             if (r.preview() && r.rows.size() > r.skipped) return diagnostic_job(true);
             return update();
         }
-        if (key != XK_Return && key != XK_KP_Enter) return update();
-        if (!r.diagnostics || !r.diagnostics->approved) {
+        using Format = DocumentOpen::Diagnostics::Format;
+        Format format = Format::Verified;
+        if (key == XK_a || key == XK_A) format = Format::Automatic;
+        else if (key == XK_p || key == XK_P) format = Format::Portable;
+        else if (key != XK_Return && key != XK_KP_Enter) return update();
+        if (!r.diagnostics || !r.diagnostics->eligible) {
             r.message = "No approved positions; R to check again";
+            return update();
+        }
+        auto image = r.diagnostics->report(format);
+        if (!image) {
+            r.message = "Select fewer positions (max 4096 records / 512 KiB)";
             return update();
         }
         auto job = std::make_shared<ExportJob>();
         job->session = state_.session;
         job->diagnostics = r.diagnostics;
         job->position_review = links_;
-        job->frozen = r.diagnostics->approved;
+        job->frozen = std::move(image);
         job->kind = ExportJob::Kind::Positions;
         job->positions = job->encoded = true; // Binary stream: no BOM or line ending conversion.
-        return pick_destination(job);
+        const size_t omitted = r.rows.size() - r.diagnostics->eligible;
+        if (!omitted && !r.limited && format == Format::Verified) return pick_destination(job);
+        auto detail = Message("Approved ") + std::to_string(r.diagnostics->eligible) + " · Skipped " +
+            std::to_string(omitted) + " · " + std::to_string(job->image().size()) + " bytes";
+        if (r.limited) detail = detail + " (scan limit)";
+        present_dialog(format == Format::Portable ? "Portable: no versions or encodings" :
+                       format == Format::Automatic ? "SZPOS1: automatic decoding" : "SZPOS1",
+            detail, omitted || r.limited ? "Save valid…" : "Save…", [this, job] {
+                if (links_ == job->position_review && links_->diagnostics == job->diagnostics) pick_destination(job);
+            });
+        return;
     }
     switch (key) {
     case XK_o: case XK_O: case XK_e: case XK_E:
@@ -4673,9 +4726,10 @@ void TerminalWidget::paint_documents(Painter &p) {
     } else if (r.preview()) {
         size_t ready = r.diagnostics ? r.diagnostics->eligible : 0;
         if (r.diagnostics) skipped = r.rows.size() - ready;
-        size_t bytes = ready ? r.diagnostics->approved->size() : 0;
+        size_t bytes = ready && r.diagnostics->approved ? r.diagnostics->approved->size() : 0;
         label(0, (r.diagnostics ? tr("Approved ") + std::to_string(ready) : tr("Preview · Opened ") + std::to_string(opened)) +
-              tr(" · Skipped ") + std::to_string(skipped) + " · " + std::to_string(bytes) + tr(" bytes") +
+              tr(" · Skipped ") + std::to_string(skipped) + " · SZPOS1 " +
+              (ready && !bytes ? ">512 KiB" : std::to_string(bytes) + tr(" bytes")) +
               (r.limited ? tr(" (scan limit)") : ""));
     } else label(0, std::string(r.scan.range.active ? tr("Selection ") : tr("History ")) + std::to_string(r.current + 1) +
           "/" + std::to_string(r.rows.size()) + (r.limited ? tr(" (limit)") : "") + tr(" · Selected ") +
@@ -4725,13 +4779,16 @@ void TerminalWidget::paint_documents(Painter &p) {
             reason = "Niejednoznaczne kodowanie: Windows-1250 lub ISO-8859-2";
         label(height() - 3*h, !r.message.empty() ? r.message.text() : reason ? std::string(tr("Skip: ")) + tr(reason) :
               !result ? std::string(tr("No approved positions; R to check again")) :
-              result->source.encoding + " · " + tr("O Open in SzpontEdit · Enter Save positions · R Recheck"));
+              result->source.encoding + " · " + tr("Enter SZPOS1 · A Auto · P Portable"));
         button(2, 0, XK_r, tr("R Recheck"));
         button(1, 0, XK_Page_Up, "PgUp");
         button(1, 1, XK_Page_Down, "PgDn");
-        if (r.diagnostics && r.diagnostics->eligible) button(1, 2, XK_o, tr("O Edit"));
-        if (r.diagnostics && r.diagnostics->approved)
-            button(1, 3, XK_Return, skipped ? tr("Save valid…") : tr("Save…"));
+        if (r.diagnostics && r.diagnostics->automatic) button(2, 2, XK_a, "A Auto");
+        if (r.diagnostics && r.diagnostics->portable) button(2, 3, XK_p, tr("P Portable"));
+        if (r.diagnostics && r.diagnostics->approved) {
+            button(1, 2, XK_o, tr("O Edit"));
+            button(1, 3, XK_Return, skipped ? tr("Save valid…") : "SZPOS1…");
+        }
         return;
     }
     label(height() - 3*h, r.pending && r.pending->exports && r.pending->exports->action == ExportSelection::Action::Open ?
