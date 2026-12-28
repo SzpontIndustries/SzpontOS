@@ -146,6 +146,9 @@ private:
         std::string name;
         file_version_t version{};
         size_t count{}, position{};
+        uint64_t deletion{};
+        int64_t deleted_at{};
+        bool source_present{};
     };
     struct Recovery;
     struct Draft {
@@ -182,7 +185,7 @@ private:
         file_version_t token{};
         bool operator==(const ProfileVersion &other) const;
     };
-    enum class Library { Legacy, Browse, Create, Open, Rename, Update, Remove };
+    enum class Library { Legacy, Browse, Create, Open, Rename, Update, Remove, Trash, Restore, Purge };
     struct CollectionJournal;
     struct ProfileReview {
         std::vector<file_version_t> versions;
@@ -196,6 +199,7 @@ private:
     struct ProfileTask {
         Library operation{Library::Legacy};
         std::vector<NamedList> catalog;
+        NamedList archived;
         unsigned unreadable{};
         bool conflict{}, folder_selection{}, saves_canvas{};
         std::shared_ptr<ProfileReview> review;
@@ -253,8 +257,8 @@ private:
     void finish_layout(MergeLayout &layout);
     NamedList opened_list_;
     std::shared_ptr<SzpontUI::Window> library_window_;
-    void browse_collections();
-    void show_collections(std::vector<NamedList> catalog, unsigned unreadable);
+    void browse_collections(bool trash = false);
+    void show_collections(std::vector<NamedList> catalog, unsigned unreadable, bool trash);
     void save_collection(bool clear) { save_collection(clear, Library::Legacy, NamedList{}); }
     void save_collection(bool clear, Library operation, NamedList named);
     void review_collection(const std::shared_ptr<Session> &session);

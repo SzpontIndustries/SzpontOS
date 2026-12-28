@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -38,14 +39,17 @@ bool valid_name(const std::string &name) {
            std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; });
 }
 
-bool load_bytes(int fd, std::string &bytes, bool named = false) {
+constexpr size_t max_named = max_session + name_limit + 9;
+
+bool load_bytes(int fd, std::string &bytes, bool named = false, bool archive = false) {
     struct stat st{};
     if (fstat(fd, &st) || st.st_uid != getuid() || st.st_size < 0 ||
         (named && (st.st_nlink != 1 || (st.st_mode & 0077))))
         return false;
     // Retain the version of malformed slots for confirmed removal, without
     // allocating an unbounded payload or treating them as free space.
-    if (!st.st_size || st.st_size > off_t(max_session + (named ? name_limit + 9 : 0))) return named;
+    if (!st.st_size || st.st_size > off_t(archive ? max_named + 128 : named ? max_named : max_session))
+        return named && !archive;
     bytes.resize(st.st_size);
     for (size_t pos = 0; pos < bytes.size();) {
         ssize_t n = read(fd, bytes.data() + pos, bytes.size() - pos);
@@ -257,12 +261,156 @@ struct ImageViewerWindow::CollectionJournal {
     int32_t slot = -1;
     uint32_t clear{}, payload_crc{};
 
+    // SVT1 wraps the exact named profile, including optional edit records.
+    // The name remains in its original checksummed SVC envelope.
+    struct Archive {
+        int32_t source{-1};
+        file_version_t version{};
+        NamedList row;
+        std::string bytes;
+
+        std::string encode() const {
+            std::string data("SVT1");
+            auto put = [&](auto v) { data.append(reinterpret_cast<const char *>(&v), sizeof v); };
+            put(source); put(row.deletion); put(row.deleted_at);
+            put(version.filesystem); put(version.inode); put(version.generation); put(version.changes);
+            data += bytes;
+            put(checksum(data, data.size()));
+            return data;
+        }
+
+        bool read(int fd, int index) {
+            std::string data;
+            if (!private_file(fd) || fversion(fd, &row.version) || !row.version.filesystem ||
+                !load_bytes(fd, data, true, true) || data.size() <= encode().size()) return false;
+            row.slot = index;
+            size_t pos = 4;
+            auto get = [&](auto &v) { memcpy(&v, data.data() + pos, sizeof v); pos += sizeof v; };
+            get(source); get(row.deletion); get(row.deleted_at);
+            get(version.filesystem); get(version.inode); get(version.generation); get(version.changes);
+            bytes.assign(data, pos, data.size() - pos - 4);
+            return source >= 0 && source < library_slots && row.deletion && row.deleted_at > 0 &&
+                   version.filesystem && version.inode && bytes.size() <= max_named && data == encode();
+        }
+    };
+
+    NamedList trash;
+    std::string bin(int index) const { return profile_name() + "-trash-" + std::to_string(index); }
+
+    int browse(ProfileTask &task) const {
+        for (int i = 0; i < library_slots; ++i) {
+            File file(bin(i));
+            Archive item;
+            auto state = file.open_locked(false);
+            if (state == ProfileRead::Loaded)
+                state = file.snapshot([&](int fd, const std::string &) { return item.read(fd, i); });
+            if (state == ProfileRead::Missing) continue;
+            if (state != ProfileRead::Loaded) { ++task.unreadable; continue; }
+            auto &row = item.row;
+            Session session;
+            std::string payload;
+            if (unwrap(item.bytes, row.name, payload) && !row.name.empty() && session.decode(payload)) {
+                row.count = session.files.size();
+                row.position = session.active;
+            }
+            file_version_t live{};
+            row.source_present = !szpont_lversion((root + "/" + slot_name(item.source) + ".conf").c_str(), &live) &&
+                                 exact(live, item.version);
+            task.catalog.push_back(std::move(row));
+        }
+        std::sort(task.catalog.begin(), task.catalog.end(), [](const auto &a, const auto &b) {
+            return a.deleted_at > b.deleted_at;
+        });
+        return 0;
+    }
+
+    int archive(ProfileTask &task, const ProfileVersion &original) {
+        if (original.bytes.empty() || !original.token.filesystem) return EINVAL;
+        int free = -1;
+        for (int i = 0; i < library_slots; ++i) {
+            File file(bin(i));
+            Archive item;
+            auto state = file.open_locked(false);
+            if (state == ProfileRead::Loaded)
+                state = file.snapshot([&](int fd, const std::string &) { return item.read(fd, i); });
+            if (state == ProfileRead::Missing && free < 0) free = i;
+            // Crash between archive and intent: reuse only a byte-identical
+            // copy of this very revision, after confirming its directory sync.
+            if (state == ProfileRead::Loaded && item.source == slot && exact(item.version, original.token) &&
+                item.bytes == original.bytes) {
+                trash = item.row;
+                return sync_parent_directory(path) ? 0 : EIO;
+            }
+        }
+        if (free < 0) { task.message = "Trash full; permanently delete a trash entry first"; return ENOSPC; }
+        File file(bin(free));
+        if (file.open_locked(true) != ProfileRead::Loaded ||
+            file.snapshot([](int, const std::string &) { return false; }) != ProfileRead::Missing) return EIO;
+        Archive item;
+        item.source = slot;
+        item.version = original.token;
+        item.bytes = original.bytes;
+        item.row.deleted_at = time(nullptr);
+        if (item.row.deleted_at <= 0 || getentropy(&item.row.deletion, sizeof item.row.deletion) || !item.row.deletion)
+            return EIO;
+        auto data = item.encode();
+        auto result = file.publish([&](FILE *out) {
+            return fwrite(data.data(), 1, data.size(), out) == data.size();
+        }, {}, task.message, [&](int fd, const std::string &) {
+            Archive check;
+            if (!check.read(fd, free) || check.encode() != data) return false;
+            trash = check.row;
+            return true;
+        });
+        return result == ProfileSave::Saved ? 0 : EIO;
+    }
+
+    int from_trash(ProfileTask &task) {
+        trash = task.archived;
+        if (trash.slot < 0 || trash.slot >= library_slots || !trash.deletion) return EINVAL;
+        File file(bin(trash.slot));
+        Archive item;
+        if (file.open_locked(true) != ProfileRead::Loaded || file.snapshot([&](int fd, const std::string &) {
+                return item.read(fd, trash.slot);
+            }) != ProfileRead::Loaded || !exact(item.row.version, trash.version) || item.row.deletion != trash.deletion)
+            return EEXIST;
+        if (task.operation == Library::Purge) {
+            auto source = root + "/" + bin(trash.slot) + ".conf";
+            for (int retry = 0; retry < 4; ++retry) {
+                auto epoch = szpont_tree_epoch();
+                if (szpont_lversion(root.c_str(), &parent)) return EIO;
+                if (!szpont_publish_sibling(source.c_str(), nullptr, &trash.version, nullptr, &parent, epoch)) {
+                    if (sync_parent_directory(source)) return 0;
+                    task.message = "Trash entry removed; folder sync uncertain";
+                    return EIO;
+                }
+                if (errno != EAGAIN) break;
+            }
+            return EIO;
+        }
+        std::string label, payload;
+        auto &target = task.session->named;
+        if (!valid_name(target.name) || !unwrap(item.bytes, label, payload) || label.empty() ||
+            !task.session->decode(payload) || task.session->files.empty()) return EINVAL;
+        if (target.name == label) task.candidate->bytes = std::move(item.bytes);
+        else {
+            wrap(payload, target.name);
+            task.candidate->bytes = std::move(payload);
+        }
+        return 0;
+    }
+
     // Fixed-width LP64 fields, no paths, image data or struct padding.
     std::string encode() const {
-        std::string bytes("SVJ1");
+        std::string bytes(trash.deletion ? "SVJ2" : "SVJ1");
         auto put = [&](const auto &v) { bytes.append(reinterpret_cast<const char *>(&v), sizeof v); };
         put(slot); put(clear); put(payload_crc);
         for (auto v : {parent, base, prepared}) {
+            put(v.filesystem); put(v.inode); put(v.generation); put(v.changes);
+        }
+        if (trash.deletion) {
+            put(trash.slot); put(trash.deletion);
+            auto v = trash.version;
             put(v.filesystem); put(v.inode); put(v.generation); put(v.changes);
         }
         put(checksum(bytes, bytes.size()));
@@ -272,12 +420,20 @@ struct ImageViewerWindow::CollectionJournal {
     bool decode(int fd) {
         std::string bytes;
         if (!private_file(fd) || fversion(fd, &record) || !record.filesystem ||
-            !load_bytes(fd, bytes) || bytes.size() != encode().size()) return false;
+            !load_bytes(fd, bytes)) return false;
+        trash.deletion = !bytes.compare(0, 4, "SVJ2");
+        if (bytes.size() != encode().size()) return false;
         size_t pos = 4;
         auto get = [&](auto &v) { memcpy(&v, bytes.data() + pos, sizeof v); pos += sizeof v; };
         get(slot); get(clear); get(payload_crc);
         for (auto *v : {&parent, &base, &prepared}) {
             get(v->filesystem); get(v->inode); get(v->generation); get(v->changes);
+        }
+        if (trash.deletion) {
+            get(trash.slot); get(trash.deletion);
+            auto &v = trash.version;
+            get(v.filesystem); get(v.inode); get(v.generation); get(v.changes);
+            if (slot < 0 || trash.slot < 0 || trash.slot >= library_slots || !trash.deletion || !v.filesystem) return false;
         }
         return slot >= -1 && slot < library_slots && clear <= 1 && parent.filesystem &&
                prepared.filesystem && !same(prepared, base) && bytes == encode();
@@ -299,6 +455,9 @@ struct ImageViewerWindow::CollectionJournal {
             file_version_t dir{}, current{};
             if (szpont_lversion(root.c_str(), &dir) || !same(dir, parent) ||
                 szpont_lversion(path.c_str(), &current) || !exact(current, record)) return false;
+            if (to && trash.deletion &&
+                (szpont_lversion((root + "/" + bin(trash.slot) + ".conf").c_str(), &current) ||
+                 !exact(current, trash.version))) return false;
             if (!szpont_publish_sibling(from.c_str(), to, &source, to && base.filesystem ? &base : nullptr,
                                         &dir, epoch)) return true;
             if (errno != EAGAIN) break;
@@ -328,7 +487,32 @@ struct ImageViewerWindow::CollectionJournal {
             return state == ProfileRead::Loaded || state == ProfileRead::Missing;
         };
         if (!observe()) return EIO;
-        if (exact(current, base)) {
+        std::optional<File> archived;
+        std::string archive_path;
+        bool archive_present = false;
+        if (trash.deletion && (exact(current, base) || exact(current, prepared))) {
+            archive_path = root + "/" + bin(trash.slot) + ".conf";
+            archived.emplace(bin(trash.slot));
+            if (archived->open_locked(true) != ProfileRead::Loaded) return EIO;
+            bool replaced = false;
+            auto state = archived->snapshot([&](int fd, const std::string &) {
+                file_version_t token{};
+                if (fversion(fd, &token)) return false;
+                if (!exact(token, trash.version)) { replaced = true; return true; }
+                Archive item;
+                return item.read(fd, trash.slot) && exact(item.row.version, trash.version) &&
+                       item.row.deletion == trash.deletion && (!clear || (item.source == slot && exact(item.version, base)));
+            });
+            archive_present = state == ProfileRead::Loaded && !replaced;
+            // An installed restore may already have consumed its copy. Never
+            // unlink a replacement. An unreadable entry can be transient.
+            if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return EIO;
+            if (!archive_present && clear && exact(current, prepared)) return EIO;
+        }
+        // Cancel an unpublished SVJ1 removal (no archive) or a lost archive
+        // dependency. Leave the original slot intact and retire only the stage.
+        const bool needs_archive = trash.deletion || (slot >= 0 && clear);
+        if (exact(current, base) && (!needs_archive || archive_present)) {
             File pending(stage);
             if (pending.open_locked(false) != ProfileRead::Loaded ||
                 pending.snapshot([&](int fd, const std::string &) {
@@ -348,6 +532,10 @@ struct ImageViewerWindow::CollectionJournal {
         bool installed = exact(winner, prepared);
         if (publisher && installed) publisher->action = ProfileTask::Action::Sync;
         if (!sync_parent_directory(destination) || !observe() || !exact(current, winner)) return EIO;
+        // A restore consumes the archive only after the destination barrier.
+        // Keep the intent until this second namespace change is durable too.
+        if (installed && !clear && archive_present &&
+            (!change(archive_path, nullptr, trash.version) || !sync_parent_directory(archive_path))) return EIO;
         // A superseded stage is reusable even if guarded cleanup fails.
         if (!installed) change(root + "/" + stage + ".conf", nullptr, prepared);
         if (!change(path, nullptr, record) || !sync_parent_directory(path)) return EIO;
@@ -374,19 +562,23 @@ struct ImageViewerWindow::CollectionJournal {
         if (target.open_locked(true) != ProfileRead::Loaded) return EIO;
         int error = resolve(target);
         if (error) return error;
+        trash = {};
         // Reset ProfileFile's expected destination for a subsequent save.
         return guard.snapshot([](int, const std::string &) { return false; }) == ProfileRead::Missing ? 0 : EIO;
     }
 
-    int publish(File &target, ProfileTask &task, const file_version_t &original) {
+    int publish(File &target, ProfileTask &task, const ProfileVersion &original) {
         slot = task.operation == Library::Legacy ? -1 : task.session->named.slot;
         clear = task.clear;
-        base = original;
+        base = original.token;
         auto &candidate = *task.candidate;
         if (candidate.bytes.size() < 4) return EINVAL;
         payload_crc = checksum(candidate.bytes, candidate.bytes.size() - 4);
         if (!valid(candidate.bytes)) return EINVAL;
         if (szpont_lversion(root.c_str(), &parent) || !parent.filesystem) return EIO;
+        if (slot >= 0 && clear) {
+            if (int error = archive(task, original)) return error;
+        }
         auto store = [&](File &file, const std::string &bytes, file_version_t &token) {
             return file.publish([&](FILE *out) {
                 return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
@@ -464,7 +656,12 @@ int ImageViewerWindow::ProfileTask::scan() {
         if (state == ProfileRead::Loaded) {
             Session decoded;
             std::string payload;
-            if (!unwrap(observed.bytes, row.name, payload) || !decoded.decode(payload) ||
+            bool wrapped = unwrap(observed.bytes, row.name, payload);
+            if (wrapped && operation == Library::Restore && row.name == target.name) {
+                message = "A collection with this name already exists; use Restore as";
+                return EEXIST;
+            }
+            if (!wrapped || !decoded.decode(payload) ||
                 row.name.empty() != decoded.files.empty()) {
                 // Never recycle damaged slots without explicit deletion.
                 if (review && preview && slot == review->slot) review->damaged = true;
@@ -490,12 +687,15 @@ int ImageViewerWindow::ProfileTask::scan() {
                 continue;
             }
         }
-        if (operation == Library::Create && target.slot < 0) {
+        if ((operation == Library::Create || operation == Library::Restore) && target.slot < 0) {
             target.slot = slot;
             target.version = observed.token;
         }
     }
-    if (operation == Library::Create && target.slot < 0) return ENOSPC;
+    if ((operation == Library::Create || operation == Library::Restore) && target.slot < 0) {
+        message = "No free collection slot";
+        return ENOSPC;
+    }
     return 0;
 }
 
@@ -503,7 +703,8 @@ int ImageViewerWindow::ProfileTask::scan() {
 // serialized nonce: even a byte-for-byte replacement is a different version.
 int ImageViewerWindow::ProfileTask::run() {
     int result = execute();
-    if (action == Action::Read || clear || operation == Library::Rename) return result;
+    if (action == Action::Read || clear || operation == Library::Rename || operation == Library::Restore ||
+        operation == Library::Purge) return result;
     if (result == EEXIST && !original && !recovery) recovery_error = persist(false);
     if (!result && recovery) {
         action = Action::Sync;
@@ -540,7 +741,14 @@ int ImageViewerWindow::ProfileTask::execute() {
     // shared index needs rewriting when a single collection changes.
     CollectionJournal journal;
     if (int error = journal.recover(action == Action::Read)) return error;
-    if (operation == Library::Browse || (writing && (review || operation == Library::Create || operation == Library::Rename))) {
+    if (operation == Library::Trash) return journal.browse(*this);
+    if (writing && (operation == Library::Restore || operation == Library::Purge)) {
+        int error = journal.from_trash(*this);
+        if (error || operation == Library::Purge) return error;
+        target.slot = -1;
+    }
+    if (operation == Library::Browse || (writing && (review || operation == Library::Create ||
+        operation == Library::Restore || operation == Library::Rename))) {
         int error = scan();
         if (error || operation == Library::Browse) return error;
     }
@@ -611,7 +819,7 @@ int ImageViewerWindow::ProfileTask::execute() {
             }
         }
     }
-    return journal.publish(file, *this, observed.token);
+    return journal.publish(file, *this, observed);
 }
 
 void ImageViewerWindow::submit_profile(const std::shared_ptr<ProfileTask> &task) {
@@ -651,8 +859,8 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
                  error == EEXIST ? "Saved list changed while reading; retry Resume" : "Cannot read saved list; retry Resume");
             return;
         }
-        if (task->operation == Library::Browse) {
-            show_collections(std::move(task->catalog), task->unreadable);
+        if (task->operation == Library::Browse || task->operation == Library::Trash) {
+            show_collections(std::move(task->catalog), task->unreadable, task->operation == Library::Trash);
             return;
         }
         auto &session = task->session;
@@ -666,6 +874,23 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
     if (error == EAGAIN) {
         try { submit_profile(task); return; }
         catch (const std::bad_alloc &) { error = ENOMEM; }
+    }
+    if (task->operation == Library::Restore || task->operation == Library::Purge) {
+        if (closing_) return;
+        if (error) {
+            fail("Collection trash", task->action == Action::Sync ? "Restored; reopen Collections to finish sync" :
+                 task->action == Action::Verify ? "Restore uncertain; reopen Collections to verify" :
+                 !task->message.empty() ? task->message : error == EEXIST ? "Entry changed; reopen Trash" : strerror(error));
+        } else if (task->operation == Library::Purge) {
+            notice_ = "Trash entry permanently deleted · Images kept";
+            if (current && !refresh_blocked()) browse_collections(true);
+        } else {
+            auto row = task->session->named;
+            row.version = task->candidate->token;
+            notice_ = "Restored: " + row.name;
+            if (current && !refresh_blocked()) save_collection(false, Library::Open, row);
+        }
+        return;
     }
     if (error) {
         if (task->repair && !task->review && error == ENOENT && task->action == Action::Save) {
@@ -720,7 +945,7 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
     if (current && !closing_) {
         status_.clear();
         if (named) {
-            notice_ = task->session->named.name + (task->clear ? " · Collection deleted; images kept" :
+            notice_ = task->session->named.name + (task->clear ? " · Moved to Trash; images kept" :
                 task->operation == Library::Rename ? " · Collection renamed" : " · List, view and edits saved");
         } else notice_ = task->clear ? "Saved collection cleared" : "Collection, view and edits saved";
     }
@@ -1132,8 +1357,9 @@ struct ImageViewerWindow::LibraryWindow : Window {
     std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
     std::shared_ptr<Label> hint = std::make_shared<Label>("");
 
-    LibraryWindow(ImageViewerWindow &owner, std::vector<NamedList> catalog, unsigned unreadable)
-        : Window({ui_px(540), ui_px(444)}, "Image collections"), viewer(owner), rows(std::move(catalog)) {
+    LibraryWindow(ImageViewerWindow &owner, std::vector<NamedList> catalog, unsigned unreadable, bool trash)
+        : Window({ui_px(540), ui_px(trash ? 398 : 444)}, trash ? "Collection trash" : "Image collections"),
+          viewer(owner), rows(std::move(catalog)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int width, int height = 32) {
             add_child(widget);
@@ -1141,18 +1367,51 @@ struct ImageViewerWindow::LibraryWindow : Window {
         };
         std::vector<ListEntry> entries;
         for (const auto &row : rows) {
-            entries.push_back({label(row), row.count ? "Image " + std::to_string(row.position + 1) + " of " +
-                std::to_string(row.count) : "Invalid data · delete only", {}});
+            std::string detail = row.count ? "Image " + std::to_string(row.position + 1) + " of " +
+                std::to_string(row.count) : "Invalid data · delete only";
+            if (trash) {
+                time_t when = row.deleted_at;
+                struct tm local{};
+                char stamp[32]{};
+                if (localtime_r(&when, &local)) strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &local);
+                detail = std::string(stamp) + " · #" + std::to_string(row.slot + 1) + " · " + detail;
+                if (row.source_present) detail += " · Original still saved";
+            }
+            entries.push_back({label(row), detail, {}});
         }
         list->set_entries(std::move(entries));
         list->on_selected.connect([this](int i) {
             if (i >= 0 && size_t(i) < rows.size()) name->set_text(rows[i].name);
         });
-        list->on_activated.connect([this](int) { choose(Library::Open); });
+        list->on_activated.connect([this, trash](int) {
+            if (trash) choose_trash(false, false);
+            else choose(Library::Open);
+        });
         place(list, 12, 12, 516, 220);
         place(std::make_shared<Label>("Name"), 12, 240, 72);
         place(name, 84, 240, 444);
         place(hint, 12, 275, 516);
+        auto switch_list = std::make_shared<Button>(trash ? "Collections" : "Trash…");
+        switch_list->on_click.connect([this, trash] { close(); viewer.browse_collections(!trash); });
+        auto cancel = std::make_shared<Button>("Close");
+        cancel->on_click.connect([this] { close(); });
+        place(cancel, 420, 354, 108);
+        if (trash) {
+            hint->set_text(unreadable ? std::to_string(unreadable) + " inaccessible trash entries" :
+                rows.empty() ? "Trash is empty." : "Restore opens the list for repair. Edit Name for Restore as.");
+            auto restore = std::make_shared<Button>("Restore");
+            restore->on_click.connect([this] { choose_trash(false, false); });
+            place(restore, 12, 310, 126);
+            auto rename = std::make_shared<Button>("Restore as…");
+            rename->on_click.connect([this] { choose_trash(true, false); });
+            place(rename, 146, 310, 144);
+            auto purge = std::make_shared<Button>("Delete permanently…");
+            purge->on_click.connect([this] { choose_trash(false, true); });
+            place(purge, 298, 310, 230);
+            place(switch_list, 12, 354, 150);
+            set_focused_widget(name.get());
+            return;
+        }
         hint->set_text(unreadable ? std::to_string(unreadable) + " inaccessible slots · reopen to refresh" :
             rows.empty() ? "No collections yet. Enter a name to save the current list." :
             "Save new and Update store order, view and image edits.");
@@ -1188,9 +1447,6 @@ struct ImageViewerWindow::LibraryWindow : Window {
             viewer.apply_layout(viewer.merge_undo_);
         });
         place(undo, 272, 354, 140);
-        auto cancel = std::make_shared<Button>("Close");
-        cancel->on_click.connect([this] { close(); });
-        place(cancel, 420, 354, 108);
         auto paste = std::make_shared<Button>("Import clipboard files…  Ctrl+Shift+V");
         paste->on_click.connect([this] {
             if (!viewer.current_ || !viewer.current_->collection)
@@ -1198,12 +1454,40 @@ struct ImageViewerWindow::LibraryWindow : Window {
             close();
             viewer.paste_files();
         });
-        place(paste, 12, 398, 516);
+        place(paste, 12, 398, 400);
+        place(switch_list, 420, 398, 108);
         set_focused_widget(name.get());
     }
 
     static std::string label(const NamedList &row) {
         return row.name.empty() ? "Damaged collection #" + std::to_string(row.slot + 1) : row.name;
+    }
+
+    void choose_trash(bool rename, bool purge) {
+        int i = list->selected();
+        if (i < 0 || size_t(i) >= rows.size()) return hint->set_text("Select a trash entry first.");
+        auto row = rows[i];
+        if (!purge && !row.count) return hint->set_text("Cannot restore damaged collection data.");
+        auto target = rename ? ProfileIO::trim(name->text()) : row.name;
+        if (!purge && !valid_name(target)) return hint->set_text("Enter a valid name of 1–80 bytes.");
+        close();
+        auto apply = [owner = &viewer, row, target, purge] {
+            if (owner->closing_ || owner->refresh_blocked() || owner->profile_busy_ || !owner->worker_available()) return;
+            if (owner->pending_profile_) return owner->resolve_profile(false);
+            try {
+                auto task = std::make_shared<ProfileTask>();
+                task->operation = purge ? Library::Purge : Library::Restore;
+                task->action = ProfileTask::Action::Save;
+                task->archived = row;
+                task->session->named.name = target;
+                task->ticket = owner->worker_ticket();
+                task->revision = owner->worker_revision();
+                owner->submit_profile(task);
+            } catch (const std::bad_alloc &) { owner->fail("Trash", "Not enough memory"); }
+        };
+        if (purge) viewer.confirm_->present("Permanently delete saved edits?", label(row) + " · #" +
+            std::to_string(row.slot + 1) + "\nThis cannot be undone. Images stay on disk.", "Delete forever", apply);
+        else apply();
     }
 
     void on_key_down(KeyEvent &event) override {
@@ -1264,7 +1548,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
         if (organize) return organize_list(row);
         auto apply = [owner = &viewer, row, op] { owner->save_collection(op == Library::Remove, op, row); };
         if (op == Library::Remove)
-            viewer.confirm_->present("Delete collection?", label(row) + "\nImages stay on disk.", "Delete", apply);
+            viewer.confirm_->present("Move collection to Trash?", label(row) + "\nImages stay on disk.", "Move to Trash", apply);
         else if (op == Library::Update)
             viewer.confirm_->present("Replace saved collection?", label(row) + "\nSave the current list, view and edits.",
                                      "Update", apply);
@@ -1272,17 +1556,17 @@ struct ImageViewerWindow::LibraryWindow : Window {
     }
 };
 
-void ImageViewerWindow::show_collections(std::vector<NamedList> catalog, unsigned unreadable) {
-    library_window_ = std::make_shared<LibraryWindow>(*this, std::move(catalog), unreadable);
+void ImageViewerWindow::show_collections(std::vector<NamedList> catalog, unsigned unreadable, bool trash) {
+    library_window_ = std::make_shared<LibraryWindow>(*this, std::move(catalog), unreadable, trash);
     library_window_->show();
 }
 
-void ImageViewerWindow::browse_collections() try {
+void ImageViewerWindow::browse_collections(bool trash) try {
     stop_slides();
     if (refresh_blocked() || profile_busy_ || !worker_available()) return;
     if (pending_profile_) { resolve_profile(false); return; }
     auto task = std::make_shared<ProfileTask>();
-    task->operation = Library::Browse;
+    task->operation = trash ? Library::Trash : Library::Browse;
     task->resume = true;
     task->ticket = worker_ticket();
     task->revision = worker_revision();
