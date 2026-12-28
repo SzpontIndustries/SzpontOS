@@ -1133,7 +1133,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
     std::shared_ptr<Label> hint = std::make_shared<Label>("");
 
     LibraryWindow(ImageViewerWindow &owner, std::vector<NamedList> catalog, unsigned unreadable)
-        : Window({ui_px(540), ui_px(400)}, "Image collections"), viewer(owner), rows(std::move(catalog)) {
+        : Window({ui_px(540), ui_px(444)}, "Image collections"), viewer(owner), rows(std::move(catalog)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int width, int height = 32) {
             add_child(widget);
@@ -1191,6 +1191,14 @@ struct ImageViewerWindow::LibraryWindow : Window {
         auto cancel = std::make_shared<Button>("Close");
         cancel->on_click.connect([this] { close(); });
         place(cancel, 420, 354, 108);
+        auto paste = std::make_shared<Button>("Import clipboard files…  Ctrl+Shift+V");
+        paste->on_click.connect([this] {
+            if (!viewer.current_ || !viewer.current_->collection)
+                return hint->set_text("Open a collection first to append clipboard files.");
+            close();
+            viewer.paste_files();
+        });
+        place(paste, 12, 398, 516);
         set_focused_widget(name.get());
     }
 

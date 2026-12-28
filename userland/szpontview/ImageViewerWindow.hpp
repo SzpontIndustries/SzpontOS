@@ -102,6 +102,11 @@ private:
     void choose_list_export(Base base);
     void write_list(const std::shared_ptr<ListExport> &job);
     struct Import;
+    struct ClipboardReview;
+    void paste_files();
+    void review_files(const std::shared_ptr<Import> &list);
+    void append_files(const std::shared_ptr<Import> &list);
+    bool receiving_files_{};
     void review_import(const std::shared_ptr<Import> &input, size_t issue = 0);
     bool check_import(std::shared_ptr<Import> list);
     struct Audit;
