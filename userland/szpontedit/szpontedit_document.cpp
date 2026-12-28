@@ -813,7 +813,7 @@ std::string Indentation::description() const {
         !mixed && !tabs ? "Spaces" : !mixed && !spaces ? "Tabs" :
         spaces > tabs + mixed ? "Mixed (mostly spaces)" :
         tabs > spaces + mixed ? "Mixed (mostly tabs)" : "Mixed";
-    return std::string(style) + " · Suggested step: " + std::to_string(step) + " · Tab: " + std::to_string(stop);
+    return msg_id(style) + msg_id(" · Suggested step: ") + std::to_string(step) + msg_id(" · Tab: ") + std::to_string(stop);
 }
 
 static void layout_edit(const Buffer &source, Buffer &&target, const View &view,
@@ -1068,7 +1068,7 @@ static const char *ending_name(char tag) {
 
 std::string Buffer::format() const {
     std::string label = encoding_name(encoding);
-    if (!endings.empty() && endings.find_first_not_of(endings.front()) != endings.npos) label += " Mixed";
+    if (!endings.empty() && endings.find_first_not_of(endings.front()) != endings.npos) label += msg_id(" Mixed");
     else if (!endings.empty() && endings.front() != preferred) label += std::string(" ") + ending_name(endings.front());
     return label + " / " + ending_name(preferred);
 }
@@ -1399,12 +1399,38 @@ unsigned long checksum(const RecoveryHeader &header, const Document &doc, const 
     return hash;
 }
 
+// Worker diagnostics carry stable catalog keys and the original errno, never
+// a locale-dependent strerror buffer captured when the operation finished.
+static std::string system_diagnostic(int cause) {
+    const char *reason;
+    switch (cause) {
+    case quota_error: reason = "Disk quota exceeded"; break;
+    case EAGAIN: reason = "Data changed, retry"; break;
+    case EOVERFLOW: case EFBIG: reason = "File too large"; break;
+    case EPERM: reason = "Operation not permitted"; break;
+    case ENOENT: reason = "No such file or directory"; break;
+    case EIO: reason = "Input/output error"; break;
+    case EACCES: reason = "Permission denied"; break;
+    case EBUSY: reason = "Device or resource busy"; break;
+    case EEXIST: reason = "File exists"; break;
+    case EINVAL: reason = "Invalid argument"; break;
+    case ENOSPC: reason = "No space left on device"; break;
+    case EROFS: reason = "Read-only file system"; break;
+    case ENOTDIR: reason = "Not a directory"; break;
+    case EISDIR: reason = "Is a directory"; break;
+    case ENAMETOOLONG: reason = "File name too long"; break;
+    case EXDEV: reason = "Invalid cross-device link"; break;
+    case ENOMEM: reason = "Out of memory"; break;
+    case EMFILE: case ENFILE: reason = "Too many open files"; break;
+    case ELOOP: reason = "Too many symbolic links"; break;
+    default: reason = "Unknown error"; break;
+    }
+    return msg_id(reason) + " (" + std::to_string(cause) + ")";
+}
+
 bool recovery_error(std::string &error, const char *operation, int cause = errno) {
     if (!cause) cause = EIO;
-    const char *reason = cause == quota_error ? "Disk quota exceeded" : cause == EAGAIN ? "Data changed, retry" :
-                         cause == EOVERFLOW ? "File too large" : std::strerror(cause);
-    error = msg_id("Recovery ") + msg_id(operation) + msg_id(" failed: ") + msg_id(reason) +
-            " (" + std::to_string(cause) + ")";
+    error = msg_id("Recovery ") + msg_id(operation) + msg_id(" failed: ") + system_diagnostic(cause);
     errno = cause;
     return false;
 }
@@ -4487,7 +4513,7 @@ static std::string text_sample(const std::string &text) {
         if ((c & 0xc0) != 0x80 && ++count > 28) { preview += "…"; break; }
         preview += c < 32 || c == 127 ? ' ' : char(c);
     }
-    return preview.empty() ? "(empty)" : preview;
+    return preview.empty() ? msg_id("(empty)") : preview;
 }
 
 static std::string sample(std::string_view bytes, Encoding encoding) {
@@ -4519,7 +4545,7 @@ static void prepare_insertion(FileJob &job) {
     std::string bytes;
     bool unsupported;
     if (!target.serialize(bytes, job.error, &unsupported)) {
-        if (unsupported) job.error += " Switch the target to UTF-8 and retry.";
+        if (unsupported) job.error = message_part(job.error) + msg_id(" Switch the target to UTF-8 and retry.");
         return;
     }
     job.insertion.ranges.push_back({uint32_t(first), uint32_t(last)});
@@ -4905,12 +4931,12 @@ StoreResult publish_export(FileJob &job, ExportProgress &progress, const Directo
             return discard();
         }
         if (!stable || !gone || !published) {
-            error = "Export outcome unknown. Check before retrying: " + path;
+            error = msg_id("Export outcome unknown. Check before retrying: ") + path;
             return StoreResult::InspectPending;
         }
     }
     if (fsync(dir.fd) || !dir.valid()) {
-        error = "Export published, folder sync unconfirmed: " + path;
+        error = msg_id("Export published, folder sync unconfirmed: ") + path;
         return StoreResult::SyncPending;
     }
     return StoreResult::Saved;
@@ -5275,11 +5301,11 @@ bool UnifiedPatch::parse(FileJob &job) {
         return false;
     }
 
-    const auto format = logical_lines ? " · keep " + job.buffer.format() : std::string{};
+    const auto format = logical_lines ? msg_id(" · keep ") + job.buffer.format() : std::string{};
     size_t old = 0, updated = 0, offset = 0, logical = 1, rows = 0;
     bool new_eof = false;
     auto mismatch = [&]() {
-        job.error = "Patch context mismatch at line " + std::to_string(logical) + ". Buffer kept.";
+        job.error = msg_id("Patch context mismatch at line ") + std::to_string(logical) + msg_id(". Buffer kept.");
         return false;
     };
     auto advance = [&](size_t end) {
@@ -5424,7 +5450,7 @@ bool UnifiedPatch::apply(FileJob &job, bool preview) const {
         // Keep unrelated hunks selectable. Only the selected result must
         // round-trip through the target code page before committing the edit.
         if (!preview) {
-            job.error += " Change the document encoding first. Buffer kept.";
+            job.error = message_part(job.error) + msg_id(" Change the document encoding first. Buffer kept.");
             return false;
         }
         job.error.clear();
@@ -6791,7 +6817,7 @@ void move_document(FileJob &job) {
             (record.boot != boot_token() && (!(record.parent.filesystem >> 63) || !(record.destination.filesystem >> 63))) ||
             !same_generation(from.id, record.parent) || !same_generation(to.id, record.destination)) return conflict();
         if (base.dirty(job.buffer) && !job.store->checkpoint(base, job.buffer, job.recovery_error))
-            return fail(MoveResult::Failed, "Move stopped: " + job.recovery_error);
+            return fail(MoveResult::Failed, msg_id("Move stopped: ") + message_part(job.recovery_error));
 
         const bool cross = record.copying();
         std::string stage;
@@ -6852,7 +6878,7 @@ void move_document(FileJob &job) {
             if (cause && !matches(m.to, record.copy)) {
                 if (!resume && matches(m.from, record.source) && (!cross || to.publish(stage, nullptr, record.copy))) clear();
                 if (cause == EAGAIN || cause == EEXIST || cause == ENOENT) return conflict();
-                return fail(MoveResult::Failed, std::string("Move failed: ") + std::strerror(cause));
+                return fail(MoveResult::Failed, msg_id("Move failed: ") + system_diagnostic(cause));
             }
         }
         auto partial = [&] { return fail(MoveResult::Partial, "Move incomplete. Rename / Move: retry or keep both files."); };
@@ -6888,7 +6914,7 @@ void move_document(FileJob &job) {
             m.rebound = std::make_shared<Document>(std::move(next));
             job.store->moved(job.base, m.rebound);
             if (base.dirty(job.buffer) && !job.store->publish(*m.rebound, job.buffer, job.recovery_error))
-                return fail(MoveResult::Partial, "Moved; draft update failed. " + job.recovery_error);
+                return fail(MoveResult::Partial, msg_id("Moved; draft update failed. ") + message_part(job.recovery_error));
         }
         if (!durable || !clear()) return sync_pending();
         m.result = MoveResult::Moved;
@@ -7072,7 +7098,7 @@ void FileJob::run() {
             if (op == Operation::LoadPreferences || op == Operation::ListVersions || op == Operation::ListArchive ||
                 op == Operation::ReadVersion || op == Operation::RestoreVersion || version_preview || op == Operation::ListRecent ||
                 op == Operation::RefreshRecent)
-                error = msg_id(name) + msg_id(": cannot read profile. ") + msg_id(std::strerror(errno ? errno : EIO));
+                error = msg_id(name) + msg_id(": cannot read profile. ") + system_diagnostic(errno ? errno : EIO);
             else error = profile_error(name, profile.state, errno);
         }
     };
@@ -7240,7 +7266,7 @@ void FileJob::run() {
                 break;
             }
             if (result == FileResult::Ok && !candidate.baseline.decode(candidate.saved, slot->interpretation)) {
-                error = "Cannot decode " + move.path + " with the saved encoding.";
+                error = msg_id("Cannot decode ") + move.path + msg_id(" with the saved encoding.");
                 break;
             }
             *slot = move.original.relocated(move.path, *move.preview, move.moved);

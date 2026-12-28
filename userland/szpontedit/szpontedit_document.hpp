@@ -571,6 +571,7 @@ struct FileJob {
     std::shared_ptr<RecoveryStore> store;
     std::shared_ptr<RecoveryStore> nano_store;
     std::string path, error;
+    std::string source_label; // Presentation only; never use a message as a filesystem path.
     Buffer buffer;
     unsigned long owner{}; // Zero denotes an unassigned workspace request.
     unsigned long source_tab{}, source_revision{}; // Zero tab: independent picker snapshot.

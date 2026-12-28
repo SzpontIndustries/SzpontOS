@@ -52,14 +52,12 @@ public:
 class EditorDialog final : public SzpontUI::DialogPanel {
     using Callback = std::function<void()>;
     std::string title_, message_, action_, alternative_;
-    Callback accept_, alternate_;
     SzpontUI::Button *cancel_{};
 public:
     EditorDialog() {
         // Cancel is the only button with a caption before the first present.
         for (auto &child : children())
             if (auto *b = dynamic_cast<SzpontUI::Button *>(child.get()); b && !b->text().empty()) cancel_ = b;
-        on_dismissed.connect([this] { accept_ = {}; alternate_ = {}; });
     }
     void present(std::string title, std::string message, std::string action, Callback accept,
                  std::string alternative = {}, Callback alternate = {}) {
@@ -67,17 +65,13 @@ public:
         message_ = std::move(message);
         action_ = std::move(action);
         alternative_ = std::move(alternative);
-        accept_ = std::move(accept);
-        alternate_ = std::move(alternate);
-        translate();
+        if (cancel_) cancel_->set_text(ui_text("Cancel"));
+        DialogPanel::present(render(title_), render(message_), render(action_), std::move(accept),
+                             render(alternative_), std::move(alternate));
     }
     void translate() {
-        if (cancel_) cancel_->set_text(ui_text("Cancel"));
-        // Reuse the original decision closures, including their pinned file
-        // versions. present() does not dismiss or dispatch either action.
-        auto *focused = is_visible() && window() ? window()->focused_widget() : nullptr;
-        DialogPanel::present(render(title_), render(message_), render(action_), accept_, render(alternative_), alternate_);
-        if (focused) focused->set_focus();
+        // Preserve the focused action and the original, version-pinned callbacks.
+        set_labels(render(title_), render(message_), render(action_), render(alternative_), ui_text("Cancel"));
     }
 };
 

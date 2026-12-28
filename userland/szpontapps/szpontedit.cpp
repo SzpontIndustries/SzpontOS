@@ -95,7 +95,7 @@ struct CollectionScan final : SearchTask {
                         error = "Project changed. Refresh or choose another folder.";
                         return;
                     }
-                    valid.problems.push_back({"File or folder changed since preview", display_path(file.path), ":file"});
+                    valid.problems.push_back({msg_id("File or folder changed since preview"), display_path(file.path), ":file"});
                     continue;
                 }
                 valid.files.push_back(std::move(file));
@@ -383,7 +383,7 @@ struct TabSearch final : SearchTask {
     size_t count{};
 
     static std::string sample(std::string_view value) {
-        if (value.empty()) return "(empty)";
+        if (value.empty()) return msg_id("(empty)");
         std::string result;
         for (size_t i = 0; i < value.size();) {
             if (i >= 96) { result += "…"; break; }
@@ -599,8 +599,7 @@ public:
         int x = gap, y = gap;
         for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group, all_, none_, patch}) {
             if (!button->is_visible()) continue;
-            int w = ui_px(button == group && polish() ? 196 : button == group || button == patch ||
-                          (polish() && (button == keep || button == reload || button == copy)) ? 146 : 100);
+            int w = std::min(std::max(1, width() - 2 * gap), button->measure(bounds.size()).width);
             if (x > gap && x + w + gap > width()) { x = gap; y += row + gap; }
             button->set_bounds({x, y, w, row});
             x += w + gap;
@@ -644,15 +643,15 @@ protected:
         std::string heading = ui_text("No text differences — check file identity and permissions.");
         if (!items.empty()) heading = ui_text("Change ") + std::to_string(index_ + 1) + " / " +
             std::to_string(items.size()) + " — " + render(items[index_].title);
-        if (choices_) heading = (polish() ? "Dokument wynikowy · wybrano " : "Result document · selected ") + items.front().title;
+        if (choices_) heading = ui_text("Result document · selected ") + render(items.front().title);
         else if (preview_) heading = (items[index_].selected ? "[x] " : "[ ] ") + heading +
-            (polish() ? " · wybrano: " : " · selected: ") + std::to_string(selected_);
+            ui_text(" · selected: ") + std::to_string(selected_);
         if (job_->nano && !preview_) heading = ui_text("After nano · ") + heading;
         if (pending_ && !preview_) heading += ui_text(" — unresolved: ") + std::to_string(pending_);
         if (!draft_status_.empty() && job_->overwrite_blocked.empty()) heading += " — " + render(draft_status_);
         if (job_->op == Operation::CompareDocument) {
             if (items.empty()) heading = ui_text("No text differences");
-            heading += ui_text(" — Source: ") + (job_->nano_store ? render(job_->path) : job_->path);
+            heading += ui_text(" — Source: ") + (job_->source_label.empty() ? job_->path : render(job_->source_label));
         }
         painter.draw_text({pad, top_, w, line}, heading, theme.default_font(), theme.text_primary());
         auto &blocked = job_->overwrite_blocked;
@@ -2452,9 +2451,7 @@ public:
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
         for (auto &button : {new_, open_, insert_, recent_, workspaces_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
-            int w = button == move_ ? ui_px(166) : button == recent_ || button == pair_ || button == mark_button_ || button == marks_button_ || button == reveal_file_ ? ui_px(142) :
-                    button == defaults_ || button == versions_ || button == cleanup_ || button == insert_ || button == nano_ || button == workspaces_ ? ui_px(114) :
-                    button == save_as_ || button == wrap_ || button == numbers_ || button == indent_ ? ui_px(90) : ui_px(62);
+            int w = std::min(std::max(1, width() - 2 * pad), button->measure(bounds.size()).width);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
             left += w + gap;
@@ -2466,7 +2463,7 @@ public:
             int x = pad;
             for (auto &button : {space_folder_, space_check_, space_resume_, space_copy_, space_hide_}) {
                 if (!button->is_visible()) continue;
-                int w = ui_px(button == space_copy_ ? 160 : button == space_hide_ ? 66 : 116);
+                int w = button->measure(bounds.size()).width;
                 if (x + w > width() - pad && x > pad) { x = pad; y += row + gap; }
                 button->set_bounds({x, y, w, row});
                 x += w + gap;
@@ -2476,7 +2473,7 @@ public:
         if (default_wrap_->is_visible()) {
             int x = pad;
             for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, autosave_, reset_defaults_}) {
-                int w = ui_px(button == default_encoding_ || button == autosave_ ? 156 : button == reset_defaults_ ? 84 : 126);
+                int w = button->measure(bounds.size()).width;
                 if (x + w > width() - pad && x > pad) { x = pad; y += row + gap; }
                 button->set_bounds({x, y, w, row});
                 x += w + gap;
@@ -2500,9 +2497,12 @@ public:
         }
         if (query_->is_visible()) {
             const int right = width() - pad, available = right - pad;
-            const int nav = ui_px(78), count = ui_px(134), options = ui_px(110);
-            const bool narrow = available < ui_px(460) + 3 * gap;
-            const bool wide = available >= ui_px(680) + 5 * gap;
+            const int nav = std::max({previous_->measure({}).width, next_->measure({}).width, regex_->measure({}).width});
+            const int count = ui_px(134);
+            const int options = std::max({case_->measure({}).width, selection_->measure({}).width,
+                                         all_tabs_->measure({}).width, replace_->measure({}).width, replace_all_->measure({}).width});
+            const bool narrow = available < ui_px(120) + std::max(count + 2 * nav, 2 * options) + 3 * gap;
+            const bool wide = available >= ui_px(120) + options + count + 3 * nav + 5 * gap;
             const int field = wide ? pad + options + gap : pad;
             const int end = narrow ? right : right - (wide ? 3 : 2) * (nav + gap);
             if (wide) regex_->set_bounds({end + gap, y, nav, row});
@@ -3898,7 +3898,7 @@ private:
             pair->nano_store = job->nano_store;
             pair->document.baseline = std::move(job->buffer);
             pair->buffer = buffer_;
-            pair->path = failed ? "nano (interrupted)" : job->confirm ? "nano (check for truncation)" : "nano (concurrent edits)";
+            pair->source_label = failed ? "nano (interrupted)" : job->confirm ? "nano (check for truncation)" : "nano (concurrent edits)";
             pair->overwrite_blocked = "Keep both opens nano in a new tab. F7 reviews disk changes.";
             status(failed ? failure : "Review nano changes. Autosave paused.", true);
             return io_.submit(std::move(pair));
@@ -4173,7 +4173,7 @@ private:
                 io_.submit(std::move(job));
             };
             if (target.version) dialog_->present("Replace file with patch?",
-                display_path(target.path), "Replace", save);
+                literal_argument(display_path(target.path)), "Replace", save);
             else save();
         });
         picker_->show();
@@ -4196,7 +4196,8 @@ private:
             job->source_revision = other->revision_;
             job->source_base = other->document_;
             job->document.baseline = other->buffer_;
-            job->path = other->document_->path.empty() ? "Untitled " + std::to_string(id) : other->document_->path;
+            job->path = other->document_->path;
+            if (job->path.empty()) job->source_label = msg_id("Untitled ") + std::to_string(id);
         }
         job->buffer = buffer_;
         status(patch ? "Checking unified diff…" : "Comparing documents…");
@@ -4574,9 +4575,9 @@ private:
                             if (exporting_->state == RangeExport::Publishing) return status("Publishing export…");
                             if (exporting_->state == RangeExport::Cancelled) return status("Cancelling export…");
                             if (!exporting_->bytes) return status(msg_id("Finding range · ") +
-                                std::to_string(exporting_->scanned.load() / 1024) + " KiB · Esc to cancel");
+                                std::to_string(exporting_->scanned.load() / 1024) + msg_id(" KiB · Esc to cancel"));
                             status(msg_id(exporting_->verifying ? "Verifying" : "Exporting") + " · " +
-                                   std::to_string(exporting_->bytes.load() / 1024) + " KiB · Esc to cancel");
+                                   std::to_string(exporting_->bytes.load() / 1024) + msg_id(" KiB · Esc to cancel"));
                         });
                         io_.submit(std::move(job));
                     };
@@ -6722,8 +6723,8 @@ void EditorTabs::choose_source(Editor &target) {
     ++target.generation_;
     auto &panel = *target.recents_;
     panel.sources = {0, 0};
-    std::vector<ListEntry> rows{{"Choose a file…", "Read an independent snapshot", ":file"},
-                                {"Review patch…", "Apply selected unified diff hunks to this tab", ":file"}};
+    std::vector<ListEntry> rows{{msg_id("Choose a file…"), msg_id("Read an independent snapshot"), ":file"},
+                                {msg_id("Review patch…"), msg_id("Apply selected unified diff hunks to this tab"), ":file"}};
     for (const auto &tab : tabs_) {
         if (tab.get() == &target || tab->closing_ || tab->document_->preview) continue;
         auto path = tab->document_->path;
@@ -6788,6 +6789,10 @@ void EditorTabs::activate(size_t index, bool resume) {
 
 void EditorTabs::translate() {
     translate_controls(*this);
+    // Reusable overlays live outside the widget tree between presentations.
+    Widget *panels[] = {spaces_.get(), disk_.get(), clipboard_.get(), collection_.get(),
+                        repair_.get(), selection_.get(), batch_review_.get()};
+    for (auto *panel : panels) if (!panel->parent()) translate_controls(*panel);
     for (auto &tab : tabs_) tab->title();
     arrange(bounds());
     update();
@@ -7125,11 +7130,11 @@ bool EditorTabs::activate_clipboard(const FilePicker::OpenFile &file) {
         auto &doc = *tabs_[i]->document_;
         if (SzpontDesktop::DocumentLaunch::same_object(doc.version, file.version)) {
             if (ClipboardScan::current(file)) activate(i);
-            else failed_opens_.push_back({"File or folder changed or unavailable", display_path(file.path), ":file"});
+            else failed_opens_.push_back({msg_id("File or folder changed or unavailable"), display_path(file.path), ":file"});
             return true;
         }
         if (doc.path == file.path) {
-            failed_opens_.push_back({"Document replaced. Local buffer kept.", display_path(file.path), ":file"});
+            failed_opens_.push_back({msg_id("Document replaced. Local buffer kept."), display_path(file.path), ":file"});
             return true;
         }
     }
@@ -7213,7 +7218,7 @@ void EditorTabs::launch_reveal(FileJob &job) {
         using namespace SzpontDesktop::XdgCli;
         switch (WEXITSTATUS(code)) {
         case 0:
-            return finish_reveal("Sent to file manager: " + std::to_string(reveal_->ready), false);
+            return finish_reveal(msg_id("Sent to file manager: ") + std::to_string(reveal_->ready), false);
         case PartialLaunch:
         case Launch::partial_stale_result:
             return finish_reveal("Only some folders opened. Check the file manager.", true);
@@ -7237,7 +7242,7 @@ void EditorTabs::finish_reveal(std::string message, bool error) {
         if (reveal_overview_) collection_->reveal_problems[entry.owner] = entry.problem;
     }
     if (reveal_overview_) {
-        if (skipped) message = "Skipped " + std::to_string(skipped) + " · " + message;
+        if (skipped) message = msg_id("Skipped ") + std::to_string(skipped) + " · " + message_part(message);
         collection_->reveal_message = message;
     } else if (first_problem) message = first_problem;
     reveal_.reset();
@@ -7363,7 +7368,7 @@ void EditorTabs::pick_collection(bool save) {
                 return collection_->refresh("Use a .positions0 file name for this collection.");
             if (!target.version) return submit_collection(target, bytes);
             collection_->confirm->present("Replace existing file?", display_path(target.path) +
-                "\nThe collection will replace its contents.", "Replace", [this, target, bytes]() { submit_collection(target, bytes); });
+                msg_id("\nThe collection will replace its contents."), "Replace", [this, target, bytes]() { submit_collection(target, bytes); });
         });
     }
     panel.picker->show();
@@ -7505,7 +7510,7 @@ void EditorTabs::review_collection(FileList selection) {
                     collection_->skip_live(i);
                     break;
                 }
-                collection_->notes[i] = tab->dirty() ? "Local edits · " : "Already open · ";
+                collection_->notes[i] = msg_id(tab->dirty() ? "Local edits · " : "Already open · ");
                 collection_->skip_live(i);
                 break;
             }
@@ -8531,13 +8536,13 @@ bool EditorTabs::route_positions(const FileJob &job) {
         auto &tab = *tabs_[i];
         if (!SzpontDesktop::DocumentLaunch::same_object(file.version, tab.document_->version)) {
             if (tab.document_->path != file.path && (job.path.empty() || tab.document_->path != job.path)) continue;
-            failed_opens_.push_back({"Document replaced. Local buffer kept.", display_path(file.path), ":file"});
+            failed_opens_.push_back({msg_id("Document replaced. Local buffer kept."), display_path(file.path), ":file"});
             return true;
         }
         if (job.verified_position && (tab.dirty() || file.version.changes != tab.document_->version.changes ||
             tab.document_->baseline.encoding != job.document.baseline.encoding ||
             job.document.inspect().change != DiskChange::Unchanged)) {
-            failed_opens_.push_back({"Open buffer differs from reviewed matches. Review again.", display_path(file.path), ":file"});
+            failed_opens_.push_back({msg_id("Open buffer differs from reviewed matches. Review again."), display_path(file.path), ":file"});
             return true;
         }
         activate(i);
@@ -8699,7 +8704,7 @@ void EditorTabs::dispatch() {
                     job->error = "Destination already belongs to another tab.";
                 else if (tabs_.size() >= session_limit && !placeholder_) job->error = "Tab limit reached.";
                 if (!job->error.empty()) {
-                    failed_opens_.push_back({job->error, display_path(item.original.path) + " → " + display_path(job->path), ":file"});
+                    failed_opens_.push_back({message_part(job->error), display_path(item.original.path) + " → " + display_path(job->path), ":file"});
                     continue;
                 }
                 // Earlier unresolved slots have no visible tab yet. Insert the
@@ -8933,7 +8938,10 @@ void EditorWindow::on_key_down(KeyEvent &event) {
 class EditorSession {
 public:
     explicit EditorSession(Application &app) : app_(app) {
-        region_ = ThemeManager::instance().region_changed.connect([this](auto) {
+        region_ = ThemeManager::instance().region_changed.connect([this](const auto &region) {
+            const bool next = polish(*region);
+            if (polish_ == next) return;
+            polish_ = next;
             for (auto &entry : windows_) if (!entry.window->closed) entry.tabs->translate();
         });
         // The backend has one filter for the entire display. Route shortcuts
@@ -9015,6 +9023,7 @@ private:
     };
     Application &app_;
     ConnectionId region_{};
+    bool polish_{polish()};
     BufferHistory::Budget buffer_budget_;
     std::vector<Entry> windows_;
     TimerId cleanup_{};

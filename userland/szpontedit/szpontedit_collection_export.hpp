@@ -128,7 +128,7 @@ public:
     std::string reveal_message;
     std::map<unsigned long, const char *> reveal_problems;
     std::shared_ptr<EditorList> list{std::make_shared<EditorList>()};
-    std::shared_ptr<SzpontUI::DialogPanel> confirm{std::make_shared<SzpontUI::DialogPanel>()};
+    std::shared_ptr<EditorDialog> confirm{std::make_shared<EditorDialog>()};
     std::shared_ptr<SzpontUI::FilePicker> picker;
     std::shared_ptr<Button> base{std::make_shared<Button>("Relative to…")};
     std::shared_ptr<Button> absolute{std::make_shared<Button>("Absolute")};
