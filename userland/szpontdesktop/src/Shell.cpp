@@ -2,6 +2,7 @@
 #include "SearchCollectionExport.hpp"
 #include "LauncherCollectionRecovery.hpp"
 #include "LauncherCollectionImport.hpp"
+#include "PinnedDocumentImport.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontSession/session_clock.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
@@ -1096,9 +1097,9 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     add_child(pin_path_);
     pins_button_->on_click.connect([this] { toggle_pins(); });
     repair_pins_->on_click.connect([this] { toggle_relocation(); });
-    paste_pins_->on_click.connect([this] { read_clipboard_pins(false); });
+    paste_pins_->on_click.connect([this] { read_pin_batch(false); });
     pin_open_->on_click.connect([this] {
-        if (pin_clipboard_) return read_clipboard_pins(true);
+        if (pin_batch_) return read_pin_batch(true);
         relocation_ ? preview_relocation(true) : check_pin(true);
     });
     pin_up_->on_click.connect([this] { relocation_ ? mark_relocation(false) : edit_pin(PinEdit::Up); });
@@ -1111,10 +1112,10 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     unpin_->on_click.connect([this] { relocation_ ? mark_relocation(true) : edit_pin(PinEdit::Remove); });
     pin_rename_->on_click.connect([this] { edit_pin(PinEdit::Rename); });
     pin_bind_->on_click.connect([this] {
-        if (pin_clipboard_) {
-            bool select = !pin_clipboard_->count();
-            for (auto &row : pin_clipboard_->rows) row.selected = select && row.target;
-            return show_clipboard_pins(list_->selected());
+        if (pin_batch_) {
+            bool select = !pin_batch_->count();
+            for (auto &row : pin_batch_->rows) row.selected = select && row.target;
+            return show_pin_batch(list_->selected());
         }
         relocation_ ? preview_relocation() : edit_pin(PinEdit::Bind);
     });
@@ -1125,7 +1126,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     pin_path_->on_return_pressed.connect([this](const std::string &) { relocation_ ? preview_relocation() : check_pin(false); });
     pin_path_->on_text_changed.connect([this](const std::string &) {
         pin_preview_.reset();
-        if (!browsing_pins_ || pin_clipboard_) return;
+        if (!browsing_pins_ || pin_batch_) return;
         if (relocation_) return invalidate_relocation();
         pin_status_ = shell_text("Enter an absolute path and preview it", "Podaj ścieżkę bezwzględną i sprawdź ją");
         update_button();
@@ -1256,7 +1257,8 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
 
 struct LauncherWindow::PinJob {
     PinnedDocuments profile;
-    std::optional<PinnedDocumentClipboard> clipboard;
+    std::shared_ptr<PinnedDocumentImport> batch;
+    std::atomic<bool> cancelled{};
     enum class Owner { Idle, Check, Current, Stale };
     std::atomic<Owner> owner{Owner::Idle};
     std::optional<PinnedDocumentRelocation> relocation;
@@ -1271,9 +1273,12 @@ struct LauncherWindow::PinJob {
 
     static void *run(void *arg) {
         auto &job = *static_cast<PinJob *>(arg);
-        if (job.clipboard) {
-            if (!job.apply) job.result = job.clipboard->preview(job.profile);
-            else job.result = job.clipboard->apply(job.profile, [&] {
+        if (job.batch && job.batch->source) {
+            job.result = job.apply ? job.batch->apply_manifest(job.profile, job.cancelled)
+                                   : job.batch->preview_manifest(job.profile, job.cancelled);
+        } else if (job.batch) {
+            if (!job.apply) job.result = job.batch->preview(job.profile);
+            else job.result = job.batch->apply(job.profile, [&] {
                 // Only the UI thread touches the X connection. Bound the wait
                 // while the staged profile is locked, including during shutdown.
                 auto idle = Owner::Idle;
@@ -1299,7 +1304,7 @@ void LauncherWindow::run_pins(int index, std::optional<PinnedDocuments::List> ne
     if (pin_job_) return;
     auto job = std::make_shared<PinJob>();
     job->profile = pins_;
-    job->clipboard = pin_clipboard_;
+    if (pin_batch_) job->batch = std::make_shared<PinnedDocumentImport>(*pin_batch_);
     job->relocation = relocation_;
     job->apply = apply;
     job->index = index;
@@ -1309,7 +1314,7 @@ void LauncherWindow::run_pins(int index, std::optional<PinnedDocuments::List> ne
     pin_job_ = job;
     if (pthread_create(&job->thread, nullptr, PinJob::run, job.get())) {
         pin_job_.reset();
-        if (!apply) pin_clipboard_.reset();
+        if (!apply) pin_batch_.reset();
         export_status_ = shell_text("Cannot start pin update", "Nie można zaktualizować przypięć");
         pin_status_ = export_status_;
     } else {
@@ -1323,7 +1328,7 @@ void LauncherWindow::run_pins(int index, std::optional<PinnedDocuments::List> ne
 
 void LauncherWindow::poll_pins() {
     if (pin_job_ && pin_job_->owner == PinJob::Owner::Check) {
-        pin_job_->owner = pin_clipboard_ && X11Backend::instance().selection_current(pin_clipboard_->offer->owner)
+        pin_job_->owner = pin_batch_ && X11Backend::instance().selection_current(pin_batch_->offer->owner)
             ? PinJob::Owner::Current : PinJob::Owner::Stale;
     }
     if (!pin_job_ || !pin_job_->done) return;
@@ -1331,6 +1336,7 @@ void LauncherWindow::poll_pins() {
     pin_timer_ = 0;
     auto job = std::move(pin_job_);
     pthread_join(job->thread, nullptr);
+    bool same_profile = pins_.entries == job->profile.entries;
     pins_ = std::move(job->profile);
     const char *message = nullptr;
     if (job->result == Save::Conflict) message = shell_text("List or target changed; review again", "Lista lub obiekt zmieniony. Sprawdź ponownie");
@@ -1338,22 +1344,33 @@ void LauncherWindow::poll_pins() {
     else if (job->result == Save::Failed && job->add && pins_.entries.size() >= PinnedDocuments::limit)
         message = shell_text("Pin limit reached", "Osiągnięto limit przypięć");
     else if (job->result != Save::Saved) message = shell_text("Cannot read or save pins", "Błąd odczytu lub zapisu przypięć");
-    if (browsing_pins_ && pin_clipboard_ && job->clipboard) {
-        if (job->clipboard->error) message = *job->clipboard->error == FileSelection::Error::TooMany
+    if (browsing_pins_ && pin_batch_ && job->batch) {
+        using Issue = PinnedDocumentImport::Issue;
+        if (job->batch->issue == Issue::Changed)
+            message = shell_text("Project changed, unreadable or over 512 KiB", "Projekt zmieniony, nieczytelny lub ponad 512 KiB");
+        else if (job->batch->issue == Issue::Invalid)
+            message = shell_text("Invalid files0 records", "Nieprawidłowe rekordy files0");
+        else if (job->batch->issue == Issue::TooMany)
+            message = shell_text("Project limit: 256 entries", "Limit projektu: 256 wpisów");
+        else if (job->batch->error) message = *job->batch->error == FileSelection::Error::TooMany
             ? shell_text("Select at most 256 items", "Wybierz najwyżej 256 pozycji")
             : shell_text("Invalid file list", "Nieprawidłowa lista plików");
-        else if (job->clipboard->full) message = shell_text("Not enough free pins; review again", "Brak miejsca na przypięcia. Sprawdź ponownie");
-        else if (job->owner == PinJob::Owner::Stale || (!job->apply && !X11Backend::instance().selection_current(pin_clipboard_->offer->owner)))
+        else if (job->batch->full) message = shell_text("Not enough free pins; review again", "Brak miejsca na przypięcia. Sprawdź ponownie");
+        else if (!job->batch->source && (job->owner == PinJob::Owner::Stale ||
+                 (!job->apply && !X11Backend::instance().selection_current(pin_batch_->offer->owner))))
             message = shell_text("Clipboard changed", "Schowek zmieniony");
         else if (!message && job->apply) message = shell_text("Pins saved", "Zapisano przypięcia");
-        if (!message) {
-            pin_clipboard_ = std::move(job->clipboard);
-            show_clipboard_pins(0);
+        bool changed_rows = job->apply && same_profile && job->batch->source && job->batch->ready() &&
+                            job->batch->unavailable > pin_batch_->unavailable;
+        if (!message || changed_rows) {
+            pin_batch_ = std::move(job->batch);
+            show_pin_batch(0);
+            if (changed_rows) pin_status_ = shell_text("Targets changed. Review remaining pins.", "Obiekty zmienione. Sprawdź pozostałe przypięcia.");
             list_->set_focus();
             if (on_search_status) on_search_status();
             return;
         }
-        pin_clipboard_.reset();
+        pin_batch_.reset();
     }
     if (browsing_pins_ && relocation_ && job->relocation) {
         relocation_ = std::move(job->relocation);
@@ -1383,22 +1400,26 @@ void LauncherWindow::poll_pins() {
     if (on_search_status) on_search_status();
 }
 
-void LauncherWindow::cancel_clipboard_pins() {
+void LauncherWindow::cancel_pin_batch() {
     if (std::exchange(reading_pins_, false)) X11Backend::instance().cancel_pastes(&reading_pins_);
-    if (pin_job_ && pin_job_->clipboard) pin_job_->owner = PinJob::Owner::Stale;
-    pin_clipboard_.reset();
+    if (pin_job_ && pin_job_->batch) {
+        pin_job_->owner = PinJob::Owner::Stale;
+        pin_job_->cancelled = true;
+    }
+    pin_batch_.reset();
 }
 
-void LauncherWindow::read_clipboard_pins(bool apply) {
-    if (!browsing_pins_ || relocation_ || reading_pins_ || pin_job_ || apply != bool(pin_clipboard_)) return;
+void LauncherWindow::read_pin_batch(bool apply) {
+    if (!browsing_pins_ || relocation_ || reading_pins_ || pin_job_ || apply != bool(pin_batch_)) return;
     if (apply) {
-        auto n = pin_clipboard_->count();
-        if (!pin_clipboard_->offer || !n || n + pins_.entries.size() > PinnedDocuments::limit) return;
+        auto n = pin_batch_->count();
+        if (!pin_batch_->ready() || !n || n + pins_.entries.size() > PinnedDocuments::limit) return;
         int index = list_->selected();
-        if (index >= 0 && size_t(index) < pin_clipboard_->rows.size() && pin_clipboard_->rows[index].selected) {
+        if (index >= 0 && size_t(index) < pin_batch_->rows.size() && pin_batch_->rows[index].selected) {
             if (!PinnedDocuments::valid_label(pin_label_->text())) return edit_pin(PinEdit::Rename);
-            pin_clipboard_->rows[index].target->label = pin_label_->text();
+            pin_batch_->rows[index].target->label = pin_label_->text();
         }
+        if (pin_batch_->source) return run_pins(int(pins_.entries.size()), {}, {}, true);
     }
     reading_pins_ = true;
     pin_status_ = shell_text("Reading clipboard…", "Odczyt schowka…");
@@ -1410,27 +1431,33 @@ void LauncherWindow::read_clipboard_pins(bool apply) {
             if (!reading_pins_) return;
             reading_pins_ = false;
             if (!data || !X11Backend::instance().selection_current(data->owner) ||
-                (apply && (data->owner != pin_clipboard_->offer->owner || data->format != pin_clipboard_->offer->format ||
-                           data->bytes != pin_clipboard_->offer->bytes))) {
+                (apply && (data->owner != pin_batch_->offer->owner || data->format != pin_batch_->offer->format ||
+                           data->bytes != pin_batch_->offer->bytes))) {
                 pin_status_ = apply ? shell_text("Clipboard changed. Go back and retry.", "Schowek zmieniony. Wróć i ponów.")
                                     : shell_text("No files on clipboard", "Brak plików w schowku");
-                if (apply) pin_clipboard_->offer.reset();
+                if (apply) pin_batch_->offer.reset();
                 update_button();
                 return update();
             }
-            if (!apply) pin_clipboard_.emplace().offer = std::make_shared<const X11Backend::SelectionData>(std::move(*data));
+            if (!apply) {
+                pin_batch_ = std::make_shared<PinnedDocumentImport>();
+                pin_batch_->offer = std::make_shared<const X11Backend::SelectionData>(std::move(*data));
+            }
             run_pins(0, {}, {}, apply);
         }, &reading_pins_);
 }
 
-void LauncherWindow::show_clipboard_pins(int index) {
+void LauncherWindow::show_pin_batch(int index) {
     std::vector<ListEntry> entries;
-    for (const auto &row : pin_clipboard_->rows) {
-        const char *state = row.duplicate ? shell_text("Already pinned", "Już przypięty") :
+    for (const auto &row : pin_batch_->rows) {
+        auto problem = pin_batch_->problems.find(row.path);
+        const char *state = row.duplicate ? shell_text("Pinned or repeated", "Przypięty lub powtórzony") :
+            !row.target && problem != pin_batch_->problems.end() ? shell_text("Identity conflict", "Konflikt tożsamości") :
             !row.target ? shell_text("Unavailable or changed", "Niedostępny lub zmieniony") :
             row.target->folder ? shell_text("Folder", "Katalog") : shell_text("Document", "Dokument");
         std::string title = row.selected ? "[x] " : row.target ? "[ ] " : "";
         title += state;
+        if (!row.target && problem != pin_batch_->problems.end() && problem->second != row.path) title += " · " + problem->second;
         if (row.target) title += " · " + row.target->label;
         entries.push_back({title, row.path, row.target && row.target->folder ? ":folder" : ":file"});
     }
@@ -1440,8 +1467,8 @@ void LauncherWindow::show_clipboard_pins(int index) {
 }
 
 void LauncherWindow::toggle_pins() {
-    if (reading_pins_ || pin_clipboard_) {
-        cancel_clipboard_pins();
+    if (reading_pins_ || pin_batch_) {
+        cancel_pin_batch();
         list_->set_entries({});
         if (!pin_job_) run_pins(0);
         return;
@@ -1478,7 +1505,7 @@ void LauncherWindow::toggle_pins() {
 }
 
 void LauncherWindow::toggle_relocation() {
-    if (!browsing_pins_ || pin_job_ || reading_pins_ || pin_clipboard_) return;
+    if (!browsing_pins_ || pin_job_ || reading_pins_ || pin_batch_) return;
     pin_preview_.reset();
     if (relocation_) relocation_.reset();
     else {
@@ -1560,8 +1587,8 @@ void LauncherWindow::mark_relocation(bool confirm) {
 }
 
 void LauncherWindow::select_pin(int index) {
-    if (pin_clipboard_) {
-        auto &batch = *pin_clipboard_;
+    if (pin_batch_) {
+        auto &batch = *pin_batch_;
         if (index < 0 || size_t(index) >= batch.rows.size()) return;
         const auto &row = batch.rows[index];
         pin_label_->set_text(row.target ? row.target->label : "");
@@ -1602,7 +1629,7 @@ void LauncherWindow::select_pin(int index) {
 
 void LauncherWindow::check_pin(bool open) {
     if (reading_pins_) return;
-    if (pin_clipboard_) return edit_pin(PinEdit::Remove);
+    if (pin_batch_) return edit_pin(PinEdit::Remove);
     if (relocation_) return mark_relocation(false);
     int index = list_->selected();
     if (!browsing_pins_ || pin_job_ || index < 0 || size_t(index) >= pins_.entries.size()) return;
@@ -1634,9 +1661,9 @@ void LauncherWindow::check_pin(bool open) {
 void LauncherWindow::edit_pin(PinEdit edit) {
     int index = list_->selected();
     if (reading_pins_) return;
-    if (pin_clipboard_) {
-        auto &rows = pin_clipboard_->rows;
-        if (pin_job_ || !pin_clipboard_->offer || index < 0 || size_t(index) >= rows.size() || !rows[index].target) return;
+    if (pin_batch_) {
+        auto &rows = pin_batch_->rows;
+        if (pin_job_ || !pin_batch_->ready() || index < 0 || size_t(index) >= rows.size() || !rows[index].target) return;
         auto &row = rows[index];
         if (edit == PinEdit::Remove) row.selected = !row.selected;
         else if (edit == PinEdit::Rename) {
@@ -1651,7 +1678,7 @@ void LauncherWindow::edit_pin(PinEdit edit) {
             std::swap(row, rows[next]);
             index = next;
         }
-        return show_clipboard_pins(index);
+        return show_pin_batch(index);
     }
     if (!browsing_pins_ || pin_job_ || index < 0 || size_t(index) >= pins_.entries.size()) return;
     if (relocation_) {
@@ -1703,7 +1730,7 @@ struct LauncherWindow::FailureJob {
 
 LauncherWindow::~LauncherWindow() {
     close_project();
-    cancel_clipboard_pins();
+    cancel_pin_batch();
     if (failure_timer_ && Application::instance()) Application::instance()->cancel_timer(failure_timer_);
     if (failure_job_) {
         failure_job_->stop = true;
@@ -2588,13 +2615,25 @@ private:
 };
 
 void LauncherWindow::open_project() {
-    if (project_timer_ || !is_visible() || !on_collection_reports || !suspend_launcher()) return;
+    if (project_timer_ || !is_visible()) return;
+    if (browsing_pins_ ? (pin_job_ || reading_pins_ || pin_batch_ || relocation_) : !on_collection_reports) return;
+    if (!suspend_launcher()) return;
     auto title = shell_text("Choose one project", "Wybierz jeden projekt");
+    std::vector<std::string> formats{"files0"};
+    if (!browsing_pins_) formats.push_back("positions0");
     project_picker_ = std::make_shared<FilePicker>(title, false, "", nullptr,
-        std::vector<FilePicker::Filter>{{shell_text("Projects", "Projekty"), {"files0", "positions0"}}});
+        std::vector<FilePicker::Filter>{{shell_text("Projects", "Projekty"), formats}});
     // on_paths includes both versions, unlike the path-only single-file signal.
     project_picker_->set_multiple(true);
-    project_picker_->on_paths.connect([this](const auto &files) { project_ = std::make_shared<ProjectPreview>(*this, files); });
+    project_picker_->on_paths.connect([this](const auto &files) {
+        if (!browsing_pins_) project_ = std::make_shared<ProjectPreview>(*this, files);
+        else if (files.size() != 1) pin_status_ = shell_text("Choose one files0 project", "Wybierz jeden projekt files0");
+        else {
+            pin_batch_ = std::make_shared<PinnedDocumentImport>();
+            pin_batch_->source = files.front();
+            run_pins(0);
+        }
+    });
     show_export_dialog(*project_picker_);
     project_timer_ = Application::instance()->set_interval(30, [this] { poll_project(); });
 }
@@ -3322,8 +3361,10 @@ void LauncherWindow::update_button() {
     bool showing = reviewing_ || !action_app_.empty();
     reports_button_->set_visible(!files_ && !recent_ && !showing && !browsing_pins_ && bool(on_collection_reports));
     reports_button_->set_text(shell_text("Reports (F12)", "Raporty (F12)"));
-    project_button_->set_visible(reports_button_->is_visible());
-    project_button_->set_text(shell_text("Open project… (F11)", "Otwórz projekt… (F11)"));
+    project_button_->set_visible(reports_button_->is_visible() || (browsing_pins_ && !relocation_ && !pin_batch_));
+    project_button_->set_enabled(!browsing_pins_ || (!pin_job_ && !reading_pins_));
+    project_button_->set_text(browsing_pins_ ? shell_text("Import files0 project… (F11)", "Importuj projekt files0… (F11)") :
+                              shell_text("Open project… (F11)", "Otwórz projekt… (F11)"));
     bool pinnable = files_ && !browsing_saved_ && !choosing_location_ && documents_ &&
                     index >= 0 && size_t(index) < documents_->results.size();
     pins_button_->set_visible(pinnable || (!files_ && !recent_ && !showing));
@@ -3337,10 +3378,10 @@ void LauncherWindow::update_button() {
     actions_->set_visible(!browsing_pins_);
     bool pins_idle = !pin_job_ && !reading_pins_;
     list_->set_enabled(!browsing_pins_ || pins_idle);
-    paste_pins_->set_visible(browsing_pins_ && !relocation_ && !pin_clipboard_);
+    paste_pins_->set_visible(browsing_pins_ && !relocation_ && !pin_batch_);
     paste_pins_->set_text(shell_text("From clipboard…", "Ze schowka…"));
     paste_pins_->set_enabled(pins_idle);
-    repair_pins_->set_visible(browsing_pins_ && !relocation_ && !pin_clipboard_);
+    repair_pins_->set_visible(browsing_pins_ && !relocation_ && !pin_batch_);
     repair_pins_->set_text(shell_text("Repair tree…", "Napraw drzewo…"));
     repair_pins_->set_enabled(pins_idle && !pins_.entries.empty());
     if (browsing_pins_) {
@@ -3348,9 +3389,10 @@ void LauncherWindow::update_button() {
         pick_->set_visible(false);
         review_button_->set_visible(false);
         search_->set_visible(false);
-        if (pin_clipboard_) {
-            auto &rows = pin_clipboard_->rows;
-            bool active = pins_idle && pin_clipboard_->offer;
+        layout_controls();
+        if (pin_batch_) {
+            auto &rows = pin_batch_->rows;
+            bool active = pins_idle && pin_batch_->ready();
             auto *row = active && index >= 0 && size_t(index) < rows.size() && rows[index].target ? &rows[index] : nullptr;
             pin_label_->set_enabled(row);
             pin_path_->set_enabled(false);
@@ -3362,7 +3404,7 @@ void LauncherWindow::update_button() {
             pin_down_->set_text(shell_text("Down", "W dół"));
             unpin_->set_enabled(row);
             unpin_->set_text(row && row->selected ? shell_text("Deselect", "Odznacz") : shell_text("Select", "Zaznacz"));
-            auto count = pin_clipboard_->count();
+            auto count = pin_batch_->count();
             pin_bind_->set_enabled(active && std::any_of(rows.begin(), rows.end(), [](const auto &r) { return bool(r.target); }));
             pin_bind_->set_text(count ? shell_text("Deselect all", "Odznacz wszystko") : shell_text("Select all", "Zaznacz wszystko"));
             pin_open_->set_enabled(active && count && pins_.entries.size() + count <= PinnedDocuments::limit);
@@ -3725,7 +3767,7 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 
 void LauncherWindow::dismiss() {
     close_project();
-    cancel_clipboard_pins();
+    cancel_pin_batch();
     browsing_pins_ = false;
     relocation_.reset();
     pin_preview_.reset();
@@ -3789,6 +3831,10 @@ void LauncherWindow::layout_controls() {
         pin_label_->set_bounds({pad + indent, y, full - tab - gap - indent, row});
         pin_rename_->set_bounds({width() - pad - tab, y, tab, row});
         int top = pad + row + gap;
+        if (project_button_->is_visible()) {
+            project_button_->set_bounds({pad, top, full, row});
+            top += row + gap;
+        }
         list_->set_bounds({pad, top, full, std::max(0, y - top - row)});
         return;
     }
@@ -3899,9 +3945,11 @@ void LauncherWindow::on_paint(Painter &painter) {
     painter.fill_rounded_rect(area, r, theme.surface());
     painter.draw_rounded_rect(area, r, theme.control_border(), 1);
     if (browsing_pins_) {
-        if (relocation_ || pin_clipboard_)
+        if (relocation_ || pin_batch_)
             painter.draw_text({history_->bounds().x, ui_px(14), width() - history_->bounds().x - ui_px(14), mode_->height()},
-                              relocation_ ? shell_text("Repair pinned paths", "Napraw ścieżki przypięć") : shell_text("Clipboard pins", "Przypięcia ze schowka"),
+                              relocation_ ? shell_text("Repair pinned paths", "Napraw ścieżki przypięć") :
+                              pin_batch_->source ? shell_text("Project pins · files0", "Przypięcia projektu · files0") :
+                              shell_text("Clipboard pins", "Przypięcia ze schowka"),
                               theme.title_font(), theme.text_primary());
         if (relocation_) {
             painter.draw_text({ui_px(14), pin_label_->bounds().y, ui_px(60), mode_->height()}, shell_text("Old", "Stara"), theme.default_font(), theme.text_primary());
@@ -3985,7 +4033,7 @@ void LauncherWindow::on_key_down(KeyEvent &event) {
     if (event.modifiers().ctrl && event.keysym() == XK_p) return toggle_pins();
     if (browsing_pins_) {
         if (event.keysym() == XK_Escape) toggle_pins();
-        else if (event.modifiers().ctrl && event.keysym() == XK_v && list_->is_focused()) read_clipboard_pins(false);
+        else if (event.modifiers().ctrl && event.keysym() == XK_v && list_->is_focused()) read_pin_batch(false);
         else if (!pin_job_ && !reading_pins_ && event.keysym() == XK_Down) list_->move_selection(1);
         else if (!pin_job_ && !reading_pins_ && event.keysym() == XK_Up) list_->move_selection(-1);
         return;

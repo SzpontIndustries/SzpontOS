@@ -12,6 +12,7 @@
 #include "SearchFailureJournal.hpp"
 
 namespace SzpontDesktop {
+struct PinnedDocumentImport;
 
 class WindowManager;
 class ClipboardManager;
@@ -249,12 +250,12 @@ private:
     SzpontUI::TimerId pin_timer_{};
     std::optional<PinnedDocuments::Entry> pin_preview_;
     std::optional<PinnedDocumentRelocation> relocation_;
-    std::optional<PinnedDocumentClipboard> pin_clipboard_;
+    std::shared_ptr<PinnedDocumentImport> pin_batch_;
     std::shared_ptr<SzpontUI::Button> paste_pins_;
     bool reading_pins_{};
-    void read_clipboard_pins(bool apply);
-    void show_clipboard_pins(int index);
-    void cancel_clipboard_pins();
+    void read_pin_batch(bool apply);
+    void show_pin_batch(int index);
+    void cancel_pin_batch();
     std::shared_ptr<SzpontUI::Button> repair_pins_;
     void toggle_relocation();
     void invalidate_relocation();
