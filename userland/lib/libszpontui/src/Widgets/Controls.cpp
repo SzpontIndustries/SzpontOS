@@ -10,6 +10,7 @@
 #include <SzpontUI/DirectoryBookmarks.hpp>
 #include "FilePickerLocale.hpp"
 #include "PickerLocations.hpp"
+#include "PickerTimeZone.hpp"
 #include "PickerBookmarkRepair.hpp"
 #include "../../../../szpontdesktop/include/LegacyText.hpp"
 #include <X11/keysym.h>
@@ -884,7 +885,7 @@ struct PickerSnapshot {
         // search excerpt or relative path in the immutable scanner result.
         const char *detail_key{};
         size_t detail_offset{};
-        bool unknown_date{};
+        enum class Date { Hidden, Metadata, BeforeText } date_style{};
 
         static Row scanned(std::string name, std::string key, PickerIdentity id, const struct stat &st,
                            std::shared_ptr<const Location> location = {}, std::string relative = {}) {
@@ -893,12 +894,8 @@ struct PickerSnapshot {
             std::string type;
             if (!folder && dot != std::string::npos && dot && dot + 1 < key.size()) type = key.substr(dot);
 
-            // Format once on the scanner thread. Sorting never parses display text.
-            char date[48];
-            struct tm local{};
-            bool dated = localtime_r(&st.st_mtim.tv_sec, &local) &&
-                strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local);
-            std::string detail = dated ? date : "";
+            // Scans can outlive a presentation revision. Keep only the suffix.
+            std::string detail;
             if (!folder) {
                 detail += " · " + std::to_string(st.st_size) + " B · ";
                 detail += type;
@@ -909,7 +906,7 @@ struct PickerSnapshot {
                     std::move(key), id, std::move(location), st.st_size, st.st_mtim, std::move(type)};
             row.detail_offset = offset;
             row.detail_key = folder ? " · Folder" : row.document_type.empty() ? "File" : nullptr;
-            row.unknown_date = !dated;
+            row.date_style = Date::Metadata;
             return row;
         }
     };
@@ -1298,6 +1295,11 @@ struct PickerIO {
     bool recent_retry{};
     ProfileIO::Entries view_pending, view_ready;
     std::optional<PickerSaveResult> view_result;
+    ThemeManager::Region zone_pending;
+    struct Presentation {
+        uint64_t revision{};
+        std::shared_ptr<const PickerTimeZone> zone;
+    } zone_ready;
     bool view_retry{};
     std::map<std::string, PickerPosition> positions;
     PickerSnapshot discarded;
@@ -1407,6 +1409,14 @@ struct PickerIO {
         pthread_mutex_unlock(&mutex);
     }
 
+    // Changing presentation must not supersede a scan or save validation.
+    void request_zone(ThemeManager::Region region) {
+        pthread_mutex_lock(&mutex);
+        zone_pending = std::move(region);
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
     // Bookmark edits survive navigation cancellation. The UI submits at most
     // one at a time, independently of the replaceable scan mailbox.
     void bookmarks(std::unique_ptr<BookmarkJob> job) {
@@ -1474,11 +1484,13 @@ struct PickerIO {
 
     std::unique_ptr<Job> take(std::unique_ptr<BookmarkJob> &bookmarks, std::unique_ptr<CollectionEdit> &sets,
                               std::unique_ptr<PickerDraft> &draft, ProfileIO::Entries &view, bool &finished,
-                              std::optional<PickerSaveResult> &result, std::optional<PickerSaveResult> &history) {
+                              std::optional<PickerSaveResult> &result, std::optional<PickerSaveResult> &history,
+                              Presentation &presentation) {
         eventfd_t count;
         while (eventfd_read(fd, &count) < 0 && errno == EINTR) {}
         pthread_mutex_lock(&mutex);
         auto job = std::move(ready);
+        presentation = std::move(zone_ready);
         bookmarks = std::move(bookmark_ready);
         sets = std::move(sets_ready);
         draft = std::move(draft_ready);
@@ -1574,7 +1586,7 @@ struct PickerIO {
         for (;;) {
             ProfileIO::Entries changes;
             pthread_mutex_lock(&mutex);
-            while (!pending && !bookmark_pending && !sets_pending && !draft_pending && recent_pending.empty() && !retired && view_pending.empty() &&
+            while (!pending && !zone_pending && !bookmark_pending && !sets_pending && !draft_pending && recent_pending.empty() && !retired && view_pending.empty() &&
                    positions.empty() && !view_retry && !recent_retry && !finish_pending && !withdraw_open && !stopping)
                 pthread_cond_wait(&wake, &mutex);
             bool done = stopping;
@@ -1597,8 +1609,19 @@ struct PickerIO {
             std::list<RecentEdit> incoming;
             incoming.splice(incoming.end(), recent_pending);
             auto job = std::move(pending);
+            auto region = std::move(zone_pending);
             pthread_mutex_unlock(&mutex);
             if (resolved) return;
+            if (region && !done) {
+                try {
+                    if (auto zone = PickerTimeZone::load(region->timezone)) {
+                        pthread_mutex_lock(&mutex);
+                        zone_ready = {region->revision, std::move(zone)};
+                        pthread_mutex_unlock(&mutex);
+                        while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+                    }
+                } catch (const std::bad_alloc &) { /* Keep the last valid presentation. */ }
+            }
             if (draft) {
                 try {
                     draft->error = drafts.execute(profile, *draft);
@@ -2247,7 +2270,7 @@ struct PickerIO {
             if (job.by_content) {
                 row.detail_key = "Line ";
                 row.detail_offset = 0;
-                row.unknown_date = false;
+                row.date_style = PickerSnapshot::Row::Date::BeforeText;
                 row.entry.detail = std::to_string(budget.literal.hit) + " · " + budget.literal.excerpt + " · " + relative;
             }
             results.push_back(std::make_shared<PickerSnapshot::Row>(std::move(row)));
@@ -2514,6 +2537,8 @@ struct PickerIO {
         DocumentVersion current;
         if (read_document(item.path, current) || !item.matches(current.file, current.parent)) return false;
         row.identity = current.file;
+        row.modified = current.file.modified;
+        row.date_style = PickerSnapshot::Row::Date::BeforeText;
         row.location = std::make_shared<PickerSnapshot::Location>(PickerSnapshot::Location{item.path, current.parent});
         row.changed = item.file.changes != current.file.object.changes;
         row.preview = std::to_string(current.file.size) + " B";
@@ -2859,12 +2884,22 @@ struct FilePicker::Content : Widget {
             return (*snapshot.rows)[snapshot.visible[index]];
         }
         mutable ListEntry displayed;
+        std::shared_ptr<const PickerTimeZone> zone;
+        std::string date(time_t stamp) const {
+            auto text = zone ? zone->format(stamp) : std::string{};
+            return text.empty() ? picker_text("Unknown date") : text;
+        }
         const ListEntry &item_at(int index) const override {
             auto &row = row_at(index);
-            if (!row.detail_key && !row.unknown_date) return row.entry;
+            using Date = PickerSnapshot::Row::Date;
+            if (!row.detail_key && row.date_style == Date::Hidden) return row.entry;
             displayed = row.entry;
             if (row.detail_key) displayed.detail.insert(row.detail_offset, picker_text(row.detail_key));
-            if (row.unknown_date) displayed.detail.insert(0, picker_text("Unknown date"));
+            if (row.date_style != Date::Hidden) {
+                auto prefix = date(row.modified.tv_sec);
+                if (row.date_style == Date::BeforeText) prefix += " · ";
+                displayed.detail.insert(0, prefix);
+            }
             return displayed;
         }
         bool can_mark(int index) const override {
@@ -2898,6 +2933,7 @@ struct FilePicker::Content : Widget {
     };
     FilePicker &picker;
     ConnectionId region_connection{};
+    ThemeManager::Region presentation_region;
     std::string original_title;
     size_t locator_prefix{};
     std::string bookmark_old, bookmark_new;
@@ -5338,10 +5374,14 @@ struct FilePicker::Content : Widget {
 
     void start(std::string start, const std::string &application, const std::string &title) {
         original_title = title;
-        region_connection = ThemeManager::instance().region_changed.connect([weak = weak_from_this()](auto) {
+        presentation_region = ThemeManager::instance().region();
+        region_connection = ThemeManager::instance().region_changed.connect([weak = weak_from_this()](auto region) {
             if (auto owner = weak.lock()) {
                 auto &content = static_cast<Content &>(*owner);
-                if (content.region_connection) content.translate();
+                if (!content.region_connection || region->revision <= content.presentation_region->revision) return;
+                auto previous = std::exchange(content.presentation_region, region);
+                if (content.io) content.io->request_zone(region);
+                if (previous->messages != region->messages || previous->language != region->language) content.translate();
             }
         });
         initial_path = start;
@@ -5366,6 +5406,7 @@ struct FilePicker::Content : Widget {
             update();
             return;
         }
+        io->request_zone(presentation_region);
         Application::instance()->watch_fd(io->fd, [weak = weak_from_this()] {
             if (auto self = weak.lock()) static_cast<Content *>(self.get())->receive();
         });
@@ -6409,7 +6450,13 @@ struct FilePicker::Content : Widget {
         std::unique_ptr<CollectionEdit> sets;
         bool finished = false;
         std::unique_ptr<PickerDraft> snapshot;
-        auto job = io->take(marks, sets, snapshot, view, finished, result, recent_save);
+        PickerIO::Presentation presentation;
+        auto job = io->take(marks, sets, snapshot, view, finished, result, recent_save, presentation);
+        if (presentation.zone && presentation.revision == presentation_region->revision) {
+            files->zone = std::move(presentation.zone);
+            files->update();
+            update();
+        }
         // The worker may have finished before a language change. Resolve
         // retained diagnostics on delivery, without invalidating the job.
         if (job) {
@@ -7104,14 +7151,16 @@ struct FilePicker::Content : Widget {
                 line.y += line.height;
                 draw(picker_text("F3 next · Shift+F3 previous"), true);
                 draw(preview.format + (preview.truncated ? picker_text(" · Partial index") : ""), true);
+                draw(picker_text("Modified: ") + files->date(preview_target->approved.file.modified.tv_sec), true);
                 draw(preview_target->path.substr(preview_target->path.rfind('/') + 1), true);
             } else {
                 const auto &id = preview_target->approved.file;
                 draw(preview_target->path.substr(preview_target->path.rfind('/') + 1));
                 draw((preview.format.empty() ? picker_text("Reading…") : preview.format) + " · " + std::to_string(id.size) + " B", true);
                 if (preview_encoding->is_visible()) line.y = preview_encoding->bounds().bottom();
-                else draw(id.object.filesystem ? picker_text("Revision ") + std::to_string(id.object.changes) + " · #" +
-                          std::to_string(id.object.inode) : picker_text("Modified: ") + std::to_string(id.modified.tv_sec), true);
+                draw(picker_text("Modified: ") + files->date(id.modified.tv_sec), true);
+                if (!preview_encoding->is_visible() && id.object.filesystem)
+                    draw(picker_text("Revision ") + std::to_string(id.object.changes) + " · #" + std::to_string(id.object.inode), true);
                 for (const auto &text : preview.lines) {
                     if (line.bottom() > panel.bottom()) break;
                     auto fits = [&](const std::string &s) {
@@ -7152,11 +7201,16 @@ struct FilePicker::Content : Widget {
             --rows;
         }
         bool warn = location_changed && !showing_recent && !collected->is_visible();
+        auto confirmation = status;
+        if (replacement) {
+            if (!confirmation.empty()) confirmation += " · ";
+            confirmation += picker_text("Modified: ") + files->date(replacement->approved.file.modified.tv_sec);
+        }
         draw_message(painter, message,
                           warn ? (suggested_folder.empty() ? picker_text("Folder changed. Choose a folder again.") :
                                   suggested_folder == directory ? picker_text("Folder replaced. Choose a folder again.") :
                                   picker_text("Choose moved folder: ") + suggested_folder) :
-                          !status.empty() ? status : !showing_recent && !bookmark_error.empty() ? bookmark_error : search_info,
+                          !confirmation.empty() ? confirmation : !showing_recent && !bookmark_error.empty() ? bookmark_error : search_info,
                           theme.caption_font(), !warn && status.empty() && bookmark_error.empty() ? theme.text_secondary() : theme.danger(), rows);
     }
 };
