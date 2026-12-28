@@ -45,6 +45,7 @@ class Store {
     file_version_t directory_{};
     std::string root_;
     Entry pending_, target_;
+    FileSnapshot shortcut_log_;
     static constexpr size_t prefix = 32;
 
     static bool owned(const struct stat &st) {
@@ -129,6 +130,30 @@ public:
 
     bool erase(const Entry &entry) { return contains(entry) && move(entry, nullptr); }
 
+    bool read_import(FileSnapshot &file) const {
+        return attached() && file.capture(root_ + "/.shortcut-import", SettingsTransfer::Bindings::Interrupted::maximum) &&
+            (!file.base.filesystem || owned(file.original)) && file.matches(file.base) && attached();
+    }
+
+    bool discard_import(const FileSnapshot &reviewed) {
+        return reviewed.base.filesystem && reviewed.path == root_ + "/.shortcut-import" &&
+            move(Entry{reviewed.path, reviewed.base}, nullptr);
+    }
+
+    // Hold the history lock from staging through the WM response. A retry
+    // may replace only the exact recovery record shown to the user.
+    bool stage_import(const SettingsTransfer::Bindings::Interrupted &change, const FileSnapshot *reviewed) {
+        auto bytes = change.encode_record();
+        if (bytes.empty() || !read_import(shortcut_log_)) return false;
+        if (reviewed ? (reviewed->path != shortcut_log_.path || !reviewed->base.filesystem ||
+                        !session_same_version(&reviewed->base, &shortcut_log_.base)) : !!shortcut_log_.base.filesystem)
+            return false;
+        FileSnapshot check;
+        return settings_replace_in(shortcut_log_.path.c_str(), bytes.data(), bytes.size(), 0600, &shortcut_log_.base,
+                                   &shortcut_log_.published, nullptr, nullptr, &directory_) && !fsync(fd_) &&
+            read_import(check) && session_same_version(&check.base, &shortcut_log_.published) && check.data == bytes;
+    }
+
     // A journal identifies a fixed slot, never a caller-supplied pathname.
     bool current(size_t slot, const file_version_t &version) const {
         for (const auto &entry : entries)
@@ -190,8 +215,13 @@ public:
                                                settings_matches(target_.path.c_str(), &target_.version));
     }
 
-    bool finish(bool committed) {
+    bool finish(bool committed, bool uncertain = false) {
         bool ok = !pending_.version.filesystem || move(pending_, committed ? &target_ : nullptr);
+        if (ok && shortcut_log_.published.filesystem && !uncertain) {
+            if (!committed && shortcut_log_.base.filesystem)
+                ok = attached() && shortcut_log_.restore() && !fsync(fd_);
+            else ok = move(Entry{shortcut_log_.path, shortcut_log_.published}, nullptr);
+        }
         if (fd_ >= 0) close(fd_);
         fd_ = -1;
         return ok;

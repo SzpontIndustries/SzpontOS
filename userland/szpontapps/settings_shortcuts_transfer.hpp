@@ -69,4 +69,36 @@ struct Snapshot {
         return !damaged && matches();
     }
 };
+
+inline bool differs(const Keys::Profile &a, const Keys::Profile &b, size_t i) {
+    const auto &def = Keys::definitions[i];
+    return !(Keys::parse(a.keys[i]) == Keys::parse(b.keys[i])) ||
+        (def.action == Keys::Action::Launch && a.apps[def.index] != b.apps[def.index]);
+}
+
+// The desktop can publish after Settings exits. Keep both sides of the
+// reviewed change, independently of the rotating restore-point slots.
+struct Interrupted {
+    static constexpr size_t maximum = 2 * limit + 128;
+    Keys::Profile before, proposed;
+
+    std::string encode_record() const {
+        auto old = encode(before), next = encode(proposed);
+        if (old.empty() || next.empty()) return {};
+        auto data = "SzpontShortcutImport/1\n" + std::to_string(geteuid()) + '\n' + old + next;
+        return data + std::to_string(settings_hash(data.data(), data.size())) + '\n';
+    }
+
+    bool decode_record(std::string_view bytes) {
+        auto prefix = "SzpontShortcutImport/1\n" + std::to_string(geteuid()) + '\n';
+        if (bytes.size() > maximum || bytes.substr(0, prefix.size()) != prefix) return false;
+        auto tail = bytes.substr(prefix.size());
+        Section old, next;
+        if (!consume(tail, old) || !consume(tail, next) ||
+            tail != std::to_string(settings_hash(bytes.data(), bytes.size() - tail.size())) + '\n') return false;
+        before = std::move(*old);
+        proposed = std::move(*next);
+        return true;
+    }
+};
 } // namespace SettingsTransfer::Bindings

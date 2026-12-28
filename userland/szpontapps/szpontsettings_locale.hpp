@@ -12,6 +12,15 @@ struct Message {
 
 inline constexpr Message messages[] = {
     {"Keyboard shortcuts", "Skróty klawiszowe"},
+    {"Interrupted shortcut import. Review keyboard shortcuts below.", "Przerwany import skrótów. Przejrzyj skróty klawiszowe poniżej."},
+    {"No interrupted shortcut import.", "Brak przerwanego importu skrótów."},
+    {"Review previous", "Przejrzyj poprzednie"},
+    {"Review proposed", "Przejrzyj proponowane"},
+    {"Discard record", "Odrzuć zapis"},
+    {"Delete recovery data and keep current shortcuts?", "Usunąć dane odzyskiwania i zachować obecne skróty?"},
+    {"Current → before interruption", "Obecne → sprzed przerwania"},
+    {"Current → proposed shortcuts", "Obecne → proponowane skróty"},
+    {"Recovery record discarded. Shortcuts unchanged.", "Usunięto zapis odzyskiwania. Skróty bez zmian."},
     {"Export keyboard shortcuts", "Eksportuj skróty klawiszowe"},
     {"Key combinations and desktop IDs only", "Tylko kombinacje klawiszy i identyfikatory aplikacji"},
     {"Cannot read shortcuts. Retry or exclude them from export.", "Nie można odczytać skrótów. Spróbuj ponownie lub pomiń je w eksporcie."},
