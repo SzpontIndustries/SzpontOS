@@ -4297,6 +4297,37 @@ std::optional<std::string> merge_line(std::string_view base, std::string_view lo
     return out;
 }
 
+bool prepare_clipboard(FileJob &job) {
+    auto &bytes = job.document.saved;
+    if (bytes.size() > SzpontUI::max_text_bytes) {
+        job.error = "Clipboard text exceeds the 2 MiB editor limit.";
+        return false;
+    }
+    if (bytes.find('\0') != bytes.npos || !SzpontUI::Utf8::valid(bytes)) {
+        job.error = "Clipboard does not contain valid UTF-8 text.";
+        return false;
+    }
+    // Clipboard text is already decoded: U+FEFF is content, not a file signature.
+    job.document.baseline = normalize_lines(bytes);
+    std::string{}.swap(bytes);
+    if (job.clipboard_scope == ClipboardScope::Selection) {
+        const auto [first, last] = std::minmax(job.anchor, job.cursor);
+        if (first == last || last > job.buffer.text.size()) {
+            job.error = "Document changed or closed. Compare again (Shift+F7).";
+            return false;
+        }
+        job.selection_target = std::make_unique<Buffer>(std::move(job.buffer));
+        const auto &full = *job.selection_target;
+        const size_t line = std::count(full.text.begin(), full.text.begin() + first, '\n');
+        job.buffer.text = full.text.substr(first, last - first);
+        job.buffer.endings = full.endings.substr(line, std::count(job.buffer.text.begin(), job.buffer.text.end(), '\n'));
+        job.buffer.preferred = full.preferred;
+        job.buffer.encoding = full.encoding;
+        job.buffer.converted = full.converted;
+    }
+    return true;
+}
+
 bool compare_text(FileJob &job) {
     Lines lines[3];
     const bool pair = job.op == Operation::CompareDocument && !job.nano_base;
@@ -4480,7 +4511,13 @@ bool transfer(FileJob &job) {
         cursor = f.last[1];
     }
     keep_until(target.size());
-    if (!job.start_line || !out.valid_edit(job.error)) return false;
+    if (!job.start_line) return false;
+    // A partial line is not a standalone file. Validate the complete splice
+    // below, including its original encoding, BOM and surrounding text.
+    if (job.clipboard_scope == ClipboardScope::Document) {
+        std::string bytes;
+        if (!out.serialize(bytes, job.error)) return false;
+    } else if (!job.selection_target && !out.valid_edit(job.error)) return false;
     job.buffer = std::move(out);
     return true;
 }
@@ -4615,11 +4652,11 @@ static std::string sample(std::string_view bytes, Encoding encoding) {
 
 // Validate the complete output, including the retained parts of the target.
 // Only the splice and its two separator slices go into TextArea history.
-static void prepare_insertion(FileJob &job) {
-    auto &source = job.document.baseline;
+static void prepare_insertion(FileJob &job, Buffer &source) {
     auto &target = job.buffer;
     const auto first = std::min(job.anchor, job.cursor), last = std::max(job.anchor, job.cursor);
-    if (last > target.text.size() || target.text.size() - (last - first) > SzpontUI::max_text_bytes - source.text.size()) {
+    if (last > target.text.size() || source.text.size() > SzpontUI::max_text_bytes ||
+        target.text.size() - (last - first) > SzpontUI::max_text_bytes - source.text.size()) {
         job.error = "Insertion would exceed the 2 MiB editor limit.";
         return;
     }
@@ -7479,6 +7516,12 @@ void FileJob::run() {
         } else if (nano_base) {
             if (!nano_store->nano_current()) error = "nano result changed. Recovery kept.";
             else if (!assemble(*this) && error.empty()) error = "Resolve all conflicts and keep the merged file within 2 MiB.";
+        } else if (selection_target) {
+            if (!transfer(*this)) error = "Cannot apply the selected changes.";
+            else {
+                std::swap(buffer, *selection_target);
+                prepare_insertion(*this, *selection_target);
+            }
         } else if (!(patch ? patch->apply(*this) : transfer(*this)) && error.empty()) error = "Cannot apply the selected changes.";
         break;
     case Operation::LoadPreferences:
@@ -7596,7 +7639,8 @@ void FileJob::run() {
             project_patch->prepare(*this);
             break;
         }
-        if (op == Operation::CompareDocument && (source_tab || version_preview || nano_store)) {
+        if (op == Operation::CompareDocument && (source_tab || version_preview || nano_store || clipboard_scope != ClipboardScope::Disabled)) {
+            if (clipboard_scope != ClipboardScope::Disabled && !prepare_clipboard(*this)) break;
             if (version_preview && !RecoveryStore::versions(*this)) { failed_profile("Versions"); break; }
             if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
             break;
@@ -7682,7 +7726,7 @@ void FileJob::run() {
         previewed.reset();
         if (inserting && error.empty()) {
             if (document.baseline.text.empty()) error = "Empty document. Nothing to insert.";
-            else if (confirm) prepare_insertion(*this);
+            else if (confirm) prepare_insertion(*this, document.baseline);
             else {
                 insert_preview = text_sample(document.baseline.text);
                 // Valid BOM-less UTF-8 can also be a legacy byte stream.

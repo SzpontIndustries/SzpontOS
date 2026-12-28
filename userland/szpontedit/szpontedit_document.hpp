@@ -586,6 +586,8 @@ enum class Operation { MeasureSave, CheckSpace, RetryManifest, StageNano, ReadNa
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
 // cross the thread boundary. Only the worker operates on a session lease.
+enum class ClipboardScope { Disabled, Document, Selection };
+
 struct FileJob {
     FileJob(Operation op, unsigned long generation, unsigned long revision);
     Operation op;
@@ -600,6 +602,8 @@ struct FileJob {
     std::shared_ptr<const Buffer> nano_base; // launch revision, independent of the disk baseline
     std::string path, error;
     std::string source_label; // Presentation only; never use a message as a filesystem path.
+    ClipboardScope clipboard_scope{ClipboardScope::Disabled};
+    std::unique_ptr<Buffer> selection_target; // Full target while the diff operates on a slice.
     Buffer buffer;
     unsigned long owner{}; // Zero denotes an unassigned workspace request.
     unsigned long source_tab{}, source_revision{}; // Zero tab: independent picker snapshot.

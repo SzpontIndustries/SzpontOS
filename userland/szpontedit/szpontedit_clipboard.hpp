@@ -8,6 +8,14 @@
 
 namespace SzpontEdit {
 
+// Request raw UTF-8 so a malformed offer cannot silently fall back to Latin-1.
+// The backend checks ownership throughout TARGETS and incremental transfers.
+inline void read_clipboard_text(void *window, const void *recipient, SzpontUI::X11Backend::SelectionCallback callback) {
+    SzpontUI::X11Backend::instance().paste_data(window,
+        {"UTF8_STRING", "text/plain;charset=utf-8", "text/plain;charset=UTF-8", "text/plain"},
+        std::move(callback), recipient);
+}
+
 // DocumentIO runs this scan without opening recovery stores or touching live tabs.
 struct ClipboardScan final : SearchTask {
     struct Entry {

@@ -2297,6 +2297,8 @@ public:
                 if (i < 0 || size_t(i) >= recents_->sources.size()) return;
                 auto id = recents_->sources[i];
                 hide_recent();
+                if (!id && i >= 2) return compare_document(0, nullptr, false, false,
+                    i == 2 ? ClipboardScope::Document : ClipboardScope::Selection);
                 if (!id) return choose_file(i == 0 ? PickerMode::Compare : PickerMode::Patch);
                 return compare_document(id);
             }
@@ -2474,6 +2476,7 @@ public:
     }
 
     void shutdown() {
+        cancel_clipboard_compare();
         nano_watch_.reset();
         history_.clear();
         cancel_page();
@@ -3395,6 +3398,8 @@ private:
     }
 
     void complete(std::unique_ptr<FileJob> job) {
+        if (job->clipboard_scope != ClipboardScope::Disabled && clipboard_generation_ == job->generation)
+            clipboard_generation_.reset();
         if (interactive_ && interactive_->first == job->generation && interactive_->second == job->op)
             interactive_.reset();
         if ((job->op == Operation::Compare || job->op == Operation::Merge) && job->generation == recovery_review_)
@@ -4555,6 +4560,7 @@ private:
 
     bool current_pair(const FileJob &job) const {
         if (!current(job) || window_.editor != this) return false;
+        if (job.clipboard_scope != ClipboardScope::Disabled) return insertion_current(job);
         if (job.nano_store) return job.nano_store->nano_current();
         if (!job.source_tab) return job.version_preview || job.picked.has_value();
         auto *other = tabs_.source(job.source_tab);
@@ -4606,11 +4612,48 @@ private:
         picker_->show();
     }
 
-    void compare_document(unsigned long id, const FilePicker::OpenFile *file = nullptr, bool patch = false, bool reverse = false) {
+    void cancel_clipboard_compare() {
+        auto pending = std::exchange(clipboard_generation_, std::nullopt);
+        if (!pending) return;
+        if (interactive_ && interactive_->first == *pending) interactive_.reset();
+        if (*pending == generation_) ++generation_;
+        // Cancellation may synchronously invoke the callback with no data.
+        X11Backend::instance().cancel_pastes(&clipboard_generation_);
+    }
+
+    void compare_document(unsigned long id, const FilePicker::OpenFile *file = nullptr, bool patch = false, bool reverse = false,
+                          ClipboardScope scope = ClipboardScope::Disabled) {
         if (saving_ || closing_ || modal() || window_.editor != this) return;
+        cancel_clipboard_compare();
         ++generation_;
         go_error_.clear();
         auto job = request(Operation::CompareDocument);
+        if (scope != ClipboardScope::Disabled) {
+            const auto view = text_->view_state();
+            job->anchor = view.anchor;
+            job->cursor = view.cursor;
+            job->clipboard_scope = scope;
+            job->source_label = msg_id(scope == ClipboardScope::Selection ? "Clipboard → selection" : "Clipboard → document");
+            clipboard_generation_ = generation_;
+            status("Reading clipboard… Esc to cancel.");
+            read_clipboard_text(window_.backend_handle(), &clipboard_generation_,
+                [this, pending = std::shared_ptr<FileJob>(std::move(job))](auto data) {
+                    if (clipboard_generation_ != pending->generation) return;
+                    const bool stale = !current_pair(*pending) || modal();
+                    if (stale || window_.closed || !data) {
+                        const bool notify = pending->generation == generation_ && !window_.closed;
+                        cancel_clipboard_compare();
+                        if (!notify) return;
+                        return status(stale ? "Document or selection changed. Compare again (Shift+F7)." :
+                                      "Clipboard text unavailable. Copy the text again.", true);
+                    }
+                    pending->document.saved = std::move(data->bytes);
+                    pending->buffer = buffer_;
+                    status("Comparing documents…");
+                    io_.submit(std::make_unique<FileJob>(std::move(*pending)));
+                });
+            return;
+        }
         if (patch) job->patch.emplace().reverse = reverse;
         if (file) job->picked = *file;
         else {
@@ -4638,6 +4681,7 @@ private:
         if (!current_pair(*job)) return status("Document changed or closed. Compare again (Shift+F7).", true);
         job->op = Operation::ApplyDocument;
         job->generation = ++generation_;
+        if (job->clipboard_scope != ClipboardScope::Disabled) clipboard_generation_ = generation_;
         if (job->project_patch) {
             for (auto &file : job->project_patch->files)
                 if (file.id == id_) file.generation = generation_;
@@ -4648,6 +4692,10 @@ private:
     }
 
     void commit_changes(FileJob &job) {
+        if (job.clipboard_scope == ClipboardScope::Selection) {
+            if (!apply_layout(std::move(job.insertion))) return status("Cannot apply changes. Buffer kept.", true);
+            return status("Changes applied. Ctrl+Z to undo.");
+        }
         if (job.nano_base) {
             autosave_paused_ = true;
             cancel_autosave();
@@ -5909,6 +5957,7 @@ private:
     bool autosave_paused_{};
     const char *autosave_state_{"idle"};
     std::optional<std::pair<unsigned long, Operation>> interactive_;
+    std::optional<unsigned long> clipboard_generation_;
 };
 
 DiskReview::Row EditorTabs::disk_row(const Editor &tab) const {
@@ -7134,6 +7183,11 @@ bool EditorTabs::shortcut(XKeyEvent key) {
     if (editor && editor->conflict_ && editor->review_->is_visible() && !editor->review_->publishing() && (key.state & ControlMask) &&
         XLookupKeysym(&key, 0) == XK_w) editor->end_review();
     if (!editor || editor->modal()) return false;
+    if (editor->clipboard_generation_ == editor->generation_ && XLookupKeysym(&key, 0) == XK_Escape) {
+        editor->cancel_clipboard_compare();
+        editor->status("Buffer kept. Shift+F7 to compare again.");
+        return true;
+    }
     if (editor->exporting_ && XLookupKeysym(&key, 0) == XK_Escape) {
         editor->cancel_export();
         return true;
@@ -7477,11 +7531,18 @@ Editor *EditorTabs::source(unsigned long id) const {
 
 void EditorTabs::choose_source(Editor &target) {
     if (blocked() || target.saving_ || window_.editor != &target) return;
+    target.cancel_clipboard_compare();
     ++target.generation_;
     auto &panel = *target.recents_;
-    panel.sources = {0, 0};
+    panel.sources = {0, 0, 0};
     std::vector<ListEntry> rows{{msg_id("Choose a file…"), msg_id("Read an independent snapshot"), ":file"},
-                                {msg_id("Review patch…"), msg_id("Apply selected unified diff hunks to open documents"), ":file"}};
+                                {msg_id("Review patch…"), msg_id("Apply selected unified diff hunks to open documents"), ":file"},
+                                {msg_id("Clipboard → document"), msg_id("Compare the entire buffer with copied text"), ":file"}};
+    const auto view = target.text_->view_state();
+    if (view.anchor != view.cursor) {
+        rows.push_back({msg_id("Clipboard → selection"), msg_id("Compare only the selected text"), ":file"});
+        panel.sources.push_back(0);
+    }
     for (const auto &tab : tabs_) {
         if (tab.get() == &target || tab->closing_ || tab->document_->preview) continue;
         auto path = tab->document_->path;
@@ -7528,6 +7589,12 @@ void EditorTabs::cycle(bool backwards) {
 
 void EditorTabs::activate(size_t index, bool resume) {
     bool switched = window_.editor && active_ != index;
+    if (switched && window_.editor->clipboard_generation_) {
+        auto &previous = *window_.editor;
+        if (previous.clipboard_generation_ == previous.generation_)
+            previous.status("Buffer kept. Shift+F7 to compare again.");
+        previous.cancel_clipboard_compare();
+    }
     active_ = index;
     window_.editor = tabs_[index].get();
     for (size_t i = 0; i < tabs_.size(); ++i) {
