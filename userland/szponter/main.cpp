@@ -1,5 +1,6 @@
 #include <SzpontUI/SzpontUI.hpp>
 #include "DocumentLaunch.hpp"
+#include "DocumentManifest.hpp"
 #include "RevealSelection.hpp"
 #include "SzponterWindow.hpp"
 #include <cerrno>
@@ -35,14 +36,15 @@ public:
     WindowController(Application &app, RevealSelection::Selection selection)
         : app_(app), initial_selection_(std::move(selection)) {}
 
-    int run(int argc, char **argv, const Launch::DirectoryRequest *request) {
+    int run(int argc, char **argv, const Launch::DirectoryRequest *request,
+            const std::vector<DocumentManifest::File> &approved) {
         // A registered, unmapped window keeps the UI loop alive during profile I/O.
         first_ = std::make_shared<SzponterWindow>(profile_);
         job_ = std::make_unique<Session::Job>();
         job_->reading = true;
         job_->restoring = argc < 2 && !request;
         job_->start();
-        timer_ = app_.set_interval(20, [this, argc, argv, request] {
+        timer_ = app_.set_interval(20, [this, argc, argv, request, &approved] {
             if (!job_->done) return;
             app_.cancel_timer(timer_);
             job_->join();
@@ -67,11 +69,11 @@ public:
                     return app_.quit(Launch::stale_result);
                 }
             } else if (argc > 1) {
-                for (int i = 1; i < argc; ++i) {
-                    if (int error = open(argv[i]))
-                        fprintf(stderr, tr("szponter: cannot open directory '%s': %s\n", "szponter: nie można otworzyć katalogu '%s': %s\n").text().c_str(), argv[i], error_text(error).text().c_str());
+                for (int i = approved.empty() ? 1 : 2; i < argc; ++i) {
+                    if (int error = open_operand(argv[i], approved.empty() ? nullptr : &approved[i - 2]))
+                        fprintf(stderr, tr("szponter: cannot open '%s': %s\n", "szponter: nie można otworzyć '%s': %s\n").text().c_str(), argv[i], error_text(error).text().c_str());
                 }
-                if (windows_.empty()) return app_.quit(1);
+                if (windows_.empty()) return app_.quit(approved.empty() ? 1 : Launch::stale_result);
             } else if (profile_.restore && !space.windows.empty()) {
                 previous_ = base_.workspace;
                 for (auto &window : space.windows) order_.push_back(window.id);
@@ -101,6 +103,33 @@ public:
         return result;
     }
 
+    int open_operand(const std::string &path, const DocumentManifest::File *approved) {
+        namespace M = DocumentManifest;
+        char resolved[PATH_MAX];
+        if (!realpath(path.c_str(), resolved)) return errno;
+        if (approved && path != resolved) return EAGAIN;
+        struct stat st{};
+        if (lstat(resolved, &st)) return errno;
+        if (S_ISDIR(st.st_mode)) {
+            if (!approved) return open(resolved);
+            Launch::DirectoryRequest directory;
+            directory.hit = {path, approved->version, approved->parent};
+            directory.parent_path = M::folder(path);
+            return open(path, &approved->version, &directory);
+        }
+        auto kind = Launch::manifest(path);
+        if (!S_ISREG(st.st_mode) || kind == Launch::Manifest::Unknown || kind != Launch::manifest(resolved)) return EINVAL;
+        M::File source{resolved, {}, {}};
+        auto parent = M::folder(source.path);
+        if (approved) source = *approved;
+        else if (szpont_lversion(parent.c_str(), &source.parent) || szpont_lversion(path.c_str(), &source.version))
+            return errno;
+        if (!M::current(source)) return EAGAIN;
+        if (access(resolved, R_OK) || access(parent.c_str(), R_OK | X_OK)) return errno;
+        show(parent, &source.parent, nullptr, &source);
+        return 0;
+    }
+
     int open(const std::string &path, const file_version_t *expected = nullptr,
              const Launch::DirectoryRequest *request = nullptr) {
         // Resolve relative arguments against the invoking process's cwd.
@@ -126,7 +155,7 @@ public:
     }
 
     void show(const std::string &path = {}, const file_version_t *expected = nullptr,
-              const Session::Location *saved = nullptr) {
+              const Session::Location *saved = nullptr, const DocumentManifest::File *manifest = nullptr) {
         auto window = first_ ? std::move(first_) : std::make_shared<SzponterWindow>(profile_);
         auto id = saved ? saved->id : Session::new_id();
         while (!saved && (locations_.count(id) || Session::find_window(base_.workspace, id)))
@@ -198,7 +227,7 @@ public:
             }
             for (auto &[key, live] : windows_) live->reload_places();
         };
-        window->start(path, expected, saved, std::move(initial_selection_));
+        window->start(path, expected, saved, std::move(initial_selection_), manifest);
         window->show();
         window->focus_files();
     }
@@ -429,13 +458,16 @@ private:
 int main(int argc, char *argv[]) {
     Launch::DirectoryRequest request;
     RevealSelection::Selection selection;
-    bool approved = Launch::DirectoryRequest::requested(argc, argv);
-    if (approved && (!request.parse(argc, argv) ||
+    std::vector<DocumentManifest::File> documents;
+    bool directory = Launch::DirectoryRequest::requested(argc, argv);
+    if (Launch::present(argc, argv) && Launch::decode(argc, argv, 2, Launch::file_manager, documents))
+        directory = false;
+    if (directory && (!request.parse(argc, argv) ||
         (!request.selection_fd.empty() && !RevealSelection::receive(request, selection)))) {
-        fprintf(stderr, tr("szponter: invalid directory request\n", "szponter: błędne żądanie otwarcia katalogu\n").text().c_str());
+        fprintf(stderr, tr("szponter: invalid launch request\n", "szponter: błędne żądanie uruchomienia\n").text().c_str());
         return Launch::stale_result;
     }
     Application app(argc, argv);
     WindowController windows(app, std::move(selection));
-    return windows.run(argc, argv, approved ? &request : nullptr);
+    return windows.run(argc, argv, directory ? &request : nullptr, documents);
 }

@@ -209,7 +209,10 @@ static int verify_read(int fd, const std::string &path, const struct stat &opene
     return 0;
 }
 
-static std::string probe_document(const std::string &path, bool text_name, int &error) {
+static constexpr char files_mime[] = "application/x-szpont-files0";
+static constexpr char positions_mime[] = "application/x-szpont-positions0";
+
+static std::string probe_document(const std::string &path, bool text_name, int &error, const char *manifest) {
     struct stat before{}, opened{};
     int rc;
     do rc = stat(path.c_str(), &before); while (rc < 0 && errno == EINTR);
@@ -238,6 +241,9 @@ static std::string probe_document(const std::string &path, bool text_name, int &
     if (!error && n != std::min(size, sizeof(buf))) error = EIO;
     if (close(fd) && !error) error = errno;
     if (error) return {};
+    // The first path fits in the probe. Leave record and coordinate validation
+    // to the importer; never dispatch a broken list as a plain text document.
+    if (manifest) return n && buf[0] && memchr(buf, 0, n) ? manifest : std::string{};
     if (png_header(buf, n)) return "image/png";
     if (jpeg_header(buf, n, size)) return "image/jpeg";
     if (bmp_header(buf, n, size)) return "image/bmp";
@@ -445,7 +451,7 @@ std::string_view XdgRegistry::document_parent(std::string_view mime) {
 const std::vector<std::string> &XdgRegistry::document_types() {
     static const auto types = [] {
         std::vector<std::string> result{"text/plain", "image/png", "image/jpeg", "image/bmp", "inode/directory",
-                                        settings_mime, calc_work_mime};
+                                        settings_mime, calc_work_mime, files_mime, positions_mime};
         const auto &db = mime_db();
         std::set<std::string> seen(result.begin(), result.end());
         for (const auto &format : text_formats) {
@@ -486,6 +492,10 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     auto ext = dot == std::string::npos ? std::string{} : name.substr(dot);
     for (char &c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     if (ext == ".desktop") return {};
+    auto kind = DocumentLaunch::manifest(name);
+    const char *manifest = kind == DocumentLaunch::Manifest::Files ? files_mime :
+                           kind == DocumentLaunch::Manifest::Positions ? positions_mime : nullptr;
+    if (manifest && probe_path.empty()) return manifest;
     const auto &db = mime_db();
     auto named = db.match(name.substr(name.rfind('/') + 1));
     if (named == calc_mime || named == calc_work_mime || named == "application/x-desktop" || named == "application/x-executable" ||
@@ -501,7 +511,8 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     }
     auto family = db.lineage(named);
     bool text = family.back() == "text/plain";
-    auto detected = probe_document(probe_path, text, error);
+    auto detected = probe_document(probe_path, text, error, manifest);
+    if (manifest) return detected;
     if (detected.empty() || detected == "inode/directory" || detected == settings_mime || detected == calc_mime ||
         detected == calc_work_mime || detected == "image/png" || detected == "image/jpeg" || detected == "image/bmp") return detected;
     if (detected == "application/octet-stream" || detected == "text/plain") {
@@ -2297,6 +2308,10 @@ static bool snapshot_document(XdgCli::Document &doc) {
     return !szpont_lversion(doc.parent.c_str(), &doc.directory) && !szpont_lversion(absolute, &doc.version);
 }
 
+static bool native_file_manager(const XdgApp &app) {
+    return !app.terminal && app.id == "szponter" && app.exec == "/usr/bin/szponter %F";
+}
+
 static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, const std::vector<std::string> &documents,
                           const std::string &directory, const XdgAction *action,
                           XdgApp::LaunchMode mode = XdgApp::LaunchMode::Inherit,
@@ -2363,7 +2378,8 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
             if (!guard && receiver != XdgApp::Receiver::Editor) { errno = ENOTSUP; return -1; }
             args.insert(args.begin() + 1, "+" + std::to_string(file.line) + (guard ? "," : ":") + std::to_string(file.column));
         }
-        if (!guard && receiver != XdgApp::Receiver::External && !DocumentLaunch::attach(args, *approved)) return -1;
+        if (!guard && (receiver != XdgApp::Receiver::External || native_file_manager(app)) &&
+            !DocumentLaunch::attach(args, *approved)) return -1;
     }
     if (!app.try_exec.empty() && !executable(app.try_exec)) { errno = ENOENT; return -1; }
     // A desktop entry's Path is authoritative; callers only provide a fallback.
@@ -2437,7 +2453,7 @@ XdgApp::PositionFormat XdgApp::position_format() const {
 size_t XdgApp::document_batch_size() const {
     const auto receiver = document_receiver();
     if (receiver == Receiver::Nano || receiver == Receiver::Calculator) return 1;
-    if (receiver != Receiver::External) return DocumentLaunch::limit;
+    if (receiver != Receiver::External || native_file_manager(*this)) return DocumentLaunch::limit;
     bool multiple = false;
     auto args = arguments(*this, {}, true, nullptr, &multiple);
     // SzpontOS ELF_MAX_ARGS includes argv[0] and the terminal wrapper.

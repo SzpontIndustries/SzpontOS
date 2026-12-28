@@ -2,6 +2,7 @@
 
 #include "Locale.hpp"
 #include "DocumentExportPlan.hpp"
+#include "DocumentLaunch.hpp"
 
 #include "../szpontdesktop/src/OpenCollectionRoot.hpp"
 #include <SzpontUI/Widgets/Controls.hpp>
@@ -29,8 +30,7 @@ struct Record {
 };
 
 inline bool positioned(const std::string &path) {
-    constexpr std::string_view suffix = ".positions0";
-    return path.size() >= suffix.size() && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0;
+    return SzpontDesktop::DocumentLaunch::manifest(path) == SzpontDesktop::DocumentLaunch::Manifest::Positions;
 }
 
 inline bool valid(const std::string &path) {

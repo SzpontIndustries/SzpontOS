@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <strings.h>
 #include <vector>
 
 namespace SzpontDesktop::DocumentLaunch {
@@ -17,6 +18,16 @@ inline constexpr char directory_location[] = "--szpont-directory-location";
 inline constexpr char reveal_selection[] = "--szpont-reveal-selection-v1";
 inline constexpr int stale_result = 9;
 inline constexpr int partial_stale_result = 10;
+
+enum class Manifest { Unknown, Files, Positions };
+
+inline Manifest manifest(const std::string &path) {
+    auto dot = path.rfind('.');
+    if (dot == path.npos) return Manifest::Unknown;
+    if (!strcasecmp(path.c_str() + dot, ".files0")) return Manifest::Files;
+    if (!strcasecmp(path.c_str() + dot, ".positions0")) return Manifest::Positions;
+    return Manifest::Unknown;
+}
 
 inline bool same_object(const file_version_t &a, const file_version_t &b) {
     return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;

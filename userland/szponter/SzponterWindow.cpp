@@ -178,6 +178,8 @@ FileType file_type(const std::string &name, mode_t mode) {
     if (S_ISDIR(mode)) return FileType::Directory;
     if (!S_ISREG(mode)) return FileType::Other;
     if (name.size() >= 8 && lower(name.substr(name.size() - 8)) == ".desktop") return FileType::DesktopApp;
+    if (SzpontDesktop::DocumentLaunch::manifest(name) != SzpontDesktop::DocumentLaunch::Manifest::Unknown)
+        return FileType::Other;
     auto mime = SzpontDesktop::XdgRegistry::document_type(name);
     if (text_mime(mime)) return FileType::Text;
     if (!mime.empty()) return FileType::Image;
@@ -970,6 +972,7 @@ struct SzponterWindow::Navigation {
     Session::Location saved;
     std::unique_ptr<FileItem> reveal;
     std::map<std::string, file_version_t> launch_selection;
+    std::optional<FilePicker::OpenFile> launch_manifest;
     std::unique_ptr<FileOperations::Request> tree;
     file_version_t identity{};
     bool opened{}, rescan{}, startup{};
@@ -2458,6 +2461,9 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     compare_.on_click.connect([this] { choose_directory(); });
     find_selected_.on_click.connect([this] { find_duplicates(true); });
     import_list_.on_click.connect([this] { pick_manifest(false, false); });
+    rebase_list_.on_click.connect([this] {
+        if (relative_collection_ && collection_source_) review_manifest(*collection_source_, true);
+    });
     transfer_list_.on_click.connect([this] { pick_manifest(false, false, false, nullptr, true); });
     collect_files_.on_click.connect([this] { pick_manifest(false, true); });
     save_template_.on_click.connect([this] { begin_name_edit(NameEdit::SaveTemplate); });
@@ -2977,7 +2983,8 @@ void SzponterWindow::restore_window(Session::Location saved, bool startup) {
 }
 
 void SzponterWindow::start(const std::string &initial_path, const file_version_t *expected,
-                           const Session::Location *saved, std::map<std::string, file_version_t> selection) {
+                           const Session::Location *saved, std::map<std::string, file_version_t> selection,
+                           const FilePicker::OpenFile *manifest) {
     load_history(false);
     if (saved) {
         detached_ = *saved;
@@ -2989,6 +2996,7 @@ void SzponterWindow::start(const std::string &initial_path, const file_version_t
         // The controller supplies a canonical path, not editable location text.
         load_directory(initial_path);
         request_->launch_selection = std::move(selection);
+        if (manifest) request_->launch_manifest = *manifest;
         if (expected) {
             request_->identity = *expected;
             request_->opened = true;
@@ -3569,6 +3577,8 @@ struct SzponterWindow::Search {
     std::vector<Message> failures;
     Message message;
     bool recheck{}, sync_failed{}, relative_export{};
+    bool relative_import{};
+    file_version_t import_base{};
     std::shared_ptr<FileOperations::ManifestTransfer> transfer;
     bool move_manifest{};
     std::atomic_flag commit_gate = ATOMIC_FLAG_INIT;
@@ -3607,13 +3617,15 @@ struct SzponterWindow::Search {
             if (!base.current() || !M::current(*source)) message = tr("List or source folder changed. Choose again.", "Lista lub katalog źródłowy zmieniony. Wybierz ponownie.");
             return;
         }
-        const bool relative = source && paths.front().file.path.front() != '/';
+        relative_import = source && paths.front().file.path.front() != '/';
+        const bool relative = relative_import;
+        const auto &expected_base = import_base.filesystem ? import_base : identity;
         const bool project = exporting && !exporting_positions;
         const bool absolute_project = project && !relative_export;
         prepared->positions = exporting_positions;
         prepared->relative = relative_export;
         if ((relative || exporting) && (!base.prepare(absolute_project ? "/" : root.c_str(), relative || relative_export) ||
-            (!absolute_project && (!same_object(identity, base.version()) || base.path() != root)))) {
+            (!absolute_project && (!same_object(expected_base, base.version()) || base.path() != root)))) {
             message = tr("Base folder changed or linked. Choose again.", "Katalog bazowy zmieniony lub dowiązany. Wybierz ponownie.");
             return;
         }
@@ -4317,6 +4329,7 @@ void SzponterWindow::confirm_manifest(bool change_base) {
     auto job = review_;
     if (!job->draft) {
         report_->done->on_click();
+        if (change_base && job->relative_import) return review_manifest(*job->source, true);
         return accept_collection(std::move(job));
     }
     if (change_base) {
@@ -4393,11 +4406,27 @@ void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool all)
             }
             if (job->source)
                 return dialog_->present(tr("Review collection?", "Przejrzeć kolekcję?"), tr("Absolute paths are used directly. Relative paths must stay under:\n", "Ścieżki bezwzględne są używane wprost. Względne muszą pozostać w:\n") +
-                    FileOperations::encode_path(job->root), tr("Review", "Przejrzyj"), [this, job] { start_manifest(job); });
+                    FileOperations::encode_path(job->root), tr("Review", "Przejrzyj"), [this, job] { start_manifest(job); },
+                    tr("Change base…", "Zmień bazę…"), [this, job] { pick_manifest_root(job, false); });
             start_manifest(job);
         });
     }
     manifest_picker_->show();
+}
+
+void SzponterWindow::review_manifest(const FilePicker::OpenFile &source, bool choose_base) {
+    if (protected_path(source.path) || protected_path(current_path_) || !DocumentManifest::current(source))
+        return paste_status(tr("Document list changed or protected. Choose again.", "Lista zmieniona lub chroniona. Wybierz ponownie."));
+    // Each attempt reads the original approved list, never paths resolved by
+    // a previous attempt. Import jobs have no transfer or export destination.
+    auto job = std::make_shared<Search>();
+    job->source = source;
+    job->root = current_path_;
+    job->identity = directory_;
+    job->generation = navigation_;
+    job->trash = trash_root_;
+    if (choose_base) return pick_manifest_root(job, false);
+    start_manifest(job);
 }
 
 void SzponterWindow::pick_manifest_root(std::shared_ptr<Search> job, bool destination) {
@@ -4411,6 +4440,12 @@ void SzponterWindow::pick_manifest_root(std::shared_ptr<Search> job, bool destin
             job->relative_export = true;
             job->root = path;
             job->identity = v;
+            return start_manifest(job);
+        }
+        if (!job->transfer) {
+            // Keep identity pinned to the browser view, independently of the base.
+            job->root = path;
+            job->import_base = v;
             return start_manifest(job);
         }
         if (destination) {
@@ -4486,16 +4521,22 @@ void SzponterWindow::finish_manifest() {
         std::to_string(job->failures.size()) + tr(" unavailable · ", " niedostępnych · ") + std::to_string(job->documents.size()) + tr(" ready", " gotowych");
     report.report = std::move(job->failures);
     show_report(std::move(report), {});
-    if (!job->destination && !job->documents.empty()) {
+    if (!job->destination && (!job->documents.empty() || job->relative_import)) {
         review_ = std::move(job);
         report_->done->set_text(tr("Cancel", "Anuluj"));
         report_->retry->set_text(tr("Skip unavailable", "Pomiń niedostępne"));
-        report_->retry->set_visible(true);
+        report_->retry->set_visible(!review_->documents.empty());
+        if (review_->relative_import) {
+            report_->discard->set_text(tr("Change base…", "Zmień bazę…"));
+            report_->discard->set_visible(true);
+        }
     }
 }
 
 void SzponterWindow::accept_collection(std::shared_ptr<Search> job) {
-    if (job->position_source && !DocumentManifest::current(*job->position_source))
+    if ((job->source && !DocumentManifest::current(*job->source)) ||
+        (job->recheck && collection_source_ && !DocumentManifest::current(*collection_source_)) ||
+        (job->relative_import && job->import_base.filesystem && !directory_matches(job->root, job->import_base)))
         return paste_status(tr("Document list changed. Import again.", "Lista dokumentów zmieniona. Importuj ponownie."));
     if (closing_ || request_ || waiting_ || executor_.active() || editing_name() || pending_created_.filesystem ||
         !pending_selection_.empty() || job->generation != navigation_ || !same_object(directory_, job->identity) ||
@@ -4508,7 +4549,10 @@ void SzponterWindow::accept_collection(std::shared_ptr<Search> job) {
     }
     stop_search();
     collection_ = true;
-    if (!job->recheck) collection_source_ = job->source;
+    if (!job->recheck) {
+        collection_source_ = job->source;
+        relative_collection_ = job->relative_import;
+    }
     position_source_ = job->position_source;
     refresh_results_ = false;
     error_.clear();
@@ -4708,6 +4752,7 @@ void SzponterWindow::toggle_search() {
         search_->set_focus();
     } else {
         collection_ = false;
+        relative_collection_ = false;
         position_source_.reset();
         collection_source_.reset();
         recursive_ = false;
@@ -5402,6 +5447,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     }
     apply_scan(scan, preserve && !restoring);
     if (!preserve || restoring) navigated();
+    if (next->launch_manifest) return review_manifest(*next->launch_manifest);
     if (replay) schedule_scan();
     if (next->saved_search) {
         const auto &d = *next->saved_search;
@@ -5856,6 +5902,9 @@ void SzponterWindow::open_item(const FileItem &item) {
     error_.clear();
     if (item.broken_symlink) return repair_link(item);
     if (item.type == FileType::Directory) {
+        if (collection_source_ && (!DocumentManifest::current(*collection_source_) ||
+            !directory_matches(DocumentManifest::folder(item.full_path), item.parent)))
+            return paste_status(tr("List or folder changed. Import again.", "Lista lub katalog zmienione. Importuj ponownie."));
         if (item.is_symlink) return locate_link(item, true);
         navigate_to(item.full_path);
         if (request_) {
@@ -5882,6 +5931,8 @@ void SzponterWindow::open_windows(bool selected) {
         return;
     }
     if (in_trash()) return paste_status(tr("Restore folders before opening them.", "Przed otwarciem przywróć katalogi."));
+    if (collection_source_ && !DocumentManifest::current(*collection_source_))
+        return paste_status(tr("Document list changed. Import again.", "Lista dokumentów zmieniona. Importuj ponownie."));
     bool found = false;
     Message failure;
     for (auto row : visible_) {
@@ -5890,6 +5941,7 @@ void SzponterWindow::open_windows(bool selected) {
         if (it == selected_.end() || item.type != FileType::Directory) continue;
         found = true;
         if (!same_object(it->second, item.version) || !still_present(item) ||
+            (collection_source_ && !directory_matches(DocumentManifest::folder(item.full_path), item.parent)) ||
             (item.is_symlink && !OpenJob::present(item))) {
             failure = tr("Folder unavailable or replaced: ", "Katalog niedostępny lub podmieniony: ") + item.name;
             continue;
@@ -8360,6 +8412,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         })) add(&repair_selected_);
         add(&repair_tree_);
         add(&import_list_);
+        if (relative_collection_) add(&rebase_list_);
         add(&transfer_list_);
         add(&collect_files_);
         if (!selected_.empty()) add(&export_selection_);
