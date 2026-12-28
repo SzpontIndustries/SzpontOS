@@ -19,6 +19,7 @@
 #include "settings_backup_journal.hpp"
 #include "settings_history_export.hpp"
 #include "settings_draft_recovery.hpp"
+#include "settings_import_draft.hpp"
 #include "settings_backup_comparison.hpp"
 #include "settings_shortcut_draft.hpp"
 #include "settings_regional_undo.hpp"
@@ -1980,7 +1981,7 @@ private:
     bool terminal_dirty() const { return !(terminal_.draft() == saved_terminal_); }
 
     bool has_changes() const {
-        return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
+        return !review_imports_.empty() || dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
                dirs_dirty() || emulator_draft_ || viewer_draft_ || editor_draft_ || clip_draft_ || search_draft_ ||
                catalogs_[0].draft || catalogs_[1].draft || bookmark_draft_ || workspace_draft_ || !app_drafts_.empty() ||
                shortcut_draft_ || !rule_edit_.changes.empty() || !startup_drafts_.empty() || !mode_key_.empty();
@@ -4397,6 +4398,7 @@ private:
         bool local_shell{};
         std::shared_ptr<const RegionalRecovery::Entry> recovery{};
         std::string preset_name{};
+        std::string recipe{};
 
         bool shell_matches() const {
             if (!shell) return true;
@@ -4405,6 +4407,13 @@ private:
             return shell->probe(now) && session_same_version(&now, &shell->version);
         }
     };
+    SettingsDraft::Recipe import_recipe() const {
+        SettingsDraft::Recipe recipe;
+        recipe.version(preset_file_.base);
+        recipe.number(history_local_.has_value());
+        recipe.number(backup_hash_);
+        return recipe;
+    }
     std::optional<ImportField> imported_emulator_;
     struct SearchImport {
         Launcher::Edit edit;
@@ -4635,9 +4644,29 @@ private:
         if (!portable_ || !p.readable || !preset_file_.matches(preset_file_.base)) return set_status(tr(backup_changed), true);
         auto edit = p.preview;
         if (auto error = edit.prepare(app, history_local_ && p.full->is_checked())) return set_status(tr(error), true);
+        auto recipe = import_recipe();
+        recipe.version(edit.base.parent);
+        recipe.version(edit.base.file.base);
+        recipe.number(edit.full);
+        for (const auto &row : edit.rows) {
+            recipe.number(row.selected);
+            if (!row.selected) continue;
+            recipe.text(row.name);
+            recipe.number(row.replace);
+            if (app == Searches::Files) recipe.folder(row.mapped.path, row.mapped.identity);
+        }
+        if (app == Searches::Terminal) {
+            Searches::Term::Catalog entries;
+            if (!Searches::Term::decode(edit.content, entries, true)) return set_status(tr(Searches::changed), true);
+            recipe.number(entries.size());
+            for (const auto &entry : entries) recipe.text(entry.id);
+        }
         p.guard = {{}, preset_file_.path, preset_file_.base, edit.base.file};
+        p.guard.recipe = std::move(recipe.bytes);
         p.draft = std::move(edit);
+        review_imports_.erase(catalog_section(app));
         mark_dirty(false);
+        if (!flush_draft()) return;
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
     }
     void change_query(QueryAction action) {
@@ -4663,9 +4692,11 @@ private:
         Launcher::Edit edit;
         edit.base = local_queries_;
         bool full = history_local_ && backup_queries_.catalog && restore_catalog_->is_checked();
+        SettingsDraft::Recipe choices;
         auto next = full ? Launcher::Catalog::List{} : edit.base.entries;
         for (size_t i = 0; i < incoming_queries_.rows.size(); ++i) {
             const auto &row = incoming_queries_.rows[i];
+            choices.number(full || row.selected);
             if (!full && !row.selected) continue;
             auto entry = row.entry;
             if (row.missing() || !entry.valid()) return set_status(tr("Check the search name and choose a valid folder."), true);
@@ -4674,6 +4705,10 @@ private:
             if (Launcher::Catalog::duplicate(edit.imported, entry.name) || (found != next.end() && !replace_queries_[i]))
                 return set_status(tr("Name conflict. Rename, replace or skip the search."), true);
             if (getentropy(&entry.revision, sizeof(entry.revision)) || !entry.revision) return set_status(tr(search_error), true);
+            choices.text(entry.name);
+            choices.folder(entry.location, entry.directory);
+            choices.number(entry.revision);
+            choices.number(replace_queries_[i]);
             edit.imported.push_back(entry);
             if (found == next.end()) next.push_back(entry);
             else *found = entry;
@@ -4689,8 +4724,19 @@ private:
         if (edit.content.empty() && edit.scope.empty()) return set_status(tr("Select searches or the default scope."), true);
         if (!edit.base.matches() || !edit.current()) return set_status(tr(search_error), true);
         auto profile = edit.content.empty() ? edit.base.defaults : edit.base.searches;
+        auto recipe = import_recipe();
+        recipe.version(edit.base.parent);
+        recipe.number(!edit.content.empty());
+        recipe.number(!edit.scope.empty());
+        recipe.version(edit.base.searches.base);
+        recipe.version(edit.base.defaults.base);
+        recipe.number(full && !edit.content.empty());
+        if (!edit.content.empty()) recipe.bytes += choices.bytes;
         search_draft_ = SearchImport{std::move(edit), {{}, preset_file_.path, preset_file_.base, profile}};
+        search_draft_->guard.recipe = std::move(recipe.bytes);
+        review_imports_.erase(LauncherSection);
         mark_dirty(false);
+        if (!flush_draft()) return;
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
     }
     struct ClipImport {
@@ -4860,8 +4906,16 @@ private:
         profile.path = clips_.base.path();
         profile.base = clips_.base.revision;
         clip_draft_ = ClipImport{clips_.base, std::move(desired), {{}, preset_file_.path, preset_file_.base, profile}};
+        auto recipe = import_recipe();
+        recipe.version(clips_.base.parent);
+        recipe.version(profile.base);
+        for (int target : clips_.targets) recipe.number(target - Clips::Plan::skip);
+        for (const auto &entry : clip_draft_->desired) recipe.number(entry.key);
+        clip_draft_->guard.recipe = std::move(recipe.bytes);
+        review_imports_.erase(SnippetSection);
         show_clips(clip_list_->selected());
         mark_dirty(false);
+        if (!flush_draft()) return;
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
     }
     struct RuleEdit {
@@ -6164,6 +6218,7 @@ private:
     std::shared_ptr<Switch> include_mime_{std::make_shared<Switch>("", false)};
     std::shared_ptr<Button> stage_preset_, rename_preset_, delete_preset_;
     FileSnapshot preset_file_;
+    uint64_t backup_hash_{};
     file_version_t preset_generation_{};
     std::string compared_draft_, compared_result_;
     SettingsBackup::Comparison comparison_;
@@ -6432,6 +6487,7 @@ private:
         comparison_ = std::move(review);
         // Optional sections now own their decoded data. Keep the original
         // file version as the source guard through Apply.
+        backup_hash_ = settings_hash(file.data.data(), file.data.size());
         std::string{}.swap(file.data);
         history_desktop_ = std::move(desktop);
         history_emulator_ = std::move(emulator);
@@ -7990,8 +8046,18 @@ private:
             rule_edit_.sources[id] = {preset_file_.path, preset_file_.base};
         }
         selected_rules_.clear();
-        if (include_bookmarks_->is_checked())
+        if (include_bookmarks_->is_checked()) {
             bookmark_draft_ = BookmarkImport{bookmark_plan_, {{}, preset_file_.path, preset_file_.base, bookmark_plan_.base.file}};
+            auto recipe = import_recipe();
+            recipe.version(bookmark_plan_.base.file.base);
+            recipe.number(bookmark_plan_.replace);
+            for (const auto &row : bookmark_plan_.rows) {
+                recipe.number(row.selected);
+                if (row.selected) recipe.folder(row.target.path, row.target.identity);
+            }
+            bookmark_draft_->guard.recipe = std::move(recipe.bytes);
+            review_imports_.erase(DirectoryPlaces);
+        }
         if (include_editor_->is_checked())
             editor_draft_ = EditorImport{editor_base_, *backup_editor_, {{}, preset_file_.path, preset_file_.base, editor_base_.file}};
         if (workspaces) workspace_draft_ = std::move(workspaces);
@@ -8081,6 +8147,7 @@ private:
                                                   backup_profiles_[1], *program, bool(history_local_)};
         mark_dirty(false);
         preview_preset();
+        if (bookmark_draft_ && !flush_draft()) return;
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
     }
 
@@ -9981,6 +10048,7 @@ private:
         Section section;
         std::shared_ptr<Switch> include;
         std::shared_ptr<SegmentedControl> conflict;
+        bool needs_review{};
     };
     std::map<std::string, Candidate> candidates_;
     ViewerTransfer::Section interrupted_viewer_;
@@ -10045,8 +10113,110 @@ private:
         return std::to_string(settings_hash(all.data(), all.size()));
     }
 
+    static constexpr Section import_sections[] = {DirectoryPlaces, SnippetSection, LauncherSection,
+                                                   FileSearchSection, TermSearchSection};
+    static const char *import_key(Section section) {
+        static_assert(std::size(import_sections) == std::size(SettingsDraft::imports));
+        for (size_t i = 0; i < std::size(import_sections); ++i)
+            if (section == import_sections[i]) return SettingsDraft::imports[i];
+        return nullptr;
+    }
+    std::map<Section, SettingsDraft::Edit> review_imports_;
+    struct RecoveredImports {
+        std::optional<BookmarkImport> bookmarks;
+        std::optional<ClipImport> snippets;
+        std::optional<SearchImport> searches;
+        std::array<std::optional<Searches::Edit>, Searches::Count> catalogs;
+        std::array<ImportField, Searches::Count> guards{};
+    } recovered_;
+
+    bool recover_import(Section section, SettingsDraft::Source &source) {
+        const auto &record = interrupted_.at(import_key(section));
+        SettingsDraft::Reader reader{record.context};
+        if (record.base != SzpontUI::ProfileIO::profile_directory() || record.base.empty() ||
+            !source.load(record.value, reader, current_preset())) return false;
+        ImportField guard{{}, source.path, source.version, {}};
+        guard.recipe = record.context;
+        if (section == DirectoryPlaces) {
+            Places::Plan plan;
+            if (!source.bookmarks(reader, bookmark_mapping(dirs_path_, selector_path_), plan)) return false;
+            guard.profile = plan.base.file;
+            recovered_.bookmarks = BookmarkImport{std::move(plan), std::move(guard)};
+        } else if (section == SnippetSection) {
+            ClipImport clips{};
+            if (!source.snippets(reader, clips.base, clips.desired)) return false;
+            guard.profile.path = clips.base.path();
+            guard.profile.base = clips.base.revision;
+            clips.guard = std::move(guard);
+            recovered_.snippets = std::move(clips);
+        } else if (section == LauncherSection) {
+            Launcher::Edit edit;
+            if (!source.queries(reader, edit)) return false;
+            guard.profile = edit.content.empty() ? edit.base.defaults : edit.base.searches;
+            recovered_.searches = SearchImport{std::move(edit), std::move(guard)};
+        } else {
+            auto app = section == FileSearchSection ? Searches::Files : Searches::Terminal;
+            Searches::Edit edit;
+            if (!source.catalog(reader, app, edit)) return false;
+            guard.profile = edit.base.file;
+            recovered_.guards[app] = std::move(guard);
+            recovered_.catalogs[app] = std::move(edit);
+        }
+        return true;
+    }
+
+    void review_import(Section section) {
+        auto it = review_imports_.find(section);
+        if (it == review_imports_.end() || saving_) return;
+        SettingsDraft::Reader reader{it->second.context};
+        auto version = reader.version();
+        bool history = reader.flag();
+        FileSnapshot file;
+        SettingsHistory::Local local;
+        if (!reader.valid || !version.filesystem || !SettingsDraft::read_source(it->second.value, history, file, local))
+            return set_status(tr("Backup unreadable or too large."), true);
+        preview_backup(std::move(file), history ? std::optional{std::move(local)} : std::nullopt);
+    }
+
+    void summarize_import(const std::shared_ptr<SectionCard> &card, Section section) const {
+        auto counts = [&](const char *label, size_t before, size_t after) {
+            add_difference(card, tr(label), std::to_string(before), std::to_string(after));
+        };
+        if (section == DirectoryPlaces) {
+            const auto &plan = recovered_.bookmarks->plan;
+            counts(plan.replace ? "Replace bookmarks" : "Merge bookmarks", plan.base.entries.size(), plan.result().size());
+        } else if (section == SnippetSection) {
+            const auto &clips = *recovered_.snippets;
+            counts("Pinned snippets", clips.base.entries.size(), clips.desired.size());
+        } else if (section == LauncherSection) {
+            const auto &edit = recovered_.searches->edit;
+            if (!edit.scope.empty()) add_difference(card, tr("Default launcher scope"), tr(edit.base.scope), tr(edit.scope));
+            if (!edit.content.empty()) {
+                Launcher::Catalog::List next;
+                Launcher::Catalog::decode(edit.content, next);
+                counts("Desktop searches", edit.base.entries.size(), next.size());
+            }
+        } else {
+            auto app = section == FileSearchSection ? Searches::Files : Searches::Terminal;
+            const auto &edit = *recovered_.catalogs[app];
+            size_t before = edit.base.files.size() + edit.base.terminal.size();
+            size_t added = std::count_if(edit.rows.begin(), edit.rows.end(), [&](const auto &r) {
+                return r.selected && !edit.conflict(r.name);
+            });
+            counts(edit.full ? "Restore entire catalog" : section_title(section), before, edit.full ? edit.rows.size() : before + added);
+        }
+    }
+
     SettingsDraft::Edits draft_edits() const {
         SettingsDraft::Edits edits;
+        for (const auto &[section, edit] : review_imports_) edits[import_key(section)] = edit;
+        auto save_import = [&](Section section, const ImportField &guard) {
+            edits[import_key(section)] = {guard.profile.path.substr(0, guard.profile.path.rfind('/')), guard.source, guard.recipe};
+        };
+        if (bookmark_draft_) save_import(DirectoryPlaces, bookmark_draft_->guard);
+        if (clip_draft_) save_import(SnippetSection, clip_draft_->guard);
+        if (search_draft_) save_import(LauncherSection, search_draft_->guard);
+        for (auto app : Searches::apps) if (catalogs_[app].draft) save_import(catalog_section(app), catalogs_[app].guard);
         if (shortcut_draft_) shortcut_draft_->append(edits);
         auto base = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
         auto fields = current_preset().fields();
@@ -10176,6 +10346,23 @@ private:
         page->add_card(intro);
         std::map<Section, std::shared_ptr<SectionCard>> cards;
         size_t known = 0;
+        recovered_ = {};
+        SettingsDraft::Source source;
+        for (auto section : import_sections) {
+            auto key = import_key(section);
+            auto it = interrupted_.find(key);
+            if (it == interrupted_.end()) continue;
+            ++known;
+            auto &row = candidates_[key];
+            row.section = section;
+            row.needs_review = !recover_import(section, source);
+            auto card = std::make_shared<SectionCard>(section_title(section), row.needs_review ?
+                "Backup, profile or folder changed. Review the import again." : "Restore only stages changes. Apply saves them.");
+            row.include = review_switches_[section] = std::make_shared<Switch>("", true);
+            card->add_row(row.needs_review ? "Keep for review" : "Include section", it->second.value, row.include);
+            if (!row.needs_review) summarize_import(card, section);
+            page->add_card(card);
+        }
         auto offer = [&](const std::string &key, Section section, std::string label, std::string current,
                          std::string context = {}) {
             auto it = interrupted_.find(key);
@@ -10326,6 +10513,7 @@ private:
     }
 
     void finish_recovery() {
+        recovered_ = {};
         interrupted_.clear();
         candidates_.clear();
         if (!repair_.id.empty()) startup_valid_ = false;
@@ -10353,6 +10541,20 @@ private:
         }
         if (selected.count("editor") && !interrupted_editor_.matches()) return select_tab(review_tab_);
         if (selected.empty()) return discard_interrupted();
+        auto restore = [&](Section section) {
+            auto key = import_key(section);
+            return selected.count(key) && !candidates_.at(key).needs_review;
+        };
+        auto current = [](const ImportField &guard) {
+            return settings_matches(guard.source.c_str(), &guard.version) && guard.profile.matches(guard.profile.base);
+        };
+        if ((restore(DirectoryPlaces) && (!current(recovered_.bookmarks->guard) ||
+             !recovered_.bookmarks->plan.matches(bookmark_mapping(dirs_path_, selector_path_)))) ||
+            (restore(SnippetSection) && (!current(recovered_.snippets->guard) || !recovered_.snippets->base.matches())) ||
+            (restore(LauncherSection) && (!current(recovered_.searches->guard) || !recovered_.searches->edit.base.matches() ||
+             !recovered_.searches->edit.current()))) return select_tab(review_tab_);
+        for (auto app : Searches::apps) if (restore(catalog_section(app)) &&
+            (!current(recovered_.guards[app]) || !recovered_.catalogs[app]->current())) return select_tab(review_tab_);
         std::optional<SettingsDraft::Shortcuts> shortcuts;
         for (size_t i = 0; i < std::size(Keys::definitions); ++i) {
             auto it = selected.find(SettingsDraft::shortcut_key(Keys::definitions[i].id));
@@ -10427,6 +10629,17 @@ private:
         }
         if (selected.count("viewer")) viewer_draft_ = ViewerImport{viewer_base_, *interrupted_viewer_, {}};
         if (workspaces) workspace_draft_ = std::move(workspaces);
+        for (auto section : import_sections) {
+            auto key = import_key(section);
+            if (selected.count(key) && !restore(section)) review_imports_[section] = interrupted_.at(key);
+        }
+        if (restore(DirectoryPlaces)) bookmark_draft_ = std::move(recovered_.bookmarks);
+        if (restore(SnippetSection)) clip_draft_ = std::move(recovered_.snippets);
+        if (restore(LauncherSection)) search_draft_ = std::move(recovered_.searches);
+        for (auto app : Searches::apps) if (restore(catalog_section(app))) {
+            catalogs_[app].draft = std::move(recovered_.catalogs[app]);
+            catalogs_[app].guard = std::move(recovered_.guards[app]);
+        }
         auto text = [&](int key, const std::shared_ptr<TextBox> &box) {
             auto it = selected.find("config:" + std::string(field_names[key]));
             if (it != selected.end()) box->set_text(it->second);
@@ -10486,6 +10699,16 @@ private:
         };
         auto before = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
         auto after = current_preset().fields();
+        for (const auto &[section, edit] : review_imports_) {
+            auto card = cards[section] = std::make_shared<SectionCard>(section_title(section),
+                "Backup, profile or folder changed. Review the import again.");
+            auto toggle = review_switches_[section] = std::make_shared<Switch>("", false);
+            card->add_row("Include section", edit.value, toggle);
+            auto review = std::make_shared<Button>(tr("Review backup again"));
+            review->on_click.connect([this, section] { review_import(section); });
+            card->add_full_widget(review, 36);
+            page->add_card(card);
+        }
         if (shortcut_draft_) {
             const auto &edit = *shortcut_draft_;
             for (size_t i = 0; i < edit.desired.keys.size(); ++i) if (edit.changed(i))
@@ -10631,6 +10854,7 @@ private:
     void revert_selected() {
         unsigned mask = selected_sections();
         if (!mask) return set_status(tr("Select a changed section."), true);
+        for (auto section : import_sections) if (mask & section) review_imports_.erase(section);
         if (mask & Look) {
             pending_app_ = displayed_app_;
             imported_pins_ = {};
@@ -10689,6 +10913,7 @@ private:
         if (pending_mode_ || saving_) return;
         if (active_tab_ == review_tab_) return revert_selected();
         if (active_tab_ == presets_tab_) {
+            review_imports_.clear();
             imported_fields_.clear();
             for (const auto &[id, source] : rule_edit_.sources) rule_edit_.changes.erase(id);
             rule_edit_.sources.clear();
@@ -12925,6 +13150,10 @@ private:
     void apply_sections(unsigned mask, bool close_after) {
         if (shortcut_timer_) return;
         if (saving_ || trial_launching_ || recovering() || pending_mode_ || mode_dialog_->is_visible()) return;
+        for (const auto &[section, edit] : review_imports_) if (mask & section) {
+            select_tab(review_tab_);
+            return set_status(tr("Backup, profile or folder changed. Review the import again."), true);
+        }
         applying_ = mask;
         if (!applying_) return set_status(tr("Select a changed section."), true);
         session_choices_ = {};

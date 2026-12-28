@@ -171,7 +171,7 @@ struct Edit {
         for (const auto &r : rows) if (r.selected && !r.file.query.empty() && !r.current()) return false;
         return true;
     }
-    const char *prepare(App app, bool restore) {
+    const char *prepare(App app, bool restore, const std::vector<std::string> *ids = nullptr) {
         if (!base.matches()) return changed;
         full = restore;
         auto files = full ? FM::Catalog{} : base.files;
@@ -198,7 +198,16 @@ struct Edit {
             content = FM::encode_catalog(files);
         } else {
             std::string id;
-            if (!transfer.collect(terminal, id) || !Term::encode(terminal, content, true))
+            if (!transfer.collect(terminal, id)) return changed;
+            if (ids) {
+                if (ids->size() != terminal.size()) return changed;
+                for (size_t i = 0; i < terminal.size(); ++i) {
+                    auto old = full ? nullptr : Term::named(base.terminal, terminal[i].name);
+                    if (old && old->id != (*ids)[i]) return changed;
+                    terminal[i].id = (*ids)[i];
+                }
+            }
+            if (!Term::encode(terminal, content, true))
                 return "Check Szponterm names and the limit of 32 searches.";
         }
         return content == base.file.data ? "No changes." : nullptr;

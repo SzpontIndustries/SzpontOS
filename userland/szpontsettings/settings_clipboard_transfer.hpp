@@ -83,7 +83,7 @@ struct Plan {
 
     // Unselected local entries keep their relative order. The selected block
     // follows in backup order, independent of the order of button presses.
-    bool result(Section &out) const {
+    bool result(Section &out, const std::vector<uint64_t> *keys = nullptr) const {
         if (targets.size() != incoming.size()) return false;
         Section retained, selected;
         for (size_t i = 0; i < base.entries.size(); ++i)
@@ -107,11 +107,18 @@ struct Plan {
             if (entry.key && Merge::position(out, entry.key) >= 0) continue;
             if (!entry.key) {
                 uint64_t key;
-                if (getentropy(&key, sizeof(key))) return false;
+                if (keys) {
+                    if (out.size() >= keys->size()) return false;
+                    key = (*keys)[out.size()];
+                } else if (getentropy(&key, sizeof(key))) return false;
                 entry.key = key | (uint64_t(1) << 63);
                 if (Merge::position(out, entry.key) >= 0 || Merge::position(selected, entry.key) >= 0) return false;
             }
             out.push_back(std::move(entry));
+        }
+        if (keys) {
+            if (keys->size() != out.size()) return false;
+            for (size_t i = 0; i < out.size(); ++i) if (out[i].key != (*keys)[i]) return false;
         }
         return Pins::fits(out) && out != base.entries;
     }

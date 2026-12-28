@@ -9,6 +9,62 @@ struct Edit {
 };
 using Edits = std::map<std::string, Edit>;
 
+inline constexpr const char *imports[] = {"import/1:bookmarks", "import/1:snippets", "import/1:launcher",
+                                         "import/1:files", "import/1:terminal"};
+inline size_t context_limit(const std::string &key) {
+    for (auto id : imports) if (key == id) return 64 * 1024;
+    return 8192;
+}
+
+// Import contexts contain decisions indexed by the verified backup's row order.
+// Never put clipboard text or entire catalogs into the recovery slot.
+struct Recipe {
+    std::string bytes;
+    void number(uint64_t n) { bytes.append(reinterpret_cast<const char *>(&n), sizeof n); }
+    void text(const std::string &s) { number(s.size()); bytes += s; }
+    void version(const file_version_t &v) {
+        number(v.filesystem); number(v.inode); number(v.generation); number(v.changes);
+    }
+    void folder(const std::string &path, const file_version_t &id) { text(path); version(id); }
+};
+
+struct Reader {
+    std::string_view bytes;
+    bool valid{true};
+    uint64_t number() {
+        uint64_t n{};
+        if (bytes.size() < sizeof n) { valid = false; return 0; }
+        memcpy(&n, bytes.data(), sizeof n);
+        bytes.remove_prefix(sizeof n);
+        return n;
+    }
+    bool flag() {
+        auto n = number();
+        if (n > 1) valid = false;
+        return n == 1;
+    }
+    std::string text(size_t limit = 255) {
+        auto n = number();
+        if (n > limit || n > bytes.size() || bytes.substr(0, n).find('\0') != bytes.npos) {
+            valid = false;
+            return {};
+        }
+        std::string result(bytes.substr(0, n));
+        bytes.remove_prefix(n);
+        return result;
+    }
+    file_version_t version() { return {number(), number(), number(), number()}; }
+    bool matches(const file_version_t &now) {
+        auto saved = version();
+        return valid && session_same_version(&saved, &now);
+    }
+    bool parent(const file_version_t &now) {
+        auto saved = version();
+        return valid && (!saved.filesystem || session_same_object(&saved, &now));
+    }
+    bool done() const { return valid && bytes.empty(); }
+};
+
 // Keep the store envelope compatible with older drafts. Action IDs are
 // stable across desktop releases; array positions and translated labels aren't.
 inline constexpr char shortcut_prefix[] = "shortcut/1:";
@@ -51,12 +107,12 @@ class Store {
         uint64_t hash;
         memcpy(&hash, bytes.data() + end, sizeof hash);
         if (hash != settings_hash(bytes.data(), end)) return false;
-        auto get = [&](std::string &text) {
+        auto get = [&](std::string &text, size_t maximum = 8192) {
             uint32_t length;
             if (end - pos < sizeof length) return false;
             memcpy(&length, bytes.data() + pos, sizeof length);
             pos += sizeof length;
-            if (length > end - pos || length > 8192) return false;
+            if (length > end - pos || length > maximum) return false;
             text.assign(bytes, pos, length);
             pos += length;
             return true;
@@ -66,7 +122,7 @@ class Store {
             std::string key;
             Edit e;
             if (decoded.size() >= 512 || !get(key) || key.empty() || key.size() > 256 || key.find('\0') != key.npos ||
-                !get(e.base) || !get(e.value) || !get(e.context) ||
+                !get(e.base) || !get(e.value) || !get(e.context, context_limit(key)) ||
                 (key != "viewer" && (e.value.find('\0') != key.npos || e.base.find('\0') != key.npos)) ||
                 !decoded.emplace(key, std::move(e)).second) return false;
         }
@@ -150,7 +206,7 @@ public:
             for (const auto &[key, e] : edits) {
                 if (key.empty() || key.size() > 256) return false;
                 for (auto text : {&key, &e.base, &e.value, &e.context}) {
-                    if (text->size() > 8192) return false;
+                    if (text->size() > (text == &e.context ? context_limit(key) : 8192)) return false;
                     uint32_t n = text->size();
                     bytes.append(reinterpret_cast<const char *>(&n), sizeof n);
                     bytes += *text;
