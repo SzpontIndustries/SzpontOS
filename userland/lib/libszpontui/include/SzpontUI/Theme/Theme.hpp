@@ -92,6 +92,11 @@ struct ThemeInfo {
     std::string name;
 };
 
+struct RegionalSettings {
+    uint64_t revision{1};
+    std::string language, messages, timezone, keyboard_layout;
+};
+
 class ThemeManager {
 public:
     static ThemeManager &instance();
@@ -109,6 +114,11 @@ public:
     int control_height() const { return scale(control_height_); }
     Signal<> changed;
     Signal<> appearance_changed;
+    // Snapshots may be retained by jobs. Connect/disconnect on the GUI thread;
+    // notifications run there after the entire committed profile is installed.
+    using Region = std::shared_ptr<const RegionalSettings>;
+    Region region() const { return std::atomic_load(&region_); }
+    Signal<Region> region_changed;
     // Empty name requests a full rescan (watch reset, overflow or polling).
     Signal<const std::string &> configuration_changed;
 
@@ -146,6 +156,8 @@ private:
     ~ThemeManager();
     std::shared_ptr<Theme> theme_;
     Appearance appearance_;
+    Region region_;
+    std::string all_override_, message_override_;
     std::string active_id_{"dark"};
     int scale_{100};
     int spacing_{8};

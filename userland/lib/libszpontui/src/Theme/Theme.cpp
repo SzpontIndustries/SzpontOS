@@ -3,6 +3,7 @@
 #include <SzpontUI/Core/FileSync.hpp>
 #include <SzpontUI/Theme/SzpontTheme.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
+#include <SzpontSession/session_settings.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -206,6 +207,10 @@ bool CommittedRead::sample(Versions &out) const {
     // A crash can release the lock before rollback. Only the rename to
     // .committed makes the new set visible; cleanup may still be outstanding.
     file_version_t journal{}, held{};
+    const char *home = getenv("HOME");
+    if (!home || !named_version(home, out[7])) return false;
+    // Creating an unrelated file in HOME does not change the account.
+    out[7].changes = 0;
     return dir_ == profile_directory() && coordinator_ == coordinator_directory() &&
            named_version(dir_, out[0]) && named_version(coordinator_, out[1]) &&
            named_version(dir_ + "/appearance.conf", out[2]) &&
@@ -213,6 +218,7 @@ bool CommittedRead::sample(Versions &out) const {
            named_version(coordinator_ + "/.settings.committed", out[4]) &&
            named_version(coordinator_ + "/.settings.journal", journal) && !journal.filesystem &&
            named_version(coordinator_ + "/.settings.lock", out[5]) &&
+           named_version(coordinator_ + "/session.conf", out[6]) &&
            (lock_ < 0 || !fversion(lock_, &held)) && same_version(held, out[5]);
 }
 
@@ -500,6 +506,9 @@ struct ThemeManager::ProfileMonitor {
     }
 
     struct Scan {
+        std::string home;
+        file_version_t account{}, coordinator{};
+        std::optional<session_settings_t> session;
         ProfileStage stage;
         ProfileInstall install;
         Appearance base, next;
@@ -510,18 +519,35 @@ struct ThemeManager::ProfileMonitor {
 
         void load(bool background) {
             CommittedRead read;
-            if (!read.begin()) return;
+            const char *current = getenv("HOME");
+            if (!current || home != current || !read.begin()) return;
+            versions = read.versions();
+            if (!same_object(account, versions[7]) ||
+                (coordinator.filesystem && !same_object(coordinator, versions[1]))) return;
+            if (versions[6].filesystem) {
+                int dir = session_lock_profile(home.c_str(), LOCK_SH);
+                if (dir < 0) return;
+                session_update_t update{};
+                session_settings_t settings{};
+                bool loaded = !session_begin_profile(home.c_str(), dir, &update, &settings) &&
+                    session_same_version(&update.base, &versions[6]);
+                if (close(dir)) return;
+                // A malformed session must not reset the last good region or
+                // prevent independent appearance updates.
+                if (loaded) session = settings;
+            }
             ProfileRead status;
             next = snapshot_appearance(status);
             if (status != ProfileRead::Loaded && status != ProfileRead::Missing) return;
             if ((next.theme != base.theme || next.scale != base.scale || next.accent != base.accent) &&
                 !resolve_theme(next.theme, next.scale, false, next.accent, definition)) return;
             if (stage && !(install = stage(background))) return;
-            versions = read.versions();
             valid = read.stable();
         }
     };
     std::unique_ptr<Scan> scan;
+    std::string home;
+    file_version_t account{}, coordinator{};
     std::optional<CommittedRead::Versions> installed;
     ProfileStage stage;
     std::function<void()> notify;
@@ -536,6 +562,13 @@ ThemeManager &ThemeManager::instance() {
 }
 
 ThemeManager::ThemeManager() : theme_(std::make_shared<SzpontTheme>()) {
+    auto initial = session_settings(1);
+    if (auto value = getenv("LC_ALL")) all_override_ = value;
+    if (auto value = getenv("LC_MESSAGES")) message_override_ = value;
+    auto language = all_override_.empty() ? std::string(initial.lang + 5) : all_override_;
+    region_ = std::make_shared<const RegionalSettings>(RegionalSettings{1, language,
+        all_override_.empty() && !message_override_.empty() ? message_override_ : language,
+        initial.zone + 3, session_layout(&initial)});
     select("dark", 100, true);
 }
 
@@ -634,6 +667,12 @@ Appearance ThemeManager::snapshot_appearance(ProfileRead &status) {
 void ThemeManager::enable_profile() {
     if (profile_enabled_ || profile_directory().empty() || coordinator_directory().empty()) return;
     monitor_ = std::make_unique<ProfileMonitor>();
+    monitor_->home = getenv("HOME");
+    if (!named_version(monitor_->home, monitor_->account) || !monitor_->account.filesystem ||
+        !named_version(coordinator_directory(), monitor_->coordinator)) {
+        monitor_.reset();
+        return;
+    }
     profile_enabled_ = true;
     refresh_profile(true);
     // Audit periodically: a rename of an ancestor need not generate any
@@ -715,6 +754,9 @@ void ThemeManager::scan_profile(bool background) {
     auto &m = *monitor_;
     m.dirty = false;
     m.scan = std::make_unique<ProfileMonitor::Scan>();
+    m.scan->home = m.home;
+    m.scan->account = m.account;
+    m.scan->coordinator = m.coordinator;
     m.scan->stage = m.stage;
     m.scan->base = appearance_;
     auto *app = Application::instance();
@@ -749,14 +791,29 @@ void ThemeManager::finish_profile() {
     // stale result even if the subsequent notification hasn't arrived yet.
     {
         CommittedRead read;
-        if (m.dirty || !scan->valid || !(scan->base == appearance_) ||
+        const char *home = getenv("HOME");
+        if (m.dirty || !scan->valid || !(scan->base == appearance_) || !home || m.home != home ||
             !read.begin() || !read.matches(scan->versions)) {
             m.dirty = true; // Application's fallback timer retries without waiting for an unlock event.
             return;
         }
     }
     m.installed = scan->versions;
+    m.coordinator = scan->versions[1];
     m.delivering = true;
+    Region published;
+    if (scan->session) {
+        auto previous = region();
+        const auto &s = *scan->session;
+        RegionalSettings next_region{previous->revision + 1, s.lang + 5, s.lang + 5, s.zone + 3, session_layout(&s)};
+        if (!message_override_.empty()) next_region.messages = message_override_;
+        if (!all_override_.empty()) next_region.language = next_region.messages = all_override_;
+        if (previous->language != next_region.language || previous->messages != next_region.messages ||
+            previous->timezone != next_region.timezone || previous->keyboard_layout != next_region.keyboard_layout) {
+            published = std::make_shared<const RegionalSettings>(std::move(next_region));
+            std::atomic_store(&region_, published);
+        }
+    }
     const bool terminal_changed = scan->install && scan->install();
     auto &next = scan->next;
     if (!(next == appearance_)) {
@@ -766,6 +823,7 @@ void ThemeManager::finish_profile() {
         appearance_changed();
     }
     if (terminal_changed) m.notify();
+    if (published) region_changed(published);
     configuration_changed({});
     m.delivering = false;
 }

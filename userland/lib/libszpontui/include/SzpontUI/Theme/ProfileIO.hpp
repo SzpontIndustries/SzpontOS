@@ -24,7 +24,7 @@ bool make_directory(const std::string &path);
 // HOME, even when the files it publishes are in a different XDG directory.
 class CommittedRead {
 public:
-    using Versions = std::array<file_version_t, 6>;
+    using Versions = std::array<file_version_t, 8>;
     CommittedRead() = default;
     CommittedRead(const CommittedRead &) = delete;
     CommittedRead &operator=(const CommittedRead &) = delete;

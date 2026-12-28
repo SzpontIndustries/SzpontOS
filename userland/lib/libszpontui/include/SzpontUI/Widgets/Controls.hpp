@@ -85,6 +85,7 @@ protected:
     void on_key_down(KeyEvent &event) override;
 
 private:
+    friend class FilePicker;
     Rect card_;
     std::string title_;
     std::string message_;

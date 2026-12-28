@@ -1,6 +1,8 @@
 #pragma once
 
+#include <SzpontUI/Theme/Theme.hpp>
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -10,13 +12,8 @@
 namespace SzpontUI {
 namespace {
 
-// X11 sets LC_CTYPE only. Don't change setlocale or cache a previous login.
 bool picker_polish() {
-    for (auto key : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
-        const char *value = std::getenv(key);
-        if (value && *value) return std::string_view(value) == "pl_PL.UTF-8";
-    }
-    return false;
+    return ThemeManager::instance().region()->messages == "pl_PL.UTF-8";
 }
 
 struct PickerMessage { std::string_view id; const char *pl; };
@@ -31,7 +28,7 @@ constexpr PickerMessage picker_messages[] = {
     {" changed", " zmieniony"},
     {" changed · ", " zmienionych · "},
     {" conflicts", " konfliktów"},
-    {" documents", " dok."},
+    {" documents", " dokumentów"},
     {" documents.", " dok."},
     {" duplicates · ", " duplikatów · "},
     {" in list · ", " na liście · "},
@@ -97,7 +94,7 @@ constexpr PickerMessage picker_messages[] = {
     {"Apply", "Zastosuj"},
     {"Apply ", "Zastosuj: "},
     {"Apply merge", "Scal"},
-    {"Apply move", "Przenieś"},
+    {"Apply move", "Zastosuj przeniesienie"},
     {"Apply name", "Zatwierdź"},
     {"Ascending", "Rosnąco"},
     {"Available space unknown.", "Wolne miejsce nieznane."},
@@ -147,6 +144,7 @@ constexpr PickerMessage picker_messages[] = {
     {"Checking collected documents…", "Sprawdzanie dokumentów z listy…"},
     {"Checking documents and destination…", "Sprawdzanie dokumentów i celu…"},
     {"Checking documents…", "Sprawdzanie dokumentów…"},
+    {"Checking files and folders…", "Sprawdzanie plików i katalogów…"},
     {"Checking folders…", "Sprawdzanie katalogów…"},
     {"Checking path…", "Sprawdzanie ścieżki…"},
     {"Checking relocated documents…", "Sprawdzanie przeniesionych dokumentów…"},
@@ -175,7 +173,12 @@ constexpr PickerMessage picker_messages[] = {
     {"Confirm delete", "Potwierdź usunięcie"},
     {"Confirm removal", "Usuń wpisy"},
     {"Content", "Treść"},
+    {"Copied to clipboard: ", "Skopiowano do schowka: "},
     {"Copy", "Kopiuj"},
+    {"Copy available", "Kopiuj dostępne"},
+    {"Copy list…", "Kopiuj listę…"},
+    {"Copy selected…", "Kopiuj zaznaczone…"},
+    {"Could not copy files.", "Nie udało się skopiować plików."},
     {"Create path", "Utwórz katalogi"},
     {"Create set", "Utwórz zestaw"},
     {"Created folders removed.", "Usunięto utworzone katalogi."},
@@ -183,6 +186,7 @@ constexpr PickerMessage picker_messages[] = {
     {"Current", "Aktualny"},
     {"Current list", "Bieżąca lista"},
     {"Cut · sources will not be moved", "Wycięto · źródła pozostaną na miejscu"},
+    {"Data changed. Try again.", "Dane zmieniły się. Ponów próbę."},
     {"Delete", "Usuń"},
     {"Delete set", "Usuń zestaw"},
     {"Delete set ", "Usunąć zestaw "},
@@ -272,6 +276,7 @@ constexpr PickerMessage picker_messages[] = {
     {"History updated. Document hidden by filters.", "Zaktualizowano historię. Filtry ukrywają dokument."},
     {"Hits: ", "Trafienia: "},
     {"Home", "Domowy"},
+    {"I/O error.", "Błąd wejścia/wyjścia."},
     {"Import .files0 or .positions0", "Importuj .files0 lub .positions0"},
     {"Import files0 list", "Import listy files0"},
     {"Import list…", "Import listy…"},
@@ -285,6 +290,7 @@ constexpr PickerMessage picker_messages[] = {
     {"Insufficient space.", "Za mało wolnego miejsca."},
     {"Interrupted selection", "Przerwany wybór dokumentów"},
     {"Invalid bookmark path.", "Nieprawidłowa ścieżka zakładki."},
+    {"Invalid data.", "Nieprawidłowe dane."},
     {"Invalid file list or non-local URI.", "Nieprawidłowa lista plików lub zdalny URI."},
     {"Invalid or overflowing line or column at hit ", "Niepoprawny lub zbyt duży numer wiersza lub kolumny w trafieniu "},
     {"Invalid or oversized path at record ", "Błędna lub zbyt długa ścieżka we wpisie nr "},
@@ -337,7 +343,7 @@ constexpr PickerMessage picker_messages[] = {
     {"Name already used. Select the set to update it.", "Nazwa jest zajęta. Wybierz zestaw, aby go zaktualizować."},
     {"Name occupied by a non-regular file.", "Nazwa zajęta przez obiekt inny niż zwykły plik."},
     {"Name or path too long.", "Za długa nazwa lub ścieżka."},
-    {"Name taken. Choose another name.", "Nazwa zajęta. Wybierz inną."},
+    {"Name taken. Choose another name.", "Ta nazwa jest zajęta. Wybierz inną."},
     {"New", "Nowy"},
     {"New absolute .positions0 filename", "Pełna ścieżka nowego pliku .positions0"},
     {"New folder (optional)", "Nowy katalog (opcjonalnie)"},
@@ -370,6 +376,7 @@ constexpr PickerMessage picker_messages[] = {
     {"Open folder", "Otwórz katalog"},
     {"Open list", "Otwórz listę"},
     {"Opening order · ", "Kolejność · "},
+    {"Operation not supported.", "Operacja nie jest obsługiwana."},
     {"Original base folder", "Pierwotny katalog bazowy"},
     {"Out of memory", "Brak pamięci"},
     {"Outside base", "Poza bazą"},
@@ -419,7 +426,7 @@ constexpr PickerMessage picker_messages[] = {
     {"Remap collisions: ", "Kolizje ścieżek: "},
     {"Remapped: ", "Zmienione ścieżki: "},
     {"Remember opens", "Pamiętaj otwarcia"},
-    {"Remove", "Usuń"},
+    {"Remove", "Usuń z listy"},
     {"Remove all shown entries without a verified destination?", "Usunąć wszystkie widoczne wpisy bez potwierdzonego celu?"},
     {"Remove bookmark", "Usuń zakładkę"},
     {"Remove entry", "Usuń wpis"},
@@ -448,12 +455,13 @@ constexpr PickerMessage picker_messages[] = {
     {"Replace history entry", "Zastąp wpis historii"},
     {"Replaced", "Zastąpiony"},
     {"Required: ", "Wymagane: "},
+    {"Resource busy.", "Zasób jest zajęty."},
     {"Retry", "Ponów"},
     {"Retry (F5)", "Ponów (F5)"},
     {"Retry rename", "Ponów zmianę"},
     {"Retry uses your settings but keeps newer folder visits.", "Ponowienie zachowa Twoje ustawienia i nowsze wizyty w katalogach."},
     {"Return to folder", "Wróć do katalogu"},
-    {"Review", "Sprawdź"},
+    {"Review", "Przejrzyj"},
     {"Review again", "Sprawdź ponownie"},
     {"Review draft…", "Przejrzyj szkic…"},
     {"Review marked documents before opening.", "Sprawdź zaznaczone dokumenty przed otwarciem."},
@@ -513,11 +521,13 @@ constexpr PickerMessage picker_messages[] = {
     {"Symbolic link blocked.", "Zablokowano dowiązanie symboliczne."},
     {"Sync failed. ", "Błąd synchronizacji. "},
     {"Sync only", "Synchronizuj"},
+    {"System error (", "Błąd systemowy ("},
     {"Target", "Cel"},
     {"The profile changed during loading. Retry saving.", "Profil zmienił się podczas odczytu. Ponów zapis."},
     {"The selected file contents or metadata changed.", "Zmieniła się treść lub metadane wybranego pliku."},
     {"The selected file was deleted.", "Wybrany plik został usunięty."},
     {"The selected file was replaced.", "Wybrany plik został zastąpiony."},
+    {"This is a folder.", "To jest katalog."},
     {"Toggle source", "Zaznacz / odznacz źródło"},
     {"Too many documents. Exclude entries before merging.", "Za dużo dokumentów. Wyklucz część przed scaleniem."},
     {"Too many documents. Exclude some entries.", "Za dużo dokumentów. Wyklucz część wpisów."},
@@ -566,8 +576,64 @@ const char *picker_text(const char *id) {
     return it != end && it->id == id ? it->pl : id;
 }
 
+// Index both spellings once. A large review can contain hundreds of rows.
+struct PickerToken {
+    std::string_view source;
+    const PickerMessage *message;
+};
+
+const PickerToken *picker_token(std::string_view text) {
+    static const auto index = [] {
+        std::array<std::vector<PickerToken>, 256> result;
+        for (auto &entry : picker_messages) {
+            for (auto source : {entry.id, std::string_view(entry.pl)})
+                result[static_cast<unsigned char>(source.front())].push_back({source, &entry});
+        }
+        for (auto &bucket : result)
+            std::sort(bucket.begin(), bucket.end(), [](auto a, auto b) { return a.source.size() > b.source.size(); });
+        return result;
+    }();
+    if (!text.empty())
+        for (auto &token : index[static_cast<unsigned char>(text.front())])
+            if (text.substr(0, token.source.size()) == token.source) return &token;
+    return nullptr;
+}
+
+// Jobs and retained review models can contain literals from either revision.
+// Both sides of the catalogue have static lifetime, including issue pointers.
+const char *picker_literal(const char *value) {
+    if (!value || !*value) return value;
+    auto token = picker_token(value);
+    if (token && token->source == value)
+        return picker_polish() ? token->message->pl : token->message->id.data();
+    return value;
+}
+
+// Only for UI-owned strings (labels, counters and diagnostics). Consume whole
+// catalogue fragments and numeric separators, never search inside user data.
+std::string picker_message(std::string_view text) {
+    if (text.empty()) return {};
+    const bool polish = picker_polish();
+    std::string result;
+    while (!text.empty()) {
+        if (auto token = picker_token(text)) {
+            auto id = token->message->id;
+            result += polish ? std::string_view(token->message->pl) : id;
+            text.remove_prefix(token->source.size());
+            if (id == "Export saved set: " || id == " · Check again: " || id == "From " ||
+                id == "Existing: " || id == "New: " || id == " · New: " ||
+                id == "Document status changed. Preview again: " ||
+                id == "Document changed or missing. Check the list again: ") break;
+        } else if (std::string_view("0123456789 #()[]+/:.,-·—…").find(text.front()) != std::string_view::npos) {
+            result += text.front();
+            text.remove_prefix(1);
+        } else break;
+    }
+    result += text;
+    return result;
+}
+
 std::string picker_error(int code) {
-    if (!picker_polish()) return std::strerror(code);
     switch (code) {
         case EACCES: case EPERM: return picker_text("Permission denied.");
         case ENOENT: return picker_text("File or folder not found.");
@@ -578,13 +644,13 @@ std::string picker_error(int code) {
         case ENAMETOOLONG: return picker_text("Name or path too long.");
         case ENOMEM: return picker_text("Out of memory");
         case ELOOP: return picker_text("Symbolic link blocked.");
-        case EIO: return "Błąd wejścia/wyjścia.";
-        case EINVAL: return "Nieprawidłowe dane.";
-        case EAGAIN: return "Dane zmieniły się. Ponów próbę.";
-        case EISDIR: return "To jest katalog.";
-        case EBUSY: return "Zasób jest zajęty.";
-        case ENOTSUP: return "Operacja nie jest obsługiwana.";
-        default: return "Błąd systemowy (" + std::to_string(code) + ").";
+        case EIO: return picker_text("I/O error.");
+        case EINVAL: return picker_text("Invalid data.");
+        case EAGAIN: return picker_text("Data changed. Try again.");
+        case EISDIR: return picker_text("This is a folder.");
+        case EBUSY: return picker_text("Resource busy.");
+        case ENOTSUP: return picker_text("Operation not supported.");
+        default: return picker_text("System error (") + std::to_string(code) + ").";
     }
 }
 
