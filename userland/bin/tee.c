@@ -148,7 +148,7 @@ typedef struct {
     bool failed, ready;
     struct stat file, parent;
     char *temp, *record, *pending, *copy;
-    bool abandoning;
+    bool abandoning, grouped, preserve;
     unsigned long nonce;
     file_version_t directory, target, draft, journal;
 } Output;
@@ -287,7 +287,7 @@ static bool exact(file_version_t a, file_version_t b) {
 
 /* Other outputs can change the directory counter. Pin its incarnation and
  * pass the fresh full version and epoch to the same-directory kernel guard. */
-static int guarded(Output *out, const char *from, const char *to, const file_version_t *source) {
+static int guarded_now(Output *out, const char *from, const char *to, const file_version_t *source) {
     for (int i = 0; i < 8; ++i) {
         unsigned long epoch = szpont_tree_epoch();
         file_version_t parent;
@@ -298,6 +298,13 @@ static int guarded(Output *out, const char *from, const char *to, const file_ver
         if (error != EAGAIN || epoch == szpont_tree_epoch()) return error;
     }
     return EAGAIN;
+}
+
+/* Group replay must checkpoint the durable outcome before retiring its
+ * receipt, including when recover_move finishes a cross-volume copy. */
+static int guarded(Output *out, const char *from, const char *to, const file_version_t *source) {
+    if (out->grouped && from == out->record && !to) return 0;
+    return guarded_now(out, from, to, source);
 }
 
 static void discard(Output *out, const char *path, const file_version_t *version) {
@@ -326,9 +333,10 @@ static int write_record(Output *out, const char *choice, const Relocation *move,
     *base = (Receipt){.parent = out->directory, .target = out->target,
                       .draft = out->draft, .nonce = out->nonce};
     memcpy(base->magic, move ? "SZTEE03" : choice ? "SZTEE02" : "SZTEE01", 8);
+    if (out->grouped) base->magic[4] = 'G';
     strcpy(base->leaf, out->leaf);
     unsigned long id = out->nonce;
-    if ((choice || move) && RETRY(getentropy(&id, sizeof(id)))) return errno;
+    if ((out->grouped || choice || move) && RETRY(getentropy(&id, sizeof(id)))) return errno;
     char *name = out->pending + (out->leaf - out->path);
     snprintf(name, 32, ".tee-log-%016lx", id);
     int fd = RETRY(openat(out->dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600));
@@ -346,6 +354,11 @@ static int write_record(Output *out, const char *choice, const Relocation *move,
     return error;
 }
 
+static void unregistered(Output *out) {
+    if (!out->preserve && !out->grouped) discard(out, out->temp, &out->draft);
+    else if (!out->grouped) fprintf(stderr, "tee: %s: draft retained at %s\n", out->path, out->temp);
+}
+
 static void register_stage(Output *out) {
     /* Persist the staging name before making any receipt discoverable. */
     int error = RETRY(fsync(out->dir)) ? errno : 0;
@@ -353,7 +366,7 @@ static void register_stage(Output *out) {
     if (error) {
         fail(out, "cannot prepare recovery record", error);
         if (out->journal.filesystem) discard(out, out->pending, &out->journal);
-        discard(out, out->temp, &out->draft);
+        unregistered(out);
         return;
     }
     error = guarded(out, out->pending, out->record, &out->journal);
@@ -362,7 +375,7 @@ static void register_stage(Output *out) {
         file_version_t now;
         if (!RETRY(szpont_lversion(out->pending, &now)) && exact(now, out->journal)) {
             discard(out, out->pending, &out->journal);
-            discard(out, out->temp, &out->draft);
+            unregistered(out);
         }
         fail(out, "recovery registration failed; inspect before retrying", error);
     } else if (RETRY(fsync(out->dir))) fail(out, "recovery record durability unconfirmed", errno);
@@ -394,9 +407,11 @@ static int load_receipt(Output *out, int fd, Relocation *move) {
     if (error) return error;
     Receipt r = d.base;
     if (RETRY(fversion(fd, &out->journal))) return errno;
+    if ((r.magic[4] == 'G') != out->grouped) return EBUSY;
+    if (out->grouped) r.magic[4] = 'E';
     if (!exact(before, out->journal) || !identity(before, r.receipt) ||
         memcmp(r.magic, moving ? "SZTEE03" : decided ? "SZTEE02" : "SZTEE01", 8) ||
-        r.checksum != fingerprint(&r, offsetof(Receipt, checksum)) ||
+        r.checksum != fingerprint(&d.base, offsetof(Receipt, checksum)) ||
         !identity(r.parent, out->directory) || memcmp(r.leaf, out->leaf, strlen(out->leaf) + 1) ||
         r.draft.filesystem != r.parent.filesystem || identity(r.draft, r.target) ||
         (r.target.filesystem && r.target.filesystem != r.parent.filesystem)) return EINVAL;
@@ -528,7 +543,8 @@ static void reconcile(Output *out, bool resume, bool report) {
             return;
         }
         if (!done && dest && (expected ? !exact(target, *expected) : target.filesystem != 0)) {
-            fail(out, "conflict: target changed; use --atomic --save-as or --discard", EAGAIN);
+            fail(out, out->grouped ? "conflict: target changed" :
+                 "conflict: target changed; use --atomic --save-as or --discard", EAGAIN);
             return;
         }
         if (!resume) {
@@ -539,7 +555,7 @@ static void reconcile(Output *out, bool resume, bool report) {
             return;
         }
         if (!done) {
-            if (interrupted) return;
+            if (interrupted) break;
             if (szpont_publish_sibling(out->temp, dest, &out->draft, expected, &parent, epoch)) {
                 error = errno;
                 if (error == EAGAIN && epoch != szpont_tree_epoch()) continue;
@@ -579,7 +595,7 @@ static void recover(Output *out, bool resume, const char *choice) {
     Relocation move = {0};
     int error = load_receipt(out, fd, &move);
     if (close(fd) && !error) error = errno;
-    if (error) fail(out, "invalid recovery record", error);
+    if (error) fail(out, error == EBUSY ? "group recovery required; use --atomic --list-groups" : "invalid recovery record", error);
     /* The writer may have stopped just before syncing the receipt rename. */
     else if (resume && RETRY(fsync(out->dir))) fail(out, "cannot sync recovery record", errno);
     else if (choice && (error = select_action(out, choice, &move)))
@@ -600,16 +616,19 @@ static void recover(Output *out, bool resume, const char *choice) {
 static void prepare(Output *out, bool complete) {
     if (out->fd >= 0) {
         if (out->dir >= 0) {
-            if (complete && !out->failed && RETRY(fchmod(out->fd, out->file.st_mode & 0777)))
+            if (complete && !out->preserve && !out->failed && RETRY(fchmod(out->fd, out->file.st_mode & 0777)))
                 fail(out, "not published", errno);
             /* Take the cleanup guard from our descriptor, never from the name. */
-            if (RETRY(fversion(out->fd, &out->draft))) fail(out, "cannot verify staging file", errno);
-            if (complete && !out->failed && RETRY(fsync(out->fd))) fail(out, "not published", errno);
+            file_version_t now;
+            if (RETRY(fversion(out->fd, &now))) fail(out, "cannot verify staging file", errno);
+            else if (out->preserve && !exact(now, out->draft)) fail(out, "prepared draft changed", EAGAIN);
+            else out->draft = now;
+            if (complete && !out->preserve && !out->failed && RETRY(fsync(out->fd))) fail(out, "not published", errno);
         }
         if (close(out->fd)) fail(out, out->dir >= 0 ? "not published" : "close", errno);
         if (out->draft.filesystem) {
             if (complete && !out->failed) register_stage(out);
-            else discard(out, out->temp, &out->draft);
+            else unregistered(out);
         }
     }
 }
@@ -633,10 +652,17 @@ static void send_bytes(Output *out, const char *buf, size_t size) {
     }
 }
 
+#include "tee_group_journal.h"
+
 static int usage(void) {
     fprintf(stderr, "Usage: tee [-ai] [--] [FILE ...]\n       tee --atomic [-i] [--encoding=NAME | --inspect | --resume] [--] FILE ...\n"
                     "       tee --atomic --save-as [--] FILE NEW_PATH (no overwrite; bare name beside FILE)\n"
                     "       tee --atomic --discard [--] FILE\n"
+                    "       tee --atomic --list-groups | --inspect-group ID | --resume-group ID\n"
+                    "       tee --atomic --save-as-group ID NUMBER NEW_PATH | --discard-group ID\n"
+                    "  Multiple files publish separately, not atomically across filesystems.\n"
+                    "  Groups live in .szpont-tee under XDG_STATE_HOME or the account home.\n"
+                    "  Discard removes only pending drafts; published files stay in place.\n"
                     "  --encoding=NAME  Convert UTF-8 for files only; stdout stays unchanged.\n"
                     "    UTF-8 preserves the input BOM, UTF-16LE and UTF-16BE always write a BOM,\n"
                     "    Windows-1250 and ISO-8859-2 omit it. Only the first U+FEFF is a BOM.\n");
@@ -646,6 +672,7 @@ static int usage(void) {
 int main(int argc, char **argv) {
     bool append = false, ignore = false, atomic = false, options = true;
     bool inspect = false, resume = false, save_as = false, abandon = false;
+    GroupAction group_action = GROUP_NONE;
     Encoder encoder = {.encoding = RAW};
     int count = 0;
     for (int i = 1; i < argc; ++i) {
@@ -662,17 +689,24 @@ int main(int argc, char **argv) {
         else if (!strcmp(arg, "--resume")) resume = true;
         else if (!strcmp(arg, "--save-as")) save_as = true;
         else if (!strcmp(arg, "--discard")) abandon = true;
+        else if (group_action == GROUP_NONE && !strcmp(arg, "--list-groups")) group_action = GROUP_LIST;
+        else if (group_action == GROUP_NONE && !strcmp(arg, "--inspect-group")) group_action = GROUP_INSPECT;
+        else if (group_action == GROUP_NONE && !strcmp(arg, "--resume-group")) group_action = GROUP_RESUME;
+        else if (group_action == GROUP_NONE && !strcmp(arg, "--discard-group")) group_action = GROUP_DISCARD;
+        else if (group_action == GROUP_NONE && !strcmp(arg, "--save-as-group")) group_action = GROUP_COPY;
         else for (char *p = arg + 1; *p; ++p) {
             if (*p == 'a') append = true;
             else if (*p == 'i') ignore = true;
             else return usage();
         }
     }
-    int actions = inspect + resume + save_as + abandon;
+    int actions = inspect + resume + save_as + abandon + (group_action != GROUP_NONE);
     if (encoder.encoding != RAW && (!atomic || actions)) return usage();
     if (actions > 1 || (actions && !atomic) || (save_as && (count != 2 || !*argv[1])) ||
         (abandon && count != 1)) return usage();
-    if (atomic && (append || !count)) return usage();
+    if (group_action && (count != (group_action == GROUP_LIST ? 0 : group_action == GROUP_COPY ? 3 : 1) ||
+                         (group_action == GROUP_COPY && !*argv[2]))) return usage();
+    if (atomic && (append || (!count && group_action != GROUP_LIST))) return usage();
     struct sigaction action = {.sa_handler = interrupt};
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || signal(SIGXFSZ, SIG_IGN) == SIG_ERR ||
         (ignore && signal(SIGINT, SIG_IGN) == SIG_ERR) ||
@@ -682,6 +716,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (group_action) return group_command(group_action, argv);
     if (actions) {
         const char *choice = save_as ? argv[1] : abandon ? "" : NULL;
         if (save_as) count = 1;
@@ -765,6 +800,15 @@ int main(int argc, char **argv) {
         }
     }
 
+    Group group = {0};
+    bool grouped = atomic && count > 1 && !collision && !interrupted;
+    if (grouped) {
+        int error = group_begin(&group, files, count, encoder.encoding);
+        if (error) {
+            fail(&group.log, "cannot reserve group journal", error);
+            collision = true;
+        }
+    }
     bool complete = false, valid = true;
     char buf[16384];
     char encoded[2 * sizeof(buf) + 4];
@@ -798,15 +842,17 @@ int main(int argc, char **argv) {
         if (!active) break;
     }
     prepare(&stream, complete);
+    if (grouped && complete) group_seal(&group, files);
     /* Make every successful output recoverable before publishing the first. */
     for (int i = 0; i < count; ++i) prepare(&files[i], complete);
     for (int i = 0; i < count; ++i) {
-        if (files[i].ready) {
+        if (files[i].ready && !grouped) {
             if (interrupted) fail(&files[i], "publication pending; use --atomic --resume", EINTR);
             else reconcile(&files[i], true, false);
         }
         release(&files[i]);
     }
+    if (grouped) group_finish(&group, complete);
     free(files);
     return interrupted ? 128 + interrupted : status;
 }
