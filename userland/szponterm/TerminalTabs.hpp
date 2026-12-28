@@ -66,6 +66,13 @@ struct Workspace {
     LayoutIds ids;
     std::shared_ptr<RestoreOperation> restore;
     std::shared_ptr<ClosedTabQueue> history;
+    struct NanoWriter {
+        std::weak_ptr<SzpontTerminal::TerminalWidget> view;
+        file_version_t version;
+        std::string path;
+    };
+    std::vector<NanoWriter> nano_writers;
+    bool editing_in_nano(const file_version_t &version, const std::string &path);
     std::map<TerminalTabs *, std::shared_ptr<SzpontUI::Window>> windows;
     TerminalTabs *create(const std::string &title = {});
     void retire(TerminalTabs *tabs, int status);
@@ -133,6 +140,8 @@ private:
     size_t document_capacity() const;
     std::shared_ptr<SzpontUI::FilePicker> document_picker_;
     std::shared_ptr<DocumentSetImport> preview_, launching_, document_report_;
+    std::shared_ptr<DocumentSetImport> scanning_;
+    SzpontUI::TimerId scan_timer_{};
     void retry_tab(Tab tab);
     void choose_directory(Tab retry = {});
     void launch_saved(Tab tab, std::string error = {});

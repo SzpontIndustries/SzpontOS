@@ -2,7 +2,11 @@
 
 #include "TerminalTabs.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
+#include "../szponter/DocumentSearch.hpp"
 #include <algorithm>
+#include <atomic>
+#include <deque>
+#include <pthread.h>
 #include <charconv>
 #include <fcntl.h>
 #include <limits.h>
@@ -26,7 +30,9 @@ struct DocumentSetImport {
     enum class Result { Unattempted, Opened, Failed, Conflict };
     struct Row {
         std::string source, path, position, error;
-        std::string directory, encoding;
+        std::string directory, encoding, context;
+        size_t nano_column{};
+        bool bom{}, in_editor{};
         file_version_t version{}, parent{};
         long line{}, column{};
         bool selected{}, duplicate{};
@@ -42,7 +48,10 @@ struct DocumentSetImport {
     SessionDirectory base;
     std::vector<Row> rows;
     size_t cursor{};
-    bool report{}, editor{}, positioned{};
+    bool report{}, editor{}, positioned{}, rooted{};
+    std::atomic<bool> cancelled{}, done{};
+    pthread_t worker{};
+    std::string problem;
 
     bool current_list() const {
         file_version_t token{};
@@ -103,8 +112,8 @@ struct DocumentSetImport {
             bytes.remove_prefix(end + 1);
             return true;
         };
-        std::set<decltype(Row{}.key())> seen;
         while (!bytes.empty()) {
+            if (cancelled) return {};
             if (rows.size() == record_limit) return "Document list exceeds 1024 records.";
             std::string_view name, line, column, details;
             if (!take(name) || (positions && (!take(line) || !take(column))) || (encoded && !take(details)))
@@ -122,7 +131,6 @@ struct DocumentSetImport {
                     continue;
                 }
                 row.position = "+" + std::to_string(row.line) + "," + std::to_string(row.column);
-                row.encoding = "UTF-8";
                 if (encoded && !metadata(details, row)) {
                     row.error = "Invalid position metadata";
                     continue;
@@ -153,13 +161,173 @@ struct DocumentSetImport {
                 row.error = "File changed or unavailable";
                 row.result = Result::Conflict;
             }
-            else {
-                row.version = current;
-                row.duplicate = !seen.insert(row.key()).second;
-                row.selected = positions || !row.duplicate;
-            }
+            else row.version = current;
         }
         return rows.empty() ? "Empty document list." : "";
+    }
+
+    using Hits = std::vector<Row *>;
+    // Keep only the preceding 16 scalars and a short suffix per hit, even
+    // for a single very long line. Visit equal positions in manifest order.
+    struct Context {
+        const Hits &hits;
+        size_t next{}, line{1};
+        Szponter::EditorColumn editor;
+        Szponter::NanoColumn nano;
+        std::deque<unsigned> before;
+        std::deque<std::pair<Row *, unsigned>> after;
+        bool cr{};
+
+        explicit Context(const Hits &rows) : hits(rows) {
+            for (auto row : hits) { row->context.clear(); row->nano_column = 0; }
+        }
+        static std::string display(unsigned cp) {
+            return SzpontUI::Utf8::encode(cp == '\t' ? 0x21e5 : cp == '\f' ? ' ' : cp);
+        }
+        void visit(size_t column, size_t cell) {
+            while (next < hits.size()) {
+                auto row = hits[next];
+                size_t y = row->line, x = row->column;
+                if (y > line || (y == line && x > column)) break;
+                ++next;
+                if (y != line || x != column) continue;
+                row->nano_column = cell;
+                for (auto cp : before) row->context += display(cp);
+                row->context += "▏";
+                after.emplace_back(row, 32);
+            }
+        }
+        void finish() { visit(editor.end_column(), nano.end_column()); }
+        void push(unsigned cp) {
+            if (next == hits.size() && after.empty()) return;
+            if (cr && cp == '\n') { cr = false; return; }
+            cr = cp == '\r';
+            if (cr || cp == '\n') {
+                finish();
+                ++line;
+                editor = {}; nano = {};
+                before.clear(); after.clear();
+            } else if (!after.empty() || (next < hits.size() && size_t(hits[next]->line) == line)) {
+                visit(editor.push(cp), nano.push(cp));
+                for (auto &[row, left] : after) { row->context += display(cp); --left; }
+                while (!after.empty() && !after.front().second) after.pop_front();
+                if (before.size() == 16) before.pop_front();
+                before.push_back(cp);
+            }
+        }
+    };
+
+    std::string scan(int fd, size_t size, const Hits &hits) {
+        namespace Legacy = SzpontDesktop::LegacyText;
+        const auto hint = hits.front()->encoding;
+        std::string encoding;
+        bool bom = false, retry = false, io_error = false;
+        size_t polish = 0;
+        auto decode = [&](const Legacy::CodePage *page) {
+            const bool explicit_page = page && !hint.empty();
+            Szponter::DocumentDecoder decoder(explicit_page ? nullptr : page);
+            Context context(hits);
+            polish = 0;
+            encoding = !page ? "UTF-8" : page == &Legacy::windows1250 ? "Windows-1250" : "ISO-8859-2";
+            auto emit = [&](unsigned cp) {
+                if (!cp) return false;
+                if (page && cp >= 128 && std::u32string_view(U"ĄĆĘŁŃÓŚŹŻąćęłńóśźż").find(cp) != std::string_view::npos) ++polish;
+                if (positioned) context.push(cp);
+                return true;
+            };
+            size_t offset = 0;
+            do {
+                if (cancelled) return false;
+                auto data = decoder.data();
+                size_t n = std::min(size - offset, decoder.block_size - 2);
+                for (size_t got = 0; got < n;) {
+                    ssize_t count = pread(fd, data + got, n - got, offset + got);
+                    if (count < 0 && errno == EINTR) continue;
+                    if (count <= 0) { io_error = true; return false; }
+                    got += count;
+                }
+                size_t prefix = 0;
+                if (!offset) {
+                    std::string_view block(data, n);
+                    bool wide = SzpontDesktop::Utf16::has_bom(block);
+                    bom = wide || block.substr(0, 3) == "\xef\xbb\xbf";
+                    if (page && bom) return false;
+                    if (wide) encoding = data[0] == '\xff' ? "UTF-16LE" : "UTF-16BE";
+                    else if (!bom && (hint == "UTF-16LE" || hint == "UTF-16BE")) {
+                        // The shared decoder expects a signature even for explicitly tagged raw UTF-16.
+                        encoding = hint;
+                        prefix = 2;
+                        memmove(data + 2, data, n);
+                        memcpy(data, hint == "UTF-16LE" ? "\xff\xfe" : "\xfe\xff", 2);
+                    }
+                    if (!hint.empty() && encoding != hint) return false;
+                }
+                offset += n;
+                if (explicit_page) {
+                    for (unsigned char c : std::string_view(data, n)) if (!emit(page->decode(c))) return false;
+                } else if (!decoder.consume(n + prefix, offset == size, emit)) {
+                    retry = decoder.may_retry_legacy();
+                    return false;
+                }
+            } while (offset < size);
+            if (positioned) context.finish();
+            return true;
+        };
+        bool valid = decode(hint == "Windows-1250" ? &Legacy::windows1250 :
+                            hint == "ISO-8859-2" ? &Legacy::iso88592 : nullptr);
+        if (!valid && retry && hint.empty()) {
+            bool windows = decode(&Legacy::windows1250);
+            auto score = polish;
+            valid = decode(&Legacy::iso88592);
+            if (windows && (!valid || score >= polish)) valid = decode(&Legacy::windows1250);
+        }
+        if (io_error) return "Not a readable file";
+        if (!valid) return "Binary data or unsupported encoding";
+        for (auto row : hits) {
+            row->encoding = encoding;
+            row->bom = bom;
+            if (positioned && !row->nano_column) row->error = "Invalid line or column";
+        }
+        return {};
+    }
+
+    void analyze() {
+        std::map<decltype(rows.front().key()), Hits> groups;
+        for (auto &row : rows) if (row.error.empty()) groups[row.key()].push_back(&row);
+        for (auto &[key, hits] : groups) {
+            if (cancelled) return;
+            std::stable_sort(hits.begin(), hits.end(), [](auto a, auto b) {
+                return std::tie(a->line, a->column) < std::tie(b->line, b->column);
+            });
+            const auto &first = *hits.front();
+            auto current = [&](int fd) {
+                file_version_t token{};
+                return !fversion(fd, &token) && SzpontDesktop::DocumentLaunch::same_object(first.version, token) &&
+                       first.version.changes == token.changes;
+            };
+            int fd = open(first.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY);
+            struct stat st{};
+            bool stale = fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || !current(fd);
+            std::string error;
+            for (auto row : hits) {
+                if (row->version.changes != first.version.changes) stale = true;
+                if (row->encoding != first.encoding) error = "Conflicting encodings";
+            }
+            if (!stale && error.empty()) error = scan(fd, st.st_size, hits);
+            if (fd >= 0) {
+                if (!current(fd)) stale = true;
+                close(fd);
+            }
+            for (auto row : hits) {
+                if (stale) { row->error = "File changed or unavailable"; row->result = Result::Conflict; }
+                else if (!error.empty()) row->error = error;
+            }
+        }
+        std::set<decltype(rows.front().key())> seen;
+        for (auto &row : rows) if (row.error.empty()) {
+            row.duplicate = !seen.insert(row.key()).second;
+            row.selected = positioned || !row.duplicate;
+        }
     }
 };
 
