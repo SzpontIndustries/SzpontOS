@@ -4173,6 +4173,7 @@ private:
         std::optional<ShellTransfer::Program> shell{};
         bool local_shell{};
         std::shared_ptr<const RegionalRecovery::Entry> recovery{};
+        std::string preset_name{};
 
         bool shell_matches() const {
             if (!shell) return true;
@@ -6311,6 +6312,12 @@ private:
     }
 
     const char *selected_draft(SettingsPresets::Draft &next) const {
+        if (!portable_ && !mime_preview_.rows.empty() && !desktop_section_->is_checked() &&
+            !include_screen_->is_checked() && std::none_of(sections_.begin(), sections_.end(),
+                [](const auto &section) { return section->is_checked(); })) {
+            next = current_preset();
+            return next.decode_associations(preset_file_.data);
+        }
         if (auto error = decode_preset(preset_file_.data, next, portable_)) return error;
         if (portable_ && !sections_[SettingsPresets::Terminal]->is_checked()) next.term = terminal_.draft();
         if (auto program = selected_shell()) {
@@ -6461,6 +6468,7 @@ private:
             }
             std::string title = row.mime;
             if (!row.available) title += " • " + tr("Unavailable or incompatible application");
+            else if (!row.valid) title += " • " + tr("Repair in Default apps first.");
             auto detail = old + " → " + display(row.target);
             if (row.selected) {
                 changes.push_back({title, detail, {}});
@@ -6785,12 +6793,12 @@ private:
         reviewed_handlers_.clear();
         mime_comparison_->set_selected(-1, false);
         preset_mime_ = {};
-        if (decoded) {
+        if (decoded || (ready && !source.decode_associations(preset_file_.data))) {
             preset_mime_.values = std::move(source.mime);
             if (!mime_preview_.read(preset_mime_.values)) {
                 mime_preview_ = {};
                 set_status(tr("Cannot read account associations."), true);
-            }
+            } else if (!decoded) set_status(tr("Only document associations can be restored from this preset."), true);
         }
         show_save_types(0);
         update_types_->set_enabled(decoded);
@@ -6881,12 +6889,12 @@ private:
         draft.mime = preset_mime_.values;
         auto bytes = draft.encode();
         if (checked.decode(bytes)) return set_status(tr(invalid), true);
-        if (!preset_mime_.current(app_drafts_)) return set_status(tr(Trial::conflict), true);
         auto name = selected_preset();
         Result result;
         {
             Store store;
             if (!store.open(false)) return set_status(tr(io_error), true);
+            if (!preset_mime_.current(app_drafts_)) return set_status(tr(Trial::conflict), true);
             result = store.update(name, preset_file_, bytes, preset_generation_);
         }
         finish_preset(result, name);
@@ -7010,7 +7018,9 @@ private:
             if (!row.selected) continue;
             auto handler = reviewed_handlers_.find(row.mime);
             if (handler == reviewed_handlers_.end() || app_drafts_.count(row.mime) ||
-                !mime_preview_.profile.matches(mime_preview_.profile.base)) return set_status(tr(Trial::conflict), true);
+                (!portable_ && (!next.mime.count(row.mime) || next.mime.at(row.mime) != row.target)) ||
+                !mime_preview_.profile.matches(mime_preview_.profile.base))
+                return set_status(row.mime + ": " + tr(Trial::conflict), true);
             if (auto error = handler->second.inspect(row, false)) {
                 row.selected = false;
                 preview_preset();
@@ -7078,6 +7088,7 @@ private:
             if (row.valid && row.current.empty()) inherited_base_[row.mime] = row.effective;
             app_drafts_[row.mime] = row.target;
             imported_apps_[row.mime] = {row.target, preset_file_.path, preset_file_.base, mime_preview_.profile};
+            if (!portable_) imported_apps_[row.mime].preset_name = selected_preset();
             row.selected = false;
         }
         for (auto &row : startup_rows_) {
@@ -7721,6 +7732,15 @@ private:
         files->add_full_widget(preset_list_, 132);
         files->add_row("Preset name", {}, preset_name_);
         files->add_full_widget(save_types_, 180);
+        auto capture_account = button("Capture all account associations");
+        capture_account->on_click.connect([this] {
+            std::string type;
+            if (auto error = preset_mime_.capture_account(app_drafts_, app_base_, type))
+                return set_status(type + ": " + tr(error), true);
+            show_save_types(0);
+            set_status(tr("Captured pending choices and saved defaults. Review before saving the preset."));
+        });
+        files->add_full_widget(capture_account, 38);
         auto capture_type = button("Use draft or current app"), inherit_type = button("Restore inheritance"),
              exclude_type = button("Exclude");
         capture_type->on_click.connect([this] { edit_save_type(TypeAction::Capture); });
@@ -9218,7 +9238,11 @@ private:
             }
             std::string old;
             if (!app_base_.at(mime).stored_default(old)) old = tr("Multiple or invalid defaults");
-            add(Apps, mime, old.empty() ? tr("Inherited") : old, id.empty() ? tr("Inherited") : id);
+            auto source = imported_apps_.find(mime);
+            auto label = mime;
+            if (source != imported_apps_.end() && !source->second.preset_name.empty())
+                label += " • " + source->second.preset_name;
+            add(Apps, label, old.empty() ? tr("Inherited") : old, id.empty() ? tr("Inherited") : id);
         }
         if (bookmark_draft_) {
             const auto &plan = bookmark_draft_->plan;
@@ -9594,7 +9618,7 @@ private:
             LiveAction input_action{LiveAction::None};
             file_version_t input_version{};
             std::string input_prompt{};
-            std::vector<Trial::Approval> tested_handlers{};
+            std::map<std::string, Trial::Approval> tested_handlers{};
             std::optional<RegionalProfiles::Selection> regional{};
             std::optional<SettingsDraft::Shortcuts> shortcuts{};
         };
@@ -9895,6 +9919,15 @@ private:
             return publish_account_file(file, content, save_error_);
         }
 
+        bool handlers_current() {
+            for (const auto &[mime, approval] : draft.tested_handlers) {
+                if (approval.current()) continue;
+                save_error_ = mime + " (" + approval.id + ".desktop): " + tr(Trial::changed);
+                return false;
+            }
+            return true;
+        }
+
         bool save_apps() {
             if (draft.apps.empty()) return true;
             using UpdateStatus = XdgRegistry::UpdateStatus;
@@ -9929,13 +9962,9 @@ private:
                         return int(EIO);
                     history_error = mime_history.prepare(path, staged);
                     return history_error;
-                }, [&] {
-                    for (const auto &approval : draft.tested_handlers)
-                        if (!approval.current()) return int(ECANCELED);
-                    return 0;
-                });
+                }, [&] { return handlers_current() ? 0 : int(ECANCELED); });
             if (result.status == UpdateStatus::Failed && result.error == ECANCELED) {
-                save_error_ = tr(Trial::changed);
+                if (save_error_.empty()) save_error_ = tr(Trial::changed);
                 return false;
             }
             if (history_error) {
@@ -10525,6 +10554,7 @@ private:
         }
 
         bool check_imports(bool published) {
+            if (!handlers_current()) return false;
             if (draft.regional && !draft.regional->undo && !draft.regional->source.matches(draft.regional->source.base)) {
                 save_error_ = tr(SettingsPresets::io_error);
                 return false;
@@ -10591,11 +10621,13 @@ private:
                     return false;
                 }
                 if (!settings_matches(field.source.c_str(), &field.version)) {
-                    save_error_ = tr(backup_changed);
+                    save_error_ = field.preset_name.empty() ? tr(backup_changed) :
+                        field.preset_name + ": " + tr("Source preset changed. Reload its associations.");
                     return false;
                 }
                 if (!published && !field.profile.matches(field.profile.base)) {
-                    save_error_ = tr(profile_changed);
+                    save_error_ = field.preset_name.empty() ? tr(profile_changed) :
+                        field.preset_name + ": " + tr(Trial::conflict);
                     return false;
                 }
             }
@@ -11677,7 +11709,7 @@ private:
             draft.apps.emplace(mime, id);
             auto tested = tested_handlers_.find(mime);
             if (tested != tested_handlers_.end() && tested->second.id == id)
-                draft.tested_handlers.push_back(tested->second);
+                draft.tested_handlers.emplace(mime, tested->second);
             draft.versions.emplace(mime, app_base_.at(mime));
             if (auto it = imported_apps_.find(mime); it != imported_apps_.end()) {
                 draft.imports.push_back(it->second);

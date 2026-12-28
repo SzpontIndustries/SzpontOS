@@ -115,6 +115,13 @@ struct Draft {
         return bytes + std::to_string(settings_hash(bytes.data(), bytes.size())) + '\n';
     }
 
+    // A MIME-only restore must not depend on installed themes, shells or
+    // zoneinfo. Validate both checksums and leave all other fields local.
+    const char *decode_associations(const std::string &bytes) {
+        std::vector<std::string> lines;
+        return parse_fields(bytes, lines, &mime) && !mime.empty() ? nullptr : invalid;
+    }
+
     const char *decode(const std::string &bytes) {
         using SzpontUI::ProfileIO::integer;
         std::vector<std::string> lines;
