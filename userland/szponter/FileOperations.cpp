@@ -373,12 +373,25 @@ Result finalize(Entry &e, const std::string &path, int fd, mode_t initial) {
     return r.ok ? check(path, e.staged, fd) : r;
 }
 
-constexpr char zeros[4096]{};
+constexpr size_t run_buffer_size = 32768;
+constexpr char zeros[run_buffer_size]{};
+constexpr unsigned long tmpfs_magic = 0x01021994;
 
-size_t sparse_unit(const struct statfs &fs) {
-    // Tmpfs reserves the complete length even for an unwritten gap.
+// This describes write granularity only. Tmpfs reports its page size in
+// f_bsize, but charges quota even for pages that never become resident.
+size_t sparse_write_unit(const struct statfs &fs) {
+    if (fs.f_type == tmpfs_magic) {
+        const size_t page = fs.f_bsize;
+        return page && run_buffer_size % page == 0 ? page : 0;
+    }
     return fs.f_type == 0xef53 && (fs.f_bsize == 1024 || fs.f_bsize == 2048 || fs.f_bsize == 4096)
         ? fs.f_bsize : 0;
+}
+
+void prepare_sparse_stage(Progress &p, int directory) {
+    struct statfs fs{};
+    p.sparse_block = retry([&] { return fstatfs(directory, &fs); }) ? 0 : sparse_write_unit(fs);
+    p.staged_holes = false;
 }
 
 // Cache the boundary across buffers. Range probes change the descriptor's
@@ -417,7 +430,7 @@ struct FileRange {
 // A zero block size selects an ordinary sequential copy.
 template<class Consume>
 Result scan_runs(Progress &p, int fd, size_t size, const size_t &block, Consume consume) {
-    char buffer[32768];
+    char buffer[run_buffer_size];
     FileRange range;
     for (size_t pos = 0; pos < size;) {
         if (p.cancelled()) return cancelled();
@@ -489,6 +502,7 @@ Result copy_stream(Progress &p, Entry &e, int in, int out) {
     // explicitly; seeking to the next data run does not change its revision.
     auto gap = [&](size_t end) {
         if (written == end) return ok();
+        if (p.cancelled()) return cancelled();
         if (end == payload(e)) {
             if (!retry([&] { return ftruncate(out, end); })) {
                 ++e.staged.changes;
@@ -1177,7 +1191,7 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     // statvfs has no type field. Ext2 allocates a block for '.' and '..';
     // memory-backed mounts instead report a shared pool of free pages.
     struct statfs type{};
-    bool known = false, ext2 = false;
+    bool known = false, ext2 = false, tmpfs = false;
     auto sample = [&](bool identify_type) {
         int fd = retry([&] { return open(parent.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); });
         if (fd < 0) return fail(errno, tr("open destination directory", "otwarcie katalogu docelowego"));
@@ -1186,7 +1200,10 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
         if (retry([&] { return fversion(fd, &version); })) r = fail(errno, tr("identify destination", "identyfikacja celu"));
         else if (!same_object(version, parent.version)) r = fail(EAGAIN, tr("destination replaced", "cel podmieniony"));
         known = r.ok && !retry([&] { return fstatvfs(fd, &stats); });
-        if (identify_type) ext2 = known && !retry([&] { return fstatfs(fd, &type); }) && type.f_type == 0xef53;
+        if (identify_type && known && !retry([&] { return fstatfs(fd, &type); })) {
+            ext2 = type.f_type == 0xef53;
+            tmpfs = type.f_type == tmpfs_magic;
+        }
         finish(fd, r);
         return r;
     };
@@ -1205,6 +1222,7 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
         return ok();
     }
     if (!unit) unit = 1; // Inode-only reports never display the byte estimate.
+    const bool sparse_accounting = ext2 && sparse_write_unit(type) == unit;
     auto bytes = [unit](size_t blocks) { return blocks > SIZE_MAX / unit ? SIZE_MAX : blocks * unit; };
     auto add = [](size_t &total, size_t n) { total += std::min(n, SIZE_MAX - total); };
     c.unit = unit;
@@ -1218,7 +1236,7 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
         if (plan.local_merge(moving)) {
             // Both files keep their inodes. A protected replacement keeps
             // an extra directory record; never credit the old file's blocks.
-            if (step.replace.filesystem) {
+            if (step.replace.filesystem && !tmpfs) {
                 add(estimated, 1);
                 peak_blocks = std::max(peak_blocks, estimated);
                 shortage |= c.blocks_known && estimated > c.free_blocks;
@@ -1250,10 +1268,13 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
             if (staged) continue;
             ++live_nodes;
             size_t n = payload(e);
+            // Tmpfs reserves whole logical pages per inode (including the
+            // symlink terminator), independent of source extents or st_blocks.
+            if (tmpfs && S_ISLNK(e.st.st_mode)) ++n;
             size_t blocks = n / unit + (n % unit != 0);
             if (S_ISREG(e.st.st_mode)) {
                 add(live_bytes, n);
-                if (measure && ext2 && sparse_unit(type) == unit && n) {
+                if (measure && sparse_accounting && n) {
                     r = measure_blocks(p, e, source + e.suffix, unit, blocks);
                     if (!r.ok) return r;
                 } else if (ext2 && unit >= 1024) {
@@ -1273,7 +1294,7 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
             }
             if (ext2 && S_ISDIR(e.st.st_mode)) add(minimum, 1);
             if (ext2 && S_ISLNK(e.st.st_mode) && n < 60) blocks = 0;
-            add(estimated, S_ISDIR(e.st.st_mode) ? 1 : blocks);
+            add(estimated, S_ISDIR(e.st.st_mode) && !tmpfs ? 1 : blocks);
         }
         // Measure the peak *before* publication. A replacement can release
         // at most one inode. Credit allocated sectors only for earlier
@@ -1281,18 +1302,19 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
         // delay reclamation, so actual writes must still handle ENOSPC.
         size_t budget = c.available;
         add(budget, reclaim);
-        shortage |= c.blocks_known && (ext2 ? minimum > budget / unit : live_bytes > budget);
         c.nodes = std::max(c.nodes, live_nodes);
         peak_blocks = std::max(peak_blocks, estimated - std::min(estimated, reclaim / unit));
+        if (tmpfs) shortage |= c.blocks_known && peak_blocks > c.free_blocks;
+        else shortage |= c.blocks_known && (ext2 ? minimum > budget / unit : live_bytes > budget);
         if (!step.review_target && step.replace.filesystem &&
             ++replaced_links[{step.replace.filesystem, step.replace.inode}] == step.target_links) {
             if (live_nodes) --live_nodes;
             add(reclaim, step.reclaim_sectors > SIZE_MAX / 512 ? SIZE_MAX : step.reclaim_sectors * 512);
         }
     }
-    // One transient staging name for the entire serial publication stream.
+    // Tmpfs directory entries do not consume the file page quota.
     c.blocks = peak_blocks;
-    if (c.nodes) add(c.blocks, 1);
+    if (c.nodes && !tmpfs) add(c.blocks, 1);
     c.required = bytes(c.blocks);
     if (synchronization || group) {
         // Sparse scans can take a long time. Sample the pool again after the
@@ -1309,7 +1331,7 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
         shortage = c.blocks_known && c.blocks > c.free_blocks;
     }
     c.node_shortage = c.nodes_known && c.nodes > c.free_nodes;
-    if (shortage && !c.node_shortage && !measure && ext2 && sparse_unit(type) == unit)
+    if (shortage && !c.node_shortage && !measure && sparse_accounting)
         return plan_capacity(p, plan, source, moving, true);
     if (shortage || c.node_shortage) c.state = SpaceState::Shortage;
     else if (c.state != SpaceState::Unavailable) c.state = SpaceState::Estimate;
@@ -1546,9 +1568,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
     if (fd < 0) return fail(errno, tr("open destination directory", "otwarcie katalogu docelowego"));
     r = target.check_directory(fd, expected.directory);
     if (!r.ok) { finish(fd, r); return r; }
-    struct statfs fs{};
-    progress.sparse_block = retry([&] { return fstatfs(fd, &fs); }) ? 0 : sparse_unit(fs);
-    progress.staged_holes = false;
+    prepare_sparse_stage(progress, fd);
     std::string tmp;
     auto *step = progress.log ? progress.log->step : nullptr;
     for (unsigned attempt = 0; attempt < 100; ++attempt) {
@@ -6454,7 +6474,7 @@ Result guard_boot(TransferLog &log, bool creating) {
     struct statfs fs{};
     unsigned long cookie{};
     if (fstat(fd, &st) || fstatfs(fd, &fs)) r = fail(errno, tr("inspect volatile session", "kontrola sesji nietrwałej"));
-    else if (fs.f_type != 0x01021994 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+    else if (fs.f_type != tmpfs_magic || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
              st.st_nlink != 1 || (st.st_mode & 0077)) r = fail(EACCES, tr("unsafe volatile session", "niebezpieczna sesja nietrwała"));
     else if (fresh) {
         if (getentropy(&cookie, sizeof(cookie)) || !cookie ||
@@ -9128,9 +9148,7 @@ Result change_hard_link(Progress &p, UndoJournal &journal, Receipt &item, unsign
         if (dir < 0) return fail(errno, tr("Copy folder", "Katalog kopii"));
         r = check(parent.path, parent.version, dir);
         if (r.ok) {
-            struct statfs fs{};
-            p.sparse_block = fstatfs(dir, &fs) ? 0 : sparse_unit(fs);
-            p.staged_holes = false;
+            prepare_sparse_stage(p, dir);
             r = copy_file(p, file, path, stage.path, dir);
         }
         finish(dir, r);
