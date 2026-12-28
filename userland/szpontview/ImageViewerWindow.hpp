@@ -45,7 +45,7 @@ public:
     void rotate_90();
 
 protected:
-    void language_changed() override;
+    void language_changed(bool pl) override;
     void on_resize(SzpontUI::ResizeEvent &event) override;
     void on_mouse_wheel(SzpontUI::MouseEvent &event) override;
     void on_paint(SzpontUI::Painter &painter) override;
@@ -633,7 +633,16 @@ private:
     void choose_resize();
     void update_title();
     std::shared_ptr<ViewDialog> confirm_;
-    Message notice_;
+    // Different offers can have identical captions. Only the transaction that
+    // owns the current notice may replace it on X11 selection loss.
+    struct Notice {
+        Message text;
+        unsigned long offer{};
+        void operator=(Message next) { text = std::move(next); offer = 0; }
+        void operator+=(const Message &suffix) { text += suffix; offer = 0; }
+        bool empty() const { return text.empty(); }
+        void clear() { text.clear(); offer = 0; }
+    } notice_;
     Message status_;
     void choose_export(std::function<void()> proceed = {}, std::shared_ptr<Transfer> transfer = {});
     void export_failed(Export &job, const Message &reason);

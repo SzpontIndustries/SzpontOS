@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <vector>
@@ -11,10 +12,33 @@
 
 namespace SzpontView {
 
-inline bool polish() {
-    auto region = SzpontUI::ThemeManager::instance().region();
-    return region && region->messages == "pl_PL.UTF-8";
-}
+// One subscription for the application, including independently opened recovery
+// windows. Publish the language before notifying controls. Decoder diagnostics
+// may read the flag but never access the theme or emit signals on a worker.
+class ViewerLocale {
+    std::atomic<bool> polish_;
+    SzpontUI::ConnectionId connection_;
+
+    static bool is_polish(const SzpontUI::ThemeManager::Region &region) {
+        return region && region->messages == "pl_PL.UTF-8";
+    }
+    ViewerLocale() : polish_(is_polish(SzpontUI::ThemeManager::instance().region())) {
+        connection_ = SzpontUI::ThemeManager::instance().region_changed.connect([this](auto region) {
+            const bool next = is_polish(region);
+            if (polish_.exchange(next) != next) changed(next);
+        });
+    }
+    ~ViewerLocale() { SzpontUI::ThemeManager::instance().region_changed.disconnect(connection_); }
+public:
+    static ViewerLocale &instance() {
+        static ViewerLocale locale;
+        return locale;
+    }
+    bool polish() const { return polish_.load(); }
+    SzpontUI::Signal<bool> changed;
+};
+
+inline bool polish() { return ViewerLocale::instance().polish(); }
 
 // Scale both coordinates and widths in densely packed fixed-layout dialogs.
 inline int viewer_span(int pixels) {
@@ -1566,10 +1590,6 @@ class Message {
         size_t offset{};
         const char *key{};
         int error{};
-        bool operator==(const Fragment &other) const {
-            return offset == other.offset && error == other.error &&
-                   (key == other.key || (key && other.key && !std::strcmp(key, other.key)));
-        }
     };
     std::string literals_;
     Fragment first_;
@@ -1592,9 +1612,6 @@ public:
     }
     bool empty() const { return !first_.key && literals_.empty(); }
     explicit operator bool() const { return !empty(); }
-    bool operator!=(const Message &other) const {
-        return literals_ != other.literals_ || !(first_ == other.first_) || rest_ != other.rest_;
-    }
     void clear() { first_ = {}; literals_.clear(); rest_.clear(); }
     Message &operator+=(const Message &other) {
         if (this == &other) return *this += Message(other);

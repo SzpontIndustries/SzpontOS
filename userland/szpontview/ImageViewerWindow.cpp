@@ -190,7 +190,11 @@ struct ImageViewerWindow::Export {
     Message picker_title;
     std::shared_ptr<const PreparedPng> prepared;
     size_t recipe_size{};
-    Message allocation{"PNG"};
+    enum class Allocation { Png, AccountLog, UndoCopy } allocation{Allocation::Png};
+    Message allocation_label() const {
+        return allocation == Allocation::AccountLog ? tr("Account log") :
+               allocation == Allocation::UndoCopy ? tr("Undo copy") : "PNG";
+    }
     ExportCapacity::Single capacity() const {
         return ExportCapacity(folder).single(prepared->size(), undo.previous.length,
                                              comparison ? SingleExportJournal::comparison_limit : 2048);
@@ -474,7 +478,7 @@ int ImageViewerWindow::Export::prepare_sheet(std::unique_ptr<SingleExportJournal
     space_preview = "PNG: " + std::to_string(prepared->size()) + " B · " + disk.sheet_preview();
     space_blocked = disk.insufficient();
     if (!confirmed || recheck || space_blocked) return 0;
-    allocation = tr("Account log");
+    allocation = Allocation::AccountLog;
     if (rebuilding) {
         lock = std::make_unique<SingleExportJournal::Profile>(SingleExportJournal::name(journal.slot));
         if (lock->open_locked(true) != ProfileRead::Loaded || !journal.current()) return EAGAIN;
@@ -489,7 +493,7 @@ int ImageViewerWindow::Export::prepare_sheet(std::unique_ptr<SingleExportJournal
             if (int error = record_stage(*lock, bytes)) return error;
             recipe_size = bytes.size();
         }
-        allocation = "PNG";
+        allocation = Allocation::Png;
         return 0;
     }
     int error = journal.create(lock, bytes, checkpoint_unchanged, true);
@@ -502,7 +506,7 @@ int ImageViewerWindow::Export::prepare_sheet(std::unique_ptr<SingleExportJournal
     if (!error) {
         rebuilding = true;
         recipe_size = bytes.size();
-        allocation = "PNG";
+        allocation = Allocation::Png;
     }
     return error;
 }
@@ -546,11 +550,11 @@ bool ImageViewerWindow::Export::verified(int fd) const {
 }
 
 int ImageViewerWindow::Export::protect(std::unique_ptr<SingleExportJournal::Profile> &lock, const std::string &bytes) {
-    allocation = tr("Undo copy");
+    allocation = Allocation::UndoCopy;
     if (!single) {
         if (int error = undo.capacity()) return error;
     }
-    allocation = tr("Account log");
+    allocation = Allocation::AccountLog;
     int error = journal.create(lock, bytes, checkpoint_unchanged, false, true);
     if (error) {
         if (!checkpoint_unchanged && journal.current()) journal.retire();
@@ -560,7 +564,7 @@ int ImageViewerWindow::Export::protect(std::unique_ptr<SingleExportJournal::Prof
     // The preparing record can never authorize a rename. Only promote it
     // after the private copy has passed readback and the directory barrier.
     File input(target.path, O_NOFOLLOW);
-    allocation = tr("Undo copy");
+    allocation = Allocation::UndoCopy;
     file_version_t now{};
     if (input.fd < 0 || fversion(input.fd, &now) || !ExportUndoJournal::same(now, *target.version)) error = EAGAIN;
     else error = undo.prepare(journal.slot, input.fd, *target.version, cancelled);
@@ -575,7 +579,7 @@ int ImageViewerWindow::Export::protect(std::unique_ptr<SingleExportJournal::Prof
         checkpoint_unchanged = true;
         return EINVAL;
     }
-    allocation = tr("Account log");
+    allocation = Allocation::AccountLog;
     error = record_stage(*lock, ready);
     if (error && checkpoint_unchanged) undo.discard(journal);
     return error;
@@ -1437,8 +1441,8 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         defaults_timer_ = Application::instance()->set_interval(1200, [this] { observe_defaults(); });
         thumbnails_ = std::make_unique<Worker>();
         if (thumbnails_->started)
-            Application::instance()->watch_fd(thumbnails_->fd, [this] { receive_tile(); });
-        Application::instance()->watch_fd(worker_->fd, [this] { receive_render(); });
+            Application::instance()->watch_fd(thumbnails_->fd, callbacks_.while_open([this] { receive_tile(); }));
+        Application::instance()->watch_fd(worker_->fd, callbacks_.while_open([this] { receive_render(); }));
         scan_png();
         set_file_drop_handler([this](const std::vector<std::string> &paths) {
             if (worker_->stopping || confirm_->is_visible() ||
@@ -1863,13 +1867,16 @@ struct ImageViewerWindow::FileCopy {
 };
 
 bool ImageViewerWindow::publish_file_copy(const FileCopy &copy, const Message &message) {
-    if (closing_ || !X11Backend::instance().copy_data(backend_handle(), copy.formats, [this, message] {
-            if (notice_ != message || closing_) return;
-            notice_ = tr("Clipboard changed · files no longer offered");
-            update();
-        })) return false;
+    const auto transaction = copy.offer.transaction;
+    auto lost = callbacks_.while_open([this, transaction] {
+        if (notice_.offer != transaction || closing_) return;
+        notice_ = tr("Clipboard changed · files no longer offered");
+        update();
+    });
+    if (closing_ || !X11Backend::instance().copy_data(backend_handle(), copy.formats, lost)) return false;
     status_.clear();
     notice_ = message;
+    notice_.offer = transaction;
     update();
     return true;
 }
@@ -2282,7 +2289,7 @@ struct ImageViewerWindow::BatchWindow final : ViewerWindow {
         on_close.connect([this] { shutdown(); });
         select_sources(selected);
         if (worker->started) {
-            Application::instance()->watch_fd(worker->fd, [this] { receive(); });
+            Application::instance()->watch_fd(worker->fd, callbacks_.while_open([this] { receive(); }));
             load_record();
         }
         else {
@@ -4913,7 +4920,8 @@ struct ImageViewerWindow::PresetWindow final : ViewerWindow {
     std::shared_ptr<ViewButton> batch = std::make_shared<ViewButton>(tr("Batch PNG…"));
     std::shared_ptr<ViewButton> save = std::make_shared<ViewButton>(tr("Save current edits"));
     std::shared_ptr<ViewButton> remove = std::make_shared<ViewButton>(tr("Delete"));
-    Message confirmation;
+    struct Confirmation { std::string key; bool erase; };
+    std::optional<Confirmation> confirmation;
 
     static bool valid_name(const std::string &s) {
         return !s.empty() && s.size() <= 64 && s.front() != ' ' && s.back() != ' ' &&
@@ -4954,15 +4962,15 @@ struct ImageViewerWindow::PresetWindow final : ViewerWindow {
             if (next.size() >= 128) return message->set_text(tr("Delete a preset first (128 maximum)."));
             next.emplace_back(key, current);
         } else {
-            auto action = (erase ? tr("Delete ") : tr("Replace ")) + key;
-            if (confirmation != action) {
-                confirmation = action;
-                return message->set_text(action + tr("? Click again to confirm."));
+            if (!confirmation || confirmation->key != key || confirmation->erase != erase) {
+                message->set_text((erase ? tr("Delete ") : tr("Replace ")) + key + tr("? Click again to confirm."));
+                confirmation = Confirmation{key, erase};
+                return;
             }
             if (erase) next.erase(found);
             else found->second = current;
         }
-        confirmation.clear();
+        confirmation.reset();
         publish(std::move(next), erase ? "" : key, erase ? tr("Preset deleted.") : tr("Preset saved for this account."));
     } catch (const std::bad_alloc &) { message->set_text(tr("Not enough memory to save presets.")); }
 
@@ -5007,7 +5015,7 @@ struct ImageViewerWindow::PresetWindow final : ViewerWindow {
     const Catalog &source() const { return mode == Mode::Import ? incoming : catalog; }
 
     void preview(Mode operation, Catalog items = {}) {
-        confirmation.clear();
+        confirmation.reset();
         const auto &rows = operation == Mode::Import ? items : catalog;
         std::vector<Choice> plan;
         std::set<std::string> reserved;
@@ -5140,7 +5148,7 @@ struct ImageViewerWindow::PresetWindow final : ViewerWindow {
 
     void choose_file(bool exporting) try {
         if (picking()) return;
-        confirmation.clear();
+        confirmation.reset();
         picker = std::make_shared<ViewPicker>(exporting ? tr("Export presets") : tr("Import presets"), exporting,
             exporting ? "presets.svt" : "", this, std::vector<FilePicker::Filter>{{"SVT1 presets", {".svt"}}});
         if (exporting) {
@@ -5206,7 +5214,7 @@ struct ImageViewerWindow::PresetWindow final : ViewerWindow {
     } catch (const std::bad_alloc &) { message->set_text(tr("Not enough memory to transfer presets.")); }
 
     void select(int index) {
-        confirmation.clear();
+        confirmation.reset();
         if (mode != Mode::Manage) {
             if (index < 0 || size_t(index) >= choices.size()) return;
             int conflict = choices[index].conflict;
@@ -5321,7 +5329,7 @@ struct ImageViewerWindow::PresetWindow final : ViewerWindow {
         remove->on_click.connect([this] { change(true); });
         apply->on_click.connect([this] { use(false); });
         batch->on_click.connect([this] { use(true); });
-        name->on_text_changed.connect([this](const auto &) { confirmation.clear(); });
+        name->on_text_changed.connect([this](const auto &) { confirmation.reset(); });
         list->on_selected.connect([this](int i) { select(i); });
         Profile file(profile);
         if (!snapshot(file, false, base, version) || (!base.empty() && !transfer(catalog, base, true))) {
@@ -6209,7 +6217,7 @@ void ImageViewerWindow::review_export_space(const std::shared_ptr<Export> &job) 
         job->directory.reset();
         job->space_blocked = false;
         job->destination_changed = false;
-        job->allocation = "PNG";
+        job->allocation = Export::Allocation::Png;
         job->undo = {};
         if (!job->sheet || !job->rebuilding) job->journal = {};
         job->temporary.clear();
@@ -6222,7 +6230,7 @@ void ImageViewerWindow::review_export_space(const std::shared_ptr<Export> &job) 
     auto name = filename_only(job->target.path);
     Message title = job->target.version ? tr("Replace ") + name + "?" : tr("Save ") + name + "?";
     if (job->error && !job->destination_changed) {
-        title = job->allocation + (job->error == ENOSPC ? tr(": no space") : tr(": quota exceeded"));
+        title = job->allocation_label() + (job->error == ENOSPC ? tr(": no space") : tr(": quota exceeded"));
         fail(job->target.path, title);
     } else if (job->space_blocked) title = tr("Insufficient space for PNG export");
     auto choose = [this, resume, job] {
@@ -6338,7 +6346,7 @@ int ImageViewerWindow::Export::resolve_publication_failure(int cause) {
     outcome = Unknown;
     if (undo.phase ? undo.discard(journal) : journal.retire()) return cause;
     if (sheet) { rebuilding = false; recipe_size = 0; }
-    allocation = "PNG";
+    allocation = Allocation::Png;
     // The intent is retired. Failure to unlink a private stage (e.g. due
     // to lost write access) cannot turn this into a pending publication.
     outcome = NotPublished;
@@ -6649,7 +6657,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
         std::string bytes;
         job.recipe = false;
         if (!job.transfer(bytes, false)) return abandon(EINVAL);
-        job.allocation = tr("Account log");
+        job.allocation = Export::Allocation::AccountLog;
         int failure = job.sheet || restoring ? job.record_stage(*lock, bytes) :
             job.undo.phase ? job.protect(lock, bytes) :
             job.journal.create(lock, bytes, job.checkpoint_unchanged, false);
@@ -7313,8 +7321,9 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
         list.issues.push_back(list.cursor);
         if (clip) continue;
         const auto label = record.display_path();
-        std::fprintf(stderr, tr("SzpontView: --files0-from: record %zu: %s%s%s\n").render().c_str(),
-                     record.source + 1, record.error.render().c_str(), label.empty() ? "" : ": ", label.c_str());
+        const bool pl = polish();
+        std::fprintf(stderr, tr("SzpontView: --files0-from: record %zu: %s%s%s\n").render(pl).c_str(),
+                     record.source + 1, record.error.render(pl).c_str(), label.empty() ? "" : ": ", label.c_str());
     }
 }
 
@@ -9666,15 +9675,14 @@ void ImageViewerWindow::paint_strip(Painter &painter) {
 void ImageViewerWindow::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
     selecting_ = false;
-    language_changed();
+    language_changed(polish());
     layout_strip(true);
     request_render();
 }
 
-void ImageViewerWindow::language_changed() {
+void ImageViewerWindow::language_changed(bool pl) {
     int pad = ui_px(8), x = pad, y = pad;
     int row = ThemeManager::instance().control_height();
-    const bool pl = polish();
     // Break rows at the same places in both languages. A new caption must
     // not move the canvas under a crop drag or supersede a worker revision.
     int reserved = pad;
@@ -9731,7 +9739,7 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
                   tr(" · Source ") + dimensions(pair.rebase->reference) + " → " + dimensions(pair.reference->original.oriented_size()) +
                   tr(" · Space: A/B · Enter: apply · Esc: cancel");
     }
-    if (pair.exports.empty() && !notice_.empty()) caption = notice_ + " · " + caption;
+    if (pair.exports.empty() && !notice_.empty()) caption = notice_.text + " · " + caption;
     if (pair.exports.empty() && !status_.empty()) caption = status_ + " · " + caption;
     if (exporting_) caption = exporting_->clipboard ? tr("Copying comparison · Esc: cancel") :
                               pair.rebase ? tr("Saving old PNG · Esc: cancel") : tr("Exporting comparison · Esc: cancel");
@@ -9804,7 +9812,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     if (caption.empty() && project_) caption = tr("Processing project… Esc to cancel");
     if (caption.empty() && profile_busy_) caption = tr("Processing saved collection…");
     if (caption.empty()) caption = defaults_error_;
-    if (caption.empty()) caption = notice_;
+    if (caption.empty()) caption = notice_.text;
     if (caption.empty() && !problems_.empty()) {
         caption = std::to_string(problems_.size()) + tr(" changed or unavailable · F5 to review · ") +
                   filename_only(image_path(*problems_.begin()));

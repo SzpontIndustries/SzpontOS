@@ -7,27 +7,29 @@ namespace SzpontView {
 
 // Signal emission snapshots its slots. A window may already have closed by
 // the time its slot is reached, even after disconnecting on the UI thread.
-class RegionObserver {
+class WindowCallbacks {
     SzpontUI::ConnectionId id_{};
-    std::shared_ptr<bool> language_ = std::make_shared<bool>(polish());
+    struct Lifetime {};
+    std::shared_ptr<Lifetime> lifetime_ = std::make_shared<Lifetime>();
 public:
-    explicit RegionObserver(std::function<void()> refresh) {
-        id_ = SzpontUI::ThemeManager::instance().region_changed.connect(
-            [weak = std::weak_ptr<bool>(language_), refresh = std::move(refresh)](auto region) {
-                auto current = weak.lock();
-                const bool pl = region && region->messages == "pl_PL.UTF-8";
-                if (current && std::exchange(*current, pl) != pl) refresh();
-            });
+    template<class Callback>
+    auto while_open(Callback callback) const {
+        return [weak = std::weak_ptr<Lifetime>(lifetime_), callback = std::move(callback)](auto... args) {
+            if (!weak.expired()) callback(args...);
+        };
+    }
+    explicit WindowCallbacks(std::function<void(bool)> refresh) {
+        id_ = ViewerLocale::instance().changed.connect(while_open(std::move(refresh)));
     }
     void disconnect() {
-        language_.reset();
-        if (id_) SzpontUI::ThemeManager::instance().region_changed.disconnect(std::exchange(id_, 0));
+        lifetime_.reset();
+        if (id_) ViewerLocale::instance().changed.disconnect(std::exchange(id_, 0));
     }
-    ~RegionObserver() { disconnect(); }
+    ~WindowCallbacks() { disconnect(); }
 };
 
 struct Localized {
-    virtual void translate() = 0;
+    virtual void translate(bool pl) = 0;
     virtual ~Localized() = default;
 };
 
@@ -38,8 +40,8 @@ public:
     template<class... Args>
     explicit Captioned(Message text = {}, Args&&... args)
         : Control(text.render(), std::forward<Args>(args)...), caption_(std::move(text)) {}
-    void set_text(Message text) { caption_ = std::move(text); translate(); }
-    void translate() override { Control::set_text(caption_.render()); }
+    void set_text(Message text) { caption_ = std::move(text); translate(polish()); }
+    void translate(bool pl) override { Control::set_text(caption_.render(pl)); }
 };
 using ViewButton = Captioned<SzpontUI::Button>;
 using ViewLabel = Captioned<SzpontUI::Label>;
@@ -55,13 +57,13 @@ class ViewList : public SzpontUI::ListBox, public Localized {
 public:
     void set_entries(std::vector<ViewEntry> rows, bool preserve = false) {
         rows_ = std::move(rows);
-        translate();
+        translate(polish());
         SzpontUI::ListBox::set_entries({}, preserve);
     }
-    void translate() override {
+    void translate(bool pl) override {
         display_.resize(rows_.size());
         for (size_t i = 0; i < rows_.size(); ++i)
-            display_[i] = {rows_[i].title.render(), rows_[i].detail.render(), rows_[i].icon};
+            display_[i] = {rows_[i].title.render(pl), rows_[i].detail.render(pl), rows_[i].icon};
         update();
     }
 };
@@ -77,11 +79,11 @@ public:
         alternative_ = std::move(alternative);
         DialogPanel::present(title_.render(), body_.render(), action_.render(), std::move(callback),
                              alternative_.render(), std::move(alternate));
-        translate();
+        translate(polish());
     }
-    void translate() override {
-        if (is_visible()) set_labels(title_.render(), body_.render(), action_.render(),
-                                     alternative_.render(), tr("Cancel").render());
+    void translate(bool pl) override {
+        if (is_visible()) set_labels(title_.render(pl), body_.render(pl), action_.render(pl),
+                                     alternative_.render(pl), tr("Cancel").render(pl));
     }
 };
 
@@ -97,15 +99,17 @@ class ViewerWindow : public SzpontUI::Window {
         }
     };
     std::vector<Placement> placements_;
-    RegionObserver region_{[this] {
-        Window::set_title(title_.render());
+protected:
+    // Only closing the window invalidates pending deliveries. A presentation
+    // change must not cancel a job or resubmit its publication callback.
+    WindowCallbacks callbacks_{[this](bool pl) {
+        Window::set_title(title_.render(pl));
         for (auto &child : children())
-            if (auto *control = dynamic_cast<Localized *>(child.get())) control->translate();
-        language_changed();
+            if (auto *control = dynamic_cast<Localized *>(child.get())) control->translate(pl);
+        language_changed(pl);
         update();
     }};
-protected:
-    virtual void language_changed() {
+    virtual void language_changed(bool) {
         if (design_width_) resize({SzpontUI::ui_px(viewer_span(design_width_)), height()});
         for (auto &placement : placements_) placement.apply();
         for (auto &child : children())
@@ -127,18 +131,18 @@ public:
     }
     ViewerWindow(SzpontUI::Size size, Message title)
         : Window(size, title.render()), title_(std::move(title)) {
-        on_close.connect([this] { region_.disconnect(); });
+        on_close.connect([this] { callbacks_.disconnect(); });
     }
 };
 
 class ViewPicker : public SzpontUI::FilePicker {
     Message title_;
-    RegionObserver region_{[this] { set_title(title_.render()); }};
+    WindowCallbacks callbacks_{[this](bool pl) { set_title(title_.render(pl)); }};
 public:
     template<class... Args>
     ViewPicker(Message title, Args&&... args)
         : FilePicker(title.render(), std::forward<Args>(args)...), title_(std::move(title)) {
-        on_close.connect([this] { region_.disconnect(); });
+        on_close.connect([this] { callbacks_.disconnect(); });
     }
 };
 

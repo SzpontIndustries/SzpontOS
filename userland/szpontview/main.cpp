@@ -86,6 +86,9 @@ int main(int argc, char *argv[]) {
         }
     }
     Application app(argc, argv);
+    // Seed from the account profile after Application enables monitoring,
+    // before either viewer starts its decoder and journal workers.
+    ViewerLocale::instance();
 
     auto window = std::make_shared<ImageViewerWindow>();
     window->show();
