@@ -7,6 +7,7 @@
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include <SzpontUI/Core/String.hpp>
 #include "szpontedit_document.hpp"
+#include "szpontedit_archive_filter.hpp"
 #include "szpontedit_locale.hpp"
 #include "szpontedit_buffer_history.hpp"
 #include "szpontedit_save_batch.hpp"
@@ -513,6 +514,8 @@ public:
         copy->set_text(job_->nano_store ? "Keep both" :
                        job_->version_preview ? "Open copy" : "Save copy");
         for (auto &button : {mark_, apply, group}) button->set_visible(pair && !job_->version_preview && !job_->nano_base);
+        apply->set_text(job_->version_preview ? "Restore to buffer…" : "Apply this");
+        if (job_->version_preview) apply->set_visible(job_->selected_version.restorable);
         arrange(bounds());
         index_ = first_ = offset_ = 0;
         reload->set_enabled(true);
@@ -672,7 +675,9 @@ protected:
         if (!draft_status_.empty() && job_->overwrite_blocked.empty()) heading += " — " + render(draft_status_);
         if (job_->op == Operation::CompareDocument) {
             if (items.empty()) heading = ui_text("No text differences");
-            heading += ui_text(" — Source: ") + (job_->source_label.empty() ? job_->path : render(job_->source_label));
+            heading += ui_text(" — Source: ") + (job_->version_preview ?
+                ArchiveClock::current().caption(job_->selected_version.archived) + " · " + display_path(job_->selected_version.path) :
+                job_->source_label.empty() ? job_->path : render(job_->source_label));
         }
         painter.draw_text({pad, top_, w, line}, heading, theme.default_font(), theme.text_primary());
         auto &blocked = job_->overwrite_blocked;
@@ -735,7 +740,7 @@ private:
             pending_ = 0;
             auto count = std::count_if(items.begin(), items.end(), [](const auto &f) { return f.selected; });
             mark_->set_enabled(!items.empty());
-            apply->set_enabled(!items.empty());
+            apply->set_enabled(job_->version_preview || !items.empty());
             bool marked = !items.empty() && items[index_].selected;
             mark_->set_text(marked ? "Unmark" : "Mark");
             mark_->set_accent(marked);
@@ -800,7 +805,71 @@ public:
         for (auto &button : {open, locate, forget, clear, back, restore, reset, history, switch_list, repair}) add_child(button);
         add_child(export_recent);
         add_child(export_panel);
+        add_child(name_filter);
+        add_child(date_filter);
+        add_child(today);
+        add_child(remove_version);
+        name_filter->set_placeholder("Document name");
+        date_filter->set_placeholder("YYYY-MM-DD[..YYYY-MM-DD]");
+        for (auto field : {name_filter, date_filter}) {
+            field->on_text_changed.connect([this](const std::string &) { filter_versions(); });
+            field->on_return_pressed.connect([this](const std::string &) { list->set_focus(); });
+        }
+        today->on_click.connect([this]() {
+            relative = !relative;
+            today->set_accent(relative);
+            date_filter->set_enabled(!relative);
+            filter_versions();
+        });
+        list->on_selected.connect([this](int) { version_actions(); });
         set_visible(false);
+    }
+
+    const SavedVersion *version_at(int index) const {
+        return versions && index >= 0 && size_t(index) < visible_versions.size() ? visible_versions[index] : nullptr;
+    }
+
+    void version_actions() {
+        if (!versions || versions->damaged_archive) return;
+        auto selected = version_at(list->selected());
+        for (auto button : {open, forget, remove_version}) button->set_enabled(selected != nullptr);
+        restore->set_enabled(selected && selected->restorable);
+        clear->set_enabled(!relative && name_filter->text().empty() && date_filter->text().empty());
+    }
+
+    void filter_versions(bool tick = false) {
+        if (!versions || versions->damaged_archive) return;
+        const auto &clock = ArchiveClock::current();
+        auto day = clock.format(time(nullptr)).substr(0, 10);
+        if (tick && day == today_date && revision == clock.revision) return;
+        today_date = day;
+        revision = clock.revision;
+        ArchiveFilter filter;
+        filter.name = name_filter->text();
+        bool valid = filter.parse(relative ? today_date : date_filter->text());
+        bool account = versions->op == Operation::ListArchive;
+        if (auto selected = version_at(list->selected())) anchor = selected;
+        int next = -1;
+        visible_versions.clear();
+        std::vector<ListEntry> rows;
+        for (const auto &v : versions->versions) {
+            if (!valid) break;
+            auto date = clock.format(v.archived);
+            if (!filter.matches(v.path, date)) continue;
+            if (anchor == &v) next = int(rows.size());
+            visible_versions.push_back(&v);
+            if (date.empty()) date = std::to_string(v.archived);
+            auto path = display_path(v.path);
+            auto info = "#" + std::to_string(v.record + 1) + " · " + v.format + " · " + std::to_string(v.bytes) + msg_id(" bytes");
+            auto prefix = account ? "G" + std::to_string(v.chain) + " · " : std::string{};
+            rows.push_back({prefix + date + " · " + path.substr(path.rfind('/') + 1), info + " · " + path, ":file"});
+        }
+        filter_status = clock.label + " · " + today_date + " · " + (!valid ? ui_text("Invalid day or range") :
+            rows.empty() ? ui_text("No matching versions") : std::to_string(rows.size()) + " / " + std::to_string(versions->versions.size()));
+        list->set_entries(std::move(rows));
+        if (anchor) list->set_selected(next);
+        version_actions();
+        update();
     }
 
     void present(FileJob &job) {
@@ -850,7 +919,13 @@ public:
 
     void show_rows(std::vector<ListEntry> rows, bool skipped, bool comparing = false,
                    std::shared_ptr<FileJob> archive = {}) {
+        visible_versions.clear();
+        anchor = nullptr;
         versions = std::move(archive);
+        bool filtering = versions && !versions->damaged_archive;
+        for (auto field : {name_filter, date_filter}) field->set_visible(filtering);
+        today->set_visible(filtering);
+        remove_version->set_visible(filtering);
         report = skipped;
         choosing = comparing;
         history->set_visible(!versions && !report && !choosing);
@@ -860,8 +935,8 @@ public:
         repair->set_visible(history->is_visible() || (report && !collection));
         switch_list->set_text(closed_mode ? "Recent documents" : "Closed tabs");
         locate->set_visible(history->is_visible());
-        for (auto &button : {open, forget, clear}) button->set_enabled(true);
-        bool available = !versions || !rows.empty();
+        for (auto &button : {open, forget, clear, restore}) button->set_enabled(true);
+        bool available = !versions || filtering;
         open->set_visible(!report && available);
         open->set_text(versions ? "Preview" : choosing ? "Compare" : "Open");
         forget->set_text(versions ? "Open copy" : "Remove (Del)");
@@ -869,11 +944,12 @@ public:
         clear->set_text(versions ? (versions->damaged_archive ? "Reset archive" : "Clear versions") : "Clear all");
         bool account = versions && versions->op == Operation::ListArchive;
         forget->set_visible(!report && !choosing && available);
-        restore->set_visible(!report && !choosing && available && !account);
+        restore->set_visible(!report && !choosing && available);
         clear->set_visible(!report && !choosing && (!account || versions->damaged_archive));
         reset->set_text(versions ? "Browse account archive" : "Clear saved session");
         reset->set_visible(!report && !choosing && !account && available);
-        list->set_entries(std::move(rows));
+        if (filtering) filter_versions();
+        else list->set_entries(std::move(rows));
         set_visible(true);
         arrange(bounds());
         window()->set_focus_scope(this);
@@ -889,9 +965,9 @@ public:
         workspaces->set_bounds({history->bounds().x - gap - ui_px(155), gap / 2, ui_px(155), row});
         export_recent->set_bounds({workspaces->bounds().x - gap - ui_px(125), gap / 2, ui_px(125), row});
         export_panel->arrange({0, 0, width(), height()});
-        int action = locate->is_visible() ? (width() - 6 * gap) / 5 : w;
-        for (auto &button : {open, locate, forget, clear, back}) {
-            if (button == locate && !locate->is_visible()) continue;
+        int action = locate->is_visible() || remove_version->is_visible() ? (width() - 6 * gap) / 5 : w;
+        for (auto &button : {open, locate, forget, remove_version, clear, back}) {
+            if ((button == locate || button == remove_version) && !button->is_visible()) continue;
             button->set_bounds({x, height() - gap - row, action, row});
             x += action + gap;
         }
@@ -901,7 +977,15 @@ public:
         reset->set_bounds({2 * gap + slot, session_y, slot, row});
         switch_list->set_bounds({3 * gap + 2 * slot, session_y, slot, row});
         repair->set_bounds({4 * gap + 3 * slot, session_y, slot, row});
-        list->set_bounds({gap, gap + row, width() - 2 * gap, std::max(1, session_y - 2 * gap - row)});
+        int top = gap + row;
+        if (today->is_visible()) {
+            int day_width = ui_px(94), field = (width() - 4 * gap - day_width) / 2;
+            name_filter->set_bounds({gap, top, field, row});
+            date_filter->set_bounds({2 * gap + field, top, field, row});
+            today->set_bounds({width() - gap - day_width, top, day_width, row});
+            top += 2 * row + gap;
+        }
+        list->set_bounds({gap, top, width() - 2 * gap, std::max(1, session_y - gap - top)});
     }
 
     std::optional<FileList> collection;
@@ -919,6 +1003,14 @@ public:
     std::shared_ptr<Button> history{std::make_shared<Button>("Enable history")};
     std::shared_ptr<Button> workspaces{WorkspacePanel::button("Workspaces…")};
     std::shared_ptr<FileJob> versions;
+    std::shared_ptr<TextBox> name_filter{std::make_shared<TextBox>()}, date_filter{std::make_shared<TextBox>()};
+    std::shared_ptr<Button> today{std::make_shared<Button>("Today")}, remove_version{std::make_shared<Button>("Delete version…")};
+    bool relative{};
+    uint64_t revision{};
+    std::string today_date, filter_status;
+    // The archive snapshot owns these records and is immutable throughout review.
+    std::vector<const SavedVersion *> visible_versions;
+    const SavedVersion *anchor{};
     std::vector<unsigned long> sources;
     std::vector<RecentEntry> items;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
@@ -935,7 +1027,9 @@ protected:
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         int right = export_recent->is_visible() ? export_recent->bounds().x : history->is_visible() ? workspaces->bounds().x : width();
-        painter.draw_text({ui_px(10), 0, std::max(1, right - ui_px(20)), list->bounds().y},
+        if (today->is_visible()) painter.draw_text({ui_px(10), list->bounds().y - today->height(), width() - ui_px(20), today->height()},
+            filter_status, theme.default_font(), theme.text_primary());
+        painter.draw_text({ui_px(10), 0, std::max(1, right - ui_px(20)), today->is_visible() ? today->bounds().y : list->bounds().y},
             tr(versions ? (versions->damaged_archive ? "Cannot read version archive — reset affects all documents" :
                          versions->op == Operation::ListArchive ? "Account archive — grouped by path and generation · Enter: preview" :
                          "Previous versions — newest first · Enter: compare with current buffer") :
@@ -1607,7 +1701,7 @@ public:
     EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budget);
     bool ready() const { return io_.fd() >= 0; }
     void shutdown();
-    void translate();
+    void translate(bool language_changed);
     void add(std::optional<Buffer> fragment = {}, bool recovered = false, std::shared_ptr<RecoveryStore> nano = {});
     void track_nano(pid_t pid, unsigned long owner);
     void reveal_active();
@@ -1968,7 +2062,13 @@ public:
             cancel_recovery();
             publish();
         };
-        review_->apply->on_click.connect([this]() { apply_changes(true); });
+        review_->apply->on_click.connect([this]() {
+            if (review_->review()->version_preview) {
+                auto item = end_review();
+                return confirm_version(item, item->selected_version, false);
+            }
+            apply_changes(true);
+        });
         review_->group->on_click.connect([this]() { apply_changes(false); });
         review_->keep->on_click.connect([this]() {
             if (review_->publishing()) return;
@@ -2087,6 +2187,9 @@ public:
         recents_->repair->on_click.connect([this]() {
             hide_recent();
             tabs_.repair_paths();
+        });
+        recents_->remove_version->on_click.connect([this]() {
+            use_version(recents_->list->selected(), VersionAction::Delete);
         });
         recents_->restore->on_click.connect([this]() {
             if (recents_->versions) return use_version(recents_->list->selected(), VersionAction::Restore);
@@ -2255,6 +2358,7 @@ public:
         replace_all_->on_click.connect([this]() { replace(true); });
         replacement_->on_return_pressed.connect([this](const std::string &) { replace(false); });
         dialog_->on_dismissed.connect([this]() {
+            version_prompt_.reset();
             if (review_->is_visible()) {
                 window_.set_focus_scope(review_.get());
                 review_->keep->set_focus();
@@ -2941,26 +3045,62 @@ private:
         job->selected_version = version;
         if (op == Operation::CompareDocument) {
             job->version_preview = true;
-            job->path = version.date;
+            job->path = version.path;
             job->buffer = buffer_;
         }
         status("Checking archived version…");
         io_.submit(std::move(job));
     }
 
-    enum class VersionAction { Preview, Restore, Copy };
+    struct VersionPrompt {
+        SavedVersion version;
+        bool removing;
+        std::string message;
+        std::string title() const {
+            return (removing ? ui_text("Delete version ") : ui_text("Restore version ")) + ArchiveClock::current().caption(version.archived) + "?";
+        }
+        std::string body() const {
+            return render(message) + "\n#" + std::to_string(version.record + 1) + " · " + display_path(version.path);
+        }
+        std::string action() const { return removing ? ui_text("Delete") : ui_text("Restore"); }
+    };
+    std::optional<VersionPrompt> version_prompt_;
+
+    void refresh_archive() {
+        recents_->filter_versions();
+        if (auto &p = version_prompt_; p && dialog_->is_visible())
+            dialog_->set_labels(p->title(), p->body(), p->action(), "", ui_text("Cancel"));
+        if (review_->is_visible() && review_->review()->version_preview) review_->update();
+    }
+
+    void confirm_version(std::shared_ptr<FileJob> item, SavedVersion version, bool removing) {
+        if (!removing && !version.restorable) return;
+        version_prompt_ = VersionPrompt{version, removing, removing ?
+            "Delete only this version? Earlier versions may need to be opened from the account archive." :
+            dirty() ? "Replace unsaved edits in this tab? Ctrl+Z restores them. Disk stays unchanged." :
+                      "Replace this buffer? Save separately to update the file."};
+        auto &p = *version_prompt_;
+        dialog_->present(p.title(), p.body(), p.action(), [this, item, version, removing]() {
+            if (!removing) return read_version(*item, version, Operation::RestoreVersion);
+            if (!current(*item) || saving_ || closing_) return status("Document changed. History kept.", true);
+            auto job = request(Operation::ClearVersions);
+            job->archive = item->archive;
+            job->delete_one = true;
+            job->selected_version = version;
+            tabs_.submit_profile(std::move(job));
+        });
+    }
+
+    enum class VersionAction { Preview, Restore, Copy, Delete };
     void use_version(int index, VersionAction action) {
         auto item = recents_->versions;
-        if (!item || index < 0 || size_t(index) >= item->versions.size()) return;
-        if (action == VersionAction::Restore && item->op != Operation::ListVersions) return;
+        auto selected = recents_->version_at(index);
+        if (!selected || (action == VersionAction::Restore && !selected->restorable)) return;
+        auto version = *selected;
         hide_recent();
-        auto &version = item->versions[index];
-        if (action != VersionAction::Restore)
+        if (action == VersionAction::Preview || action == VersionAction::Copy)
             return read_version(*item, version, action == VersionAction::Preview ? Operation::CompareDocument : Operation::ReadVersion);
-        dialog_->present(msg_id("Restore version ") + version.date + "?",
-            dirty() ? "Replace unsaved edits in this tab? Ctrl+Z restores them. Disk stays unchanged." :
-                      "Replace this buffer? Save separately to update the file.",
-            "Restore", [this, item, index]() { read_version(*item, item->versions[index], Operation::RestoreVersion); });
+        confirm_version(item, version, action == VersionAction::Delete);
     }
 
     void show_recent(bool closed = false) {
@@ -3031,6 +3171,8 @@ private:
         window_.set_focus_scope(nullptr);
         recents_->set_visible(false);
         recents_->collection.reset();
+        recents_->visible_versions.clear();
+        recents_->anchor = nullptr;
         recents_->versions.reset();
         focus_editor();
         update();
@@ -3334,7 +3476,7 @@ private:
         }
         case Operation::ClearVersions:
             if (job->base == document_ && !closing_)
-                status(job->error.empty() ? "Version history cleared." : job->error, !job->error.empty());
+                status(job->error.empty() ? (job->delete_one ? "Version deleted." : "Version history cleared.") : job->error, !job->error.empty());
             break;
         case Operation::ReadVersion:
         case Operation::RestoreVersion:
@@ -3360,19 +3502,9 @@ private:
                 if (!account) return show_versions(true);
                 return status("No recoverable text versions in the account archive.");
             }
-            std::vector<ListEntry> rows;
-            for (const auto &v : job->versions) {
-                auto info = v.format + " · " + std::to_string(v.bytes) + msg_id(" bytes");
-                if (!account) rows.push_back({v.date, info, ":file"});
-                else {
-                    auto path = v.path;
-                    for (char &c : path) if (static_cast<unsigned char>(c) < 32) c = ' ';
-                    rows.push_back({"G" + std::to_string(v.chain) + " · " + v.date + " · " + path.substr(path.rfind('/') + 1),
-                                    info + " · " + path, ":file"});
-                }
-            }
             status("Versions — F9");
-            recents_->show_rows(std::move(rows), false, false, std::move(job));
+            recents_->show_rows({}, false, false, std::move(job));
+            recent_timer_ = Application::instance()->set_interval(1000, [this]() { recents_->filter_versions(true); });
             break;
         }
         case Operation::RetryManifest:
@@ -7175,13 +7307,20 @@ void EditorTabs::activate(size_t index, bool resume) {
     update();
 }
 
-void EditorTabs::translate() {
+void EditorTabs::translate(bool language_changed) {
+    if (!language_changed) {
+        for (auto &tab : tabs_) tab->refresh_archive();
+        return;
+    }
     translate_controls(*this);
     // Reusable overlays live outside the widget tree between presentations.
     Widget *panels[] = {spaces_.get(), disk_.get(), clipboard_.get(), collection_.get(),
                         repair_.get(), selection_.get(), batch_review_.get()};
     for (auto *panel : panels) if (!panel->parent()) translate_controls(*panel);
-    for (auto &tab : tabs_) tab->title();
+    for (auto &tab : tabs_) {
+        tab->title();
+        tab->refresh_archive();
+    }
     arrange(bounds());
     update();
 }
@@ -9329,9 +9468,8 @@ public:
     explicit EditorSession(Application &app) : app_(app) {
         region_ = ThemeManager::instance().region_changed.connect([this](const auto &region) {
             const bool next = polish(*region);
-            if (polish_ == next) return;
-            polish_ = next;
-            for (auto &entry : windows_) if (!entry.window->closed) entry.tabs->translate();
+            const bool changed = std::exchange(polish_, next) != next;
+            for (auto &entry : windows_) if (!entry.window->closed) entry.tabs->translate(changed);
         });
         // The backend has one filter for the entire display. Route shortcuts
         // before TextArea or the window focus chain consumes Tab.
@@ -9411,8 +9549,8 @@ private:
         std::shared_ptr<EditorTabs> tabs;
     };
     Application &app_;
-    ConnectionId region_{};
     bool polish_{polish()};
+    ConnectionId region_{};
     BufferHistory::Budget buffer_budget_;
     std::vector<Entry> windows_;
     TimerId cleanup_{};

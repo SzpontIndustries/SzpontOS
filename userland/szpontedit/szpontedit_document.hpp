@@ -283,9 +283,11 @@ struct Recovery {
 };
 
 struct SavedVersion {
-    std::string path, date, format;
+    std::string path, format;
+    time_t archived{};
     size_t bytes{}, chain{}, record{};
     unsigned long identity{};
+    bool restorable{};
 };
 
 struct FileJob;
@@ -657,7 +659,7 @@ struct FileJob {
     std::vector<SavedVersion> versions;
     SavedVersion selected_version;
     file_version_t archive{};
-    bool damaged_archive{}, version_preview{};
+    bool damaged_archive{}, version_preview{}, delete_one{};
     EditorPreferences previous_preferences, preferences;
     ProfileWrite profile;
     bool profile_job{}, discard_profile{};
