@@ -71,6 +71,26 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
         if (!item.plan->continuation || !item.plan->steps.empty() || item.plan->tree.front().staged.filesystem)
             pending[item.source.path] = &item;
     std::map<unsigned long, VolumeBudget> volumes;
+    if (request.manifest) {
+        log.manifest = request.manifest;
+        auto &m = *log.manifest;
+        if (request.destination != m.destination.path || !same_object(request.directory, m.destination.version))
+            return fail(EAGAIN, "collection destination changed");
+        if (!approved && !recovering) {
+            auto r = manifest_roots(m, true);
+            if (r.ok) r = map_manifest(p, request, paths);
+            if (!r.ok) return r;
+        }
+        if (!recovering) {
+            auto r = manifest_folders(p, log, false, &result);
+            if (!r.ok) return r;
+            for (const auto &[path, v] : m.folders) if (!v.filesystem) {
+                auto &budget = volumes[manifest_parent(m, path).version.filesystem];
+                budget.peak.nodes = ++budget.live_nodes;
+                budget.peak_blocks = ++budget.estimated;
+            }
+        }
+    }
     std::set<std::string> reserved;
     p.count = request.sources.size();
     const auto prefix = request.destination == "/" ? "/" : request.destination + "/";
@@ -78,7 +98,8 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
         if (p.stop) return cancelled();
         p.item = i + 1;
         const auto &source = request.sources[i];
-        const auto target = prefix + source.path.substr(source.path.find_last_of('/') + 1);
+        const auto target = request.manifest ? request.manifest->targets.at(source.path) :
+            prefix + source.path.substr(source.path.find_last_of('/') + 1);
         LogItem *record;
         if (recovering) {
             auto found = pending.find(source.path);
@@ -98,7 +119,7 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
             result.report.push_back("[ ] Deferred: " + encode_path(source.path));
             continue;
         }
-        bool deferrable = !approved && !recovering && request.operation != Operation::Duplicate;
+        bool deferrable = !request.manifest && !approved && !recovering && request.operation != Operation::Duplicate;
         bool complete_tree = false, complete_plan = false, changed_source = false;
         auto inspect = [&]() -> Result {
             if (!request.source_parents.empty() && (!request.source_parents[i].filesystem ||
@@ -125,12 +146,21 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                 if (r.ok) r = snapshot(p, plan.tree, source.path);
                 if (!r.ok) return r;
                 complete_tree = true;
-                r = select_branches(p, request, plan, result);
+                if (request.manifest) {
+                    if (!request.manifest->skipped[i]) {
+                        plan.destination_parent = manifest_parent(*request.manifest, target);
+                        plan.steps.emplace_back().end = plan.tree.size();
+                    }
+                } else r = select_branches(p, request, plan, result);
                 if (!r.ok) return r;
                 if (plan.subset) deferrable = false;
             }
             if (plan.tree.empty() || !same(plan.tree.front().source, source.version) ||
-                !same_object(plan.destination_parent.version, request.directory)) return fail(EAGAIN, "snapshot changed");
+                (!request.manifest && !same_object(plan.destination_parent.version, request.directory))) return fail(EAGAIN, "snapshot changed");
+            if (request.manifest && !recovering && request.manifest->skipped[i]) {
+                record->skipped = true;
+                return ok();
+            }
             // Keep the full snapshot, but no decisions about names or
             // replacements. Recovery resolves those against live targets.
             if (held) {
@@ -169,7 +199,9 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
             // Staged branches retain their cleanup path in run_transfer_item.
             if (recovering && root.review_target && !root.ready && !root.folder.filesystem) {
                 if (plan.subset) return fail(EAGAIN, "shared destination changed");
-                auto r = resolve_target(p, request, source, target, protect, root, plan.source_parent.version, nullptr, true);
+                Request local{request.operation, {}, plan.destination_parent.path, {}, plan.destination_parent.version};
+                local.preserve_conflicts = true;
+                auto r = resolve_target(p, request.manifest ? local : request, source, target, protect, root, plan.source_parent.version, nullptr, true);
                 if (!r.ok) return r;
                 root.review_target = false;
                 if (r.skipped) {
@@ -257,6 +289,13 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
             status += " · " + std::to_string(plan.tree.size()) + " entries";
         }
         auto line = std::string(held ? "[ ] " : plan.deferred || record->skipped ? "[-] " : "[x] ") + status + ": " + encode_path(source.path);
+        if (request.manifest) {
+            auto &m = *request.manifest;
+            auto offset = m.flatten ? source.path.rfind('/') + 1 : m.base.path.size() + (m.base.path != "/");
+            bool renamed = target != prefix + source.path.substr(offset);
+            line += " → " + encode_path(target);
+            if (record->skipped || renamed) line += record->skipped ? " (conflict)" : " (keep both)";
+        }
         if (!request.branch_rows.empty()) result.report.insert(result.report.begin(), line);
         else result.report.push_back(line);
     }
@@ -284,7 +323,7 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
         result.detail = "Select at least one available root";
         return result;
     }
-    result.detail = result.error == ENOSPC ? (!request.branch_rows.empty() ? "Insufficient space · toggle branches to fit" : request.sources.size() > 1 ? "Insufficient space · toggle roots to fit" : "Insufficient space") :
+    result.detail = result.error == ENOSPC ? (!request.branch_rows.empty() ? "Insufficient space · toggle branches to fit" : !request.manifest && request.sources.size() > 1 ? "Insufficient space · toggle roots to fit" : "Insufficient space") :
         !result.ok ? "Transfer blocked · review sources" : result.deferred ?
         "Leave " + std::to_string(result.deferred) + " pending in Undo history?" : "Review transfer";
     return result;
@@ -300,19 +339,22 @@ Result collection_review(Request &request, TransferLog &log, Result r) {
     if (!request.planned.empty() || request.branch_rows.size() >= r.report.size()) request.branch_rows.clear();
     if (!request.branch_rows.empty())
         r.report.insert(r.report.begin() + 1, "Enter or double-click to toggle a branch or expand folders. [~] = partial. Unchecked branches stay pending.");
-    if (request.sources.size() > 1) {
+    if (request.manifest) {
+        r.report.insert(r.report.begin(), std::string(request.operation == Operation::Move ? "Move" : "Copy") +
+            (request.manifest->flatten ? " · flatten: " : " · keep tree: ") + encode_path(request.manifest->base.path));
+    } else if (request.sources.size() > 1) {
         if (request.held.empty()) request.held.resize(request.sources.size());
         r.report.insert(r.report.begin() + 1, "Enter or double-click a root to toggle and recalculate. Unchecked roots stay pending.");
     }
     request.planned.clear();
     if (r.ok) for (auto &item : log.items) request.planned.push_back(std::move(item.plan));
-    request.can_redirect = true;
+    request.can_redirect = !request.manifest;
     r.review = std::make_shared<Request>(request);
     return r;
 }
 
 Result preview_collection(Progress &p, Request &request) {
-    if (!request.source_parents.empty() && (request.operation != Operation::Move ||
+    if (!request.source_parents.empty() && ((!request.manifest && request.operation != Operation::Move) ||
         request.source_parents.size() != request.sources.size())) return fail(EINVAL, "invalid move selection");
     TransferLog log;
     auto r = plan_collection(p, request, log, false);

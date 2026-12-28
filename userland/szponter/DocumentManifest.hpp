@@ -57,7 +57,7 @@ inline bool current(const File &file) {
            !szpont_lversion(file.path.c_str(), &now) && matches(now, file.version);
 }
 
-inline int load(const File &source, std::vector<Record> &files, std::string &issue) {
+inline int load(const File &source, std::vector<Record> &files, std::string &issue, bool relocating = false) {
     if (!current(source)) return EAGAIN;
     int fd = open(source.path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
     if (fd < 0) return errno;
@@ -103,12 +103,14 @@ inline int load(const File &source, std::vector<Record> &files, std::string &iss
         if (!field(path)) return invalid("Missing final NUL.");
         if (path.empty() || path.size() >= PATH_MAX) return invalid("Invalid path.");
         record.file.path = path;
-        if (!positions || path.front() == '/') {
+        if ((!positions && !relocating) || path.front() == '/') {
             if (!valid(record.file.path)) return invalid("Expected a canonical absolute path.");
         }
-        if (positions) {
+        if (positions || relocating) {
             if (!files.empty() && (files.front().file.path.front() == '/') != (path.front() == '/'))
                 return invalid("Cannot mix absolute and base-relative paths.");
+        }
+        if (positions) {
             if (!field(line) || !field(column)) return invalid("Incomplete position record.");
             if (!number(line, record.line)) return invalid("Invalid or out-of-range line.");
             if (!number(column, record.column)) return invalid("Invalid or out-of-range column.");

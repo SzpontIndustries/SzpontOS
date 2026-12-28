@@ -2281,6 +2281,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     compare_.on_click.connect([this] { choose_directory(); });
     find_selected_.on_click.connect([this] { find_duplicates(true); });
     import_list_.on_click.connect([this] { pick_manifest(false, false); });
+    transfer_list_.on_click.connect([this] { pick_manifest(false, false, false, nullptr, true); });
     collect_files_.on_click.connect([this] { pick_manifest(false, true); });
     save_template_.on_click.connect([this] { begin_name_edit(NameEdit::SaveTemplate); });
     export_selection_.on_click.connect([this] { pick_manifest(true, false); });
@@ -3070,18 +3071,42 @@ struct SzponterWindow::Search {
     std::vector<std::string> failures;
     std::string message;
     bool recheck{}, sync_failed{}, relative_export{};
+    std::shared_ptr<FileOperations::ManifestTransfer> transfer;
+    bool move_manifest{};
     std::atomic_flag commit_gate = ATOMIC_FLAG_INIT;
 
     void process_manifest() {
         namespace M = DocumentManifest;
         if (source) {
-            if (int rc = M::load(*source, paths, message)) {
+            if (int rc = M::load(*source, paths, message, bool(transfer))) {
                 if (message.empty()) message = std::string("Cannot read document list: ") + strerror(rc);
                 return;
             }
             if (M::positioned(source->path)) position_source = source;
         }
         SzpontDesktop::OpenCollectionRoot base;
+        if (transfer) {
+            const auto &folder = transfer->base;
+            if (!base.prepare(folder.path.c_str(), true) || base.path() != folder.path ||
+                !same_version(folder.version, base.version())) {
+                message = "Source folder changed or linked. Choose again.";
+                return;
+            }
+            for (auto &record : paths) {
+                if (cancelled) return;
+                auto &file = record.file;
+                auto relative = file.path;
+                if (base.contains(relative)) relative.erase(0, folder.path.size() + (folder.path != "/"));
+                if (!base.snapshot(relative, file.path, file.parent, file.version) ||
+                    FileOperations::reserved_trash_path(file.path) || file.path.rfind(trash + "/", 0) == 0 ||
+                    same_object(file.version, source->version)) {
+                    message = "Record " + std::to_string(record.ordinal) + ": outside base, linked, protected or unavailable";
+                    return;
+                }
+            }
+            if (!base.current() || !M::current(*source)) message = "List or source folder changed. Choose again.";
+            return;
+        }
         const bool relative = source && paths.front().file.path.front() != '/';
         const bool exporting_positions = destination && M::positioned(destination->path);
         if ((relative || exporting_positions) && (!base.prepare(root.c_str(), relative || relative_export) ||
@@ -3616,7 +3641,7 @@ bool SzponterWindow::OpenJob::append_matches(size_t i, Document doc,
     }
 }
 
-void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const OccurrencePanel *panel) {
+void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const OccurrencePanel *panel, bool transfer) {
     if (closing_ || manifest_ || request_ || waiting_ || executor_.active() || opening_ || unavailable_ ||
         protected_path(current_path_) || editing_name() || (manifest_picker_ && manifest_picker_->is_visible())) return;
     auto job = std::make_shared<Search>();
@@ -3624,6 +3649,7 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Oc
     job->identity = directory_;
     job->generation = navigation_;
     job->trash = trash_root_;
+    if (transfer) job->transfer = std::make_shared<FileOperations::ManifestTransfer>();
     if (panel) {
         const auto &item = panel->item;
         DocumentManifest::File file{item.full_path, item.version, item.parent};
@@ -3675,7 +3701,7 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Oc
 void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool save, bool all, bool positions) {
     if (closing_ || manifest_ || job->generation != navigation_) return paste_status("Folder changed. Choose again.");
     auto title = positions ? (job->relative_export ? "Save relative matches" : "Save absolute matches") :
-        save ? "Save document list" : all ? "Collect documents" : "Import .files0 or .positions0";
+        save ? "Save document list" : all ? "Collect documents" : job->transfer ? "Transfer .files0" : "Import .files0 or .positions0";
     manifest_picker_ = std::make_shared<FilePicker>(title, save, positions ? "matches.positions0" : save ? "documents.files0" : "", this);
     if (save) {
         manifest_picker_->set_save_extension(positions ? ".positions0" : ".files0");
@@ -3696,12 +3722,39 @@ void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool save
             }
             else if (files.size() == 1) job->source = files.front();
             else return paste_status("Choose exactly one document list.");
+            if (job->transfer) {
+                if (job->source->path.size() < 7 || job->source->path.compare(job->source->path.size() - 7, 7, ".files0"))
+                    return paste_status("Choose a .files0 collection.");
+                job->transfer->list = {job->source->path, job->source->version};
+                return dialog_->present("Transfer collection", "Choose the source folder next. All entries must be inside it.",
+                    "Copy", [this, job] { pick_manifest_root(job, false); },
+                    "Move", [this, job] { job->move_manifest = true; pick_manifest_root(job, false); });
+            }
             if (job->source && DocumentManifest::positioned(job->source->path))
                 return dialog_->present("Review text positions?", "Absolute paths are used directly. Relative paths must stay under:\n" +
                     FileOperations::encode_path(job->root), "Review", [this, job] { start_manifest(job); });
             start_manifest(job);
         });
     }
+    manifest_picker_->show();
+}
+
+void SzponterWindow::pick_manifest_root(std::shared_ptr<Search> job, bool destination) {
+    if (closing_ || manifest_ || request_ || executor_.active() || job->generation != navigation_)
+        return paste_status("View changed. Choose again.");
+    manifest_picker_ = std::make_shared<FilePicker>(destination ? "Choose destination folder" : "Choose source base folder",
+                                                   false, current_path_, this);
+    manifest_picker_->choose_directory().connect([this, job, destination](const std::string &path, file_version_t v) {
+        if (protected_path(path) || !v.filesystem) return paste_status("Choose an available, unprotected folder.");
+        if (destination) {
+            job->transfer->destination = {path, v};
+            return start_manifest(job);
+        }
+        job->transfer->base = {path, v};
+        dialog_->present("Collection layout", "Keep paths relative to:\n" + FileOperations::encode_path(path) +
+            "\nor place all entries in one folder?", "Keep tree", [this, job] { pick_manifest_root(job, true); },
+            "Flatten", [this, job] { job->transfer->flatten = true; pick_manifest_root(job, true); });
+    });
     manifest_picker_->show();
 }
 
@@ -3729,6 +3782,20 @@ void SzponterWindow::finish_manifest() {
         return show_report(std::move(report), {});
     }
     if (!job->message.empty()) return paste_status(job->message);
+    if (job->transfer) {
+        if (job->generation != navigation_ || closing_ || request_ || waiting_ || executor_.active() || !current_directory())
+            return paste_status("View changed. Choose the collection again.");
+        const auto &dst = job->transfer->destination;
+        FileOperations::Request batch{job->move_manifest ? Operation::Move : Operation::Copy, {}, dst.path, {}, dst.version};
+        batch.manifest = job->transfer;
+        batch.trash_root = trash_root_;
+        batch.preserve_conflicts = true;
+        for (auto &record : job->paths) {
+            batch.sources.push_back({record.file.path, record.file.version});
+            batch.source_parents.push_back(record.file.parent);
+        }
+        return start_transfer_group(std::move(batch));
+    }
     if (job->recheck && !collection_) return paste_status("Collection closed.");
     if (job->failures.empty()) return accept_collection(std::move(job));
     paste_status("Some documents are unavailable.");
@@ -6797,9 +6864,9 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         report_->recalculate->set_visible(result.ok);
         auto branches = !report_->pending.branch_rows.empty();
         report_->discard->set_text(branches ? "Toggle row" : "Toggle root");
-        report_->discard->set_visible(branches || report_->pending.sources.size() > 1);
-        report_->folder->set_visible(true);
-        report_->redirect->set_visible(true);
+        report_->discard->set_visible(branches || (!report_->pending.manifest && report_->pending.sources.size() > 1));
+        report_->folder->set_visible(report_->pending.can_redirect);
+        report_->redirect->set_visible(report_->pending.can_redirect);
     }
     if (report_->pending.operation == Operation::FindLinks) {
         report_->retry->set_text("Otwórz lokalizację");
@@ -7125,6 +7192,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         })) add(&repair_selected_);
         add(&repair_tree_);
         add(&import_list_);
+        add(&transfer_list_);
         add(&collect_files_);
         if (!selected_.empty()) add(&export_selection_);
         if (recursive_ && !visible_.empty()) {

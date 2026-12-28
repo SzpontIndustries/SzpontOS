@@ -200,12 +200,14 @@ private:
     bool collection_{};
     std::optional<SzpontUI::FilePicker::OpenFile> position_source_;
     SzpontUI::Button import_list_{"Import .files0 or .positions0…"};
+    SzpontUI::Button transfer_list_{"Copy or move .files0…"};
     SzpontUI::Button collect_files_{"Collect documents from folders…"};
     SzpontUI::Button export_selection_{"Export selection (NUL)…"};
     SzpontUI::Button export_results_{"Export all results (NUL)…"};
     SzpontUI::Button export_positions_{"Export selected matches (.positions0)…"};
     SzpontUI::Button export_all_positions_{"Export all matches (.positions0)…"};
-    void pick_manifest(bool save, bool all, bool positions = false, const OccurrencePanel *panel = nullptr);
+    void pick_manifest(bool save, bool all, bool positions = false, const OccurrencePanel *panel = nullptr, bool transfer = false);
+    void pick_manifest_root(std::shared_ptr<Search> job, bool destination);
     void show_manifest_picker(std::shared_ptr<Search> job, bool save, bool all, bool positions);
     void start_manifest(std::shared_ptr<Search> job);
     void finish_manifest();

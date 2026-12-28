@@ -640,6 +640,8 @@ VersionKey version_key(const file_version_t &v) {
 }
 using UndoLinks = std::map<VersionKey, std::vector<Entry *>>;
 
+Result manifest_fence(const TransferLog &log);
+
 Result erase(Progress &progress, Tree &tree, const std::string &root, bool staged, const std::string &published = {},
              const file_version_t *directory = nullptr, bool contents_only = false, size_t *remaining = nullptr,
              const file_version_t *published_parent = nullptr, UndoLinks *undo_links = nullptr,
@@ -678,6 +680,7 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
                 Source current;
                 if (published_parent) removed = pin_parent(published, current, *published_parent);
                 if (removed.ok && progress.log) removed = check_split_parents(*progress.log);
+                if (removed.ok && progress.log) removed = manifest_fence(*progress.log);
                 if (removed.ok && directory) removed = pin_parent(root, current, *directory);
                 // Fence both complete snapshots against the very first unlink.
                 if (removed.ok) removed = i + 1 == tree.size() ? validate(progress, tree, published, true) :
@@ -946,6 +949,7 @@ struct TransferLog {
     unsigned long boot_cookie{};
     Operation operation{};
     bool batch{}, project{};
+    std::shared_ptr<ManifestTransfer> manifest;
     size_t split{}; // One-based origin index; the continuation is always last.
     std::vector<Item> items;
     Item *current{};
@@ -1524,6 +1528,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             }
             if (r.ok && from.version.filesystem) r = pin_parent(src, current, from.version);
             if (r.ok && progress.log) r = check_comparison_fence(*progress.log, dst);
+            if (r.ok && progress.log) r = manifest_fence(*progress.log);
             if (!r.ok) break;
             if (merge) {
                 r = merge->verify();
@@ -1707,6 +1712,7 @@ Result publish_move(Progress &progress, const std::string &src, Publication &tar
         auto epoch = szpont_tree_epoch();
         Source current;
         auto r = pin_parent(src, current, from.version);
+        if (r.ok && progress.log) r = manifest_fence(*progress.log);
         if (r.ok && merge) r = merge->verify();
         if (r.ok && merge && progress.log->step->protected_target)
             r = check(progress.log->step->backup, progress.log->step->replace);
@@ -3617,7 +3623,15 @@ Result transfer_item(Progress &p, const Request &request, TransferOutcome &item,
     }
     auto r = ok();
     if (p.log && p.log->current->skipped) r.skipped = true;
-    else r = run_transfer_item(p, request, item.source, item.destination, protect, plan);
+    else if (request.manifest) {
+        if (!plan || !p.log) return fail(EINVAL, "missing collection intent");
+        r = manifest_fence(*p.log);
+        if (r.ok) {
+            Request local{request.operation, {}, plan->destination_parent.path, {}, plan->destination_parent.version};
+            local.preserve_conflicts = true;
+            r = run_transfer_item(p, local, item.source, item.destination, true, plan);
+        }
+    } else r = run_transfer_item(p, request, item.source, item.destination, protect, plan);
     if (p.log && r.skipped) {
         p.log->current->skipped = true;
         auto saved = checkpoint(*p.log);
@@ -3684,7 +3698,8 @@ Result transfer_group(Progress &p, Request &request) {
     summary.transfers.reserve(request.sources.size());
     for (const auto &source : request.sources) {
         auto name = source.path.substr(source.path.find_last_of('/') + 1);
-        auto &item = summary.transfers.emplace_back(TransferOutcome{source, prefix + name});
+        auto &item = summary.transfers.emplace_back(TransferOutcome{source, request.manifest ?
+            request.manifest->targets.at(source.path) : prefix + name});
         item.source_retained = moving;
         if (!request.resume.empty()) item.pending = request.resume[summary.transfers.size() - 1];
     }
@@ -3736,13 +3751,13 @@ Result transfer_group(Progress &p, Request &request) {
         }
         if (r.ok && (r.published || r.merged)) {
             ++done;
-            summary.report.push_back(source.path + " → " + prefix + r.published_name);
+            summary.report.push_back(source.path + " → " + item.destination);
             continue;
         }
         if (p.stop && !r.published && !r.cleanup_failed) break;
         if (r.published && r.sync_failed && !r.source_retained && !r.partial) ++uncertain;
         else ++failed;
-        summary.report.push_back(source.path + (r.published ? " → " + prefix + r.published_name : "") +
+        summary.report.push_back(source.path + (r.published ? " → " + item.destination : "") +
             ": " + (r.partial ? "published, source partly removed; " :
             !r.published && moving ? "not published, source retained; " :
             r.sync_failed && r.source_retained ? "published, sync failed, source retained; " :

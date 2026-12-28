@@ -16,6 +16,17 @@ struct Source {
     file_version_t version{};
 };
 
+struct ManifestTransfer {
+    Source base, destination, list;
+    bool flatten{};
+    // Missing directories have zero identity until created and synced.
+    std::map<std::string, file_version_t> folders;
+    Source staging;
+    std::string publishing;
+    std::map<std::string, std::string> targets;
+    std::vector<bool> skipped;
+};
+
 struct DiskUsage {
     static constexpr size_t selection_limit = 4096;
     struct Branch {
@@ -326,6 +337,7 @@ struct Request {
     std::vector<BranchRow> branch_rows{};
     std::map<std::string, bool> expanded{}, included{};
     size_t review_focus{};
+    std::shared_ptr<ManifestTransfer> manifest{};
     std::vector<PendingTransfer> pending_transfers{};
     std::shared_ptr<DiskUsage> usage{};
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||

@@ -6,6 +6,7 @@ using LogStep = TransferPlan::Step;
 using Cleanup = LogStep::Cleanup;
 
 #include "TransferBranches.inc"
+#include "ManifestTransfer.inc"
 
 // An intent with an exact final name but no publication acknowledgement
 // straddles rename. Only reconciliation may classify that outcome.
@@ -43,10 +44,11 @@ bool archive_transfer(Archive &a, TransferLog &log) {
     // Tag 3 is an ordered pair of disjoint projections of one source.
     // The only repeated names are the shared ancestor directories.
     // Tag 4 keeps the original manifest intact and appends a linked projection.
-    size_t count = log.items.size(), batch = log.split ? 4 : log.project ? 2 : count && log.items.front().plan->subset ? 3 : log.batch;
+    // Tag 5 pins a collection's two roots and its shared destination tree.
+    size_t count = log.items.size(), batch = log.manifest ? 5 : log.split ? 4 : log.project ? 2 : count && log.items.front().plan->subset ? 3 : log.batch;
     unsigned op = static_cast<unsigned>(log.operation);
     if (!a.number(log.id) || !log.id || !a.number(log.revision) || !log.revision || !a.number(op) ||
-        op > static_cast<unsigned>(Operation::Move) || !a.number(batch) || batch > 4 ||
+        op > static_cast<unsigned>(Operation::Move) || !a.number(batch) || batch > 5 ||
         !a.number(count) || !count || count > 32768 || ((batch == 0 || batch == 2) && count != 1) ||
         (batch == 3 && (count != 2 || !a.mutation_intents || op == unsigned(Operation::Duplicate)))) return false;
     log.operation = static_cast<Operation>(op);
@@ -54,6 +56,31 @@ bool archive_transfer(Archive &a, TransferLog &log) {
         !a.number(log.split) || !log.split || log.split >= count)) return false;
     log.batch = batch == 1 || batch >= 3;
     log.project = batch == 2;
+    if (batch == 5) {
+        if (!a.mutation_intents || op == unsigned(Operation::Duplicate)) return false;
+        if (a.reading) log.manifest = std::make_shared<ManifestTransfer>();
+        auto &m = *log.manifest;
+        for (auto root : {&m.base, &m.destination}) {
+            if (!a.text(root->path) || !a.version(root->version)) return false;
+            std::string checked;
+            if (root->path != "/" && !decode_path(encode_path(root->path), checked)) return false;
+        }
+        size_t dirs = m.folders.size();
+        if (!a.number(dirs) || dirs > 32768) return false;
+        auto it = m.folders.begin();
+        for (size_t i = 0; i < dirs; ++i) {
+            std::string path;
+            file_version_t version{};
+            if (!a.reading) { path = it->first; version = it->second; ++it; }
+            if (!a.path(path) || !below_base(path, m.destination.path) || reserved_trash_path(path) ||
+                !a.version(version, true) || (parent_of(path) != m.destination.path && !m.folders.count(parent_of(path)))) return false;
+            if (a.reading && !m.folders.emplace(path, version).second) return false;
+        }
+        if (!a.path(m.publishing, true)) return false;
+        if (!m.publishing.empty() && (!m.folders.count(m.publishing) || m.folders.at(m.publishing).filesystem ||
+            !a.path(m.staging.path) || !a.version(m.staging.version) || parent_of(m.staging.path) != parent_of(m.publishing) ||
+            m.staging.path == m.publishing || m.staging.path.compare(m.staging.path.rfind('/') + 1, 8, ".sz-dir-"))) return false;
+    }
     std::set<std::string> sources;
     for (size_t n = 0; n < count; ++n) {
         if (a.reading) log.items.emplace_back();
@@ -76,6 +103,16 @@ bool archive_transfer(Archive &a, TransferLog &log) {
         item.removing = flags & 2;
         p.source_parent.path = parent_of(item.source.path);
         p.destination_parent.path = parent_of(item.target);
+        if (log.manifest) {
+            auto &m = *log.manifest;
+            if (!below_base(item.source.path, m.base.path) || !below_base(item.target, m.destination.path) ||
+                reserved_trash_path(item.target) || flags == 4 || (!item.skipped &&
+                p.destination_parent.path != m.destination.path && !m.folders.count(p.destination_parent.path))) return false;
+            if (a.reading) {
+                m.targets.emplace(item.source.path, item.target);
+                if (!item.skipped) p.destination_parent = manifest_parent(m, item.target);
+            }
+        }
         if (flags == 4) {
             if (batch == 3 || p.split_origin || p.split_tail) return false;
             if (!log.batch || !a.mutation_intents || item.remaining || !p.steps.empty() ||
@@ -248,7 +285,9 @@ Result guard_boot(TransferLog &log, bool creating) {
             !persistent_volume(item.plan->destination_parent.version))
             return fail(EXDEV, "volatile destination; use Copy to retain the original");
     }
-    if (std::all_of(log.items.begin(), log.items.end(), [](const auto &item) {
+    if ((!log.manifest || (persistent_volume(log.manifest->base.version) &&
+         persistent_volume(log.manifest->destination.version))) &&
+        std::all_of(log.items.begin(), log.items.end(), [](const auto &item) {
         return (!item.source.version.filesystem || persistent_volume(item.source.version)) &&
                (!item.plan->source_parent.version.filesystem || persistent_volume(item.plan->source_parent.version)) &&
                persistent_volume(item.plan->destination_parent.version);
@@ -399,7 +438,7 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
     log.batch = !request.sources.empty();
     log.project = bool(request.document_template.project);
     if (log.project && (log.operation != Operation::Copy || log.batch)) return fail(EINVAL, "invalid project transfer");
-    if (!request.source_parents.empty() && (log.operation != Operation::Move ||
+    if (!request.source_parents.empty() && ((!request.manifest && log.operation != Operation::Move) ||
         request.source_parents.size() != request.sources.size())) return fail(EINVAL, "invalid move selection");
     if (log.batch) {
         auto r = plan_collection(p, request, log, false);
@@ -445,7 +484,11 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
     if (p.stop) return cancelled();
     auto boot = guard_boot(log, true);
     if (!boot.ok) return boot;
-    return checkpoint(log);
+    auto saved = checkpoint(log);
+    if (!saved.ok || !log.manifest) return saved;
+    saved = manifest_folders(p, log, true);
+    if (saved.ok) saved = checkpoint(log);
+    return saved;
 }
 
 bool needs_removal(const TransferLog &log, const LogItem &item) {
@@ -1077,6 +1120,7 @@ Result review_pending(Progress &p, TransferLog &log, LogItem &item) {
             if (!r.ok && r.error != EAGAIN) return r;
         }
         if (!same(actual, item.source.version) || plan.tree.empty() || !r.ok) {
+            if (log.manifest) return fail(EAGAIN, "collection source changed");
             auto candidate = std::make_shared<TransferPlan>();
             candidate->source_parent = parent;
             candidate->destination_parent = plan.destination_parent;
@@ -1090,8 +1134,10 @@ Result review_pending(Progress &p, TransferLog &log, LogItem &item) {
             plan = std::move(*candidate);
         }
     }
+    if (log.manifest && unstarted(item) && manifest_parent(*log.manifest, item.target).path != parent_of(item.target))
+        return ok(); // The journaled parent will be created on resume.
     auto r = reconcile(p, log, item);
-    if (r.error == EAGAIN && !unstarted(item)) {
+    if (!log.manifest && r.error == EAGAIN && !unstarted(item)) {
         auto checked = merge_changes(p, item);
         if (!checked.ok) return checked;
         if (!item.changed_leaves.empty()) return fail(EAGAIN, "pending merge files changed · select to accept");
@@ -1236,7 +1282,7 @@ Result recovery_report(TransferLog &log, Result r) {
         if ((log.batch || split) && pending_item(log, item)) {
             PendingTransfer row{item.source, item.target, item.issue};
             row.split_merge = split;
-            row.redirectable = split || (log.operation != Operation::Duplicate && unstarted(item) && !plan.split_tail);
+            row.redirectable = !log.manifest && (split || (log.operation != Operation::Duplicate && unstarted(item) && !plan.split_tail));
             row.selected = r.ok && row.issue.empty();
             row.replacement = item.replacement;
             row.changed_leaves = item.changed_leaves;
@@ -1326,8 +1372,9 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
     };
     auto r = ok();
     if (recovering) {
-        if (log.project && request.redirected) return fail(EINVAL, "cannot redirect a project");
+        if ((log.project || log.manifest) && request.redirected) return fail(EINVAL, "cannot redirect a project");
         r = guard_boot(log, false);
+        if (r.ok && log.manifest && !rollback) r = manifest_roots(*log.manifest, false);
         if (r.ok) r = reconcile_links(log);
         if (r.ok && log.split && !inspect) r = retire_split_stage(p, log);
         if (log.error) return r;
@@ -1352,6 +1399,17 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
                 if (report.ok) for (auto &row : report.pending_transfers) row.selected = row.target == log.items.back().target;
                 return report;
             }
+        }
+        if (log.manifest && resume) {
+            for (const auto &item : log.items) {
+                if (!unstarted(item) || (selective && !selected.count(item.source.path))) continue;
+                Source parent;
+                r = pin_parent(item.source.path, parent, item.plan->source_parent.version);
+                if (r.ok) r = validate(p, item.plan->tree, item.source.path, false);
+                if (!r.ok) return recovery_report(log, std::move(r));
+            }
+            r = manifest_folders(p, log, true);
+            if (!r.ok) return recovery_report(log, std::move(r));
         }
         for (auto &item : log.items) {
             if (item.skipped) continue;
@@ -1452,6 +1510,10 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
             for (auto &s : item.plan->steps) index_copies(log, item, s);
         if (rollback || !pending()) {
             if (!p.commit()) return cancelled();
+            if (rollback && log.manifest) {
+                r = abandon_manifest_folder(log);
+                if (!r.ok) return r;
+            }
             if (rollback) for (auto &item : log.items) for (auto &s : item.plan->steps) {
                 r = abandon_stage(p, log, *item.plan, s);
                 if (!r.ok) return r;
@@ -1475,6 +1537,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
         }
         p.log = &log;
         Request next{log.operation, {}, {}};
+        next.manifest = log.manifest;
         std::vector<LogItem *> removals;
         for (auto &item : log.items) {
             next.protected_sources.push_back(item.source.path);
@@ -1503,10 +1566,10 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
                 if (!r.ok) return r;
                 log.operation = next.operation = request.operation;
             }
-            if (!next.sources.empty() && next.destination != plan.destination_parent.path)
+            if (!log.manifest && !next.sources.empty() && next.destination != plan.destination_parent.path)
                 return recovery_report(log, fail(EINVAL, "Select one destination folder at a time"));
-            next.directory = plan.destination_parent.version;
-            next.destination = log.batch ? plan.destination_parent.path : item.target;
+            next.directory = log.manifest ? log.manifest->destination.version : plan.destination_parent.version;
+            next.destination = log.manifest ? log.manifest->destination.path : log.batch ? plan.destination_parent.path : item.target;
             if (log.batch) next.sources.push_back(item.source);
             else { next.source = item.source.path; next.version = item.source.version; }
             next.resume.push_back(plan.steps.empty() && !plan.continuation ? nullptr : item.plan);
@@ -1540,6 +1603,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
         }
     } else {
         r = begin_transfer(p, request, log);
+        if (!r.ok && log.manifest && log.revision && !log.error) return recovery_report(log, std::move(r));
         if (!r.ok) return r;
         p.log = &log;
         r = execute(p, request);
