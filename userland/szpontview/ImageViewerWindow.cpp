@@ -861,6 +861,39 @@ struct ImageViewerWindow::Import {
 // Independent, replaceable render and directory requests. The worker
 // owns no Window references. Only it populates a new document's original;
 // after the first handoff that surface is immutable.
+// A report row owns its own revision evidence. Never resolve it through a
+// collection index (the collection may even be empty after a restart).
+struct ImageViewerWindow::ExportPair {
+    Files files;
+    PngProof proof;
+    PngSize source, output;
+
+    const char *check(bool png) const {
+        const auto &entry = files[png];
+        const char *unknown = png ? "PNG cannot be verified" : "Original cannot be verified";
+        const char *changed = png ? "PNG changed" : "Original changed";
+        auto unavailable = [&] {
+            if (errno == ENOENT || errno == ENOTDIR) return png ? "PNG missing" : "Original missing";
+            return errno == ELOOP ? changed : unknown;
+        };
+        if (!entry.version.filesystem || !has_choice(entry) || (!png && !entry.pinned.version.filesystem))
+            return unknown;
+        Snapshot parent, disk;
+        if (!parent.lookup(parent_path(entry.path), true)) return unavailable();
+        if (!parent.matches_token(entry.parent)) return changed;
+        File file(entry.path, png ? O_NOFOLLOW : 0, entry.base.get());
+        if (file.fd < 0) return unavailable();
+        if (!disk.capture(file.fd) || !disk.version.filesystem) return unknown;
+        if (!S_ISREG(disk.info.st_mode) || !entry.accepts(disk) ||
+            (png && (disk.info.st_size != proof.length || disk.info.st_nlink != 1))) return changed;
+        return nullptr;
+    }
+    const char *status() const {
+        if (auto error = check(false)) return error;
+        return check(true);
+    }
+};
+
 struct ImageViewerWindow::Worker {
     struct Index {
         std::string directory;
@@ -892,6 +925,7 @@ struct ImageViewerWindow::Worker {
         bool thumbnail{}, validate{}, unchanged{}, conflict{}, opening{}, restoring{}, probe{}, invalid_edit{};
         // A pair is published as one revision, never two independent panes.
         std::unique_ptr<Job> peer;
+        std::shared_ptr<const ExportPair> report;
         size_t budget{};
         bool comparing{}, external_reference{}, pixels_only{};
         std::shared_ptr<const SessionEdit> rebase;
@@ -1093,6 +1127,9 @@ struct ImageViewerWindow::Worker {
 };
 
 struct ImageViewerWindow::Comparison {
+    std::vector<std::shared_ptr<const ExportPair>> exports;
+    size_t position{};
+    const char *issue{};
     std::shared_ptr<const SessionEdit> rebase;
     bool launched_pair{};
     bool raw_reference{}, reviewed{};
@@ -1185,8 +1222,8 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         add_child(control);
     };
     button("Open", [this]() { choose_file(); });
-    button("Prev", [this]() { prev_image(); });
-    button("Next", [this]() { next_image(); });
+    button("Prev", [this]() { if (comparison_) step_export_pair(-1); else prev_image(); });
+    button("Next", [this]() { if (comparison_) step_export_pair(1); else next_image(); });
     button("−", [this]() { zoom_out(); });
     button("+", [this]() { zoom_in(); });
     button("Fit", [this]() { zoom_fit(); });
@@ -1278,7 +1315,8 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
                             layout.background == PngSheet::White ? PngSheet::Black : PngSheet::Transparent;
         controls_[compare_button_ + 7]->set_text(layout.background == PngSheet::White ? "BG: white" :
             layout.background == PngSheet::Black ? "BG: black" : "BG: alpha");
-        compose_comparison(layout.mode);
+        if (!comparison_->exports.empty() && layout.mode == PngComparison::Beside) update();
+        else compose_comparison(layout.mode);
     });
     button("End compare", [this] { end_comparison(); });
     for (size_t i = compare_button_ + 3; i < controls_.size(); ++i) controls_[i]->set_enabled(false);
@@ -1466,21 +1504,43 @@ void ImageViewerWindow::begin_comparison(bool disk, const FilePicker::OpenFile *
 void ImageViewerWindow::show_comparison(std::unique_ptr<Comparison> pair) {
     comparison_ = std::move(pair);
     is_dragging_ = false;
-    view_ = painted_;
+    if (comparison_->exports.empty()) view_ = painted_;
     if (thumbnails_) ++thumbnails_->generation;
     tile_pending_ = false;
     for (size_t i = 0; i < controls_.size(); ++i)
         controls_[i]->set_enabled((i >= 3 && i <= 6) || i >= compare_button_ + 3);
-    if (comparison_->rebase) {
+    if (!comparison_->exports.empty()) {
+        controls_[1]->set_enabled(comparison_->exports.size() > 1);
+        controls_[2]->set_enabled(comparison_->exports.size() > 1);
+        controls_.back()->set_enabled(false);
+        batch_window_->hide();
+    } else if (comparison_->rebase) {
         controls_[compare_button_ + 5]->set_text("Apply edits");
         controls_[compare_button_ + 6]->set_text("Reload raw");
         controls_[compare_button_ + 7]->set_enabled(false);
         controls_.back()->set_enabled(!comparison_->raw_reference);
         controls_.back()->set_text("Save old PNG");
     } else controls_.back()->set_text("Export pair…");
-    notice_.clear();
-    status_.clear();
+    if (comparison_->exports.empty()) {
+        notice_.clear();
+        status_.clear();
+    }
     comparison_->timer = Application::instance()->set_interval(1500, [this] { check_reference(); });
+    request_render();
+    update();
+}
+
+void ImageViewerWindow::step_export_pair(int direction) {
+    if (!comparison_ || comparison_->exports.size() < 2) return;
+    auto &pair = *comparison_;
+    ++worker_->generation;
+    pair.position = (pair.position + pair.exports.size() + direction) % pair.exports.size();
+    pair.ready.reset();
+    pair.issue = nullptr;
+    pair.moving_divider = is_dragging_ = false;
+    pair.fit = true;
+    pair.zoom = 1;
+    pair.x = pair.y = 0;
     request_render();
     update();
 }
@@ -1488,6 +1548,16 @@ void ImageViewerWindow::show_comparison(std::unique_ptr<Comparison> pair) {
 void ImageViewerWindow::check_reference() try {
     if (!comparison_ || !comparison_->ready) return;
     auto &pair = *comparison_;
+    if (!pair.exports.empty()) {
+        if (auto issue = pair.exports[pair.position]->status()) {
+            ++worker_->revision;
+            pair.ready.reset();
+            pair.moving_divider = is_dragging_ = false;
+            pair.issue = issue;
+            update();
+        }
+        return;
+    }
     // Keep the verified pixels pinned even if either path is replaced.
     Snapshot now;
     const bool source_changed = !current_->detached() && (!now.lookup(current_file_) || !displayed_.matches(now));
@@ -1517,6 +1587,7 @@ void ImageViewerWindow::end_comparison(bool redraw) {
     if (comparison_->timer) Application::instance()->cancel_timer(comparison_->timer);
     ++worker_->generation;
     ++worker_->revision;
+    const bool report = !comparison_->exports.empty();
     comparison_.reset();
     is_dragging_ = false;
     if (!redraw) return;
@@ -1529,6 +1600,7 @@ void ImageViewerWindow::end_comparison(bool redraw) {
     request_render();
     request_tile();
     update();
+    if (report) batch_window_->show();
 }
 
 void ImageViewerWindow::switch_comparison(bool split) {
@@ -1893,6 +1965,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::shared_ptr<Button> forget = std::make_shared<Button>("Forget record");
     std::shared_ptr<Button> replace = std::make_shared<Button>("Use current source / new copy");
     std::shared_ptr<Button> open_results = std::make_shared<Button>("Open PNGs");
+    std::shared_ptr<Button> compare = std::make_shared<Button>("Compare");
     std::shared_ptr<Button> reveal = std::make_shared<Button>("Show in folder");
     std::shared_ptr<Button> save_paths = std::make_shared<Button>("Export NUL…");
     std::shared_ptr<Button> retry = std::make_shared<Button>("Retry selected");
@@ -1971,10 +2044,19 @@ struct ImageViewerWindow::BatchWindow final : Window {
             preview = false;
             prepare(false, true);
         });
-        place(open_results, 14, 350, 152);
-        place(reveal, 176, 350, 168);
-        place(save_paths, 354, 350, 158);
-        place(retry, 522, 350, 168);
+        if (!pages && !originals) {
+            place(open_results, 14, 350, 122);
+            place(compare, 142, 350, 108);
+            place(reveal, 256, 350, 140);
+            place(save_paths, 402, 350, 138);
+            place(retry, 546, 350, 144);
+            compare->on_click.connect([this] { compare_results(); });
+        } else {
+            place(open_results, 14, 350, 152);
+            place(reveal, 176, 350, 168);
+            place(save_paths, 354, 350, 158);
+            place(retry, 522, 350, 168);
+        }
         open_results->on_click.connect([this] { select_results(Operation::Open); });
         reveal->on_click.connect([this] { select_results(Operation::Reveal); });
         save_paths->on_click.connect([this] { select_results(Operation::List); });
@@ -2145,6 +2227,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
         forget->set_enabled(!active && recorded && !blocked && prior_rows.empty());
         replace->set_enabled(!active && started && !blocked && prior_rows.empty());
         for (auto button : {open_results, reveal, save_paths}) button->set_enabled(!active && started && !blocked);
+        compare->set_enabled(idle && started && !blocked && std::any_of(rows.begin(), rows.end(), [](const Row &row) {
+            return row.state == Row::Saved && !row.undo;
+        }));
         retry->set_enabled(!active && started && preview && !blocked);
         list->set_enabled(!active);
         const bool editable = !active && !preview && !blocked;
@@ -2303,6 +2388,37 @@ struct ImageViewerWindow::BatchWindow final : Window {
         row.result = row.ready ? "Published; sync pending" : "Saved · verified";
         if (pin) *pin = checked;
         return true;
+    }
+
+    void compare_results() try {
+        if (active || !started || blocked || pages || originals || (picker && picker->is_visible())) return;
+        if (owner.refresh_blocked() || !owner.worker_available() || owner.pending_sync_ || owner.profile_busy_ ||
+            owner.previewing_ || owner.receiving_files_ || owner.navigation_pending_)
+            return message->set_text("Finish the current viewer operation before comparing.");
+        auto review = std::make_unique<Comparison>();
+        const auto &selected = list->selected_indices();
+        bool matched = selected.empty();
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto &row = rows[i];
+            if (row.state != Row::Saved || row.undo) continue;
+            const bool marked = selected.count(i);
+            matched |= marked;
+            if (selected.size() > 1 && !marked) continue;
+            if (selected.size() == 1 && marked) review->position = review->exports.size();
+            auto pair = std::make_shared<ExportPair>();
+            pair->files = {(*sources)[i], {{row.path, row.staged, binding(row)}, {}}};
+            pair->proof = row.proof;
+            pair->source = row.source;
+            pair->output = output_size(row, row.source);
+            review->exports.push_back(std::move(pair));
+        }
+        if (review->exports.empty() || !matched)
+            return message->set_text("Select confirmed PNGs to compare.");
+        owner.stop_slides();
+        owner.show_comparison(std::move(review));
+    } catch (const std::bad_alloc &) {
+        owner.end_comparison();
+        message->set_text("Not enough memory for comparison.");
     }
 
     void select_results(Operation op) try {
@@ -4997,6 +5113,7 @@ void ImageViewerWindow::recover_png(std::shared_ptr<Export> job, std::optional<F
 }
 
 void ImageViewerWindow::choose_export(std::function<void()> proceed, std::shared_ptr<Transfer> transfer) try {
+    if (comparison_ && !comparison_->exports.empty()) return;
     stop_slides();
     if (!current_ || cropping_ || loading_ || pasting_ || exporting_ || transforming() || worker_->stopping ||
         confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
@@ -5119,7 +5236,7 @@ void ImageViewerWindow::choose_wallpaper() {
 void ImageViewerWindow::copy_image(std::shared_ptr<const Files> sheet, PngSheet layout) try {
     stop_slides();
     if (!current_ || cropping_ || loading_ || exporting_ || pasting_ || transforming() || !worker_available() ||
-        (comparison_ && (sheet || comparison_->rebase || !comparison_->ready)) ||
+        (comparison_ && (sheet || comparison_->rebase || !comparison_->exports.empty() || !comparison_->ready)) ||
         (resize_options_ && resize_options_->is_visible())) return;
     auto job = std::make_shared<Export>();
     job->clipboard = true;
@@ -6088,6 +6205,7 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     }
     auto changed = [&] {
         job.conflict = true;
+        if (job.report) return fail(doc.position ? "PNG changed during reading" : "Original changed during reading");
         return fail("Selected image changed");
     };
     // A replaced selection must stop the collection pass, not silently skip
@@ -6098,7 +6216,8 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     if (!base && stat(path.c_str(), &st)) return approved && doc.require_version ? changed() : fail("Cannot read image");
     if (base && !base->current()) return fail(PortableCollection::changed);
     if (!base && !S_ISREG(st.st_mode)) return approved ? changed() : fail(S_ISDIR(st.st_mode) ? "Directory, not an image" : "Not a regular file");
-    File file(path, 0, base.get());
+    const bool report_png = job.report && doc.position == 1;
+    File file(path, report_png ? O_NOFOLLOW : 0, base.get());
     if (base && file.fd < 0) return fail(base->current() ? "Missing, inaccessible or linked image" : PortableCollection::changed);
     Snapshot before, after, named;
     Snapshot parent;
@@ -6128,12 +6247,14 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
         decoder_budget = std::min(decoder_limit, job.budget - size);
     }
     std::string bytes(size, '\0');
+    uLong checksum = 0;
     for (int pos = 0; pos < size;) {
         if (obsolete(job)) return false;
         ssize_t n = read(file.fd, bytes.data() + pos, std::min(size - pos, 65536));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return fail("Cannot read image");
         if (!n) return after.capture(file.fd) && !before.matches(after) ? changed() : fail("Unexpected end of file");
+        if (report_png) checksum = crc32(checksum, reinterpret_cast<const Bytef *>(bytes.data() + pos), n);
         pos += static_cast<int>(n);
     }
     auto stable = [&] {
@@ -6142,12 +6263,21 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
                (!doc.collection || (*doc.collection)[doc.position].accepts(named));
     };
     if (!stable()) return changed();
+    // Check the exact buffer passed to stb, not a previous open of the path.
+    if (report_png && (size != job.report->proof.length || checksum != job.report->proof.checksum ||
+                       size < 8 || memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8)))
+        return fail("PNG does not match export proof");
     bool decoded = decode_pixels(job, bytes);
     if (!stable()) {
         doc.original = {};
         return changed();
     }
     if (!decoded) return false;
+    if (job.report) {
+        auto expected = report_png ? job.report->output : job.report->source;
+        if (expected.valid() && !(doc.original.oriented_size() == expected))
+            return fail(report_png ? "PNG dimensions changed" : "Original dimensions changed");
+    }
     doc.expected = before;
     return true;
 }
@@ -6384,6 +6514,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
     if (job.document->importing) return inspect_import(job, *job.document->importing);
     if (job.peer) {
         auto &peer = *job.peer;
+        if (job.report && (job.error = job.report->status())) return;
         render(peer);
         if (stale(job)) return;
         if (peer.error) { job.error = peer.error; return; }
@@ -6752,7 +6883,8 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
 }
 
 bool ImageViewerWindow::request_render() try {
-    if (!worker_ || worker_->stopping || (!loading_ && !current_)) return false;
+    const bool report = comparison_ && !comparison_->exports.empty();
+    if (!worker_ || worker_->stopping || (!loading_ && !current_ && !report)) return false;
     auto &worker = *worker_;
     auto revision = ++worker.revision;
     auto job = std::make_unique<Worker::Job>();
@@ -6761,7 +6893,7 @@ bool ImageViewerWindow::request_render() try {
     job->document = loading_ ? loading_ : current_;
     job->opening = bool(loading_);
     job->restoring = loading_ && loading_->mode == OpenMode::Recover;
-    if (!loading_) {
+    if (!loading_ && !report) {
         const auto scale = view_.frame().resize;
         if (scale == painted_.frame().resize) job->resized = current_->resized;
         else if (worker.preview && worker.preview->view.frame().resize == scale) job->resized = worker.preview->resized;
@@ -6773,7 +6905,7 @@ bool ImageViewerWindow::request_render() try {
     if (comparison_) {
         auto &pair = *comparison_;
         job->comparing = true;
-        if (pair.rebase) {
+        if (pair.rebase || (report && pair.layout.mode == PngComparison::Beside)) {
             job->raw_reference = pair.raw_reference;
             job->beside = pair.split;
             if (pair.split) job->canvas.width = std::max(1, job->canvas.width / 2);
@@ -6785,9 +6917,26 @@ bool ImageViewerWindow::request_render() try {
         job->peer = std::make_unique<Worker::Job>();
         auto &peer = *job->peer;
         peer.document = pair.reference;
+        if (report) {
+            pair.issue = nullptr;
+            job->report = peer.report = pair.exports[pair.position];
+            // Only reuse pixels from an already published pair. In-flight
+            // jobs own private documents until both decodes have succeeded.
+            auto document = [&](size_t index) {
+                auto doc = std::make_shared<Document>();
+                doc->collection = std::shared_ptr<const Files>(job->report, &job->report->files);
+                doc->position = index;
+                doc->path = (*doc->collection)[index].path;
+                return doc;
+            };
+            job->document = pair.ready ? pair.ready->document : document(0);
+            peer.document = pair.ready ? pair.ready->peer->document : document(1);
+            job->view.history = {};
+            job->opening = job->external_reference = true;
+        }
         peer.rebase = pair.rebase;
         if (peer.rebase && pair.ready) peer.resized = pair.ready->peer->resized;
-        peer.external_reference = pair.reference != current_;
+        peer.external_reference = report || pair.reference != current_;
         peer.pixels_only = bool(job->composite);
         peer.comparing = peer.opening = true;
         peer.generation = job->generation;
@@ -6797,8 +6946,9 @@ bool ImageViewerWindow::request_render() try {
         static_cast<Presentation &>(peer.view) = job->view;
         // Reserve both retained previews and the editor's immutable buffers
         // before allowing encoded input, stb scratch or either new surface.
-        size_t used = pixel_bytes(current_->original) + surface_bytes(rendered_surface_);
-        if (current_->resized) used += pixel_bytes(*current_->resized);
+        size_t used = surface_bytes(rendered_surface_);
+        if (current_) used += pixel_bytes(current_->original);
+        if (current_ && current_->resized) used += pixel_bytes(*current_->resized);
         if (pair.ready) used += surface_bytes(pair.ready->surface) + surface_bytes(pair.ready->peer->surface);
         constexpr size_t limit = 256u << 20;
         peer.budget = used < limit ? limit - used : 0;
@@ -7002,7 +7152,9 @@ void ImageViewerWindow::receive_render() try {
         if (playback_ != Playback::Stopped) step_slide(navigation_forward_, slide_manual_);
         else navigate(navigation_forward_);
     };
-    if (!job || worker.stale(*job) || job->document != (loading_ ? loading_ : current_)) {
+    if (!job || worker.stale(*job) || (job->report ?
+        (!comparison_ || comparison_->exports.empty() || job->report != comparison_->exports[comparison_->position]) :
+        job->document != (loading_ ? loading_ : current_))) {
         resume_navigation();
         return;
     }
@@ -7010,6 +7162,16 @@ void ImageViewerWindow::receive_render() try {
     if (job->comparing) {
         if (!comparison_) return;
         auto &pair = *comparison_;
+        if (job->report) {
+            pair.issue = job->report->status();
+            if (!pair.issue && job->error) pair.issue = job->error;
+            if (pair.issue) {
+                pair.moving_divider = is_dragging_ = false;
+                pair.ready.reset();
+            } else pair.ready = std::move(job);
+            update();
+            return;
+        }
         if (!job->error && !pair.ready && job->peer->external_reference && !pair.reference->matches_path())
             job->error = "Comparison file changed before display";
         if (!job->error && !pair.ready && pair.launched_pair && !current_->matches_path()) {
@@ -8584,6 +8746,22 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
     if (job) caption += "   ·   " + std::to_string(int(job->view.zoom * 100 + 0.5f)) +
                         (job->view.fit ? "% of fit" : "%");
     caption += "   ·   Ctrl+C: copy pair   ·   Space: A/B   ·   S: beside   ·   Ctrl+S: PNG   ·   Esc: end";
+    if (!pair.exports.empty()) {
+        const auto &files = pair.exports[pair.position]->files;
+        caption = std::to_string(pair.position + 1) + "/" + std::to_string(pair.exports.size()) + " · ";
+        if (!job) caption += std::string(pair.issue ? pair.issue : "Checking pair…") + " · ";
+        caption += "←/→: pair · Esc: report · ";
+        auto label = [&](size_t side) {
+            std::string text = side ? "B PNG" : "A Original";
+            if (job) {
+                auto size = (side ? job->peer->document : job->document)->original.oriented_size();
+                text += " " + std::to_string(size.width) + "×" + std::to_string(size.height);
+            }
+            return text + ": " + filename_only(files[side].path);
+        };
+        if (!job || job->beside || job->composite) caption += label(0) + " | " + label(1);
+        else caption += label(pair.show_reference);
+    }
     if (pair.rebase && job) {
         auto dimensions = [](PngSize s) { return std::to_string(s.width) + "×" + std::to_string(s.height); };
         std::string a = pair.raw_reference ? "A: New original" : "A: Old view";
@@ -8591,17 +8769,21 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
                   " · Source " + dimensions(pair.rebase->reference) + " → " + dimensions(pair.reference->original.oriented_size()) +
                   " · Space: A/B · Enter: apply · Esc: cancel";
     }
-    if (!notice_.empty()) caption = notice_ + " · " + caption;
-    if (!status_.empty()) caption = status_ + " · " + caption;
+    if (pair.exports.empty() && !notice_.empty()) caption = notice_ + " · " + caption;
+    if (pair.exports.empty() && !status_.empty()) caption = status_ + " · " + caption;
     if (exporting_) caption = exporting_->clipboard ? "Copying comparison · Esc: cancel" :
                               pair.rebase ? "Saving old PNG · Esc: cancel" : "Exporting comparison · Esc: cancel";
     if (pair.changed) caption = pair.rebase ? "Preview expired · Esc to cancel, then review the latest version" :
                                              "Reference changed; showing snapshot   ·   " + caption;
     if (pair.source_changed) caption = "Source changed on disk   ·   " + caption;
     painter.draw_text({ui_px(10), toolbar_rect_.bottom() - ui_px(25), width() - ui_px(20), ui_px(22)},
-                      caption, theme.caption_font(), pair.changed || pair.source_changed ? theme.danger() : theme.text_secondary());
+                      caption, theme.caption_font(), pair.issue || pair.changed || pair.source_changed ? theme.danger() : theme.text_secondary());
+    if (!job && !pair.exports.empty()) return;
     painter.push_clip(canvas_rect_);
     auto draw = [&](const Worker::Job &pane, int left) {
+        if (!pair.exports.empty() && !job->composite && pair.layout.background != PngSheet::Transparent)
+            painter.fill_rect({left, canvas_rect_.y, pane.canvas.width, pane.canvas.height},
+                              pair.layout.background == PngSheet::White ? Color(255, 255, 255) : Color(0, 0, 0));
         if (pane.surface.pixman_image())
             painter.draw_bitmap({left + pane.offset.x, canvas_rect_.y + pane.offset.y}, pane.surface);
     };
@@ -8812,6 +8994,8 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     if (sym == XK_Escape && writing_list_) { writing_list_->cancel(); return; }
     if (comparison_) {
         switch (sym) {
+        case XK_Left: case XK_Page_Up: step_export_pair(-1); break;
+        case XK_Right: case XK_Page_Down: step_export_pair(1); break;
         case XK_Return: case XK_KP_Enter: confirm_rebase(true); break;
         case XK_Escape: if (exporting_) cancel_export(); else end_comparison(); break;
         case XK_space: switch_comparison(false); break;

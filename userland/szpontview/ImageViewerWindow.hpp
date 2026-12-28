@@ -492,6 +492,8 @@ private:
     uint64_t edit_generation_{};
     std::unique_ptr<Worker> worker_;
     struct Comparison;
+    struct ExportPair;
+    void step_export_pair(int direction);
     std::unique_ptr<Comparison> comparison_;
     size_t compare_button_{};
     void choose_reference();
