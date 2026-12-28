@@ -19,6 +19,7 @@ struct Source {
 
 struct PositionHit {
     size_t document{}, line{}, column{};
+    std::string encoding{};
 };
 
 struct PositionProject {

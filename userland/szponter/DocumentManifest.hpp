@@ -21,7 +21,9 @@
 
 namespace Szponter::DocumentManifest {
 
-// Both xdg-open collection formats count documents, not individual fields.
+namespace Launch = SzpontDesktop::DocumentLaunch;
+
+// Limit complete records, including repeated positions.
 constexpr size_t max_paths = 4096;
 using File = SzpontUI::FilePicker::OpenFile;
 
@@ -29,7 +31,24 @@ struct Record {
     File file;
     size_t line{}, column{}, ordinal{};
     bool directory{};
+    std::string encoding{};
+    file_version_t expected{}; // Version recorded in SZPOS1, distinct from the live snapshot.
 };
+
+inline bool metadata(std::string_view field, Record &record) {
+    auto colon = field.find(':');
+    if (colon == field.npos || field.size() != colon + 65 || !Launch::position_encoding(field.substr(0, colon))) return false;
+    record.encoding = field.substr(0, colon);
+    field.remove_prefix(colon + 1);
+    auto &v = record.expected;
+    for (auto word : {&v.filesystem, &v.inode, &v.generation, &v.changes}) {
+        auto end = field.data() + 16;
+        auto parsed = std::from_chars(field.data(), end, *word, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+        field.remove_prefix(16);
+    }
+    return v.filesystem != 0;
+}
 
 // The journal owns one item per canonical document. Keep the hit stream
 // separate: even identical and non-adjacent matches are significant.
@@ -45,7 +64,7 @@ inline bool index_positions(std::vector<Record> &records, FileOperations::Manife
             const auto &first = documents[it->second].file;
             if (!matches(first.version, file.version) || !matches(first.parent, file.parent, false)) return false;
         }
-        transfer.hits.push_back({it->second, record.line, record.column});
+        transfer.hits.push_back({it->second, record.line, record.column, record.encoding});
     }
     records.swap(documents);
     return true;
@@ -61,7 +80,8 @@ inline bool current(const File &file) {
            !szpont_lversion(file.path.c_str(), &now) && matches(now, file.version);
 }
 
-inline int load(const File &source, std::vector<Record> &files, Message &issue) {
+inline int load(const File &source, std::vector<Record> &result_files, Message &issue) {
+    std::vector<Record> files;
     if (!current(source)) return EAGAIN;
     int fd = open(source.path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
     if (fd < 0) return errno;
@@ -83,6 +103,15 @@ inline int load(const File &source, std::vector<Record> &files, Message &issue) 
 
     const bool positions = positioned(source.path);
     size_t pos = 0;
+    const bool versioned = positions && bytes.front() == '\0';
+    if (versioned) {
+        if (bytes.size() <= Launch::position_header.size() ||
+            std::string_view(bytes).substr(0, Launch::position_header.size()) != Launch::position_header) {
+            issue = tr("Invalid or empty SZPOS1 report.", "Błędny lub pusty raport SZPOS1.");
+            return EINVAL;
+        }
+        pos = Launch::position_header.size();
+    }
     auto field = [&](std::string_view &value) {
         auto end = bytes.find('\0', pos);
         if (end == bytes.npos) return false;
@@ -115,9 +144,13 @@ inline int load(const File &source, std::vector<Record> &files, Message &issue) 
             if (!field(line) || !field(column)) return invalid(tr("Incomplete position record.", "Niepełny wpis pozycji."));
             if (!number(line, record.line)) return invalid(tr("Invalid or out-of-range line.", "Błędny wiersz lub poza zakresem."));
             if (!number(column, record.column)) return invalid(tr("Invalid or out-of-range column.", "Błędna kolumna lub poza zakresem."));
+            std::string_view info;
+            if (versioned && (!field(info) || !metadata(info, record)))
+                return invalid(tr("Invalid encoding or file version.", "Błędne kodowanie lub wersja pliku."));
         }
         files.push_back(std::move(record));
     }
+    result_files.swap(files);
     return 0;
 }
 
@@ -134,7 +167,12 @@ struct ExportPlan {
     // particular, staging the manifest inside one changes its change counter.
     bool verify(const Record &record, const SzpontDesktop::OpenCollectionRoot &root) const {
         const auto &file = record.file;
-        if (positions && !relative && root.path() != "/") return current(file);
+        if (positions && !relative && root.path() != "/") {
+            char resolved[PATH_MAX];
+            struct stat st{};
+            return realpath(file.path.c_str(), resolved) && file.path == resolved &&
+                   !lstat(resolved, &st) && S_ISREG(st.st_mode) && current(file);
+        }
         std::string absolute;
         file_version_t parent{}, version{};
         if (!root.contains(file.path) ||
@@ -149,8 +187,12 @@ struct ExportPlan {
 };
 
 inline int ExportPlan::encode() {
-    if (files.empty() || files.size() > max_paths) return EINVAL;
     bytes.clear();
+    if (files.size() > max_paths) return EFBIG;
+    if (files.empty()) return EINVAL;
+    std::string encoded;
+    const bool versioned = positions && !files.front().encoding.empty();
+    if (versioned) encoded.append(Launch::position_header);
     if (relative && base.path().empty()) return EINVAL;
     const auto offset = prefix();
     for (const auto &record : files) {
@@ -158,14 +200,24 @@ inline int ExportPlan::encode() {
         if (!valid(file.path)) return EINVAL;
         if (relative && (!base.contains(file.path) ||
             !base.valid_record(std::string_view(file.path).substr(offset)))) return EINVAL;
-        bytes.append(file.path, offset).push_back('\0');
+        encoded.append(file.path, offset).push_back('\0');
         if (positions) {
             if (record.directory || !record.line || !record.column || record.line > LONG_MAX || record.column > LONG_MAX) return EINVAL;
-            bytes.append(std::to_string(record.line)).push_back('\0');
-            bytes.append(std::to_string(record.column)).push_back('\0');
+            encoded.append(std::to_string(record.line)).push_back('\0');
+            encoded.append(std::to_string(record.column)).push_back('\0');
+            if (versioned != !record.encoding.empty()) return EINVAL;
+            if (versioned) {
+                const auto &v = file.version;
+                if (!Launch::position_encoding(record.encoding) || !v.filesystem ||
+                    (record.expected.filesystem && !matches(record.expected, v))) return EINVAL;
+                encoded.append(record.encoding).push_back(':');
+                for (auto word : {v.filesystem, v.inode, v.generation, v.changes}) Launch::append_word(encoded, word);
+                encoded.push_back('\0');
+            }
         }
-        if (bytes.size() > max_bytes) return EFBIG;
+        if (encoded.size() > max_bytes) return EFBIG;
     }
+    bytes.swap(encoded);
     return 0;
 }
 

@@ -1,5 +1,6 @@
 #include "Locale.hpp"
 #include "FileOperations.hpp"
+#include "DocumentLaunch.hpp"
 #include "ArchiveExtraction.hpp"
 #include "ConflictComparison.hpp"
 #include "DuplicateSearch.hpp"
@@ -5839,13 +5840,21 @@ struct Archive {
 
     bool positions(std::vector<PositionHit> &hits, size_t documents) {
         size_t n = hits.size();
-        if (!number(n) || !documents || documents > n || n > 4096) return false;
+        constexpr size_t encoded = 1UL << 32;
+        if (!reading && n && !hits.front().encoding.empty()) n |= encoded;
+        if (!number(n)) return false;
+        bool versioned = n & encoded;
+        n &= ~encoded;
+        if (!documents || documents > n || n > 4096) return false;
         if (reading) hits.resize(n);
         std::vector<bool> referenced(documents);
         for (auto &hit : hits) {
             if (!number(hit.document) || hit.document >= documents ||
                 !number(hit.line) || !hit.line || hit.line > LONG_MAX ||
                 !number(hit.column) || !hit.column || hit.column > LONG_MAX) return false;
+            if (versioned) {
+                if (!text(hit.encoding, 16) || !SzpontDesktop::DocumentLaunch::position_encoding(hit.encoding)) return false;
+            } else if (!hit.encoding.empty()) return false;
             referenced[hit.document] = true;
         }
         return std::find(referenced.begin(), referenced.end(), false) == referenced.end();

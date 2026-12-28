@@ -47,7 +47,7 @@ struct DocumentCriteria {
 
 // Key by decoded match offset, not display coordinates: two matches can
 // start in the same grapheme. Revisiting a page keeps the same keys.
-struct EditorPosition { size_t line, column; };
+struct EditorPosition { size_t line, column, nano_column; std::string encoding; };
 using MarkedOccurrences = std::map<size_t, EditorPosition>;
 
 // Read directly after the retained prefix. For UTF-16 keep the BOM in
@@ -57,6 +57,7 @@ class DocumentDecoder {
     size_t retained_{};
     bool first_{true}, wide_{}, bom_{}, invalid_utf8_{};
     const SzpontDesktop::LegacyText::CodePage *page_{};
+    std::string_view requested_;
     size_t sampled_{}, other_{};
     bool polish_{}, ascii_prefix_{};
 
@@ -79,11 +80,16 @@ class DocumentDecoder {
             }
             if (!emit(cp)) return false;
         }
-        return !last || (polish_ && other_ * 2 < sampled_);
+        return !requested_.empty() || !last || (polish_ && other_ * 2 < sampled_);
     }
 
 public:
-    explicit DocumentDecoder(const SzpontDesktop::LegacyText::CodePage *page = nullptr) : page_(page) {}
+    explicit DocumentDecoder(const SzpontDesktop::LegacyText::CodePage *page = nullptr, std::string_view requested = {})
+        : page_(page), requested_(requested) {}
+    const char *encoding() const {
+        if (page_) return page_ == &SzpontDesktop::LegacyText::windows1250 ? "Windows-1250" : "ISO-8859-2";
+        return !wide_ ? "UTF-8" : bytes_[0] == '\xff' ? "UTF-16LE" : "UTF-16BE";
+    }
     bool may_retry_legacy() const { return invalid_utf8_ && !bom_; }
     bool utf8() const { return !page_ && !wide_; }
     bool utf8_bom() const { return utf8() && bom_; }
@@ -103,7 +109,19 @@ public:
             first_ = false;
             wide_ = Utf16::has_bom(bytes);
             bom_ = wide_ || bytes.substr(0, 3) == "\xef\xbb\xbf";
-            if (page_ && bom_) return false;
+            if (page_ && bom_) {
+                if (requested_.empty()) return false;
+                wide_ = bom_ = false; // An explicit single-byte interpretation reads every byte.
+            }
+            if (!bom_ && (requested_ == "UTF-16LE" || requested_ == "UTF-16BE")) {
+                memmove(bytes_ + 2, bytes.data(), bytes.size());
+                bool little = requested_ == "UTF-16LE";
+                bytes_[0] = little ? '\xff' : '\xfe';
+                bytes_[1] = little ? '\xfe' : '\xff';
+                bytes = {bytes_, bytes.size() + 2};
+                wide_ = true;
+            }
+            if (!requested_.empty() && requested_ != encoding()) return false;
             if (!wide_ && bom_) bytes.remove_prefix(3);
         }
         if (page_) {

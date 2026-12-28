@@ -148,6 +148,7 @@ struct FileItem {
     std::shared_ptr<const OccurrencePage> occurrences{};
     // Imported positions can repeat even the exact same path and coordinates.
     size_t record{};
+    bool needs_review{};
     std::string row_key() const { return record ? std::to_string(record) : full_path; }
 };
 
@@ -297,6 +298,8 @@ private:
     void show_manifest_recovery(std::shared_ptr<Search> job);
     void choose_project_paths(std::shared_ptr<Search> job);
     void review_project(std::shared_ptr<Search> job);
+    void review_positions(std::shared_ptr<Search> job);
+    void open_positions(std::vector<FileItem> items, bool choose);
     void confirm_manifest(bool change_base = false);
     void show_manifest_picker(std::shared_ptr<Search> job, bool all = false);
     void export_transfer(std::shared_ptr<const FileOperations::PositionProject> project);
