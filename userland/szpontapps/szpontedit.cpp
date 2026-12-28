@@ -469,8 +469,9 @@ public:
         draft_status_ = job_->review ? "Saving draft…" : "";
         bool pair = job_->op == Operation::CompareDocument;
         for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!pair);
-        copy->set_visible(!pair || job_->version_preview);
-        copy->set_text(std::string(tr(job_->version_preview ? "Open copy" : "Save copy")));
+        copy->set_visible(!pair || job_->version_preview || job_->nano_store);
+        copy->set_text(job_->nano_store ? (polish() ? "Zachowaj obie" : "Keep both") :
+                       std::string(tr(job_->version_preview ? "Open copy" : "Save copy")));
         for (auto &button : {mark_, apply, group}) button->set_visible(pair && !job_->version_preview);
         arrange(bounds());
         index_ = first_ = offset_ = 0;
@@ -1422,7 +1423,7 @@ public:
     EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budget);
     bool ready() const { return io_.fd() >= 0; }
     void shutdown();
-    void add(std::optional<Buffer> fragment = {}, bool recovered = false);
+    void add(std::optional<Buffer> fragment = {}, bool recovered = false, std::shared_ptr<RecoveryStore> nano = {});
     void track_nano(pid_t pid, unsigned long owner);
     void reveal_active();
     void choose_source(Editor &target);
@@ -1759,6 +1760,7 @@ public:
         review_->patch->on_click.connect([this]() { export_patch(); });
         review_->copy->on_click.connect([this]() {
             auto item = end_review();
+            if (item->nano_store) return keep_nano_copy(*item);
             if (item->version_preview) return read_version(*item, item->selected_version, Operation::ReadVersion);
             choose_file(PickerMode::Copy);
         });
@@ -2835,7 +2837,10 @@ private:
         }
         switch (job->op) {
         case Operation::StageNano:
-            if (!job->error.empty()) return status(job->error, true);
+            if (!job->error.empty()) {
+                if (dirty()) schedule_recovery();
+                return status(job->error, true);
+            }
             if (!current(*job) || nano_watch_ || closing_ || saving_ || modal() || !is_visible()) {
                 discard_nano(job->nano_store);
                 return status("Document changed. Start nano again.", true);
@@ -3053,9 +3058,23 @@ private:
         }
         case Operation::CompareDocument:
         case Operation::ApplyDocument:
+            if (job->op == Operation::CompareDocument && job->nano_store) {
+                if (!nano_watch_ || !nano_watch_->transfer || nano_watch_->transfer->nano_store != job->nano_store) break;
+                // Keep the lease on the tab until the diff matches the live
+                // revision. Typing during comparison triggers a fresh read.
+                if (!current(*job) || modal() || closing_ || saving_ || !is_visible()) break;
+                stop_nano_watch();
+            }
             if (job->generation != generation_ || modal() || closing_ || saving_) break;
             if (!current_pair(*job)) return status("Document changed or closed. Compare again (Shift+F7).", true);
-            if (!job->error.empty()) return status(job->error, true);
+            if (!job->error.empty()) {
+                if (job->nano_store && job->op == Operation::CompareDocument) {
+                    auto item = std::shared_ptr<FileJob>(std::move(job));
+                    return dialog_->present("Cannot compare nano edits", item->error + " Recovery kept.",
+                        "Keep both", [this, item]() { keep_nano_copy(*item); });
+                }
+                return status(job->error, true);
+            }
             if (job->op == Operation::ApplyDocument) commit_changes(*job);
             else review_->present(std::move(job));
             break;
@@ -3433,7 +3452,7 @@ private:
 
     void monitor_document() {
         stop_monitor();
-        if (nano_watch_ && (document_->path != nano_watch_->path || document_->preview ||
+        if (nano_watch_ && !nano_watch_->transfer && (document_->path != nano_watch_->path || document_->preview ||
             !SzpontDesktop::DocumentLaunch::same_object(document_->parent, nano_watch_->parent))) stop_nano_watch();
         if (nano_watch_) nano_watch_->handled = {};
         folders_.clear();
@@ -3539,7 +3558,7 @@ private:
         auto &watch = *nano_watch_;
         if (watch.launcher || watch.fd >= 0 || watch.lost) return;
         if (watch.transfer) {
-            if (!watch.finished || watch.reading || !is_visible() || modal() || interactive_ || deferred_ ||
+            if (!watch.finished || watch.reading || closing_ || saving_ || !is_visible() || modal() || interactive_ || deferred_ ||
                 batch_timer_ || !tabs_.autosave_ready()) return;
             auto job = request(Operation::ReadNano);
             job->buffer = watch.transfer->buffer;
@@ -3586,49 +3605,92 @@ private:
         io_.submit(std::move(job));
     }
 
+    void keep_nano_copy(FileJob &job) {
+        if (!current_pair(job)) return status("Document changed. nano recovery kept.", true);
+        tabs_.add(std::move(job.document.baseline), true, job.nano_store);
+    }
+
+    // Keep the direction and viewport of the live selection. Offsets after
+    // the changed span move with the suffix, including UTF-8 byte growth.
+    static TextArea::ViewState nano_view(TextArea::ViewState view, std::string_view before, std::string_view after) {
+        size_t first = 0, a = before.size(), b = after.size();
+        while (first < a && first < b && before[first] == after[first]) ++first;
+        while (a > first && b > first && before[a - 1] == after[b - 1]) { --a; --b; }
+        auto map = [&](size_t at, bool right) {
+            if (at > a || (at == a && (a != first || right))) return b + (at - a);
+            if (at <= first) return at;
+            return std::min(at, b);
+        };
+        auto start = std::min(view.anchor, view.cursor), end = std::max(view.anchor, view.cursor);
+        auto left = map(start, true), right = map(end, start == end);
+        // Multiple separated edits may surround unchanged selected text.
+        if (start < end && end - start <= 256 && start < a && end > first) {
+            auto selected = before.substr(start, end - start);
+            auto pos = after.find(selected);
+            if (pos != after.npos && after.find(selected, pos + 1) == after.npos) {
+                left = pos;
+                right = pos + selected.size();
+            }
+        }
+        left = Utf8::grapheme_ceil(after, left);
+        right = Utf8::grapheme_ceil(after, right);
+        if (view.anchor > view.cursor) std::swap(left, right);
+        view.anchor = left;
+        view.cursor = right;
+        view.top = Utf8::grapheme_ceil(after, map(view.top, false));
+        return view;
+    }
+
     void complete_nano(std::unique_ptr<FileJob> job) {
         if (!nano_watch_ || !nano_watch_->transfer || nano_watch_->transfer->nano_store != job->nano_store) return;
         auto &watch = *nano_watch_;
         watch.reading = false;
         if (closing_ || saving_ || modal() || !is_visible() || interactive_ || !current(*job)) return;
         if (!job->error.empty() || !job->nano_store->nano_current()) {
+            autosave_paused_ = true;
             stop_nano_watch();
             return status(job->error.empty() ? "nano result changed. Recovery kept." : job->error, true);
         }
         const auto &launch = *watch.transfer;
         const bool emergency = job->nano_store->nano_emergency();
         const bool failed = watch.failed || emergency;
-        const bool watch_started = watch.started;
         const auto failure = emergency ? "nano emergency save found. Review before applying." : watch.result;
         const bool unchanged = job->buffer.text == launch.buffer.text;
         const auto disk = document_->inspect();
         inspected(disk);
-        const bool review = failed || job->confirm || launch.base != document_ || launch.revision != revision_ ||
+        const bool review = failed || job->confirm || launch.owner != id_ || !current(launch) ||
                             disk.change != DiskChange::Unchanged || document_->unresolved || document_->sync_pending;
-        if (review && !unchanged) autosave_paused_ = true;
-        stop_nano_watch();
+        if (!unchanged || failed) autosave_paused_ = true;
         if (unchanged) {
-            if (!emergency && (!failed || !watch_started)) discard_nano(job->nano_store);
+            stop_nano_watch();
+            if (!failed) discard_nano(job->nano_store);
             return status(failed ? failure : "nano closed without changes.", failed);
         }
         if (review) {
             // The source is a private snapshot, never the disk baseline. The
             // pair review permits explicit splices but no reload or overwrite.
+            if (dirty()) {
+                cancel_recovery();
+                publish();
+            }
             ++generation_;
             auto pair = request(Operation::CompareDocument);
             pair->nano_store = job->nano_store;
             pair->document.baseline = std::move(job->buffer);
             pair->buffer = buffer_;
             pair->path = failed ? "nano (interrupted)" : job->confirm ? "nano (check for truncation)" : "nano (concurrent edits)";
-            pair->overwrite_blocked = "Original kept. Apply selected edits only. F7 reviews disk changes.";
+            pair->overwrite_blocked = "Keep both opens nano in a new tab. F7 reviews disk changes.";
             status(failed ? failure : "Review nano changes. Autosave paused.", true);
             return io_.submit(std::move(pair));
         }
+        stop_nano_watch();
+        auto view = nano_view(text_->view_state(), buffer_.text, job->buffer.text);
         replace_buffer(std::move(job->buffer));
-        if (!text_->set_cursor(job->start_line, job->start_column)) text_->set_cursor(buffer_.endings.size());
+        if (!text_->restore_view(view) && !text_->set_cursor(job->start_line, job->start_column))
+            text_->set_cursor(buffer_.endings.size());
         cancel_recovery();
         publish(false, job->nano_store);
-        status("Imported nano edits — Ctrl+Z to undo");
+        status("Imported nano edits — Ctrl+Z to undo, Ctrl+S to save");
     }
 
     void stop_nano_watch() {
@@ -3647,7 +3709,7 @@ private:
         watch.result = std::move(error);
         watch.handled = {};
         nano_->set_text("Checking…");
-        check_disk();
+        if (!watch.transfer) check_disk();
     }
 
     void poll_nano() {
@@ -3689,20 +3751,19 @@ private:
                 "Stop watching", [this]() {
                     if (!nano_watch_) return;
                     bool lost = std::exchange(nano_watch_->lost, false);
-                    finish_nano(lost ? "Terminal disconnected. Buffer kept; review any disk changes." : "");
+                    finish_nano(lost ? "Terminal disconnected. Buffer kept; review any changes." :
+                                nano_watch_->transfer ? "Exit status unknown. Review nano edits." : "");
                 });
         }
         if (document_->preview) return status("Export a range or edit a copy before starting nano.", true);
         auto copy = [this]() { choose_file(PickerMode::Copy, Transition::Nano); };
-        if (document_->unresolved || document_->sync_pending || document_->recovered ||
+        if (document_->unresolved || document_->sync_pending || (document_->recovered && !document_->path.empty()) ||
             (!document_->path.empty() && document_->inspect().change != DiskChange::Unchanged)) {
             check_disk();
             return dialog_->present("Original not verified", "Review the original first or edit a new UTF-8 copy in nano.",
                                     "UTF-8 copy…", copy);
         }
-        if (buffer_.encoding != Encoding::Utf8 && buffer_.encoding != Encoding::Utf8Bom) {
-            if (document_->path.empty())
-                return dialog_->present("Save the original first", "Or edit an independent UTF-8 file in nano.", "UTF-8 copy…", copy);
+        if (document_->path.empty() || dirty() || buffer_.encoding != Encoding::Utf8) {
             return dialog_->present("Edit in nano", std::string(encoding_name(buffer_.encoding)) +
                 " · Return edits to this tab via private UTF-8, or create an independent file?",
                 "Return here", [this]() {
@@ -3712,6 +3773,12 @@ private:
                     auto job = request(Operation::StageNano);
                     interactive_ = {generation_, job->op};
                     job->nano_store = std::make_shared<RecoveryStore>();
+                    if (dirty()) {
+                        cancel_recovery();
+                        recovery_published_ = true;
+                        job->store = recovery_;
+                        job->review = conflict_;
+                    }
                     job->buffer = buffer_;
                     job->cursor = text_->view_state().cursor;
                     job->start_line = text_->line();
@@ -3720,9 +3787,6 @@ private:
                     io_.submit(std::move(job));
                 }, "UTF-8 copy…", copy);
         }
-        if (dirty() || document_->path.empty())
-            return dialog_->present("Edit in nano", "Save the current buffer or create an independent UTF-8 file?",
-                "Save and open", [this]() { save_document(false, Transition::Nano); }, "UTF-8 copy…", copy);
         launch_nano();
     }
 
@@ -3733,8 +3797,8 @@ private:
             if (transfer) discard_nano(transfer->nano_store);
             status(message, true);
         };
-        if (closing_ || saving_ || modal() || !is_visible() || doc.preview || doc.path.empty() ||
-            (!transfer && (dirty() || (buffer_.encoding != Encoding::Utf8 && buffer_.encoding != Encoding::Utf8Bom))))
+        if (closing_ || saving_ || modal() || !is_visible() || doc.preview ||
+            (!transfer && (doc.path.empty() || dirty() || (buffer_.encoding != Encoding::Utf8 && buffer_.encoding != Encoding::Utf8Bom))))
             return fail("Document changed. Start nano again.");
         const auto &target = transfer ? transfer->document : doc;
         auto directory = target.path.substr(0, std::max<size_t>(1, target.path.rfind('/')));
@@ -6137,15 +6201,18 @@ void EditorTabs::track_nano(pid_t pid, unsigned long owner) {
         bool pending = !launchers_.empty();
         for (auto &tab : tabs_) {
             auto &watch = tab->nano_watch_;
-            if (!watch || watch->launcher || watch->fd < 0) continue;
-            tab->poll_nano();
-            pending = pending || watch->fd >= 0;
+            if (!watch || watch->launcher) continue;
+            if (watch->fd >= 0) tab->poll_nano();
+            // Untitled tabs have no disk monitor. Retry after a tab switch,
+            // modal dialog or a revision change during the worker read.
+            if (watch->transfer && watch->finished) tab->reconcile_nano(true);
+            pending = pending || watch->fd >= 0 || watch->transfer;
         }
         if (!pending) Application::instance()->cancel_timer(std::exchange(nano_timer_, 0));
     });
 }
 
-void EditorTabs::add(std::optional<Buffer> fragment, bool recovered) {
+void EditorTabs::add(std::optional<Buffer> fragment, bool recovered, std::shared_ptr<RecoveryStore> nano) {
     if (!tabs_.empty() && blocked()) return;
     if (fragment && tabs_.size() >= session_limit)
         return window_.editor->status("Tab limit reached. Close a tab and retry.", true);
@@ -6171,7 +6238,7 @@ void EditorTabs::add(std::optional<Buffer> fragment, bool recovered) {
     tab->buffer_ = std::move(*fragment);
     tab->text_->set_text(tab->buffer_.text); // Fires changed() like a manual edit.
     tab->cancel_recovery();
-    tab->publish();
+    tab->publish(false, std::move(nano));
     tab->status("Unsaved copy — " + tab->buffer_.format() + " · Ctrl+S to choose a file");
 }
 

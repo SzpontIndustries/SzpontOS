@@ -3154,10 +3154,18 @@ bool nano_text(Buffer &buffer, std::string_view bytes);
 bool RecoveryStore::stage_nano(FileJob &job) {
     auto &error = job.error;
     if (!prepare(error)) return false;
-    if (fd_ >= 0 || !job.base || job.base->inspect().change != DiskChange::Unchanged ||
+    if (fd_ >= 0 || !job.base || job.base->preview || job.base->unresolved || job.base->sync_pending ||
+        (!job.base->path.empty() && job.base->inspect().change != DiskChange::Unchanged) ||
         job.buffer.text.find('\0') != job.buffer.text.npos || !job.buffer.valid_edit(error)) {
         if (error.empty()) error = "Document changed or cannot be represented in nano.";
         return false;
+    }
+    // A nano claim decodes the companion over its launch snapshot. Keep
+    // the unsaved editor revision independently claimable even if nano
+    // truncates the companion and the editor dies before the next debounce.
+    if (job.store) {
+        job.store->set_review(job.review);
+        if (!job.store->checkpoint(*job.base, job.buffer, error)) return false;
     }
     if (!SzpontUI::sync_parent_directory(directory_->path)) return recovery_error(error, "home sync");
     fd_ = directory_->temporary(file_, "nanojob-");
