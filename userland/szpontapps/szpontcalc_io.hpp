@@ -8,6 +8,8 @@
 #include "szpontcalc_text_transfer.hpp"
 #include <deque>
 #include <functional>
+#include <cstdlib>
+#include <limits.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
 
@@ -92,9 +94,76 @@ inline BindingResult commit_binding(Draft &draft, const Snapshot &next, const Ta
     return store_snapshot(draft, next);
 }
 
+constexpr size_t max_import_files = 256;
+
+template<size_t N>
+inline bool import_suffix(const std::string &path, const char (&suffix)[N]) {
+    return path.size() >= N - 1 && !strcasecmp(path.c_str() + path.size() - (N - 1), suffix);
+}
+
+inline bool local_import_path(const std::string &path) {
+    char resolved[PATH_MAX];
+    return !path.empty() && path.front() == '/' && path.size() < sizeof(resolved) &&
+           path.find('\0') == path.npos &&
+           realpath(path.c_str(), resolved) && path == resolved;
+}
+
+// Pin the complete list before parsing rows. A manifest is an input too:
+// replacing it after review must invalidate the selection it supplied.
+inline std::string expand_import(const std::vector<Target> &inputs, std::vector<Target> &files,
+                                 std::vector<Target> &manifests) {
+    constexpr size_t manifest_limit = 256 * 1024;
+    size_t remaining = manifest_limit;
+    if (inputs.empty() || inputs.size() > max_import_files) return "Choose 1 to 256 files.";
+    auto pin = [](Target &target) -> std::string {
+        if (!SzpontUI::Utf8::valid(target.path)) return "Invalid UTF-8 in file path.";
+        if (!local_import_path(target.path)) return "Choose an accessible local path without links.\n" + target.path;
+        auto disk = observe(target.path);
+        if (disk.error || (target.version && !disk.matches(target)))
+            return "File unavailable or changed. Select again.\n" + target.path;
+        target.parent = disk.parent;
+        target.version = disk.file;
+        return {};
+    };
+    for (auto input : inputs) {
+        if (auto error = pin(input); !error.empty()) return error;
+        if (!import_suffix(input.path, ".files0")) {
+            if (files.size() >= max_import_files) return "Select at most 256 sources.";
+            files.push_back(std::move(input));
+            continue;
+        }
+        std::string bytes;
+        if (auto error = read_sheet(input, bytes, remaining); !error.empty()) return error + "\n" + input.path;
+        remaining -= bytes.size();
+        if (bytes.empty() || bytes.back() != '\0') return "Expected NUL-terminated paths.\n" + input.path;
+        auto base = folder(input.path);
+        if (base != "/") base += '/';
+        for (size_t pos = 0; pos < bytes.size();) {
+            if (files.size() >= max_import_files) return "Select at most 256 sources.";
+            auto end = bytes.find('\0', pos);
+            if (end == pos || end - pos >= PATH_MAX) return "Empty or oversized path.\n" + input.path;
+            auto name = bytes.substr(pos, end - pos);
+            pos = end + 1;
+            if (name.front() != '/') {
+                size_t start = 0;
+                while (!name.compare(start, 2, "./")) start += 2;
+                if (start == name.size() || name[start] == '/' || name.find("://") != name.npos)
+                    return "Expected a local filename.\n" + input.path;
+                name = base + name.substr(start);
+            }
+            if (import_suffix(name, ".files0")) return "Nested collections are not supported.\n" + input.path;
+            Target file{std::move(name), {}, std::nullopt};
+            if (auto error = pin(file); !error.empty()) return error;
+            files.push_back(std::move(file));
+        }
+        manifests.push_back(std::move(input));
+    }
+    return {};
+}
+
 inline BindingResult commit_import(Draft &draft, const Snapshot &next, const std::vector<Target> &sources) {
     for (const auto &source : sources)
-        if (!current(source)) return BindingResult::Stale;
+        if (!observe(source.path).matches(source)) return BindingResult::Stale;
     return store_snapshot(draft, next);
 }
 

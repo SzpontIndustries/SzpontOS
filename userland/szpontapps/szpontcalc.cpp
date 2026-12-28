@@ -139,6 +139,21 @@ private:
 };
 
 struct Worksheet : CalcDocument::Snapshot {
+    static std::string preview_file(CalcDocument::TextTransfer &data) {
+        return CalcDocument::preview_text(data, [](const auto &text, auto &result) -> std::string {
+            Expression parser(text);
+            double value;
+            if (!parser.evaluate(value)) return parser.error();
+            result = format_result(value);
+            return {};
+        }, [](const std::string &text) -> std::string {
+            const char *end = nullptr;
+            double value;
+            if (!decimal(text.c_str(), end, value) || *end) return {};
+            return format_result(value);
+        });
+    }
+
     static bool valid_result(const CalcDocument::Record &row) {
         double value;
         if (!Expression(row.expression).evaluate(value)) return false;
@@ -433,6 +448,7 @@ public:
         tools_[8]->on_click.connect([this] { recent(); });
         tools_[9]->on_click.connect([this] { versions(); });
         review_->on_selected.connect([this](int row) {
+            if (batch_ && !batch_->preview && !batch_->choosing_encoding) source_button(row);
             if (locating_) location_button(row);
             if (!candidates_.empty() && project_roots_.empty() && !deleted_preview_) draft_buttons(row);
             if (restore_ && !restore_->result) restore_heading();
@@ -495,6 +511,15 @@ public:
             return false;
         });
         if (io_.fd() < 0) return report("Cannot start worksheet I/O. Save and recovery unavailable.");
+        window()->set_file_drop_handler([this](const std::vector<std::string> &paths) {
+            if (closed_ || busy() || review_->is_visible() || pasting_ || paths.empty()) return false;
+            if (sheet_.edited || paths.size() > CalcDocument::max_import_files) {
+                report(sheet_.edited ? "Finish or cancel the current input first." : "Drop at most 256 files.");
+                return false;
+            }
+            load_sheets({}, {}, paths);
+            return true;
+        });
         Application::instance()->watch_fd(io_.fd(), [this] { io_.dispatch(); });
         if (!target.path.empty()) open_sheet(std::move(target));
         refresh_title();
@@ -870,8 +895,10 @@ private:
         };
     }
 
-    void install(Worksheet next, bool corrected, CalcDocument::Target from = {}) {
-        command([this, next = std::move(next), corrected, from](CalcDocument::Draft &draft) mutable -> Action {
+    void install(Worksheet next, bool corrected, CalcDocument::Target from = {}, CalcDocument::Target manifest = {}) {
+        command([this, next = std::move(next), corrected, from, manifest](CalcDocument::Draft &draft) mutable -> Action {
+            if (manifest.version && !CalcDocument::observe(manifest.path).matches(manifest))
+                return [this] { report("Collection changed. Select it again."); };
             if (next.target.version && !CalcDocument::observe(next.target.path).matches(next.target))
                 return open_conflict(std::move(next.target.path));
             next.history.reset(corrected);
@@ -905,8 +932,8 @@ private:
     }
 
     void open_sheet(CalcDocument::Target target, bool inspect = false, CalcDocument::Target from = {},
-                    bool work_only = false) {
-        command([this, target = std::move(target), generation = generation_, inspect, from, work_only](CalcDocument::Draft &) mutable -> Action {
+                    bool work_only = false, CalcDocument::Target manifest = {}) {
+        command([this, target = std::move(target), generation = generation_, inspect, from, work_only, manifest](CalcDocument::Draft &) mutable -> Action {
             if (target.path.empty() || target.path.front() != '/') {
                 char cwd[4096];
                 if (!getcwd(cwd, sizeof(cwd))) return [this] { report("Cannot locate working folder."); };
@@ -938,11 +965,11 @@ private:
             Action conflict;
             if (next.target.version && !CalcDocument::current(next.target))
                 conflict = open_conflict(next.target.path, work_only);
-            return [this, generation, error, line, inspect, conflict, from, next = std::move(next)]() mutable {
+            return [this, generation, error, line, inspect, conflict, from, manifest, next = std::move(next)]() mutable {
                 if (generation != generation_) return report("Local edits kept. Open again.");
                 if (conflict) return conflict();
                 if (!error.empty()) return report(error);
-                if (!line && !inspect) return install(std::move(next), false, from);
+                if (!line && !inspect) return install(std::move(next), false, from, manifest);
                 auto message = line ? "First difference on line " + std::to_string(line) +
                                       ".\nOpen with recalculated results marked !?"
                                     : "Open this version (" + std::to_string(next.records.size()) + " rows)?";
@@ -956,9 +983,9 @@ private:
                             kind == CalcDocument::Relation::Modified ? "Worksheet contents changed" : "Confirm new location";
                 }
                 dialog_->present(title, message,
-                                 line ? "Recalculate" : "Open", [this, line, generation, from, next = std::move(next)]() mutable {
+                                 line ? "Recalculate" : "Open", [this, line, generation, from, manifest, next = std::move(next)]() mutable {
                     if (generation != generation_) return report("Local edits kept. Open again.");
-                    install(std::move(next), line != 0, from);
+                    install(std::move(next), line != 0, from, manifest);
                 });
             };
         });
@@ -1980,7 +2007,7 @@ private:
     void import_sheets() {
         if (busy() || review_->is_visible()) return;
         if (sheet_.edited) return report("Finish or cancel the current input first.");
-        picker_ = std::make_shared<FilePicker>("Import worksheets", false, "", window());
+        picker_ = std::make_shared<FilePicker>("Import worksheets, TXT, TSV or files0", false, "", window());
         picker_->set_multiple(true);
         picker_->on_paths.connect([this](const auto &files) {
             if (!files.empty()) load_sheets(files);
@@ -1989,8 +2016,9 @@ private:
     }
 
     void load_sheets(std::vector<FilePicker::OpenFile> files,
-                     std::optional<X11Backend::SelectionData> data = {}) {
-        command([this, files = std::move(files), data = std::move(data)](CalcDocument::Draft &) mutable -> Action {
+                     std::optional<X11Backend::SelectionData> data = {}, std::vector<std::string> paths = {}) {
+        command([this, files = std::move(files), data = std::move(data), paths = std::move(paths)]
+                (CalcDocument::Draft &) mutable -> Action {
             auto batch = std::make_shared<CalcDocument::SheetImport>();
             std::string error;
             auto owner = data ? data->owner : 0;
@@ -1998,7 +2026,10 @@ private:
                 error = CalcDocument::clipboard_sheets(*data, files);
                 data.reset();
             }
-            if (error.empty()) error = batch->load<Worksheet>(files);
+            std::vector<CalcDocument::Target> inputs;
+            for (auto &path : paths) inputs.push_back({std::move(path), {}, std::nullopt});
+            for (auto &file : files) inputs.push_back({std::move(file.path), file.parent, file.version});
+            if (error.empty()) error = batch->load<Worksheet>(inputs);
             if (!error.empty()) return [this, error] {
                 dialog_->present("Import cancelled", error, "OK", {});
             };
@@ -2011,23 +2042,36 @@ private:
         }, true);
     }
 
+    void source_button(int row) {
+        if (row < 0 || static_cast<size_t>(row) >= batch_->sources.size()) return;
+        const auto &source = batch_->sources[row];
+        bool single = batch_->sources.size() == 1;
+        actions_[2]->set_text(source.encoding ? "Encoding…" : single ? "Open…" : "Move up");
+        actions_[2]->set_enabled(source.encoding || (single ? source.included && !source.errors.count : row > 0));
+    }
+
     void show_sources(int selected) {
+        review_->transfer.reset();
+        batch_->choosing_encoding.reset();
         batch_->preview.reset();
         std::vector<ListEntry> entries;
         size_t included = 0;
         for (const auto &source : batch_->sources) {
             auto label = source.included ? std::to_string(++included) : "Excluded";
+            if (source.encoding) {
+                label += CalcDocument::import_suffix(source.target.path, ".tsv") ? " · TSV · " : " · TXT · ";
+                label += CalcDocument::encoding_name(*source.encoding);
+            } else label += " · Worksheet";
             if (source.errors.count) label += " · " + std::to_string(source.errors.count) + " invalid";
             label += " · " + std::to_string(source.rows.size()) + " valid · " +
                      source.target.path.substr(source.target.path.rfind('/') + 1);
             entries.push_back({std::move(label), source.target.path, {}});
         }
-        bool single = batch_->sources.size() == 1;
-        show_review(std::move(entries), "Import order · " + std::to_string(included) + " sheets selected",
-                    "Preview…", "Include / exclude", single ? "Open…" : "Move up");
+        show_review(std::move(entries), "Import order · " + std::to_string(included) + " sources selected",
+                    "Preview import…", "Include / exclude", "Move up");
         review_->set_selected(selected);
         actions_[0]->set_enabled(included != 0);
-        actions_[2]->set_enabled(!single || (included && !batch_->sources.front().errors.count));
+        source_button(selected);
     }
 
     void preview_sheets() {
@@ -2048,6 +2092,31 @@ private:
     }
 
     void sheet_action(int action) {
+        if (batch_->choosing_encoding) {
+            size_t row = *batch_->choosing_encoding;
+            if (action == 3) return show_sources(row);
+            if (action == 1 && row) {
+                std::swap(batch_->sources[row], batch_->sources[row - 1]);
+                return show_sources(row - 1);
+            }
+            int index = review_->selected();
+            if (action || index < 0 || static_cast<size_t>(index) >= std::size(import_formats_)) return;
+            command([this, row, source = batch_->sources[row], encoding = import_formats_[index].encoding]
+                    (CalcDocument::Draft &) mutable -> Action {
+                auto error = source.read_text<Worksheet>(encoding);
+                return [this, row, error, source = std::move(source)]() mutable {
+                    if (!error.empty()) return dialog_->present("Cannot preview", error, "OK", {});
+                    std::swap(source, batch_->sources[row]);
+                    auto limit = batch_->check_limits();
+                    if (!limit.empty()) {
+                        std::swap(source, batch_->sources[row]);
+                        return dialog_->present("Import limit", limit, "OK", {});
+                    }
+                    show_sources(row);
+                };
+            }, true);
+            return;
+        }
         if (batch_->preview) {
             if (action == 2) return show_sources(0);
             if (action == 1) {
@@ -2063,11 +2132,20 @@ private:
         int row = review_->selected();
         if (row < 0 || static_cast<size_t>(row) >= sources.size()) return;
         if (action == 1) sources[row].included = !sources[row].included;
-        else if (sources.size() == 1) {
+        else if (sources[row].encoding) {
+            batch_->choosing_encoding = row;
+            choose_encoding(sources[row].target, *sources[row].encoding);
+            if (row) {
+                actions_[1]->set_text("Move up");
+                actions_[1]->set_enabled(true);
+            }
+            return;
+        } else if (sources.size() == 1) {
             if (!sources.front().included || sources.front().errors.count) return;
             auto target = sources.front().target;
+            auto manifest = batch_->manifests.empty() ? CalcDocument::Target{} : batch_->manifests.front();
             end_review();
-            return confirm([this, target] { open_sheet(target, true); });
+            return confirm([this, target, manifest] { open_sheet(target, true, {}, false, manifest); });
         } else if (row > 0) {
             std::swap(sources[row], sources[row - 1]);
             --row;
@@ -2113,7 +2191,8 @@ private:
             std::vector<FilePicker::Filter>{{"Calculation text", {"txt", "tsv"}}});
         picker_->set_multiple(true);
         picker_->on_paths.connect([this](const auto &files) {
-            if (files.size() != 1) return report("Choose one text file.");
+            if (files.empty()) return;
+            if (files.size() != 1 || CalcDocument::import_suffix(files.front().path, ".files0")) return load_sheets(files);
             const auto &file = files.front();
             choose_encoding({file.path, file.parent, file.version});
         });
@@ -2133,18 +2212,7 @@ private:
             return show_export(std::move(data));
         }
         command([this, data = std::move(data)](CalcDocument::Draft &) mutable -> Action {
-            auto error = CalcDocument::preview_text(data, [](const auto &text, auto &result) -> std::string {
-                Expression parser(text);
-                double value;
-                if (!parser.evaluate(value)) return parser.error();
-                result = format_result(value);
-                return {};
-            }, [](const std::string &text) -> std::string {
-                const char *end = nullptr;
-                double value;
-                if (!decimal(text.c_str(), end, value) || *end) return {};
-                return format_result(value);
-            });
+            auto error = Worksheet::preview_file(data);
             if (!error.empty()) return [this, error] { dialog_->present("Cannot preview", error, "OK", {}); };
             return [this, data = std::move(data)]() mutable { show_transfer(std::move(data)); };
         }, true);
@@ -2156,7 +2224,10 @@ private:
         std::vector<CalcDocument::Target> sources;
         bool restoring = version_index_.has_value();
         if (restoring) sources.push_back(sheet_.target);
-        else if (batch_) sources = batch_->preview->sources;
+        else if (batch_) {
+            sources = batch_->preview->sources;
+            if (sheet_.target.version) sources.push_back(sheet_.target);
+        }
         else if (!review_->clipboard) sources.push_back(review_->transfer->source);
         command([this, sources = std::move(sources), next = sheet_, rows = std::move(rows), replace, restoring]
                 (CalcDocument::Draft &draft) mutable -> Action {
@@ -2174,7 +2245,7 @@ private:
                 }
                 if (status == BindingResult::Stale || status == BindingResult::Failed)
                     return dialog_->present(restoring ? "Restore cancelled" : "Import cancelled", status == BindingResult::Stale ?
-                        "Source changed. Select the files again." : "Cannot store the recovery draft. Retry.", "OK", {});
+                        "Source or worksheet changed. Check the files and retry." : "Cannot store the recovery draft. Retry.", "OK", {});
                 end_review();
                 sheet_ = std::move(next);
                 ++generation_;
@@ -2460,6 +2531,7 @@ private:
     void review_action(int index) {
         if (busy()) return;
         if (index == 3) {
+            if (batch_ && batch_->choosing_encoding) return sheet_action(index);
             if (deleted_preview_) {
                 end_review();
                 return drafts(false);
