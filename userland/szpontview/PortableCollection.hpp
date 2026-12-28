@@ -21,7 +21,7 @@ class PortableCollection {
     }
 
 public:
-    static constexpr const char *changed = "Base directory changed or unavailable; choose it again";
+    static constexpr char changed[] = "Base directory changed or unavailable; choose it again";
     PortableCollection() = default;
     PortableCollection(const PortableCollection &) = delete;
     PortableCollection &operator=(const PortableCollection &) = delete;

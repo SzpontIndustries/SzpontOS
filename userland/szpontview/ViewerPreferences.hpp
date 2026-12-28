@@ -19,8 +19,8 @@ struct ViewerPreferences {
     int seconds{5};
     bool loop{}, forward{true};
 
-    std::string describe() const {
-        return (fit ? std::string(tr("Fit")) : std::to_string(int(zoom * 100 + .5f)) + "%") +
+    Message describe() const {
+        return (fit ? tr("Fit") : std::to_string(int(zoom * 100 + .5f)) + "%") +
                " · " + std::to_string(seconds) + "s · " + (forward ? tr("Forward") : tr("Reverse")) +
                (loop ? tr(" · Loop on") : tr(" · Loop off"));
     }

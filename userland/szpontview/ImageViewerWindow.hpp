@@ -2,7 +2,7 @@
 
 #include <SzpontUI/SzpontUI.hpp>
 #include "PngExport.hpp"
-#include "ViewerLocale.hpp"
+#include "ViewerWidgets.hpp"
 #include "ViewerPreferences.hpp"
 #include <array>
 #include <atomic>
@@ -20,7 +20,7 @@ namespace SzpontView {
 struct CollectionInput;
 class PortableCollection;
 
-class ImageViewerWindow : public SzpontUI::Window {
+class ImageViewerWindow : public ViewerWindow {
 public:
     ImageViewerWindow(int width = 920, int height = 620);
     ~ImageViewerWindow() override;
@@ -45,6 +45,7 @@ public:
     void rotate_90();
 
 protected:
+    void language_changed() override;
     void on_resize(SzpontUI::ResizeEvent &event) override;
     void on_mouse_wheel(SzpontUI::MouseEvent &event) override;
     void on_paint(SzpontUI::Painter &painter) override;
@@ -103,7 +104,7 @@ private:
     void choose_list_import();
     size_t collect_originals(Files &files);
     struct FileCopy;
-    bool publish_file_copy(const FileCopy &copy, const std::string &message);
+    bool publish_file_copy(const FileCopy &copy, const Message &message);
     void choose_file_copy();
     void choose_list_export(Base base);
     void write_list(const std::shared_ptr<ListExport> &job);
@@ -190,7 +191,7 @@ private:
         void inspect(const std::atomic<uint64_t> &generation);
         bool probe(size_t index, const std::string &path, const file_version_t *folder = nullptr);
         int locate_folder(const SzpontUI::FilePicker::OpenFile &choice);
-        std::string report() const;
+        Message report() const;
     };
     struct ProfileVersion {
         std::string bytes;
@@ -233,13 +234,13 @@ private:
         std::shared_ptr<Session> session = std::make_shared<Session>();
         std::shared_ptr<const ProfileVersion> base;
         std::shared_ptr<ProfileVersion> candidate = std::make_shared<ProfileVersion>();
-        std::string message;
+        Message message;
         int run();
     };
     std::shared_ptr<const ProfileVersion> profile_base_;
     std::shared_ptr<ProfileTask> pending_profile_;
     uint64_t profile_generation_{};
-    std::string profile_error_;
+    Message profile_error_;
     void submit_profile(const std::shared_ptr<ProfileTask> &task);
     void finish_profile(const std::shared_ptr<ProfileTask> &task, int error);
     void resolve_profile(bool closing);
@@ -262,7 +263,7 @@ private:
     std::shared_ptr<Project> project_;
     void cancel_project();
     void choose_project(ProjectMode mode);
-    void review_project(const std::shared_ptr<Project> &job, const std::string &hint = {});
+    void review_project(const std::shared_ptr<Project> &job, const Message &hint = {});
     void export_project(const NamedList &row);
     void run_project(const std::shared_ptr<Project> &job);
     struct MergePlan;
@@ -337,7 +338,7 @@ private:
         static constexpr size_t record_size = 4 + 4 + 8 + Frame::encoded_size + 4;
         bool record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot);
         Frame resolve(PngSize source) const;
-        std::string description() const;
+        Message description() const;
         template<class Codec> bool transfer(Codec &io) {
             return io.scalar(reference.width) && io.scalar(reference.height) &&
                    frame.transfer(io) && frame.valid(reference);
@@ -363,7 +364,7 @@ private:
         size_t skipped{};
         std::shared_ptr<Session> inspection;
         std::shared_ptr<Import> importing;
-        std::string report;
+        Message report;
         Snapshot expected;
         file_version_t source_parent{};
         std::shared_ptr<Recovery> recovery;
@@ -439,7 +440,7 @@ private:
         bool observe(Artifact *actual) const;
         int commit(int source, int destination = none);
         int settle();
-        int scan(std::string &label);
+        int scan(Message &label);
         ~Recovery();
         bool acquire(unsigned slot, bool create, bool collection = false, bool conflict = false);
         int store(const std::string &metadata, uint64_t generation, const unsigned char *pixels = nullptr,
@@ -484,7 +485,7 @@ private:
     void checkpoint(bool remove = false);
     void checkpoint_collection(bool retire = false);
     void review_draft(const std::shared_ptr<Session> &session, size_t first = 0);
-    std::string recovery_error_;
+    Message recovery_error_;
     struct Worker;
     struct Export;
     struct Transfer;
@@ -496,7 +497,7 @@ private:
     void send_transfer(std::shared_ptr<Transfer> request, std::string app = {});
     void pin_sources(std::shared_ptr<Files> files, uint64_t ticket, SzpontUI::Window &window,
                      std::function<void(int)> ready);
-    std::shared_ptr<SzpontUI::Button> recovery_button_;
+    std::shared_ptr<ViewButton> recovery_button_;
     bool checking_png_{};
     unsigned png_count_{};
     void scan_png();
@@ -571,14 +572,14 @@ private:
 
     enum class Playback { Stopped, Playing, Paused } playback_{Playback::Stopped};
     SzpontUI::TimerId slide_timer_{};
-    std::shared_ptr<SzpontUI::Button> play_button_, delay_button_, loop_button_;
-    std::shared_ptr<SzpontUI::Button> direction_button_, defaults_button_;
+    std::shared_ptr<ViewButton> play_button_, delay_button_, loop_button_;
+    std::shared_ptr<ViewButton> direction_button_, defaults_button_;
     ViewerProfile defaults_;
     SzpontUI::TimerId defaults_timer_{};
     bool local_delay_{}, local_loop_{}, local_direction_{};
     bool defaults_deferred_{}, defaults_review_{}, defaults_retry_{};
     std::optional<DefaultsPending> pending_defaults_;
-    std::string defaults_error_;
+    Message defaults_error_;
     bool defaults_busy_{}, defer_defaults_close_{}, playback_forward_{true};
     void read_defaults();
     void observe_defaults(bool opening = false);
@@ -593,7 +594,7 @@ private:
     int slide_seconds_{5};
     size_t slide_errors_{};
     bool loop_slides_{}, slide_forward_{true}, awaiting_paint_{}, slide_manual_{};
-    std::string skipped_slides_;
+    Message skipped_slides_;
     bool slides_blocked() const;
     void cancel_slide_timer();
     void stop_slides();
@@ -623,7 +624,7 @@ private:
     SzpontUI::Rect toolbar_rect_;
     SzpontUI::Rect canvas_rect_;
 
-    std::vector<std::shared_ptr<SzpontUI::Button>> controls_;
+    std::vector<std::shared_ptr<ViewButton>> controls_;
     std::shared_ptr<SzpontUI::FilePicker> picker_;
     std::shared_ptr<SzpontUI::Window> resize_options_;
     bool previewing_{};
@@ -631,11 +632,11 @@ private:
     void cancel_transform();
     void choose_resize();
     void update_title();
-    std::shared_ptr<SzpontUI::DialogPanel> confirm_;
-    std::string notice_;
-    std::string status_;
+    std::shared_ptr<ViewDialog> confirm_;
+    Message notice_;
+    Message status_;
     void choose_export(std::function<void()> proceed = {}, std::shared_ptr<Transfer> transfer = {});
-    void export_failed(Export &job, const std::string &reason);
+    void export_failed(Export &job, const Message &reason);
     void review_export_space(const std::shared_ptr<Export> &job);
     void pick_prepared_png(const std::shared_ptr<Export> &job,
                            std::function<void(const SzpontUI::FilePicker::SaveTarget &)> accept);
@@ -667,7 +668,8 @@ private:
     void drop_watch();
     void drain_events();
     void synchronize(bool notified);
-    bool fail(const std::string &path, const std::string &reason);
+    bool fail(const Message &context, const Message &reason);
+    bool fail(const std::string &path, const Message &reason) { return fail(Message(filename_only(path)), reason); }
     bool request_render();
     void receive_render();
     void stop_worker();

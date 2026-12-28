@@ -18,7 +18,8 @@ namespace SzpontView {
 struct CollectionInput {
     static constexpr size_t max_records = 4096, max_path = 4095, max_bytes = 512 * 1024;
     struct Record {
-        std::string path, error;
+        std::string path;
+        Message error;
         // Expanded rows retain the manifest slot, even for repeated folders.
         size_t source{};
         bool folder{}, retry{};
@@ -60,13 +61,13 @@ struct CollectionInput {
         std::string path;
         size_t bytes = 0;
         bool overflow = false;
-        auto reject = [&](std::string reason) {
+        auto reject = [&](Message reason) {
             records.push_back({std::move(path), std::move(reason)});
         };
         for (;;) {
             ssize_t n = ::read(fd, block, sizeof block);
             if (n < 0 && errno == EINTR) continue;
-            if (n < 0) return reject(std::string(tr("List read failed: ")) + viewer_error(errno));
+            if (n < 0) return reject(tr("List read failed: ") + viewer_error(errno));
             if (!n) {
                 if (!path.empty()) reject(tr("Incomplete record: missing final NUL"));
                 else if (records.empty()) reject(tr("Empty image list"));

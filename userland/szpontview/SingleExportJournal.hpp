@@ -58,7 +58,7 @@ struct SingleExportJournal {
             named.filesystem == expected.filesystem && named.inode == expected.inode &&
             named.generation == expected.generation && named.changes == expected.changes ? Match::Verified : Match::Changed;
     }
-    static const char *describe(Match match) {
+    static Message describe(Match match) {
         switch (match) {
         case Match::Verified: return tr("Verified");
         case Match::Missing: return tr("Missing");

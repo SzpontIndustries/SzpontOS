@@ -39,17 +39,17 @@ class ExportCapacity {
         bool insufficient(uint64_t need, unsigned files) const {
             return known && ((fs.f_flag & ST_RDONLY) || (fs.f_files && files > fs.f_favail) || low(need));
         }
-        std::string shortage(uint64_t need, unsigned files) const {
+        Message shortage(uint64_t need, unsigned files) const {
             if (!known) return tr("unknown");
             if (fs.f_flag & ST_RDONLY) return tr("read-only");
             if (fs.f_files && files > fs.f_favail) return tr("low inodes");
             if (low(need)) return tr("short ") + std::to_string(need - fs.f_bavail) + tr(" blk");
             return unit && fs.f_blocks ? "OK" : tr("unknown");
         }
-        std::string describe(bool compact = false) const {
+        Message describe(bool compact = false) const {
             if (!known) return tr("capacity unknown");
             bool storage = unit && fs.f_blocks;
-            std::string result;
+            Message result;
             if (fs.f_flag & ST_RDONLY) result = tr("Read-only · ");
             else if (fs.f_files && nodes > fs.f_favail) result = tr("Low inodes · ");
             else if (storage && blocks > fs.f_bavail) result = tr("May not fit · ");
@@ -63,7 +63,7 @@ class ExportCapacity {
     bool shared;
 public:
     struct Single {
-        std::string preview;
+        Message preview;
         bool blocked{};
     };
     Single single(uint64_t bytes, uint64_t previous, size_t record) const {
@@ -120,17 +120,17 @@ public:
         return output.insufficient(output.blocks, output.nodes) ||
                (!shared && profile.nodes && profile.insufficient(profile.blocks, profile.nodes));
     }
-    std::string summary(bool originals = false) const {
+    Message summary(bool originals = false) const {
         return std::to_string(files) + (originals ? tr(" copies · est./free: ") : tr(" new PNG · est./free: ")) + output.describe() +
                (unknown ? tr(" · partial") : "");
     }
-    std::string log(bool originals = false) const {
+    Message log(bool originals = false) const {
         if (shared && originals) return tr("Journal included · replacements need space for both files");
         return shared ? tr("Journal included · PNG upper bound, actual size may be smaller") :
                         tr("Journal est./free: ") + profile.describe();
     }
-    std::string destination() const { return output.describe(true); }
-    std::string sheet_preview() const {
+    Message destination() const { return output.describe(true); }
+    Message sheet_preview() const {
         return destination() + "\n" + (shared ? tr("1 PNG + log · upper estimate / free") :
             tr("Log: ") + profile.describe(true));
     }

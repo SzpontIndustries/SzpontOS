@@ -39,6 +39,19 @@ std::string slot_name(int slot) {
     return profile_name() + "-collection-" + std::to_string(slot);
 }
 
+Message publication_error(ProfileSave result, const std::string &diagnostic) {
+    auto reason = result == ProfileSave::PublishedUnsynced ? tr("Published; sync unconfirmed") :
+                  result == ProfileSave::Conflict ? tr("Collection changed") :
+                  result == ProfileSave::Indeterminate ? tr("Collection publication unconfirmed") :
+                  tr("Cannot save collection data");
+    // ProfileIO only exposes the retained staging path in its diagnostic.
+    constexpr std::string_view marker = " Check staging file: ";
+    auto pos = diagnostic.find(marker);
+    if (pos != std::string::npos)
+        reason += " · " + tr("Check staged file") + ": " + diagnostic.substr(pos + marker.size());
+    return reason;
+}
+
 bool valid_name(const std::string &name) {
     return !name.empty() && name.size() <= name_limit && name.front() != ' ' && name.back() != ' ' &&
            std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; });
@@ -431,14 +444,16 @@ struct ImageViewerWindow::CollectionJournal {
         else if (getentropy(&item.row.deletion, sizeof item.row.deletion)) return EIO;
         if (item.row.deleted_at <= 0 || !item.row.deletion) return EIO;
         auto data = item.encode(history);
+        std::string diagnostic;
         auto result = file.publish([&](FILE *out) {
             return fwrite(data.data(), 1, data.size(), out) == data.size();
-        }, {}, task.message, [&](int fd, const std::string &) {
+        }, {}, diagnostic, [&](int fd, const std::string &) {
             Archive check;
             if (!check.read(fd, free, history) || check.encode(history) != data) return false;
             trash = check.row;
             return true;
         });
+        if (result != ProfileSave::Saved) task.message = publication_error(result, diagnostic);
         return result == ProfileSave::Saved ? 0 : EIO;
     }
 
@@ -669,13 +684,16 @@ struct ImageViewerWindow::CollectionJournal {
         if (!valid(candidate.bytes)) return EINVAL;
         if (szpont_lversion(root.c_str(), &parent) || !parent.filesystem) return EIO;
         auto store = [&](File &file, const std::string &bytes, file_version_t &token) {
-            return file.publish([&](FILE *out) {
+            std::string diagnostic;
+            auto result = file.publish([&](FILE *out) {
                 return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
-            }, {}, task.message, [&](int fd, const std::string &) {
+            }, {}, diagnostic, [&](int fd, const std::string &) {
                 std::string check;
                 return private_file(fd) && !fversion(fd, &token) && token.filesystem &&
                        load_bytes(fd, check, true) && check == bytes;
             });
+            if (result != ProfileSave::Saved) task.message = publication_error(result, diagnostic);
+            return result;
         };
         {
             File pending(stage);
@@ -1015,7 +1033,7 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
             if (task->action == Action::Sync) fail(name, tr("Published; reopen Collections to finish sync"));
             else if (task->action == Action::Verify) fail(name, tr("Publication uncertain; reopen Collections to verify"));
             else {
-                const std::string reason = !task->message.empty() ? task->message :
+                const Message reason = !task->message.empty() ? task->message :
                     error == EEXIST ? tr("Source or destination changed; reopen Trash") : viewer_error(error);
                 fail(name, tr("Not published · ") + reason);
             }
@@ -1073,7 +1091,7 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
             if (!closing_ && !refresh_blocked()) resolve_profile(false);
         } else if (task->action == Action::Sync) profile_error_ = tr("List published; Resume to retry folder sync");
         else if (task->action == Action::Verify) profile_error_ = tr("Publication uncertain; Resume to verify");
-        else profile_error_ = (task->message.empty() ? std::string(viewer_error(error)) : task->message) + tr(" · Resume to retry");
+        else profile_error_ = (task->message.empty() ? viewer_error(error) : task->message) + tr(" · Resume to retry");
         return;
     }
     if (!named) profile_base_ = task->candidate;
@@ -1137,11 +1155,11 @@ void ImageViewerWindow::resolve_profile(bool closing) {
     }
     const auto action = pending_profile_->action;
     const bool sync = action == Action::Sync, verify = action == Action::Verify;
-    const char *title = sync ? tr("List published; folder sync pending") :
+    Message title = sync ? tr("List published; folder sync pending") :
                         verify ? tr("List publication uncertain") : tr("List not published");
-    const char *retry = sync ? tr("Sync folder") : verify ? tr("Verify") :
+    Message retry = sync ? tr("Sync folder") : verify ? tr("Verify") :
                         pending_profile_->clear ? tr("Retry clear") : tr("Retry save");
-    std::string detail = profile_error_;
+    Message detail = profile_error_;
     if (!sync && !verify && !pending_profile_->clear &&
         (!session_current(pending_profile_->ticket) || pending_profile_->revision != worker_revision()))
         detail += tr("\nRetry saves the earlier list, view and edits.");
@@ -1179,42 +1197,41 @@ void ImageViewerWindow::discard_profile(bool closing) {
     update();
 }
 
-struct ImageViewerWindow::ConflictWindow : Window {
+struct ImageViewerWindow::ConflictWindow : ViewerWindow {
     ImageViewerWindow &viewer;
     std::shared_ptr<ProfileTask> pending, probe;
     std::shared_ptr<const ProfileTask> local;
     std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
-    std::shared_ptr<Label> hint = std::make_shared<Label>("");
+    std::shared_ptr<ViewLabel> hint = std::make_shared<ViewLabel>("");
 
     ConflictWindow(ImageViewerWindow &owner, std::shared_ptr<ProfileTask> read)
-        : Window({ui_px(700), ui_px(456)}, tr("Review collection conflict")), viewer(owner),
+        : ViewerWindow(700, 456, tr("Review collection conflict")), viewer(owner),
           pending(owner.pending_profile_), probe(std::move(read)),
           local(pending->original ? pending->original : pending) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> w, int x, int y, int width, int height = 32) {
-            add_child(w);
-            w->set_bounds({ui_px(x), ui_px(y), ui_px(width), ui_px(height)});
+            place_control(w, x, y, width, height);
         };
-        auto button = [&](const char *text, int x, int y, int width, auto run) {
-            auto b = std::make_shared<Button>(text);
+        auto button = [&](Message text, int x, int y, int width, auto run) {
+            auto b = std::make_shared<ViewButton>(text);
             b->on_click.connect(run);
             place(b, x, y, width);
         };
         auto &review = *probe->review;
         const auto &disk = review.disk;
-        auto title = review.legacy ? std::string(tr("Resume list")) : review.name;
+        auto title = review.legacy ? tr("Resume list") : review.name;
         bool stale = local->restored && (review.legacy ? !exact(local->base->token, review.legacy->token) :
                      review.slot >= 0 && !exact(local->session->named.version, review.versions.at(review.slot)));
-        const char *heading = pending->review ? tr("Library changed again · ") : stale ? tr("Original version changed · ") :
+        Message heading = pending->review ? tr("Library changed again · ") : stale ? tr("Original version changed · ") :
                               local->restored ? tr("Recovered save · ") : tr("Save conflict · ");
-        place(std::make_shared<Label>(heading + title), 12, 4, 676);
-        auto column = [&](int x, std::string title, const Session &session, const Files &files) {
-            place(std::make_shared<Label>(title), x, 40, 332);
+        place(std::make_shared<ViewLabel>(heading + title), 12, 4, 676);
+        auto column = [&](int x, Message title, const Session &session, const Files &files) {
+            place(std::make_shared<ViewLabel>(title), x, 40, 332);
             auto zoom = session.view.fit ? tr("Fit") : std::to_string(int(session.view.zoom * 100)) + "%";
-            place(std::make_shared<Label>(std::to_string(files.size()) + tr(" images · Start ") +
+            place(std::make_shared<ViewLabel>(std::to_string(files.size()) + tr(" images · Start ") +
                   std::to_string(session.active + 1) + " · " + zoom + (session.damaged_edits ? tr(" · Edit damage") : "")), x, 72, 332);
-            auto list = std::make_shared<ListBox>();
-            std::vector<ListEntry> entries;
+            auto list = std::make_shared<ViewList>();
+            std::vector<ViewEntry> entries;
             for (const auto &entry : files) {
                 auto label = std::to_string(entries.size() + 1) + (entry.edit ? tr(" · Edited · ") : " · ");
                 entries.push_back({label + viewer.filename_only(entry.path), entry.path, {}});
@@ -1225,10 +1242,10 @@ struct ImageViewerWindow::ConflictWindow : Window {
         };
         column(12, tr("Local · at save time"), *local->session, local->selection ? *local->selection : local->session->files);
         if (disk) {
-            const bool changed = !review.legacy && disk->named.name != title;
+            const bool changed = !review.legacy && disk->named.name != review.name;
             column(356, changed ? tr("Renamed or reused · ") + disk->named.name : tr("Disk · ") + title, *disk, disk->files);
-        } else place(std::make_shared<Label>(review.damaged ? tr("Disk · damaged slot") : tr("Disk · removed or cleared")), 356, 40, 332);
-        place(std::make_shared<Label>(tr("Copy name")), 12, 268, 108);
+        } else place(std::make_shared<ViewLabel>(review.damaged ? tr("Disk · damaged slot") : tr("Disk · removed or cleared")), 356, 40, 332);
+        place(std::make_shared<ViewLabel>(tr("Copy name")), 12, 268, 108);
         const std::string copy_base = review.legacy ? "Resume list" : review.name;
         name->set_text(copy_base.size() + 5 <= name_limit ? copy_base + " copy" : "");
         place(name, 124, 268, 564);
@@ -1303,7 +1320,7 @@ struct ImageViewerWindow::ConflictWindow : Window {
         };
         close();
         if (replace) viewer.confirm_->present(tr("Replace reviewed disk version?"),
-            (review->legacy ? std::string(tr("Resume list")) : review->disk->named.name) +
+            (review->legacy ? tr("Resume list") : review->disk->named.name) +
             tr("\nIts list, view and edits will be replaced by your snapshot."), tr("Replace"), apply);
         else apply();
     } catch (const std::bad_alloc &) { hint->set_text(tr("Not enough memory to save. Try again.")); }
@@ -1374,14 +1391,14 @@ void ImageViewerWindow::read_profile(bool resume, bool startup) try {
 #include "CollectionVersions.hpp"
 #include "CollectionTrashSelection.hpp"
 
-struct ImageViewerWindow::LibraryWindow : Window {
+struct ImageViewerWindow::LibraryWindow : ViewerWindow {
     // Row identity is the saved index, not the path (duplicates are legal).
     // Only the permutation is edited. Probing a copy keeps the approved file
     // and parent versions intact, even for a save after a replacement.
     struct Draft {
         ProfileTask read;
         std::vector<size_t> order;
-        std::vector<const char *> states;
+        std::vector<Message> states;
         size_t start{};
 
         int load() {
@@ -1420,26 +1437,25 @@ struct ImageViewerWindow::LibraryWindow : Window {
         }
     };
 
-    struct Organizer : Window {
+    struct Organizer : ViewerWindow {
         ImageViewerWindow &viewer;
         std::shared_ptr<Draft> draft;
-        std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
-        std::shared_ptr<Label> hint = std::make_shared<Label>("");
+        std::shared_ptr<ViewList> list = std::make_shared<ViewList>();
+        std::shared_ptr<ViewLabel> hint = std::make_shared<ViewLabel>("");
 
         Organizer(ImageViewerWindow &owner, std::shared_ptr<Draft> data)
-            : Window({ui_px(620), ui_px(460)}, tr("Organize · ") + data->read.session->named.name),
+            : ViewerWindow(620, 460, tr("Organize · ") + data->read.session->named.name),
               viewer(owner), draft(std::move(data)) {
             set_app_id("szpontview");
             auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int width, int height = 32) {
-                add_child(widget);
-                widget->set_bounds({ui_px(x), ui_px(y), ui_px(width), ui_px(height)});
+                place_control(widget, x, y, width, height);
             };
-            auto button = [&](const char *title, int x, int y, int width, auto action) {
-                auto control = std::make_shared<Button>(title);
+            auto button = [&](Message title, int x, int y, int width, auto action) {
+                auto control = std::make_shared<ViewButton>(title);
                 control->on_click.connect(action);
                 place(control, x, y, width);
             };
-            place(std::make_shared<Label>(tr("Ctrl/Shift: select images · Open selected does not save changes.")), 12, 4, 596);
+            place(std::make_shared<ViewLabel>(tr("Ctrl/Shift: select images · Open selected does not save changes.")), 12, 4, 596);
             place(list, 12, 40, 596, 284);
             place(hint, 12, 326, 596);
             list->set_multiple(true);
@@ -1466,7 +1482,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
         }
 
         void refresh(size_t focus) {
-            std::vector<ListEntry> entries;
+            std::vector<ViewEntry> entries;
             for (auto id : draft->order) {
                 const auto &path = draft->read.session->files[id].path;
                 auto title = std::to_string(entries.size() + 1) + (id == draft->start ? tr(" · Start · ") : " · ");
@@ -1525,21 +1541,20 @@ struct ImageViewerWindow::LibraryWindow : Window {
 
     ImageViewerWindow &viewer;
     std::vector<NamedList> rows;
-    std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
+    std::shared_ptr<ViewList> list = std::make_shared<ViewList>();
     std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
-    std::shared_ptr<Label> hint = std::make_shared<Label>("");
+    std::shared_ptr<ViewLabel> hint = std::make_shared<ViewLabel>("");
 
     LibraryWindow(ImageViewerWindow &owner, std::vector<NamedList> catalog, unsigned unreadable, bool trash)
-        : Window({ui_px(viewer_span(540)), ui_px(trash ? 398 : 488)}, trash ? tr("Collection trash") : tr("Image collections")),
+        : ViewerWindow(540, trash ? 398 : 488, trash ? tr("Collection trash") : tr("Image collections")),
           viewer(owner), rows(std::move(catalog)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int width, int height = 32) {
-            add_child(widget);
-            widget->set_bounds({ui_px(viewer_span(x)), ui_px(y), ui_px(viewer_span(width)), ui_px(height)});
+            place_control(widget, x, y, width, height);
         };
-        std::vector<ListEntry> entries;
+        std::vector<ViewEntry> entries;
         for (const auto &row : rows) {
-            std::string detail = row.count ? tr("Image ") + std::to_string(row.position + 1) + tr(" of ") +
+            Message detail = row.count ? tr("Image ") + std::to_string(row.position + 1) + tr(" of ") +
                 std::to_string(row.count) : tr("Invalid data · delete only");
             if (trash) {
                 time_t when = row.deleted_at;
@@ -1560,28 +1575,28 @@ struct ImageViewerWindow::LibraryWindow : Window {
             else choose(Library::Open);
         });
         place(list, 12, 12, 516, 220);
-        place(std::make_shared<Label>(tr("Name")), 12, 240, 72);
+        place(std::make_shared<ViewLabel>(tr("Name")), 12, 240, 72);
         place(name, 84, 240, 444);
         place(hint, 12, 275, 516);
-        auto switch_list = std::make_shared<Button>(trash ? tr("Collections") : tr("Trash…"));
+        auto switch_list = std::make_shared<ViewButton>(trash ? tr("Collections") : tr("Trash…"));
         switch_list->on_click.connect([this, trash] { close(); viewer.browse_collections(!trash); });
-        auto cancel = std::make_shared<Button>(tr("Close"));
+        auto cancel = std::make_shared<ViewButton>(tr("Close"));
         cancel->on_click.connect([this] { close(); });
         place(cancel, 420, 354, 108);
         if (trash) {
             hint->set_text(unreadable ? std::to_string(unreadable) + tr(" inaccessible trash entries") :
                 rows.empty() ? tr("Trash is empty.") : tr("Restore opens the list for repair. Edit Name for Restore as."));
-            auto restore = std::make_shared<Button>(tr("Restore"));
+            auto restore = std::make_shared<ViewButton>(tr("Restore"));
             restore->on_click.connect([this] { choose_trash(false, false); });
             place(restore, 12, 310, 126);
-            auto rename = std::make_shared<Button>(tr("Restore as…"));
+            auto rename = std::make_shared<ViewButton>(tr("Restore as…"));
             rename->on_click.connect([this] { choose_trash(true, false); });
             place(rename, 146, 310, 144);
-            auto purge = std::make_shared<Button>(tr("Delete permanently…"));
+            auto purge = std::make_shared<ViewButton>(tr("Delete permanently…"));
             purge->on_click.connect([this] { choose_trash(false, true); });
             place(purge, 298, 310, 230);
             place(switch_list, 12, 354, 150);
-            auto images = std::make_shared<Button>(tr("Recover images…"));
+            auto images = std::make_shared<ViewButton>(tr("Recover images…"));
             images->on_click.connect([this] {
                 int i = list->selected();
                 if (i < 0 || size_t(i) >= rows.size() || !rows[i].count)
@@ -1596,8 +1611,8 @@ struct ImageViewerWindow::LibraryWindow : Window {
         hint->set_text(unreadable ? std::to_string(unreadable) + tr(" inaccessible slots · reopen to refresh") :
             rows.empty() ? tr("No collections yet. Enter a name to save the current list.") :
             tr("Save new and Update store order, view and image edits."));
-        auto button = [&](const char *title, int x, int y, int w, Library op) {
-            auto control = std::make_shared<Button>(title);
+        auto button = [&](Message title, int x, int y, int w, Library op) {
+            auto control = std::make_shared<ViewButton>(title);
             control->on_click.connect([this, op] { choose(op); });
             place(control, x, y, w);
         };
@@ -1606,10 +1621,10 @@ struct ImageViewerWindow::LibraryWindow : Window {
         button(tr("Rename"), 216, 310, 94, Library::Rename);
         button(tr("Delete"), 318, 310, 94, Library::Remove);
         button(tr("Save new"), 420, 310, 108, Library::Create);
-        auto organize = std::make_shared<Button>(tr("Organize…"));
+        auto organize = std::make_shared<ViewButton>(tr("Organize…"));
         organize->on_click.connect([this] { choose(Library::Open, true); });
         place(organize, 12, 354, 132);
-        auto merge = std::make_shared<Button>(tr("Merge…"));
+        auto merge = std::make_shared<ViewButton>(tr("Merge…"));
         merge->on_click.connect([this] {
             int i = list->selected();
             if (!viewer.current_ || !viewer.current_->collection)
@@ -1620,7 +1635,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
             viewer.preview_merge(rows[i]);
         });
         place(merge, 152, 354, 112);
-        auto undo = std::make_shared<Button>(tr("Undo merge"));
+        auto undo = std::make_shared<ViewButton>(tr("Undo merge"));
         undo->set_enabled(viewer.can_undo_merge());
         undo->on_click.connect([this] {
             if (!viewer.can_undo_merge()) return;
@@ -1628,7 +1643,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
             viewer.apply_layout(viewer.merge_undo_);
         });
         place(undo, 272, 354, 140);
-        auto paste = std::make_shared<Button>(tr("Paste files…"));
+        auto paste = std::make_shared<ViewButton>(tr("Paste files…"));
         paste->on_click.connect([this] {
             if (!viewer.current_ || !viewer.current_->collection)
                 return hint->set_text(tr("Open a collection first to append clipboard files."));
@@ -1636,13 +1651,13 @@ struct ImageViewerWindow::LibraryWindow : Window {
             viewer.paste_files();
         });
         place(paste, 12, 398, 122);
-        auto resume = std::make_shared<Button>(tr("Resume history"));
+        auto resume = std::make_shared<ViewButton>(tr("Resume history"));
         resume->on_click.connect([this] {
             close();
             Versions::show_for(viewer, NamedList{-1, "Resume list"});
         });
         place(resume, 140, 398, 142);
-        auto versions = std::make_shared<Button>(tr("Versions…"));
+        auto versions = std::make_shared<ViewButton>(tr("Versions…"));
         versions->on_click.connect([this] {
             int i = list->selected();
             if (i < 0 || size_t(i) >= rows.size() || !rows[i].count)
@@ -1652,7 +1667,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
         });
         place(versions, 288, 398, 126);
         place(switch_list, 420, 398, 108);
-        auto pack = std::make_shared<Button>(tr("Export project…"));
+        auto pack = std::make_shared<ViewButton>(tr("Export project…"));
         pack->on_click.connect([this] {
             int i = list->selected();
             if (i < 0 || size_t(i) >= rows.size() || !rows[i].count)
@@ -1663,7 +1678,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
         place(pack, 12, 442, 144);
         int x = 164;
         for (auto mode : {ProjectMode::Open, ProjectMode::Import, ProjectMode::Recover}) {
-            auto control = std::make_shared<Button>(mode == ProjectMode::Open ? tr("Open project…") :
+            auto control = std::make_shared<ViewButton>(mode == ProjectMode::Open ? tr("Open project…") :
                 mode == ProjectMode::Import ? tr("Import…") : tr("Recover…"));
             control->on_click.connect([this, mode] { close(); viewer.choose_project(mode); });
             int width = mode == ProjectMode::Open ? 136 : 106;
@@ -1673,7 +1688,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
         set_focused_widget(name.get());
     }
 
-    static std::string label(const NamedList &row) {
+    static Message label(const NamedList &row) {
         return row.name.empty() ? tr("Damaged collection #") + std::to_string(row.slot + 1) : row.name;
     }
 
@@ -1861,8 +1876,8 @@ void ImageViewerWindow::resume_collection(bool startup) {
     read_profile(true, startup);
 }
 
-std::string ImageViewerWindow::Session::report() const {
-    std::string result = named.name;
+Message ImageViewerWindow::Session::report() const {
+    Message result = named.name;
     if (damaged_edits) {
         if (!result.empty()) result += " · ";
         result += tr("Damaged image edits ignored");
@@ -2144,7 +2159,7 @@ struct ImageViewerWindow::Project {
         size_t first, references;
         off_t size;
         uint32_t digest;
-        std::string issue;
+        Message issue;
         Entry verified;
     };
     std::vector<Original> originals;
@@ -2156,7 +2171,8 @@ struct ImageViewerWindow::Project {
     uint64_t ticket{};
     std::atomic<ListExport::Phase> phase{ListExport::Reviewing};
     std::shared_ptr<Session> session = std::make_shared<Session>();
-    std::string message, manifest_path;
+    Message message;
+    std::string manifest_path;
     file_version_t manifest_version{};
 
     // Only remove files we created, using their last descriptor versions.
@@ -2340,7 +2356,7 @@ struct ImageViewerWindow::Project {
         uint64_t total{};
     };
     std::shared_ptr<const Plan> plan;
-    std::string capacity;
+    Message capacity;
     bool confirmed{};
 
     int recover() {
@@ -2546,7 +2562,7 @@ void ImageViewerWindow::export_project(const NamedList &row) {
 void ImageViewerWindow::choose_project(ProjectMode mode) {
     stop_slides();
     if (!worker_available() || profile_busy_ || refresh_blocked()) return;
-    picker_ = std::make_shared<FilePicker>(mode == ProjectMode::Import ? tr("Import project folder into Collections") :
+    picker_ = std::make_shared<ViewPicker>(mode == ProjectMode::Import ? tr("Import project folder into Collections") :
                                            mode == ProjectMode::Recover ? tr("Recover project folder") : tr("Open project folder"),
                                            false, directory_, this);
     picker_->choose_directory().connect([this, mode](const std::string &path, file_version_t token) {
@@ -2568,9 +2584,9 @@ void ImageViewerWindow::open_project(const std::string &directory, ProjectMode m
     run_project(job);
 }
 
-void ImageViewerWindow::review_project(const std::shared_ptr<Project> &job, const std::string &hint) try {
-    struct Preview : Window {
-        explicit Preview(const std::string &name) : Window({ui_px(680), ui_px(448)}, tr("Recover project · ") + name) {
+void ImageViewerWindow::review_project(const std::shared_ptr<Project> &job, const Message &hint) try {
+    struct Preview : ViewerWindow {
+        explicit Preview(const std::string &name) : ViewerWindow(680, 448, tr("Recover project · ") + name) {
             set_app_id("szpontview");
         }
         void on_key_down(KeyEvent &event) override {
@@ -2579,16 +2595,15 @@ void ImageViewerWindow::review_project(const std::shared_ptr<Project> &job, cons
     };
     auto window = std::make_shared<Preview>(job->session->named.name);
     auto place = [&](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
-        window->add_child(widget);
-        widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
+        window->place_control(widget, x, y, w, h);
     };
-    auto list = std::make_shared<ListBox>();
-    std::vector<ListEntry> rows;
+    auto list = std::make_shared<ViewList>();
+    std::vector<ViewEntry> rows;
     size_t available = 0;
     const auto &files = job->session->files;
     for (size_t i = 0; i < files.size(); ++i) {
         const auto &original = job->originals[job->original_for[i]];
-        std::string detail = original.issue;
+        Message detail = original.issue;
         if (detail.empty()) {
             ++available;
             detail = original.verified.base == job->base ? tr("Available") : tr("Replacement");
@@ -2598,17 +2613,17 @@ void ImageViewerWindow::review_project(const std::shared_ptr<Project> &job, cons
         if (files[i].edit) detail += tr(" · Edited");
         rows.push_back({std::to_string(i + 1) + ". " + job->base->relative(files[i].path), detail, {}});
     }
-    place(std::make_shared<Label>(std::to_string(available) + tr(" of ") + std::to_string(files.size()) +
+    place(std::make_shared<ViewLabel>(std::to_string(available) + tr(" of ") + std::to_string(files.size()) +
         tr(" positions ready · ") + std::to_string(job->originals.size()) + tr(" originals · Unavailable positions will be skipped")),
         12, 8, 656);
     list->set_entries(std::move(rows));
     list->set_selected(int(job->selected));
     place(list, 12, 44, 656, 310);
-    auto status = std::make_shared<Label>(hint.empty() ? tr("Select a failed position to locate an exact copy for all its uses.") : hint);
+    auto status = std::make_shared<ViewLabel>(hint.empty() ? tr("Select a failed position to locate an exact copy for all its uses.") : hint);
     place(status, 12, 360, 656);
-    auto locate = std::make_shared<Button>(tr("Locate replacement…"));
-    auto save = std::make_shared<Button>(tr("Save available as new project…"));
-    auto cancel = std::make_shared<Button>(tr("Cancel"));
+    auto locate = std::make_shared<ViewButton>(tr("Locate replacement…"));
+    auto save = std::make_shared<ViewButton>(tr("Save available as new project…"));
+    auto cancel = std::make_shared<ViewButton>(tr("Cancel"));
     place(locate, 12, 402, 208);
     place(save, 228, 402, 304);
     place(cancel, 540, 402, 128);
@@ -2620,7 +2635,7 @@ void ImageViewerWindow::review_project(const std::shared_ptr<Project> &job, cons
         if (i < 0 || size_t(i) >= job->original_for.size() || job->originals[job->original_for[i]].issue.empty())
             return status->set_text(tr("Select an unavailable position first."));
         job->selected = i;
-        picker_ = std::make_shared<FilePicker>(tr("Choose matching original"), false, job->base->root(), this);
+        picker_ = std::make_shared<ViewPicker>(tr("Choose matching original"), false, job->base->root(), this);
         picker_->set_multiple(true);
         picker_->on_paths.connect([this, weak, job, status, index = job->original_for[i]](const Collection &choices) {
             auto ui = weak.lock();
@@ -2673,7 +2688,7 @@ void ImageViewerWindow::run_project(const std::shared_ptr<Project> &job) try {
             (!error || SingleExportJournal::storage_error(error, 0) || error == ENAMETOOLONG || error == EEXIST)) {
             auto choose = [this, job] {
                 auto label = job->review ? tr("Recover into a new folder") : tr("Export saved project · New folder name");
-                picker_ = std::make_shared<FilePicker>(label, true, job->review ? "Recovered.svproject" : "Photos.svproject", this);
+                picker_ = std::make_shared<ViewPicker>(label, true, job->review ? "Recovered.svproject" : "Photos.svproject", this);
                 picker_->set_save_requirements({job->plan->total});
                 picker_->on_save().connect([this, job, picker = picker_.get()](const FilePicker::SaveTarget &target) {
                     picker->on_save().clear();
@@ -3189,7 +3204,7 @@ int ImageViewerWindow::Recovery::store(const std::string &metadata, uint64_t gen
     return r.settle();
 }
 
-int ImageViewerWindow::Recovery::scan(std::string &label) {
+int ImageViewerWindow::Recovery::scan(Message &label) {
     int best = none;
     bool ambiguous = false, damaged = false;
     for (int i = 0; i < none; ++i) {
@@ -3547,7 +3562,7 @@ void ImageViewerWindow::inspect_recovery(const std::shared_ptr<RecoverySearch> &
         profile_error_ = tr("Recovered collection conflict · Resume to review");
         return review_profile(false);
     }
-    auto label = std::make_shared<std::string>();
+    auto label = std::make_shared<Message>();
     dispatch([search, label] {
         if (search->collection) return search->record->scan_collection(*search->collection);
         return search->record->scan(*label);
@@ -3585,7 +3600,7 @@ void ImageViewerWindow::inspect_recovery(const std::shared_ptr<RecoverySearch> &
             }
             confirm_->present(tr("Unsaved image · ") + std::to_string(search->slot % slots + 1),
                 *label + tr("\nSkip keeps the snapshot for later."), tr("Recover"), [this, record = search->record] {
-                    start_open(tr("Recovered image"), {}, 0, OpenMode::Recover, 0, 0, {}, nullptr, false, {}, record);
+                    start_open("Recovered image", {}, 0, OpenMode::Recover, 0, 0, {}, nullptr, false, {}, record);
                 }, tr("Skip"), next);
         });
     profile_busy_ = true;

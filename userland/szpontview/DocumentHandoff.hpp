@@ -94,7 +94,7 @@ public:
 // Keep process outcomes distinct from local preparation errors (errno).
 enum Outcome { Rejected = -1, Partial = -2, Stale = -3, NoApp = -4, Unknown = -5, DiscoveryFailed = -6 };
 
-inline const char *diagnosis(int error) {
+inline Message diagnosis(int error) {
     switch (error) {
     case ECANCELED: return tr("Document changed; launch cancelled");
     case E2BIG: return tr("Cannot prepare selection: path list exceeds xdg-open limits");

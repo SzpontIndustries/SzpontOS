@@ -3,37 +3,36 @@
 // Included by Collection.cpp. Decisions are per slot: two edits of the same
 // image can have different histories. Leave the saved snapshot intact until
 // every approved replacement has survived a decode and a final audit.
-struct ImageViewerWindow::Reconciliation final : Window {
+struct ImageViewerWindow::Reconciliation final : ViewerWindow {
     enum Decision { Undecided, Skip, Keep, Use, Reset, Invalid };
     struct Row {
         size_t index;
         Entry candidate;
         Decision decision{Undecided}; // Defaults to Skip, but still eligible for folder matching.
         PngSize size{};
-        std::string error{};
+        Message error{};
     };
     ImageViewerWindow &viewer;
     std::shared_ptr<Session> session;
     std::vector<Row> rows;
-    std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
-    std::shared_ptr<Label> hint = std::make_shared<Label>("");
+    std::shared_ptr<ViewList> list = std::make_shared<ViewList>();
+    std::shared_ptr<ViewLabel> hint = std::make_shared<ViewLabel>("");
 
     Reconciliation(ImageViewerWindow &owner, std::shared_ptr<Session> data)
-        : Window({ui_px(752), ui_px(488)}, tr("Review originals")), viewer(owner), session(std::move(data)) {
+        : ViewerWindow(752, 488, tr("Review originals")), viewer(owner), session(std::move(data)) {
         set_app_id("szpontview");
         for (auto &match : session->changes) rows.push_back({match.index, std::move(match.candidate)});
         for (auto i : session->missing) rows.push_back({i, {}});
         std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) { return a.index < b.index; });
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
-            add_child(widget);
-            widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
+            place_control(widget, x, y, w, h);
         };
-        auto button = [&](const char *title, int x, int y, int w, auto action) {
-            auto b = std::make_shared<Button>(title);
+        auto button = [&](Message title, int x, int y, int w, auto action) {
+            auto b = std::make_shared<ViewButton>(title);
             b->on_click.connect(action);
             place(b, x, y, w);
         };
-        place(std::make_shared<Label>(tr("Keep retains the old link in the list. Skip hides it for this opening only.")), 12, 4, 728);
+        place(std::make_shared<ViewLabel>(tr("Keep retains the old link in the list. Skip hides it for this opening only.")), 12, 4, 728);
         place(list, 12, 40, 728, 278);
         place(hint, 12, 324, 728);
         button(tr("Keep link"), 12, 364, 140, [this] { choose(Keep); });
@@ -44,7 +43,7 @@ struct ImageViewerWindow::Reconciliation final : Window {
         button(tr("Use without edits"), 12, 436, 194, [this] { choose(Reset); });
         button(tr("Apply"), 448, 436, 140, [this] { apply(); });
         button(tr("Cancel"), 596, 436, 144, [this] { close(); });
-        place(std::make_shared<Label>(tr("Use version checks all saved edits. Locate selects a replacement for the same checks.")), 12, 400, 728);
+        place(std::make_shared<ViewLabel>(tr("Use version checks all saved edits. Locate selects a replacement for the same checks.")), 12, 400, 728);
         refresh(0);
         set_focused_widget(list.get());
     }
@@ -62,12 +61,12 @@ struct ImageViewerWindow::Reconciliation final : Window {
     }
 
     void refresh(int focus) {
-        std::vector<ListEntry> entries;
+        std::vector<ViewEntry> entries;
         size_t approved = 0;
         for (const auto &row : rows) {
             const auto &old = session->files[row.index];
             approved += row.decision == Use || row.decision == Reset;
-            std::string title = "#" + std::to_string(row.index + 1) + " · ";
+            Message title = "#" + std::to_string(row.index + 1) + " · ";
             title += row.decision == Invalid ? row.error : row.decision == Keep ? tr("Keep link") :
                      row.decision == Undecided ? tr("Skip") : row.decision == Skip ? tr("Skipped") :
                      row.decision == Reset ? tr("Use without edits") : tr("Use version");
@@ -103,7 +102,7 @@ struct ImageViewerWindow::Reconciliation final : Window {
         int i = list->selected();
         if (!ready() || size_t(i) >= rows.size() || (viewer.picker_ && viewer.picker_->is_visible())) return;
         std::weak_ptr<Window> weak = viewer.library_window_;
-        viewer.picker_ = std::make_shared<FilePicker>(folder ? tr("Choose any file in the new folder") :
+        viewer.picker_ = std::make_shared<ViewPicker>(folder ? tr("Choose any file in the new folder") :
             tr("Locate original…"), false, "", &viewer);
         viewer.picker_->set_multiple(true);
         viewer.picker_->on_paths.connect([weak, i, folder](const Collection &choices) {

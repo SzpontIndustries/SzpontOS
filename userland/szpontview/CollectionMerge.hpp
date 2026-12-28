@@ -11,7 +11,7 @@ struct ImageViewerWindow::MergePlan {
         Entry::State state;
         size_t first, match;
         bool keep;
-        std::string description;
+        Message description;
     };
     std::vector<Row> rows;
     size_t changed{}, missing{}, repeats{}, variants{};
@@ -55,7 +55,7 @@ struct ImageViewerWindow::MergePlan {
             missing += state == Entry::Missing;
             size_t group = i;
             size_t match = i;
-            std::string description = tr("Original");
+            Message description = tr("Original");
             if (state == Entry::Valid) {
                 group = first.emplace(Audit::key(named.token()), i).first->second;
                 std::string key;
@@ -134,30 +134,29 @@ struct ImageViewerWindow::MergePlan {
     }
 };
 
-struct ImageViewerWindow::MergeWindow final : Window {
+struct ImageViewerWindow::MergeWindow final : ViewerWindow {
     ImageViewerWindow &viewer;
     std::shared_ptr<MergePlan> plan;
-    std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
-    std::shared_ptr<Label> hint = std::make_shared<Label>("");
-    std::shared_ptr<Button> apply = std::make_shared<Button>(tr("Merge"));
+    std::shared_ptr<ViewList> list = std::make_shared<ViewList>();
+    std::shared_ptr<ViewLabel> hint = std::make_shared<ViewLabel>("");
+    std::shared_ptr<ViewButton> apply = std::make_shared<ViewButton>(tr("Merge"));
 
     MergeWindow(ImageViewerWindow &owner, std::shared_ptr<MergePlan> data)
-        : Window({ui_px(720), ui_px(472)}, tr("Merge · ") + data->read.session->named.name), viewer(owner), plan(std::move(data)) {
+        : ViewerWindow(720, 472, tr("Merge · ") + data->read.session->named.name), viewer(owner), plan(std::move(data)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
-            add_child(widget);
-            widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
+            place_control(widget, x, y, w, h);
         };
-        auto button = [&](const char *label, int x, int w, auto action) {
-            auto control = std::make_shared<Button>(label);
+        auto button = [&](Message label, int x, int w, auto action) {
+            auto control = std::make_shared<ViewButton>(label);
             control->on_click.connect(action);
             place(control, x, 428, w);
         };
-        place(std::make_shared<Label>(std::to_string(plan->repeats) + tr(" repeats · ") + std::to_string(plan->variants) +
+        place(std::make_shared<ViewLabel>(std::to_string(plan->repeats) + tr(" repeats · ") + std::to_string(plan->variants) +
               tr(" other edits · ") + std::to_string(plan->changed) + tr(" changed · ") + std::to_string(plan->missing) + tr(" missing")), 12, 4, 696);
         place(list, 12, 40, 696, 302);
         if (plan->recovering()) apply->set_text(plan->split() ? tr("Update") : tr("Create"));
-        place(std::make_shared<Label>(plan->recovering() ?
+        place(std::make_shared<ViewLabel>(plan->recovering() ?
               tr("Resolve conflicts with Only this or Keep all. Saving keeps the complete Trash entry.") :
               tr("Only this / Keep all affect versions of one image. Unavailable and unsaved rows are locked.")), 12, 348, 696);
         place(hint, 12, 384, 696);
@@ -206,7 +205,7 @@ struct ImageViewerWindow::MergeWindow final : Window {
     }
 
     void refresh(size_t focus) {
-        std::vector<ListEntry> items;
+        std::vector<ViewEntry> items;
         size_t count = 0, incoming = 0, bytes = Import::header;
         for (size_t i = 0; i < plan->rows.size(); ++i) {
             const auto &row = plan->rows[i];
@@ -214,7 +213,7 @@ struct ImageViewerWindow::MergeWindow final : Window {
             count += row.keep;
             if (row.keep) bytes += Import::per_file + path.size();
             incoming += row.keep && i >= plan->split();
-            std::string title = "#" + std::to_string(i + 1) + (i < plan->split() ? tr(" Current") : tr(" Incoming"));
+            Message title = "#" + std::to_string(i + 1) + (i < plan->split() ? tr(" Current") : tr(" Incoming"));
             if (plan->unresolved.count(row.first)) title += tr(" · Conflict");
             if (i == plan->before->active) title += " ★";
             title += row.keep ? tr(" · Keep") : tr(" · Skip");

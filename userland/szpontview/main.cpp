@@ -15,7 +15,7 @@ int main(int argc, char *argv[]) {
     const bool compare = guarded && argc > 2 && std::string_view(argv[2]) == "--compare";
     if (guarded && ((compare && (argc != 6 || std::string_view(argv[3]) != "--")) ||
                     !Launch::decode(argc, argv, compare ? 4 : 2, "/usr/bin/szpontview", selection))) {
-        std::fprintf(stderr, tr("SzpontView: invalid document launch metadata\n"));
+        std::fprintf(stderr, tr("SzpontView: invalid document launch metadata\n").render().c_str());
         return 2;
     }
     std::optional<CollectionInput> input;
@@ -26,13 +26,13 @@ int main(int argc, char *argv[]) {
     const bool project = recover || import || (!guarded && argc > 1 && std::string_view(argv[1]) == "--open-project");
     if (project) {
         if (argc != 3 || !*argv[2]) {
-            std::fprintf(stderr, tr("Usage: szpontview (--open-project | --import-project | --recover-project) DIRECTORY\n"));
+            std::fprintf(stderr, tr("Usage: szpontview (--open-project | --import-project | --recover-project) DIRECTORY\n").render().c_str());
             return 2;
         }
     } else if (direct_compare) {
         int first = argc > 2 && std::string_view(argv[2]) == "--" ? 3 : 2;
         if (argc != first + 2 || !*argv[first] || !*argv[first + 1]) {
-            std::fprintf(stderr, tr("Usage: szpontview --compare [--] IMAGE_A IMAGE_B\n"));
+            std::fprintf(stderr, tr("Usage: szpontview --compare [--] IMAGE_A IMAGE_B\n").render().c_str());
             return 2;
         }
         for (int i = first; i < argc; ++i) selection.push_back({argv[i], {}, {}});
@@ -41,7 +41,7 @@ int main(int argc, char *argv[]) {
         constexpr std::string_view base_prefix = "--base-directory=";
         const char *source = nullptr, *base = nullptr;
         auto usage = [] {
-            std::fprintf(stderr, tr("Usage: szpontview [--base-directory=DIR] --files0-from=FILE (use - for stdin)\n"));
+            std::fprintf(stderr, tr("Usage: szpontview [--base-directory=DIR] --files0-from=FILE (use - for stdin)\n").render().c_str());
             return 2;
         };
         bool literal = false;
@@ -62,7 +62,7 @@ int main(int argc, char *argv[]) {
             if (base) {
                 input->base = std::make_shared<PortableCollection>();
                 if (!input->base->pin(base)) {
-                    std::fprintf(stderr, tr("SzpontView: cannot verify base directory: %s\n"), base);
+                    std::fprintf(stderr, tr("SzpontView: cannot verify base directory: %s\n").render().c_str(), base);
                     return 2;
                 }
             }
@@ -71,7 +71,7 @@ int main(int argc, char *argv[]) {
                 do { fd = open(source, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
                 struct stat st{};
                 if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) {
-                    std::fprintf(stderr, tr("SzpontView: cannot open regular list file: %s\n"), source);
+                    std::fprintf(stderr, tr("SzpontView: cannot open regular list file: %s\n").render().c_str(), source);
                     if (fd >= 0) close(fd);
                     return 2;
                 }
@@ -80,7 +80,7 @@ int main(int argc, char *argv[]) {
             input->read_from(fd);
             close(fd);
             if (input->base && !input->base->current()) {
-                std::fprintf(stderr, "SzpontView: %s\n", tr(PortableCollection::changed));
+                std::fprintf(stderr, "SzpontView: %s\n", tr(PortableCollection::changed).render().c_str());
                 return 2;
             }
         }

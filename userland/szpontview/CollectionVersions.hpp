@@ -1,25 +1,26 @@
 #pragma once
 
 // Included by Collection.cpp alongside the private catalog and session codecs.
-struct ImageViewerWindow::Versions : Window {
+struct ImageViewerWindow::Versions : ViewerWindow {
     struct Request {
         NamedList current, selected;
         std::vector<NamedList> rows;
-        std::vector<ListEntry> entries;
+        std::vector<ViewEntry> entries;
         std::shared_ptr<Session> saved;
         std::shared_ptr<const ProfileVersion> resume_base;
         unsigned unreadable{};
-        std::string summary;
+        Message summary;
 
         // Match occurrences, not just distinct paths. Repeated images may
         // have different positions, edit histories and active markers.
         void compare(const Session &live) {
             auto describe = [](const Session &session) {
                 const auto &view = session.view;
-                char text[128];
-                snprintf(text, sizeof text, tr("Start #%zu · %s · Zoom %.3g · Pan %.4g, %.4g"),
-                         session.active + 1, view.fit ? tr("Fit") : tr("Manual"), double(view.zoom), view.pan_x, view.pan_y);
-                return std::string(text);
+                char zoom[32], pan[64];
+                snprintf(zoom, sizeof zoom, "%.3g", double(view.zoom));
+                snprintf(pan, sizeof pan, "%.4g, %.4g", view.pan_x, view.pan_y);
+                return tr("Start #") + std::to_string(session.active + 1) + " · " +
+                       (view.fit ? tr("Fit") : tr("Manual")) + tr(" · Zoom ") + zoom + tr(" · Pan ") + pan;
             };
             entries.push_back({tr("Version"), describe(*saved), {}});
             entries.push_back({tr("Current"), describe(live), {}});
@@ -173,20 +174,19 @@ struct ImageViewerWindow::Versions : Window {
 
     ImageViewerWindow &viewer;
     std::shared_ptr<Request> data;
-    std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
-    std::shared_ptr<Label> hint = std::make_shared<Label>("");
+    std::shared_ptr<ViewList> list = std::make_shared<ViewList>();
+    std::shared_ptr<ViewLabel> hint = std::make_shared<ViewLabel>("");
     std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
 
     Versions(ImageViewerWindow &owner, std::shared_ptr<Request> request)
-        : Window({ui_px(640), ui_px(448)}, tr("Versions · ") +
+        : ViewerWindow(640, 448, tr("Versions · ") +
                  (request->current.slot < 0 ? tr("Resume list") : request->current.name)), viewer(owner), data(request) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int width, int height = 32) {
-            add_child(widget);
-            widget->set_bounds({ui_px(x), ui_px(y), ui_px(width), ui_px(height)});
+            place_control(widget, x, y, width, height);
         };
-        auto button = [&](const char *title, int x, int width, auto action) {
-            auto control = std::make_shared<Button>(title);
+        auto button = [&](Message title, int x, int width, auto action) {
+            auto control = std::make_shared<ViewButton>(title);
             control->on_click.connect(action);
             place(control, x, 402, width);
         };
@@ -196,14 +196,14 @@ struct ImageViewerWindow::Versions : Window {
         place(hint, 12, 318, 616);
         button(tr("Close"), 530, 98, [this] { close(); });
         if (!data->saved) {
-            place(std::make_shared<Label>(tr("The account keeps the last ") + std::to_string(history_slots) +
+            place(std::make_shared<ViewLabel>(tr("The account keeps the last ") + std::to_string(history_slots) +
                   tr(" updates across all collections.")), 12, 356, 616);
             list->on_activated.connect([this](int) { select_version(); });
             if (!data->rows.empty()) list->set_selected(0);
             button(tr("Compare…"), 12, 150, [this] { select_version(); });
             button(tr("Collections"), 170, 150, [this] { close(); viewer.browse_collections(); });
         } else {
-            place(std::make_shared<Label>("#" + std::to_string(data->selected.deletion) + tr(" · New name")), 12, 356, 180);
+            place(std::make_shared<ViewLabel>("#" + std::to_string(data->selected.deletion) + tr(" · New name")), 12, 356, 180);
             name->set_text(data->current.name + " copy");
             place(name, 196, 356, 432);
             button(tr("Open copy"), 12, 116, [this] { apply(Library::Open); });

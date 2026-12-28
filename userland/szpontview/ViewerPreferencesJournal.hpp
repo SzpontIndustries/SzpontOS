@@ -90,7 +90,7 @@ class ViewerPreferencesJournal {
         return Profile::exact(p.version, prepared) && !p.damaged && Profile::encode(p.values) == bytes;
     }
 
-    std::string resolve(File &target, bool discard) {
+    Message resolve(File &target, bool discard) {
         const auto source = root + "/" + stage + ".conf";
         if (!discard && Profile::exact(actual->version, base)) {
             File staged(stage);
@@ -117,7 +117,7 @@ class ViewerPreferencesJournal {
         return {};
     }
 
-    std::string prepare(File &target, File &guard, ViewerPreferences desired) {
+    Message prepare(File &target, File &guard, ViewerPreferences desired) {
         base = actual->version;
         bytes = Profile::encode(desired);
         std::string error;
@@ -157,7 +157,7 @@ class ViewerPreferencesJournal {
 public:
     std::optional<Profile> actual;
     std::optional<DefaultsPending> pending;
-    std::string error;
+    Message error;
 
     // UI-side probe: never wait for a publisher or replay its intent. The
     // settings coordinator covers multi-file imports; the intent and exact
@@ -198,7 +198,7 @@ public:
         error.clear();
     }
 
-    std::string run(Action action, const Profile &expected, ViewerPreferences desired,
+    Message run(Action action, const Profile &expected, ViewerPreferences desired,
                     const std::optional<DefaultsPending> &previous, bool force = false) {
         if (action == Action::Observe) {
             poll(expected, force);

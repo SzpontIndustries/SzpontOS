@@ -112,7 +112,7 @@ public:
         if (error == EACCES || error == EPERM || error == EROFS) return Failure::Permission;
         return Failure::Clear;
     }
-    static const char *describe(Failure failure) {
+    static Message describe(Failure failure) {
         switch (failure) {
         case Failure::Space: return tr("No space left");
         case Failure::Quota: return tr("Disk quota exceeded");

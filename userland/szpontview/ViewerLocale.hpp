@@ -2,19 +2,18 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <cstdlib>
+#include <SzpontUI/Theme/Theme.hpp>
+#include <vector>
+#include <string>
 #include <cstring>
 #include <iterator>
 #include <string_view>
 
 namespace SzpontView {
 
-// DesktopSession exports the account language through LANG, as in SzpontEdit.
 inline bool polish() {
-    const char *lang = std::getenv("LANG");
-    return lang && (lang[0] == 'p' || lang[0] == 'P') &&
-           (lang[1] == 'l' || lang[1] == 'L') &&
-           (!lang[2] || lang[2] == '_' || lang[2] == '.' || lang[2] == '-');
+    auto region = SzpontUI::ThemeManager::instance().region();
+    return region && region->messages == "pl_PL.UTF-8";
 }
 
 // Scale both coordinates and widths in densely packed fixed-layout dialogs.
@@ -23,9 +22,7 @@ inline int viewer_span(int pixels) {
 }
 
 // Translate only static UI fragments, before inserting paths, names or counts.
-// Both alternatives have static lifetime, including diagnostics sent from workers.
-inline const char *tr(const char *text) {
-    if (!polish()) return text;
+inline std::string_view translated(std::string_view key) {
     struct Entry { std::string_view en; const char *pl; };
     // Keep sorted by the English literal (UTF-8 byte order).
     static constexpr Entry catalog[] = {
@@ -202,6 +199,7 @@ inline const char *tr(const char *text) {
         {" · Original still saved", " · Oryginał nadal zapisany"},
         {" · Other edit #", " · Inna zmiana nr"},
         {" · Over 128 presets — skip or replace entries", " · Ponad 128 profili — pomiń lub zastąp wpisy"},
+        {" · Pan ", " · Przesunięcie "},
         {" · Paste in Szponter", " · Wklej w Szponterze"},
         {" · RGB + alpha difference", " · Różnica RGB i alfa"},
         {" · Relinked", " · Powiązany"},
@@ -220,6 +218,7 @@ inline const char *tr(const char *text) {
         {" · Start · ", " · Początek · "},
         {" · Trash kept · Open from Collections", " · Wpis kosza zachowany · Otwórz w Kolekcjach"},
         {" · Unreadable: ", " · Nieczytelne: "},
+        {" · Zoom ", " · Skala "},
         {" · cropped", " · wykadrowano"},
         {" · fixed crop", " · stały kadr"},
         {" · full image", " · cały obraz"},
@@ -349,6 +348,7 @@ inline const char *tr(const char *text) {
         {"Cannot restore merged image edits", "Nie można przywrócić scalonych zmian obrazu"},
         {"Cannot retire defaults intent", "Nie można usunąć zamiaru zapisu ustawień"},
         {"Cannot review collection", "Nie można sprawdzić kolekcji"},
+        {"Cannot save collection data", "Nie można zapisać danych kolekcji"},
         {"Cannot save combined collection within limits", "Połączona kolekcja przekracza limity zapisu"},
         {"Cannot stage preset copy.", "Nie można przygotować kopii profilu."},
         {"Cannot start Settings", "Nie można uruchomić Ustawień"},
@@ -455,6 +455,7 @@ inline const char *tr(const char *text) {
         {"Collection or version changed; reopen Collections", "Kolekcja lub wersja zmieniona; ponownie otwórz Kolekcje"},
         {"Collection pending · Resume to review", "Kolekcja oczekuje · Wznów, aby sprawdzić"},
         {"Collection problems: ", "Problemy z kolekcją: "},
+        {"Collection publication unconfirmed", "Nie potwierdzono publikacji kolekcji"},
         {"Collection trash", "Kosz kolekcji"},
         {"Collection, view and edits saved", "Zapisano kolekcję, widok i zmiany"},
         {"Collections", "Kolekcje"},
@@ -1371,7 +1372,7 @@ inline const char *tr(const char *text) {
         {"Space may be insufficient. Retry fewer rows or choose another folder.", "Może zabraknąć miejsca. Wybierz mniej wierszy lub inny folder."},
         {"Staged; not published", "Przygotowano; nie opublikowano"},
         {"Staged; publish", "Przygotowano; opublikuj"},
-        {"Start #%zu · %s · Zoom %.3g · Pan %.4g, %.4g", "Początek nr %zu · %s · Skala %.3g · Przesunięcie %.4g, %.4g"},
+        {"Start #", "Początek nr "},
         {"Stop", "Stop"},
         {"Stopped · ", "Zatrzymano · "},
         {"Sync", "Synchronizuj"},
@@ -1520,14 +1521,13 @@ inline const char *tr(const char *text) {
             if (!(catalog[i - 1].en < catalog[i].en)) return false;
         return true;
     }(), "Viewer translations must be unique and sorted");
-    const std::string_view key(text);
     const auto it = std::lower_bound(std::begin(catalog), std::end(catalog), key,
         [](const Entry &entry, std::string_view value) { return entry.en < value; });
-    return it != std::end(catalog) && it->en == key ? it->pl : text;
+    return it != std::end(catalog) && it->en == key ? std::string_view(it->pl) : key;
 }
 
-inline const char *viewer_error(int error) {
-    if (polish()) {
+inline const char *error_text(int error, bool pl) {
+    if (pl) {
         switch (error) {
         case ENOSPC: return "Brak miejsca na urządzeniu";
 #ifdef EDQUOT
@@ -1556,5 +1556,76 @@ inline const char *viewer_error(int error) {
     }
     return std::strerror(error);
 }
+
+// Keep catalog keys distinct from literal parameters, even when a file is
+// named like a UI action. Worker results never depend on a region snapshot.
+class Message {
+    // Catalog keys have static lifetime. Keep the first one inline so that
+    // reporting a decoder allocation failure needs no further allocation.
+    struct Fragment {
+        size_t offset{};
+        const char *key{};
+        int error{};
+        bool operator==(const Fragment &other) const {
+            return offset == other.offset && error == other.error &&
+                   (key == other.key || (key && other.key && !std::strcmp(key, other.key)));
+        }
+    };
+    std::string literals_;
+    Fragment first_;
+    std::vector<Fragment> rest_;
+
+    void append(Fragment part) {
+        part.offset += literals_.size();
+        if (first_.key) rest_.push_back(part);
+        else first_ = part;
+    }
+public:
+    Message() = default;
+    Message(std::nullptr_t) = delete;
+    Message(std::string literal) : literals_(std::move(literal)) {}
+    Message(const char *literal) : literals_(literal) {}
+    static Message key(const char *key, int error = 0) {
+        Message result;
+        result.first_ = {0, key, error};
+        return result;
+    }
+    bool empty() const { return !first_.key && literals_.empty(); }
+    explicit operator bool() const { return !empty(); }
+    bool operator!=(const Message &other) const {
+        return literals_ != other.literals_ || !(first_ == other.first_) || rest_ != other.rest_;
+    }
+    void clear() { first_ = {}; literals_.clear(); rest_.clear(); }
+    Message &operator+=(const Message &other) {
+        if (this == &other) return *this += Message(other);
+        if (other.first_.key) append(other.first_);
+        for (auto part : other.rest_) append(part);
+        literals_ += other.literals_;
+        return *this;
+    }
+    friend Message operator+(Message left, const Message &right) {
+        left += right;
+        return left;
+    }
+    std::string render(bool pl = polish()) const {
+        if (!first_.key) return literals_;
+        std::string text;
+        size_t pos = 0;
+        auto write = [&](Fragment part) {
+            text.append(literals_, pos, part.offset - pos);
+            if (part.error) text += error_text(part.error, pl);
+            else text += pl ? translated(part.key) : std::string_view(part.key);
+            pos = part.offset;
+        };
+        write(first_);
+        for (auto part : rest_) write(part);
+        text.append(literals_, pos);
+        return text;
+    }
+};
+
+template<size_t N>
+inline Message tr(const char (&key)[N]) { return Message::key(key); }
+inline Message viewer_error(int error) { return Message::key("", error); }
 
 } // namespace SzpontView

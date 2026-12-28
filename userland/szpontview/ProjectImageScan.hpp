@@ -60,7 +60,7 @@ struct ProjectImageScan {
             }
             Record row = sources[i];
             row.source = i;
-            auto issue = [&](const char *message) {
+            auto issue = [&](Message message) {
                 row.error = message;
                 row.retry = true;
                 out.push_back(std::move(row));
@@ -98,7 +98,7 @@ struct ProjectImageScan {
                 issue(tr("Cannot verify image or parent folder")); continue;
             }
             size_t first = out.size();
-            const char *problem = nullptr;
+            Message problem;
             for (;;) {
                 if (cancelled()) return false;
                 if (visited >= 32768) { problem = tr("Folder scan limit reached"); break; }
