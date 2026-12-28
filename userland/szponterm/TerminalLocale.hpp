@@ -1,5 +1,6 @@
 #pragma once
 
+#include <SzpontUI/Theme/Theme.hpp>
 #include <algorithm>
 #include <cerrno>
 #include <string>
@@ -10,8 +11,18 @@ namespace SzponTerm {
 // older versions to SZR1 and closed-tab history. Never look up user data.
 inline bool polish = false;
 
-inline const char *tr(const char *id) {
-    if (!polish) return id;
+// ThemeManager applies system-only mode and LC_ALL/LC_MESSAGES overrides.
+// Advance even on timezone-only updates. PTY environments are independent.
+inline bool apply_region(const SzpontUI::ThemeManager::Region &region) {
+    static uint64_t revision{};
+    if (!region || region->revision <= revision) return false;
+    revision = region->revision;
+    const bool previous = polish;
+    polish = region->messages == "pl_PL.UTF-8";
+    return polish != previous;
+}
+
+inline const char *translate_pl(const char *id) {
     struct Message { std::string_view key; const char *translation; };
     static constexpr Message messages[] = {
         {"\nA shell may already have started. Start another?", "\nPowłoka może już działać. Uruchomić kolejną?"},
@@ -643,7 +654,19 @@ inline const char *tr(const char *id) {
         {"[Invalid UTF-8]", "[Nieprawidłowy UTF-8]"},
         {"[Non-text folder name]", "[Nietekstowa nazwa folderu]"},
         {"[Retry] ", "[Ponów] "},
+        {"always", "zawsze"},
+        {"beam", "kreska"},
+        {"block", "blok"},
+        {"compact", "mały"},
+        {"contrast", "kontrast"},
+        {"emerald", "szmaragd"},
         {"files0 · ", "files0 · "},
+        {"multiple", "wiele kart"},
+        {"never", "nigdy"},
+        {"normal", "zwykły"},
+        {"relaxed", "duży"},
+        {"theme", "motyw"},
+        {"underline", "podkreśl."},
     };
     static_assert([] {
         for (size_t i = 1; i < std::size(messages); ++i)
@@ -656,31 +679,62 @@ inline const char *tr(const char *id) {
     return it != std::end(messages) && it->key == key ? it->translation : id;
 }
 
-inline std::string reason_text(const std::string &reason) {
-    if (polish) {
-        constexpr std::string_view conflict = "Terminal conflict: ";
-        if (reason.compare(0, conflict.size(), conflict) == 0)
-            return std::string(tr("Terminal conflict: ")) + tr(reason.c_str() + conflict.size());
-        constexpr std::string_view record = "Incomplete NUL record #";
-        if (reason.compare(0, record.size(), record) == 0)
-            return tr("Incomplete NUL record #") + reason.substr(record.size());
-        // Spawn stage is a fixed ID; keep the OS diagnostic verbatim.
-        auto colon = reason.find(": ");
-        if (colon != std::string::npos)
-            return tr(reason.substr(0, colon).c_str()) + reason.substr(colon);
+inline const char *tr(const char *id) { return polish ? translate_pl(id) : id; }
+
+// Prompts and queued notices can outlive a region revision. Compose both
+// labels at the decision point, keeping paths and user text literal in both.
+struct PromptText {
+    std::string en, pl;
+    PromptText() = default;
+    PromptText(const char *literal) : en(literal), pl(literal) {}
+    PromptText(const std::string &literal) : en(literal), pl(literal) {}
+    PromptText(std::string english, std::string translated)
+        : en(std::move(english)), pl(std::move(translated)) {}
+    const std::string &text() const { return polish ? pl : en; }
+    friend PromptText operator+(const PromptText &a, const PromptText &b) {
+        return {a.en + b.en, a.pl + b.pl};
     }
-    return tr(reason.c_str());
+};
+
+inline PromptText msg(const char *id) { return {id, translate_pl(id)}; }
+
+inline std::string reason_pl(const std::string &reason) {
+    constexpr std::string_view conflict = "Terminal conflict: ";
+    if (reason.compare(0, conflict.size(), conflict) == 0)
+        return std::string(translate_pl("Terminal conflict: ")) + translate_pl(reason.c_str() + conflict.size());
+    constexpr std::string_view record = "Incomplete NUL record #";
+    if (reason.compare(0, record.size(), record) == 0)
+        return translate_pl("Incomplete NUL record #") + reason.substr(record.size());
+    constexpr std::string_view base = "New base: ";
+    if (reason.compare(0, base.size(), base) == 0)
+        return translate_pl("New base: ") + reason_pl(reason.substr(base.size()));
+    // Spawn stage is a fixed ID; keep the OS diagnostic verbatim.
+    auto colon = reason.find(": ");
+    if (colon != std::string::npos)
+        return translate_pl(reason.substr(0, colon).c_str()) + reason.substr(colon);
+    return translate_pl(reason.c_str());
 }
 
-inline std::string project_error(int code, const std::string &english) {
-    if (!polish) return english;
+inline std::string reason_text(const std::string &reason) {
+    return polish ? reason_pl(reason) : reason;
+}
+
+inline PromptText diagnostic(const std::string &reason) {
+    return {reason, reason_pl(reason)};
+}
+
+inline std::string project_error_pl(int code) {
     switch (code) {
-    case ENOSPC: return tr("No space for project export");
-    case EAGAIN: case EEXIST: return tr("Project destination changed");
-    case EROFS: return tr("Read-only destination");
-    case ENOENT: case ENOTDIR: return tr("Project destination unavailable");
-    case EACCES: case EPERM: return tr("No permission to save project");
-    default: return tr("Project export failed") + std::string(" (") + std::to_string(code) + ")";
+    case ENOSPC: return translate_pl("No space for project export");
+    case EAGAIN: case EEXIST: return translate_pl("Project destination changed");
+    case EROFS: return translate_pl("Read-only destination");
+    case ENOENT: case ENOTDIR: return translate_pl("Project destination unavailable");
+    case EACCES: case EPERM: return translate_pl("No permission to save project");
+    default: return translate_pl("Project export failed") + std::string(" (") + std::to_string(code) + ")";
     }
+}
+
+inline PromptText project_error(int code, const std::string &english) {
+    return {english, project_error_pl(code)};
 }
 } // namespace SzponTerm

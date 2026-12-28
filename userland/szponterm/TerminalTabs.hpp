@@ -2,6 +2,7 @@
 
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include "ClosedTabHistory.hpp"
+#include "TerminalLocale.hpp"
 #include <cstdio>
 #include <map>
 #include <optional>
@@ -26,13 +27,14 @@ struct WindowLayout {
 };
 
 class TerminalTabs;
+class TerminalDialog;
 struct ClosedTabQueue;
 struct HistoryOperation;
 struct ClosedProblem {
     std::string reason;
     size_t pane{};
     bool empty() const { return reason.empty(); }
-    std::string text() const;
+    PromptText description() const;
 };
 struct RestoreOperation;
 struct DocumentSetImport;
@@ -84,7 +86,7 @@ public:
                          const std::string &merge_payload = {});
     void finish_session_write();
     void language_changed();
-    void launch_error(const std::string &message);
+    void launch_error(const PromptText &message);
     void close_window();
     void sync_attention();
     bool paste_paths(const std::vector<std::string> &paths);
@@ -108,7 +110,7 @@ private:
     void reopen_pane(HistoryEntry entry);
     std::shared_ptr<SzpontUI::FilePicker> history_picker_;
     bool reviewing_history_{}, reopen_failed_{};
-    void review_closed(HistoryEntry entry, const std::string &problem, size_t index);
+    void review_closed(HistoryEntry entry, const PromptText &problem, size_t index);
     void reopen_next();
     void finish_reopen(HistoryEntry entry, std::string failure);
     void finish_retire();
@@ -180,7 +182,7 @@ private:
     SzpontUI::TimerId write_timer_{}, directory_timer_{};
     std::map<const SzpontTerminal::TerminalWidget *, SessionDirectory> shell_dirs_;
     void remember_directory(const Tab &tab);
-    void session_notice(const std::string &message);
+    void session_notice(const PromptText &message);
     Workspace &workspace_;
     uint64_t window_id_{}, window_order_{};
     uint64_t restore_window_{};
@@ -270,7 +272,7 @@ private:
         pid_t leader;
         size_t tab, pane;
         std::string title;
-        std::string label() const;
+        PromptText label() const;
         SessionDirectory directory;
         bool selected{};
         std::string problem{};
@@ -313,13 +315,18 @@ private:
     std::optional<Divider> resizing_;
     std::map<const SzpontTerminal::TerminalWidget *, std::string> names_;
     std::shared_ptr<SzpontUI::TextBox> name_input_{std::make_shared<SzpontUI::TextBox>()};
+    PromptText input_hint_;
+    void set_input_hint(PromptText hint) {
+        input_hint_ = std::move(hint);
+        name_input_->set_placeholder(input_hint_.text());
+    }
     std::weak_ptr<SzpontTerminal::TerminalWidget> editing_, dragged_;
     SzpontUI::Point drag_pos_{};
     SzpontUI::TimerId drag_timer_{};
     std::set<SzpontTerminal::TerminalWidget *> unread_bells_;
     bool attention_requested_{};
     XID state_atom_{}, attention_atom_{};
-    std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};
+    std::shared_ptr<TerminalDialog> dialog_;
     std::weak_ptr<SzpontTerminal::TerminalWidget> reviewed_tab_;
     std::weak_ptr<SzpontUI::Object> previous_focus_;
     bool closing_window_{};

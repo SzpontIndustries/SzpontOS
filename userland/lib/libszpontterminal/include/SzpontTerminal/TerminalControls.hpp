@@ -54,6 +54,8 @@ public:
 
     void set_translator(TerminalTranslate translate) {
         translate_ = std::move(translate);
+        translate_choices_();
+        if (picker_->is_visible()) picker_->translate(translate_);
         refresh_shell();
     }
 
@@ -101,22 +103,27 @@ private:
         const std::string &path() const { return path_->text(); }
         Signal<bool> done;
 
-        void present(const std::string &current, const TerminalTranslate &tr) {
-            paths_ = installed_shells();
+        void translate(const TerminalTranslate &tr) {
             std::vector<SzpontUI::ListEntry> entries;
             for (const auto &p : paths_) entries.push_back({p.substr(p.rfind('/') + 1), p, {}});
-            auto index = std::find(paths_.begin(), paths_.end(), current) - paths_.begin();
-            custom_ = index == static_cast<int>(paths_.size()) ? current : "";
             entries.push_back({tr("Custom program"), tr("Absolute path"), {}});
             title_ = tr("Shell (new tabs)");
             warning_ = tr("Unavailable. Choose an executable program.");
             cancel_->set_text(tr("Cancel"));
             select_->set_text(tr("Use shell"));
             path_->set_placeholder(tr("Absolute path"));
+            list_->set_entries(std::move(entries), is_visible());
+            update();
+        }
+
+        void present(const std::string &current, const TerminalTranslate &tr) {
+            paths_ = installed_shells();
+            auto index = std::find(paths_.begin(), paths_.end(), current) - paths_.begin();
+            custom_ = index == static_cast<int>(paths_.size()) ? current : "";
+            translate(tr);
             path_->set_text(current);
             set_visible(true);
             fit();
-            list_->set_entries(std::move(entries));
             list_->set_selected(index);
             validate();
             window()->set_focus_scope(this);
@@ -220,15 +227,20 @@ private:
 
     void choice(const char *label, std::string TerminalProfile::*field, std::vector<std::string> values) {
         auto seg = std::make_shared<SegmentedControl>();
-        seg->set_options(std::move(values));
-        seg->on_selected.connect([this, field, control = seg.get()](int index) {
-            draft_.*field = control->options()[index];
+        // Localized labels are presentation only; profiles store stable tokens.
+        seg->set_options(values);
+        translate_choices_.connect([this, seg, values] {
+            auto labels = values;
+            for (auto &label : labels) label = translate_(label.c_str());
+            seg->set_options(std::move(labels));
+        });
+        seg->on_selected.connect([this, field, values](int index) {
+            draft_.*field = values[index];
             changed();
         });
         rows_.push_back({label, seg});
-        reload_.connect([this, seg, field] {
-            const auto &items = seg->options();
-            seg->set_selected(std::find(items.begin(), items.end(), draft_.*field) - items.begin());
+        reload_.connect([this, seg, field, values] {
+            seg->set_selected(std::find(values.begin(), values.end(), draft_.*field) - values.begin());
         });
     }
 
@@ -238,6 +250,7 @@ private:
     std::shared_ptr<ShellButton> shell_{std::make_shared<ShellButton>(*picker_)};
     std::vector<Row> rows_;
     Signal<> reload_;
+    Signal<> translate_choices_;
 };
 
 } // namespace SzpontTerminal
