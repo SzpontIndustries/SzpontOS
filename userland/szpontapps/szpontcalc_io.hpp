@@ -13,10 +13,19 @@
 
 namespace CalcDocument {
 
+// A picker approval is short-lived. An open worksheet binding, in contrast,
+// may outlive unrelated changes to siblings and only pins the folder identity.
+inline std::string check_picked_target(const Target &target) {
+    file_version_t parent{};
+    if (szpont_lversion(folder(target.path).c_str(), &parent) || !same(parent, target.parent) ||
+        parent.changes != target.parent.changes) return failure(EAGAIN);
+    return {};
+}
+
 template<class Sheet>
-std::string save_document(Target &target, const Sheet &sheet, bool &published, LinkReview *links) {
+std::string save_document(Target &target, const std::string &image, bool &published, LinkReview *links) {
     Versions archive;
-    return save_sheet(target, sheet.serialize(), published, nullptr, links,
+    return save_sheet(target, image, published, nullptr, links,
         [&](Target old, const file_version_t &next) {
             std::string bytes;
             auto error = read_sheet(old, bytes);
@@ -49,22 +58,6 @@ inline std::string check_export_target(const Target &dest, const Target &sheet) 
     if (dest.path == sheet.path || active_name || active_inode)
         return "Choose a destination other than the current worksheet.";
     return {};
-}
-
-// Export never adopts the published version as a worksheet or draft binding.
-inline std::string export_text(Target &dest, const Target &sheet, const std::vector<Record> &rows,
-                               bool tsv, bool &published, TextEncoding encoding = TextEncoding::Utf8,
-                               bool utf8_bom = false) {
-    published = false;
-    if (rows.empty()) return "Select calculations first.";
-    if (auto error = check_export_target(dest, sheet); !error.empty()) return error;
-    std::string bytes;
-    auto error = encode_transfer(encode_text(rows, tsv), encoding, bytes, utf8_bom);
-    if (!error.empty()) return error;
-    if (bytes.size() > max_transfer_bytes) return "Export exceeds the import size limit.";
-    error = save_sheet(dest, bytes, published);
-    if (published && !error.empty()) error = confirm_sync(dest);
-    return error;
 }
 
 enum class BindingResult { Stale, Failed, RetrySync, Ready };

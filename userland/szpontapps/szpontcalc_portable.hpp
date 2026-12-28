@@ -68,22 +68,4 @@ bool decode(const std::string &bytes, Snapshot &out, Merge &plan, ValidateRow va
     return true;
 }
 
-inline std::string save(Target dest, const Snapshot &sheet, bool &published) {
-    published = false;
-    if (dest.version || dest.path == sheet.target.path ||
-        (same(dest.parent, sheet.target.parent) && dest.path.substr(dest.path.rfind('/') + 1) ==
-                                                  sheet.target.path.substr(sheet.target.path.rfind('/') + 1)))
-        return "Choose a new name for the working copy.";
-    if (auto home = std::getenv("HOME"); home && *home == '/') {
-        file_version_t recovery{};
-        auto path = std::string(home) + "/.szpontcalc-recovery";
-        if (!szpont_lversion(path.c_str(), &recovery) && same(recovery, dest.parent))
-            return "Choose a destination outside the recovery folder.";
-    }
-    auto bytes = encode(sheet);
-    if (bytes.empty()) return "Working copy exceeds the format limits.";
-    auto error = save_sheet(dest, bytes, published);
-    if (published && !error.empty()) return confirm_sync(dest);
-    return error;
-}
 } // namespace CalcDocument::Portable

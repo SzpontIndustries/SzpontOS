@@ -170,6 +170,15 @@ inline std::string encode_text(const std::vector<Record> &rows, bool tsv) {
     return bytes;
 }
 
+inline std::string prepare_text(const std::vector<Record> &rows, bool tsv, TextEncoding encoding,
+                                bool bom, std::string &bytes) {
+    if (rows.empty()) return "Select calculations first.";
+    auto error = encode_transfer(encode_text(rows, tsv), encoding, bytes, bom);
+    if (!error.empty()) return error;
+    if (bytes.size() > max_transfer_bytes) return "Export exceeds the import size limit.";
+    return {};
+}
+
 // Quoted TSV expressions may contain tabs and doubled quotes in comments.
 template<class Calculate, class Number>
 std::string preview_text(TextTransfer &transfer, Calculate calculate, Number number) {

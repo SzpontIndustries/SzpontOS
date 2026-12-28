@@ -10,6 +10,7 @@
 #include <functional>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 namespace CalcDocument {
@@ -180,6 +181,17 @@ inline std::string save_sheet(Target &target, const std::string &bytes, bool &pu
     file_version_t id{};
     if (parent.fd < 0 || fversion(parent.fd, &id)) return failure(errno);
     if (!same(id, target.parent)) return failure(EAGAIN);
+    if (!draft_lock) {
+        // The picker snapshot is advisory. Check the opened directory's
+        // volume just before staging, without crediting the old file.
+        if (auto conflict = target.conflict()) return conflict;
+        struct statvfs fs{};
+        if (fstatvfs(parent.fd, &fs)) return failure(errno);
+        if (fs.f_flag & ST_RDONLY) return failure(EROFS);
+        auto unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
+        if (unit && fs.f_blocks && fs.f_bavail <= fs.f_blocks &&
+            fs.f_bavail < bytes.size() / unit + (bytes.size() % unit != 0)) return failure(ENOSPC);
+    }
     const bool approved = links && links->state == LinkReview::State::Approved;
     if (approved && (!target.version || draft_lock)) return failure(EINVAL);
     struct stat original{};

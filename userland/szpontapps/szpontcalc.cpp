@@ -2063,23 +2063,93 @@ private:
         }, true);
     }
 
-    void export_work() {
-        if (busy()) return;
-        picker_ = std::make_shared<FilePicker>("Export working copy · includes history", true, "", window(),
-            std::vector<FilePicker::Filter>{{"SzpontCalc working copy", {"szwork"}}});
-        picker_->set_save_extension("szwork");
-        picker_->on_save().connect([this](const auto &target) {
-            command([this, target, snapshot = sheet_](CalcDocument::Draft &) {
-                bool published;
-                auto error = CalcDocument::Portable::save(target, snapshot, published);
-                return [this, error, published] {
-                    if (!error.empty()) return dialog_->present("Export not confirmed", published ?
-                        "File published. Check the destination before retrying export." : error, "OK", {});
-                    dialog_->present("Working copy exported", "Open the copy as an independent worksheet.", "OK", {});
-                };
-            }, true);
+    enum class Output { Save, SaveCopy, Review, Version, Work, Rows, Text, Tsv };
+    enum class Approval { Binding, Picker, SyncOnly };
+    struct Publication {
+        Output mode;
+        uint64_t generation;
+        std::string bytes;
+        size_t count{};
+        Action after{};
+    };
+    using Image = std::shared_ptr<const Publication>;
+
+    Image prepare(Output mode, std::string bytes, size_t count = 0, Action after = {}) const {
+        return std::make_shared<const Publication>(Publication{mode, generation_, std::move(bytes), count, std::move(after)});
+    }
+
+    bool valid_image(const Image &image) {
+        if (generation_ == image->generation) return true;
+        dialog_->present("Worksheet changed", "Prepare the save or export again.", "OK", {});
+        return false;
+    }
+
+    void choose_output(Image image) {
+        if (!valid_image(image)) return;
+        auto mode = image->mode;
+        std::string title = "Save worksheet as", filter = "SzpontCalc worksheet", extension = "txt";
+        std::string initial;
+        if (mode == Output::Work) {
+            title = "Export working copy · includes history";
+            filter = "SzpontCalc working copy";
+            extension = "szwork";
+        } else if (mode == Output::Rows) title = "Save selected calculations as worksheet";
+        else if (mode == Output::Text || mode == Output::Tsv) {
+            title = std::string("Export · ") + review_->transfer->format_name();
+            filter = mode == Output::Tsv ? "Tab-separated values" : "Calculation text";
+            if (mode == Output::Tsv) extension = "tsv";
+        } else initial = sheet_.target.path;
+        picker_ = std::make_shared<FilePicker>(title, true, initial, window(),
+            std::vector<FilePicker::Filter>{{filter, {extension}}});
+        picker_->set_save_extension(extension);
+        picker_->set_save_requirements({image->bytes.size()});
+        picker_->on_save().connect([this, image](const auto &dest) {
+            if (!valid_image(image)) return;
+            auto mode = image->mode;
+            if (mode == Output::Save && dest.path == sheet_.target.path) {
+                // Both the open baseline and the picker approval must agree.
+                const auto &open = sheet_.target;
+                if (!open.version || !dest.version || !CalcDocument::same(open.parent, dest.parent) ||
+                    !CalcDocument::same(*open.version, *dest.version) || open.version->changes != dest.version->changes)
+                    return compare();
+                return write_sheet(dest, image, Approval::Picker);
+            }
+            if (dest.version && mode != Output::Rows && mode != Output::Text && mode != Output::Tsv)
+                return retry_output(image, "Name already in use. Choose a new name.");
+            if (mode == Output::Save || mode == Output::SaveCopy) {
+                if (dest.path == sheet_.target.path) return retry_output(image, "Choose a different name for the copy.");
+                return write_sheet(dest, image, Approval::Picker);
+            }
+            if (dest.version && mode == Output::Rows)
+                return dialog_->present("Replace existing file?", "Replace all contents with the selected calculations?\n" + dest.path,
+                    "Replace", [this, dest, image] { write_export(dest, image); });
+            write_export(dest, image);
         });
         picker_->show();
+    }
+
+    void retry_output(Image image, const std::string &error) {
+        dialog_->present("File not saved", error, "Save elsewhere…", [this, image] {
+            if (!valid_image(image)) return;
+            // A failed approval is spent. Prepare a new attempt from the
+            // retained review, including its row marks and encoding choice.
+            switch (image->mode) {
+            case Output::Rows: return export_worksheet();
+            case Output::Text: return transfer_action(0);
+            case Output::Tsv: return transfer_action(1);
+            case Output::Work: return export_work();
+            case Output::Review: case Output::Version: return save(true, {}, true);
+            case Output::Save: case Output::SaveCopy:
+                return choose_output(prepare(image->mode, sheet_.serialize(), 0, image->after));
+            }
+        });
+    }
+
+    void export_work() {
+        if (busy()) return;
+        auto bytes = CalcDocument::Portable::encode(sheet_);
+        if (bytes.empty()) return dialog_->present("Cannot export", "Working copy exceeds the format limits.", "OK", {});
+        choose_output(prepare(Output::Work, std::move(bytes)));
     }
 
     void select_export() {
@@ -2107,29 +2177,39 @@ private:
         copies_.push_back(pid);
     }
 
-    void finish_export(CalcDocument::Target dest, size_t count, const std::string &error, bool published) {
+    void finish_export(CalcDocument::Target dest, Image image, const std::string &error, bool published, bool recorded) {
         if (!error.empty()) {
-            if (!published) return dialog_->present("Worksheet not saved", error + "\nChoose the destination again.", "OK", {});
+            if (!published) return retry_output(image, error);
             // The rename already happened. Never repeat it to retry a directory sync.
             return dialog_->present("Export not confirmed", "File published, but durability or identity is uncertain.\n" + dest.path,
-                "Retry sync", [this, dest, count] {
-                    command([this, dest, count](CalcDocument::Draft &) {
-                        auto problem = CalcDocument::confirm_sync(dest);
-                        return [this, dest, count, problem] { finish_export(dest, count, problem, true); };
-                    }, true);
-                });
+                "Retry sync", [this, dest, image] { write_export(dest, image, true); });
+        }
+        if (image->mode == Output::Work)
+            return dialog_->present("Working copy exported", "Open the copy as an independent worksheet.", "OK", {});
+        if (image->mode == Output::Review || image->mode == Output::Version) {
+            recent_failed_ = !recorded;
+            refresh_title();
+            return dialog_->present("Copy saved", image->mode == Output::Version ?
+                "Saved version copied. Current worksheet unchanged." :
+                "Local calculation rows exported.\nUnfinished input stays in the worksheet.", "OK", {});
         }
         end_review();
-        dialog_->present("Worksheet saved", std::to_string(count) + " calculations. Open in a new window?\n" + dest.path,
+        if (image->mode != Output::Rows)
+            return dialog_->present("Export complete", std::to_string(image->count) + " calculations exported.", "OK", {});
+        dialog_->present("Worksheet saved", std::to_string(image->count) + " calculations. Open in a new window?\n" + dest.path,
                          "Open", [this, dest] { open_export(dest); }, "Stay here", {});
     }
 
-    void write_export(CalcDocument::Target dest, std::string bytes, size_t count) {
-        command([this, dest, source = sheet_.target, bytes = std::move(bytes), count](CalcDocument::Draft &) mutable {
-            bool published = false;
-            auto error = CalcDocument::check_export_target(dest, source);
-            if (error.empty()) error = CalcDocument::save_sheet(dest, bytes, published);
-            return [this, dest, count, error, published] { finish_export(dest, count, error, published); };
+    void write_export(CalcDocument::Target dest, Image image, bool sync_only = false) {
+        if (!valid_image(image)) return;
+        command([this, dest, source = sheet_.target, image, sync_only](CalcDocument::Draft &) mutable {
+            bool published = sync_only;
+            auto error = sync_only ? CalcDocument::confirm_sync(dest) : CalcDocument::check_picked_target(dest);
+            if (!sync_only && error.empty()) error = CalcDocument::check_export_target(dest, source);
+            if (!sync_only && error.empty()) error = CalcDocument::save_sheet(dest, image->bytes, published);
+            bool recorded = error.empty() && (image->mode == Output::Review || image->mode == Output::Version) &&
+                            Recent::remember(dest);
+            return [this, dest, image, error, published, recorded] { finish_export(dest, image, error, published, recorded); };
         }, true);
     }
 
@@ -2142,40 +2222,15 @@ private:
             if (!copy.append(row.expression, row.result))
                 return dialog_->present("Worksheet limit", "Select fewer calculations.", "OK", {});
         }
-        picker_ = std::make_shared<FilePicker>("Save selected calculations as worksheet", true, "", window(),
-            std::vector<FilePicker::Filter>{{"SzpontCalc worksheet", {"txt"}}});
-        picker_->set_save_extension("txt");
-        picker_->on_save().connect([this, bytes = copy.serialize(), count = copy.records.size()](const auto &dest) {
-            if (!dest.version) return write_export(dest, bytes, count);
-            auto error = CalcDocument::check_export_target(dest, sheet_.target);
-            if (!error.empty()) return dialog_->present("Cannot replace worksheet", error, "OK", {});
-            // Carry the picker-approved identity through consent, never resolve a fresh target.
-            dialog_->present("Replace existing file?", "Replace all contents with the selected calculations?\n" + dest.path,
-                "Replace", [this, dest, bytes, count] { write_export(dest, bytes, count); });
-        });
-        picker_->show();
+        choose_output(prepare(Output::Rows, copy.serialize(), copy.records.size()));
     }
 
     void export_selection(std::vector<CalcDocument::Record> rows, bool tsv) {
-        std::string extension = tsv ? "tsv" : "txt";
-        auto encoding = review_->transfer->encoding;
-        bool bom = review_->transfer->utf8_bom;
-        picker_ = std::make_shared<FilePicker>(std::string("Export · ") + review_->transfer->format_name(), true, "", window(),
-            std::vector<FilePicker::Filter>{{tsv ? "Tab-separated values" : "Calculation text", {extension}}});
-        picker_->set_save_extension(extension);
-        picker_->on_save().connect([this, rows = std::move(rows), tsv, encoding, bom](const auto &target) {
-            command([this, dest = target, sheet = sheet_.target, rows, tsv, encoding, bom](CalcDocument::Draft &) mutable {
-                bool published;
-                auto error = CalcDocument::export_text(dest, sheet, rows, tsv, published, encoding, bom);
-                return [this, error, published, count = rows.size()] {
-                    if (!error.empty()) return dialog_->present("Export not confirmed", published ?
-                        "File published. Check the destination before retrying export." : error, "OK", {});
-                    end_review();
-                    dialog_->present("Export complete", std::to_string(count) + " calculations exported.", "OK", {});
-                };
-            }, true);
-        });
-        picker_->show();
+        const auto &format = *review_->transfer;
+        std::string bytes;
+        auto error = CalcDocument::prepare_text(rows, tsv, format.encoding, format.utf8_bom, bytes);
+        if (!error.empty()) return dialog_->present("Cannot export", error, "OK", {});
+        choose_output(prepare(tsv ? Output::Tsv : Output::Text, std::move(bytes), rows.size()));
     }
 
     void transfer_action(int index) {
@@ -2308,8 +2363,18 @@ private:
         });
     }
 
-    void prepare_write(CalcDocument::Target target, Action after) {
-        auto commit = [this, target, after] { write_sheet(target, after); };
+    void save(bool as, Action after = {}, bool copy = false) {
+        if (busy()) return;
+        if (!as && changed_ && sheet_.target.version) return compare();
+        if (copy && review_->is_visible()) {
+            if (version_index_) return choose_output(prepare(Output::Version, versions_[*version_index_].bytes));
+            return choose_output(prepare(Output::Review, sheet_.serialize()));
+        }
+        auto commit = [this, as, after, copy] {
+            auto image = prepare(copy ? Output::SaveCopy : Output::Save, sheet_.serialize(), 0, after);
+            if (!as && sheet_.target.version) return write_sheet(sheet_.target, image);
+            choose_output(image);
+        };
         if (!sheet_.edited) return commit();
         dialog_->present("Unfinished input", "Calculate before saving? Rows only discards\nthe unfinished input after a successful save.",
                          "Calculate", [this, commit] {
@@ -2318,66 +2383,66 @@ private:
         }, "Rows only", commit);
     }
 
-    void confirm_split(CalcDocument::LinkReview links, Action after, uint64_t generation) {
-        if (generation != generation_) return report("Local edits kept. Save again to review hard links.");
+    void confirm_split(CalcDocument::LinkReview links, Image image) {
+        if (!valid_image(image)) return;
         auto title = std::to_string(links.metadata.st_nlink) + " hard links";
         dialog_->present(title, "Split replaces only the open name.\nOther names keep the old calculations.",
-            "Split & save", [this, links = std::move(links), after, generation]() mutable {
-                if (generation != generation_) return report("Local edits kept. Save again.");
+            "Split & save", [this, links = std::move(links), image]() mutable {
                 links.state = CalcDocument::LinkReview::State::Approved;
                 auto target = links.target;
-                write_sheet(std::move(target), after, std::move(links));
-            }, "Save copy…", [this, after] { save(true, after, true); });
+                write_sheet(std::move(target), image, Approval::Binding, std::move(links));
+            }, "Save copy…", [this, image] { save(true, image->after, true); });
     }
 
-    void write_sheet(CalcDocument::Target target, Action after, CalcDocument::LinkReview links = {}) {
-        bool retry = sheet_.pending_sync && target.path == sheet_.target.path;
-        auto from = target.path == sheet_.target.path ? pending_move_ : CalcDocument::Target{};
-        command([this, target = std::move(target), after, retry, from, snapshot = sheet_, position = sheet_.history.position(),
-                 generation = generation_, links = std::move(links)](CalcDocument::Draft &) mutable -> Action {
-            bool published = false;
+    void write_sheet(CalcDocument::Target target, Image image, Approval approval = Approval::Binding,
+                     CalcDocument::LinkReview links = {}) {
+        if (!valid_image(image)) return;
+        const bool active = target.path == sheet_.target.path;
+        bool retry = approval == Approval::SyncOnly || (sheet_.pending_sync && active);
+        auto from = active ? pending_move_ : CalcDocument::Target{};
+        // Freeze edits across the ordered I/O barrier. No UI state is read by the worker.
+        command([this, target = std::move(target), image, retry, from, active, approval, source = sheet_.target,
+                 links = std::move(links)](CalcDocument::Draft &) mutable -> Action {
+            bool published = retry;
             std::string error;
             if (retry) {
                 std::string bytes;
                 error = CalcDocument::read_sheet(target, bytes);
-                if (error.empty() && bytes != snapshot.serialize()) return [this] { compare(); };
+                if (error.empty() && bytes != image->bytes) return [this] { compare(); };
                 if (error.empty()) error = CalcDocument::confirm_sync(target);
             } else {
-                auto *review = target.version && target.path == snapshot.target.path ? &links : nullptr;
-                error = CalcDocument::save_document(target, snapshot, published, review);
+                if (approval == Approval::Picker) error = CalcDocument::check_picked_target(target);
+                if (!active && error.empty()) error = CalcDocument::check_export_target(target, source);
+                if (error.empty()) error = CalcDocument::save_document<Worksheet>(target, image->bytes, published,
+                                                                                 active ? &links : nullptr);
                 if (links.state == CalcDocument::LinkReview::State::Ask)
-                    return [this, links = std::move(links), after, generation]() mutable {
-                        confirm_split(std::move(links), after, generation);
+                    return [this, links = std::move(links), image]() mutable {
+                        confirm_split(std::move(links), image);
                     };
             }
             bool conflict = links.state == CalcDocument::LinkReview::State::Stale ||
-                            (!error.empty() && target.version && !CalcDocument::current(target));
+                            (active && !error.empty() && !CalcDocument::current(target));
             bool recorded = error.empty() && Recent::remember(target, from);
-            return [this, generation, position, base = snapshot.expressions(), target = std::move(target),
-                    after, error, published, conflict, recorded]() mutable {
-                if (error.empty()) recent_failed_ = !recorded;
-                if (published || error.empty()) {
-                    if (error.empty() || target.path != sheet_.target.path) pending_move_ = {};
-                    sheet_.target = std::move(target);
-                    sheet_.base = std::move(base);
-                    changed_ = false;
-                    bind_watch();
-                    sheet_.history.published(position, error.empty());
-                    sheet_.pending_sync = !error.empty() && position == sheet_.history.position();
-                    if (error.empty()) {
-                        for (auto &row : sheet_.records) row.corrected_line = 0;
-                    }
-                    if (error.empty() && generation == generation_) return saved(after);
-                    // Rebase edits made during publication on the new file version.
-                    // Never run a destructive continuation for an older generation.
-                    checkpoint();
-                } else if (sheet_.needs_draft() && draft_failed_ && !checkpoint_pending_) {
-                    checkpoint();
-                }
+            return [this, image, target = std::move(target), error, published, conflict, recorded]() mutable {
+                if (!valid_image(image)) return;
                 if (conflict) return compare();
-                if (!error.empty()) report(error);
+                if (!error.empty()) {
+                    if (!published) return retry_output(image, error);
+                    return dialog_->present("Save not confirmed", "File published, but sync could not be confirmed.\n" + target.path,
+                        "Retry sync", [this, target, image] { write_sheet(target, image, Approval::SyncOnly); },
+                        "Save elsewhere…", [this, image] { choose_output(image); });
+                }
+                recent_failed_ = !recorded;
+                pending_move_ = {};
+                sheet_.target = std::move(target);
+                sheet_.base = sheet_.expressions();
+                changed_ = false;
+                bind_watch();
+                sheet_.history.published(sheet_.history.position(), true);
+                for (auto &row : sheet_.records) row.corrected_line = 0;
+                saved(image->after);
             };
-        });
+        }, true);
     }
 
     void saved(Action after) {
@@ -2399,44 +2464,6 @@ private:
                 if (after) after();
             };
         });
-    }
-
-    void save(bool as, Action after = {}, bool copy = false) {
-        if (busy()) return;
-        if (!as && changed_ && sheet_.target.version) return compare();
-        if (!as && sheet_.target.version) return prepare_write(sheet_.target, after);
-        picker_ = std::make_shared<FilePicker>("Save worksheet as", true, sheet_.target.path, window(),
-            std::vector<FilePicker::Filter>{{"Text worksheet", {"txt"}}});
-        picker_->set_save_extension("txt");
-        picker_->on_save().connect([this, after, copy](const auto &target) {
-            // Export from a pending review without changing its base, draft
-            // lease or decisions, even when the picker is cancelled or fails.
-            if (copy && review_->is_visible()) {
-                if (target.version || target.path == sheet_.target.path)
-                    return dialog_->present("Cannot save copy", "Choose a new file name.", "OK", {});
-                auto archived = version_index_ ? versions_[*version_index_].bytes : std::string{};
-                return command([this, dest = target, snapshot = sheet_, archived = std::move(archived)](CalcDocument::Draft &) mutable {
-                    bool published = false;
-                    auto error = CalcDocument::save_sheet(dest, archived.empty() ? snapshot.serialize() : archived, published);
-                    bool recorded = error.empty() && Recent::remember(dest);
-                    return [this, error, recorded, version = !archived.empty()] {
-                        if (error.empty()) {
-                            recent_failed_ = !recorded;
-                            refresh_title();
-                        }
-                        dialog_->present(error.empty() ? "Copy saved" : "Copy not confirmed",
-                            !error.empty() ? error : version ? "Saved version copied. Current worksheet unchanged." :
-                            "Local calculation rows exported.\nUnfinished input stays in the worksheet.",
-                            "OK", {});
-                    };
-                });
-            }
-            if (!copy && target.path == sheet_.target.path) return prepare_write(sheet_.target, after);
-            if (copy && target.path == sheet_.target.path) return report("Choose a different name for the copy.");
-            if (target.version) return report("Name already in use. Choose a new name.");
-            prepare_write(target, after);
-        });
-        picker_->show();
     }
 
     void refresh_controls() {
