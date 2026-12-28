@@ -641,7 +641,8 @@ using UndoLinks = std::map<VersionKey, std::vector<Entry *>>;
 
 Result erase(Progress &progress, Tree &tree, const std::string &root, bool staged, const std::string &published = {},
              const file_version_t *directory = nullptr, bool contents_only = false, size_t *remaining = nullptr,
-             const file_version_t *published_parent = nullptr, UndoLinks *undo_links = nullptr) {
+             const file_version_t *published_parent = nullptr, UndoLinks *undo_links = nullptr,
+             const Source *sidecar = nullptr) {
     if (staged) progress.phase = Phase::Cleanup;
     Result result = ok();
     const auto folder = root.substr(0, root.find_last_of('/') + 1);
@@ -668,6 +669,7 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
             if (directory) {
                 epoch = szpont_tree_epoch();
                 removed = check_removal(progress, tree, i, root, folder, *directory);
+                if (removed.ok && sidecar) removed = check(sidecar->path, sidecar->version);
                 if (!removed.ok) break;
             }
             if (!published.empty()) {
@@ -2230,6 +2232,7 @@ struct TrashStep {
     std::string root, destination;
     file_version_t parent{}, metadata{};
     TrashPhase phase{};
+    Receipt removal{};
 };
 struct TrashBatch {
     UndoJournal &journal;
@@ -2317,6 +2320,7 @@ Result move_to_trash(Progress &progress, const Request &req, const Trash &trash,
 } // namespace
 
 struct Removal {
+    std::vector<TrashStep> selected;
     GuardedPath parent;
     Tree tree;
     std::vector<GuardedPath> records;
@@ -2468,6 +2472,53 @@ Result restore(Progress &progress, const Request &req, const Trash &trash, Trash
     return r;
 }
 
+Result prepare_purge(Progress &p, Request &req, const Trash &trash) {
+    if (req.items.empty()) return fail(EINVAL, "empty Trash selection");
+    auto plan = std::make_shared<Removal>();
+    std::set<std::string> paths;
+    std::map<VersionKey, size_t> names;
+    size_t bytes = 0;
+    for (auto &item : req.items) {
+        if (p.cancelled()) return cancelled();
+        const auto &src = item.source;
+        if (!fits(src.path) || parent_of(src.path) != trash.files.path || !paths.insert(src.path).second)
+            return fail(EINVAL, "invalid Trash selection");
+        if (src.version.filesystem != trash.files.version.filesystem) return fail(EXDEV, "nested mount");
+        auto r = check(src.path, src.version);
+        if (!r.ok) return r;
+        Source info{trash.metadata(src.path)};
+        std::string original;
+        r = read_info(info, original, trash.volume, src.version.filesystem);
+        if (!r.ok) return r;
+        if (!same(info.version, item.target.metadata) || original != item.target.original)
+            return fail(EAGAIN, "Trash metadata changed; refresh the view");
+        auto &s = plan->selected.emplace_back();
+        s.root = trash.root;
+        s.item = item;
+        s.item.files = trash.files.version;
+        s.item.info = trash.info.version;
+        s.metadata = info.version;
+        s.removal.published = src.path;
+        auto &tree = s.removal.tree;
+        r = snapshot(p, tree, src.path);
+        if (!r.ok) return r;
+        if (!same(tree.front().source, src.version)) return fail(EAGAIN, "Trash entry changed");
+        for (const auto &e : tree) {
+            if (e.st.st_uid != geteuid()) return fail(EACCES, "selection contains another user's files");
+            // Count storage only when the selection contains the last name.
+            if (!S_ISDIR(e.st.st_mode) && ++names[version_key(e.source)] != e.st.st_nlink) continue;
+            size_t size = e.st.st_blocks > 0 ? size_t(e.st.st_blocks) * 512 : payload(e);
+            if (size > SIZE_MAX - bytes) return fail(EOVERFLOW, "Trash selection size");
+            bytes += size;
+        }
+    }
+    req.plan = std::move(plan);
+    auto result = ok();
+    result.removal_objects = p.total_entries;
+    result.reclaimable_bytes = bytes;
+    return result;
+}
+
 Result prepare_empty(Progress &progress, Request &req, const Trash &trash) {
     auto plan = std::make_shared<Removal>();
     auto r = directories(trash.root, plan->parent, trash.root);
@@ -2552,6 +2603,7 @@ Result trash_operation(Progress &progress, Request &req, TrashBatch *batch = nul
     }
     if (moving && batch) return move_to_trash(progress, req, trash, *batch);
     if (!same(req.directory, trash.files.version)) return fail(EAGAIN, "Trash changed");
+    if (req.operation == Operation::PreparePurge) return prepare_purge(progress, req, trash);
     if (req.operation == Operation::PrepareEmpty) return prepare_empty(progress, req, trash);
     if (req.operation == Operation::Empty && req.plan) {
         r = empty_trash(progress, *req.plan, trash);

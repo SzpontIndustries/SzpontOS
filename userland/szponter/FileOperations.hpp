@@ -104,7 +104,7 @@ struct RestoreTarget {
 struct TrashItem {
     Source source;
     RestoreTarget target{};
-    // Only undo receipts pin both private directories at publication time.
+    // Undo receipts and permanent removal plans pin both private directories.
     file_version_t files{}, info{};
     // Only for a pending duplicate cleanup, never part of an undo receipt.
     file_version_t source_parent{};
@@ -187,6 +187,7 @@ struct Result {
     std::vector<HistoryEntry> history{};
     HistoryEntry recovery{};
     bool rename_recovery{}, trash_recovery{};
+    size_t removal_objects{}, reclaimable_bytes{};
     bool recovery_review{}; // Resume requires a fresh destination decision.
     bool project_recovery{};
     std::vector<PropertyEntry> properties{};
@@ -211,7 +212,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink, FindLinks, SplitLink, ClipboardDocument, PreviewProject, PreviewLinks, RepairLinks };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink, FindLinks, SplitLink, ClipboardDocument, PreviewProject, PreviewLinks, RepairLinks, PreparePurge, Purge };
 
 std::string relative_link(const std::string &link, const std::string &target);
 std::string encode_path(const std::string &path);
