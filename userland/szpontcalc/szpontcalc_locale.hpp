@@ -47,6 +47,23 @@ inline constexpr Count sources_selected{{" source selected", " źródło wybrane
 inline constexpr Count invalid{{" invalid", " błędny"}, {" invalid", " błędnych"}, " błędne"};
 inline constexpr Count valid{{" valid", " poprawny"}, {" valid", " poprawnych"}, " poprawne"};
 inline constexpr Message record{"Record ", "Rekord "};
+inline constexpr Message saved_sheet{"Last save…", "Zapis…"};
+inline constexpr Message saved_csv{"Last CSV…", "Ostatni CSV…"};
+inline constexpr Message reveal_sheet{"Show in Szponter", "Pokaż w Szponterze"};
+inline constexpr Message edit_csv{"Open in SzpontEdit", "Otwórz w SzpontEdit"};
+inline constexpr Message no_saved_sheet{"Save a worksheet first.", "Najpierw zapisz arkusz."};
+inline constexpr Message no_saved_csv{"Export a CSV first.", "Najpierw wyeksportuj CSV."};
+inline constexpr Message saved_only{"Last saved worksheet. Unsaved edits are excluded.",
+    "Ostatnio zapisany arkusz. Nie zawiera niezapisanych zmian."};
+inline constexpr Message csv_only{"Independent CSV export. Later worksheet edits are excluded.",
+    "Niezależny eksport CSV. Nie zawiera późniejszych zmian arkusza."};
+inline constexpr Message handoff_changed{"File or folder changed or unavailable. Only identical content can be used.",
+    "Plik lub katalog zmienił się lub jest niedostępny. Wymagana jest identyczna treść."};
+inline constexpr Message verify_again{"Verify again", "Sprawdź ponownie"};
+inline constexpr Message locate_publication{"Locate the published file", "Wskaż opublikowany plik"};
+inline constexpr Message handoff_failed{"Launch failed. Retry with the same saved file?",
+    "Nie udało się uruchomić aplikacji. Ponowić z tym samym plikiem?"};
+inline constexpr Message retry_launch{"Retry", "Ponów"};
 
 inline constexpr Message enter_a_valid_expression{"Enter a valid expression.", "Wpisz poprawne wyrażenie."};
 inline constexpr Message cannot_divide_by_zero{"Cannot divide by zero.", "Nie można dzielić przez zero."};
