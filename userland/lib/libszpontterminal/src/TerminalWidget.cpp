@@ -1,5 +1,5 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
-#include "ExportHistory.hpp"
+#include "ExportSelection.hpp"
 #include "AppendDocument.hpp"
 #include "SearchBookmarkMerge.hpp"
 #include "SearchBookmarkTransfer.hpp"
@@ -270,7 +270,7 @@ struct TerminalWidget::ExportJob {
     static constexpr size_t page_size = 10;
     size_t page{}, repaired{};
     int profile_error{}, scan_error{};
-    std::vector<ExportHistory::Entry> verified;
+    std::vector<ExportHistory::Entry> reviewed;
     std::vector<int> checks;
     std::vector<std::string> rows;
     Action action{Action::Save};
@@ -384,13 +384,13 @@ struct TerminalWidget::ExportJob {
         if (operation == Operation::List || operation == Operation::Verify || operation == Operation::Repair) {
             scan_error = history.collect(journal);
             if (!history.total() && (profile_error || scan_error)) return profile_error ? profile_error : scan_error;
-            verified.clear();
+            reviewed.clear();
             checks.clear();
             for (size_t i = 0; i < history.total(); ++i) {
                 if (cancelled) return ECANCELED;
                 ExportHistory::Entry e{};
                 checks.push_back(history.check(i, e));
-                if (!checks.back()) verified.push_back(e);
+                reviewed.push_back(e); // Keep unavailable rows addressable for repair.
             }
             return 0;
         }
@@ -2594,7 +2594,7 @@ void TerminalWidget::present_recent(std::shared_ptr<ExportJob> job) try {
         if (job->scan_error) result += "Incomplete journal scan · ";
         job->operation = Op::List;
         rows.push_back(result + (history.waiting() ? "Retry pending registrations: " + std::to_string(history.waiting()) : "Refresh recent exports"));
-        rows.push_back("Review & open verified exports…  " + std::to_string(job->verified.size()) + "/" + std::to_string(history.total()));
+        rows.push_back("Select, open or copy exports…  " + std::to_string(std::count(job->checks.begin(), job->checks.end(), 0)) + "/" + std::to_string(history.total()));
         for (size_t i = job->page; i < std::min(history.total(), job->page + ExportJob::page_size); ++i) {
             std::string status = i >= history.size() ? "Pending · " : "";
             if (job->checks[i]) status += job->checks[i] == ENOENT ? "Missing · " : "Check file · ";
@@ -3493,6 +3493,8 @@ Link TerminalWidget::link_at(Point pos) const {
 namespace Launch = SzpontDesktop::DocumentLaunch;
 
 struct TerminalWidget::LinkJob {
+    std::shared_ptr<ExportSelection> exports;
+    bool review_launch{};
     std::shared_ptr<DocumentOpen::Diagnostics> diagnostics;
     std::weak_ptr<DocumentReview> review;
     bool checking{};
@@ -3549,6 +3551,7 @@ struct TerminalWidget::LinkJob {
     }
 
     const char *prepare() {
+        if (exports) return exports->prepare(cancelled);
         if (diagnostics) {
             if (checking) {
                 if (!diagnostics->base_current()) return "Base folder changed; choose it again";
@@ -3643,6 +3646,10 @@ void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder, bo
                                OpenResult complete) try {
     auto job = std::make_shared<LinkJob>();
     job->target = {link.path, link.version, link.parent, link.line, link.column};
+    if (exact_name && complete) {
+        job->review_launch = true;
+        job->review = links_;
+    }
     // Inferred links may intentionally follow symlinks. An export approves
     // the actual directory entry that was published, not just its referent.
     if (exact_name) job->approved_parent = link.path.substr(0, std::max<size_t>(1, link.path.rfind('/')));
@@ -3661,7 +3668,7 @@ void TerminalWidget::start_open(std::shared_ptr<LinkJob> job, OpenResult complet
     auto *app = Application::instance();
     if (!app || closing()) return fail("Terminal unavailable");
     const auto &path = job->target.path;
-    if (!job->diagnostics && job->selection.empty() && (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos))
+    if (!job->diagnostics && !job->exports && job->selection.empty() && (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos))
         return fail("Only local documents can be opened");
     if (state_.opening_link) return fail("Already opening a document");
     if (pthread_create(&job->thread, nullptr, [](void *data) -> void * {
@@ -3676,7 +3683,9 @@ void TerminalWidget::start_open(std::shared_ptr<LinkJob> job, OpenResult complet
     job->timer = app->set_interval(50, [app, job, complete, weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
         bool active = self && !self->closing() && self->state_.session == session.lock();
-        if (job->diagnostics && (!active || !self->links_ || self->links_ != job->review.lock()))
+        if ((job->diagnostics || job->exports || (job->review_launch && job->running)) &&
+            (!active || !self->links_ || self->links_ != job->review.lock() ||
+             (!job->diagnostics && (!self->window() || !self->is_visible()))))
             job->cancelled.store(true);
         if (!job->ready.load()) return;
         if (job->running) {
@@ -3715,6 +3724,7 @@ struct TerminalWidget::DocumentReview {
     using Key = std::tuple<std::string, size_t, size_t>;
     std::map<Key, Entry> index;
     std::vector<Entry *> rows;
+    std::vector<size_t> order, retry;
     // Map nodes are stable. Keep scan order independently of the grouped UI.
     std::vector<Entry *> occurrences, grouped;
     std::string records;
@@ -3812,19 +3822,18 @@ struct TerminalWidget::DocumentReview {
 
 void TerminalWidget::review_exports(const ExportJob &job) {
     if (links_ || state_.review || state_.mouse_buttons) return show_notice("Finish document review first");
-    if (job.verified.empty()) return show_notice("No verified exports; locate originals in Recent exports");
+    if (job.reviewed.empty()) return show_notice("No recent exports");
     auto review = std::make_shared<DocumentReview>();
     review->exports = true;
     review->scanning = false;
-    for (const auto &file : job.verified) {
-        auto &item = review->index[{file.path, 0, 0}];
-        if (item.hits++) continue;
+    for (size_t i = 0; i < job.reviewed.size(); ++i) {
+        const auto &file = job.reviewed[i];
+        auto &item = review->index[{file.path, i, 0}];
         item.link = export_link(file);
-        item.selected = true;
+        if (job.checks[i]) item.unavailable = job.checks[i] == ENOENT ? "Missing or moved" : "Changed or unavailable";
         review->rows.push_back(&item);
     }
-    if (job.verified.size() < job.history.total())
-        review->message = "Skipped unavailable exports: " + std::to_string(job.history.total() - job.verified.size());
+    review->message = "Space adds in order · A selects all · L locates the original";
     if (search_open_) toggle_search();
     cancel_paste();
     stop_drag();
@@ -3832,6 +3841,118 @@ void TerminalWidget::review_exports(const ExportJob &job) {
     menu_open_ = dragging_scrollbar_ = false;
     set_focus();
     links_ = std::move(review);
+    update();
+}
+
+void TerminalWidget::export_selection(uint32_t key, const FilePicker::OpenFile *located) try {
+    using Action = ExportSelection::Action;
+    auto &r = *links_;
+    auto &entry = *r.rows[r.current];
+    auto select = [&](size_t i, bool value) {
+        if (r.rows[i]->selected == value) return;
+        if (value) r.order.push_back(i);
+        else r.order.erase(std::find(r.order.begin(), r.order.end(), i));
+        r.rows[i]->selected = value;
+    };
+    if (key == XK_space || key == XK_f) {
+        select(r.current, !entry.selected);
+        return update();
+    }
+    if (key == XK_a || key == XK_n || key == XK_r) {
+        if (key == XK_r && r.retry.empty()) { r.message = "No failed launches"; return update(); }
+        for (size_t i = 0; i < r.rows.size(); ++i) select(i, key == XK_a && !r.rows[i]->opened);
+        if (key != XK_r) return update();
+        for (auto i : r.retry) select(i, true);
+    }
+    if (key == XK_l && !located) {
+        r.picker = std::make_shared<FilePicker>("Locate unchanged export", false, "", window());
+        r.picker->set_multiple(true);
+        r.picker->on_paths.connect([weak = weak_from_this(), review = std::weak_ptr(links_), row = r.current,
+                                    session = std::weak_ptr(state_.session)](const std::vector<FilePicker::OpenFile> &files) {
+            auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+            auto panel = review.lock();
+            if (!self || !panel || self->links_ != panel || panel->current != row || self->closing() ||
+                self->state_.session != session.lock() || panel->opening) return;
+            if (files.size() != 1 || !ExportJob::matches(files.front().version, panel->rows[row]->link.version)) {
+                panel->message = "Choose the original, unchanged revision";
+                return self->update();
+            }
+            self->export_selection(XK_l, &files.front());
+        });
+        r.picker->show();
+        return;
+    }
+    if (!located && key != XK_v && key != XK_c && key != XK_Return && key != XK_KP_Enter && key != XK_r) return;
+    if (state_.opening_link) { r.message = "Already checking a document"; return update(); }
+    if (!located && r.order.empty()) {
+        if (entry.opened) { r.message = "Already opened · Space to select again"; return update(); }
+        select(r.current, true);
+    }
+    auto job = std::make_shared<LinkJob>();
+    job->review = links_;
+    job->checking = true;
+    job->exports = std::make_shared<ExportSelection>();
+    auto &batch = *job->exports;
+    batch.action = located ? Action::Locate : key == XK_v ? Action::Check : key == XK_c ? Action::Copy : Action::Open;
+    if (batch.action == Action::Open) r.retry.reserve(r.order.size());
+    if (located) batch.items.push_back({r.current, located->path, entry.link.version, located->parent});
+    else for (auto i : r.order) {
+        const auto &link = r.rows[i]->link;
+        batch.items.push_back({i, link.path, link.version, link.parent});
+    }
+    static unsigned serial;
+    if (batch.action == Action::Copy) batch.offer.transaction = (static_cast<unsigned long>(getpid()) << 32) | ++serial;
+    r.pending = job;
+    r.opening = true;
+    r.buttons.clear();
+    update();
+    start_open(job, [this, job](const char *error) {
+        if (!links_ || links_->pending != job) return;
+        auto &r = *links_;
+        r.pending.reset();
+        r.opening = false;
+        if (error) { r.message = error; return update(); }
+        auto &batch = *job->exports;
+        bool blocked = false;
+        for (auto &item : batch.items) {
+            auto &row = *r.rows[item.row];
+            row.unavailable = item.problem;
+            if (item.problem) {
+                if (!blocked) r.current = item.row;
+                blocked = true;
+            } else {
+                row.link.parent = item.parent;
+                if (batch.action == Action::Locate) row.link.path.swap(item.path);
+            }
+        }
+        if (blocked) r.message = std::string(r.rows[r.current]->unavailable) + " · L Locate or Space skip";
+        else if (batch.action == Action::Open) {
+            r.retry.clear();
+            r.next = 0;
+            r.opening = true;
+            return open_next_document();
+        } else if (batch.action == Action::Copy) {
+            // Timer dispatch may lag the worker. Never publish a partial offer.
+            auto epoch = szpont_tree_epoch();
+            for (const auto &item : batch.items) {
+                if (!item.current()) {
+                    r.current = item.row;
+                    r.rows[item.row]->unavailable = "Document or folder changed";
+                    r.message = "Copy cancelled: export changed";
+                    return update();
+                }
+            }
+            if (epoch != szpont_tree_epoch()) {
+                r.message = "Files changed during copy · V to recheck";
+                return update();
+            }
+            r.message = X11Backend::instance().copy_data(window()->backend_handle(), batch.formats) ?
+                "Copied files: " + std::to_string(batch.items.size()) + " · Paste in Szponter" : "Copy failed";
+        } else r.message = batch.action == Action::Locate ? "Original located for this group" : "Selection verified";
+        update();
+    });
+} catch (const std::bad_alloc &) {
+    links_->message = "Not enough memory for export selection";
     update();
 }
 
@@ -3892,8 +4013,10 @@ void TerminalWidget::scan_documents() try {
 
 void TerminalWidget::open_next_document() {
     auto &r = *links_;
-    while (r.next < r.rows.size()) {
-        auto *entry = r.rows[r.next++];
+    while (r.next < (r.exports ? r.order.size() : r.rows.size())) {
+        size_t row = r.exports ? r.order[r.next] : r.next;
+        ++r.next;
+        auto *entry = r.rows[row];
         if (!entry->selected) continue;
         Hyperlink target = entry->link;
         if (target.path.empty()) {
@@ -3906,13 +4029,14 @@ void TerminalWidget::open_next_document() {
         }
         entry->error = nullptr;
         entry->opened = false;
-        r.current = r.next - 1;
+        r.current = row;
         update();
-        return open_link(target, false, r.exports, [this, review = std::weak_ptr(links_), entry](const char *error) {
+        return open_link(target, false, r.exports, [this, review = std::weak_ptr(links_), entry, row](const char *error) {
             if (!links_ || links_ != review.lock()) return;
             entry->error = error;
             entry->opened = !error;
             entry->selected = bool(error);
+            if (links_->exports && error) links_->retry.push_back(row);
             // Also yield after synchronous setup errors; do not recurse through a batch.
             Application::instance()->set_timeout(0, [weak = weak_from_this(), review] {
                 auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
@@ -3922,6 +4046,11 @@ void TerminalWidget::open_next_document() {
         });
     }
     r.opening = false;
+    if (r.exports) {
+        r.order = r.retry;
+        if (!r.retry.empty()) r.current = r.retry.front();
+        return update();
+    }
     for (size_t i = 0; i < r.rows.size(); ++i)
         if (r.rows[i]->error) { r.current = i; break; }
     update();
@@ -3984,6 +4113,11 @@ void TerminalWidget::document_key(uint32_t key) try {
     if ((r.picker && r.picker->is_visible()) || export_pending()) return;
     if (r.source) { r.source = false; return update(); }
     if (key == XK_Escape) {
+        if (r.exports) {
+            if (r.pending) r.pending->cancelled.store(true);
+            links_.reset();
+            return update();
+        }
         if (r.pending) {
             r.pending->cancelled.store(true);
             return update();
@@ -4003,7 +4137,7 @@ void TerminalWidget::document_key(uint32_t key) try {
     r.message.clear();
     if (key != XK_Right && key != XK_Left) r.path_offset = 0;
     if (r.navigate(key)) return update();
-    if (r.exports && (key == XK_b || key == XK_g || key == XK_e || key == XK_E || key == XK_o || key == XK_O)) return;
+    if (r.exports) return export_selection(key);
     if (r.preview()) {
         if (key == XK_o || key == XK_O) {
             if (r.diagnostics && r.diagnostics->eligible) return diagnostic_job(false);
@@ -4149,6 +4283,11 @@ void TerminalWidget::paint_documents(Painter &p) {
         auto &item = *r.rows[i];
         const auto &link = item.link;
         std::string row = item.selected ? "[x] " : "[ ] ";
+        if (r.exports && item.selected) {
+            auto pos = std::find(r.order.begin(), r.order.end(), i);
+            row = "[" + std::to_string(1 + (pos - r.order.begin())) + "] ";
+        }
+        if (r.exports && item.unavailable) row += std::string(item.unavailable) + " · ";
         if (r.preview()) row = item.skip || item.unavailable ? "Skip  " : item.opened && !item.selected ? "Sent  " :
                                r.diagnostics ? "Edit  " : "Save  ";
         else if (item.error) row += "! ";
@@ -4181,15 +4320,20 @@ void TerminalWidget::paint_documents(Painter &p) {
         if (!r.records.empty()) button(1, 3, XK_Return, r.skipped ? "Save valid…" : "Save…");
         return;
     }
-    label(height() - 3*h, r.opening ? "Opening…" : !r.message.empty() ? r.message : entry.error ? entry.error :
+    label(height() - 3*h, r.pending ? "Checking exports…" : r.opening ? "Opening…" : !r.message.empty() ? r.message :
+          entry.unavailable ? entry.unavailable : entry.error ? entry.error :
           "↑ ↓ Move · ← → Path · Space Select · Enter Open selected or current");
     if (r.opening) return;
     button(2, 0, XK_Page_Up, "PgUp");
     button(2, 1, XK_Page_Down, "PgDn");
-    button(2, 2, XK_f, "F File");
+    button(2, 2, XK_f, r.exports ? "Toggle" : "F File");
     button(2, 3, XK_a, "A All");
     button(2, 4, XK_n, "N None");
-    if (!r.exports) {
+    if (r.exports) {
+        button(2, 5, XK_v, "V Check");
+        button(1, 0, XK_l, "L Locate…");
+        button(1, 1, XK_c, "C Copy files");
+    } else {
         button(2, 5, XK_e, "E Edit/save…");
         button(1, 0, XK_b, "B Base…");
         button(1, 1, XK_g, "G Source");

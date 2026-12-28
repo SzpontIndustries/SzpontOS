@@ -132,6 +132,7 @@ private:
     void recent_exports();
     void present_recent(std::shared_ptr<ExportJob> job);
     void review_exports(const ExportJob &job);
+    void export_selection(uint32_t key, const SzpontUI::FilePicker::OpenFile *located = nullptr);
     void select_recent(size_t row);
     void locate_export(std::shared_ptr<ExportJob> job);
     void show_menu(SzpontUI::Point anchor, int preferred_width);
