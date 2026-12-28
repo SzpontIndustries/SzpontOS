@@ -70,6 +70,9 @@ static struct {
     bool recursive, preserve, backup, numbered, dry_run, verify, update, parents, guarded, journal;
     Path base_path;
     Version base;
+    Path source_root;
+    Version source_root_version;
+    bool rooted_list;
     enum { SPARSE_AUTO, SPARSE_ALWAYS, SPARSE_NEVER } sparse;
     const Entry *failed;
     char policy;
@@ -183,6 +186,8 @@ static int plain_directories(const char *path) {
     }
 }
 
+static bool contains(const char *a, const char *b);
+
 /* Existing merge directories may change counters as siblings are installed,
  * but never identity. Publication repeats this walk inside the epoch guard. */
 static int check_route(const Entry *e) {
@@ -213,6 +218,17 @@ static int check_route(const Entry *e) {
 }
 
 static int check_source(const Entry *e) {
+    if (opt.rooted_list) {
+        Version root_now;
+        if (RETRY(szpont_lversion(opt.source_root, &root_now))) return errno;
+        if (!identical(root_now, opt.source_root_version)) return EAGAIN;
+        if (!contains(opt.source_root, e->src)) return EINVAL;
+        Path parent;
+        strcpy(parent, e->src);
+        parent_path(parent);
+        int route = plain_directories(parent);
+        if (route) return route;
+    }
     if (!e->prefix) return verify(e->src, -1, e->original);
     /* Only selected children belong to the snapshot. In particular the
      * output directory may itself be an ancestor of a selected file. */
@@ -977,7 +993,7 @@ static int resolve_parent(Path result, const char *path) {
     return error ? error : append(result, leaf(path));
 }
 
-static int operand(Operation *op, const char *arg, const char *target, bool into, Version base) {
+static int operand(Operation *op, const char *arg, const char *source_arg, const char *target, bool into, Version base) {
     Entry *root = &op->root;
     strcpy(root->dst, target);
     if (opt.parents) {
@@ -985,7 +1001,7 @@ static int operand(Operation *op, const char *arg, const char *target, bool into
         if (error) return error;
         if (!strcmp(root->dst, target)) return EINVAL;
     }
-    int error = absolute(root->src, arg);
+    int error = absolute(root->src, source_arg);
     if (error) return error;
     if (!strcmp(root->src, "/")) return EINVAL;
     if (opt.guarded) {
@@ -2814,6 +2830,7 @@ static int read_list(TransferList *list, const char *file, int *count, Version *
 
 static int run_transfer(int argc, char **argv, TransferList *list) {
     const char *list_file = NULL;
+    const char *source_root = NULL;
     opt.name = "cp";
     int first = 1;
     for (; first < argc && argv[first][0] == '-' && argv[first][1]; ++first) {
@@ -2821,6 +2838,11 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
         if (!strncmp(argv[first], "--files0-from=", 14)) {
             if (list_file || !argv[first][14]) goto usage;
             list_file = argv[first] + 14;
+            continue;
+        }
+        if (!strncmp(argv[first], "--files0-from-root=", 19)) {
+            if (source_root || !argv[first][19]) goto usage;
+            source_root = argv[first] + 19;
             continue;
         }
         if (!strcmp(argv[first], "--dry-run")) { opt.dry_run = true; continue; }
@@ -2853,6 +2875,7 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
             }
         }
     }
+    if (source_root && !list_file) goto usage;
     if (list_file ? argc - first != 1 : argc - first < 2) goto usage;
     if (list_file && !strcmp(list_file, "-") && opt.policy == 'i' && !opt.dry_run) {
         fprintf(stderr, "%s: -i and --files0-from=- cannot share standard input; nothing changed\n", opt.name);
@@ -2862,6 +2885,17 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
     opt.mask = umask(0);
     umask(opt.mask);
     const char *target = argv[argc - 1];
+    if (source_root) {
+        int root_error = absolute(opt.source_root, source_root);
+        if (!root_error) root_error = plain_directories(opt.source_root);
+        if (!root_error) root_error = directory_version(opt.source_root, &opt.source_root_version);
+        if (root_error) {
+            fprintf(stderr, "%s: source root '%s': %s; nothing changed\n", opt.name, source_root, reason(root_error));
+            return 1;
+        }
+        opt.rooted_list = true;
+        opt.parents = true;
+    }
     Path dst;
     int error = absolute(dst, target);
     struct stat st;
@@ -2924,7 +2958,12 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
             opt.failed = NULL;
             switch (phase) {
             case PATHS:
-                error = operand(&plan[i], sources[i], dst, into, base);
+                if (opt.rooted_list) {
+                    Path rooted;
+                    strcpy(rooted, opt.source_root);
+                    error = components(rooted, sources[i], true);
+                    if (!error) error = operand(&plan[i], sources[i], rooted, dst, into, base);
+                } else error = operand(&plan[i], sources[i], sources[i], dst, into, base);
                 if (!error) error = check_paths(plan, i);
                 if (!error) error = protect_path(e, journal);
                 if (!error) error = protect_path(e, list_pathname);
@@ -3002,6 +3041,7 @@ usage:
                          "  --abort keeps published copies and backups; only verified staging data is removed.\n");
     fprintf(stderr, "usage: %s [options] --files0-from=FILE [--] existing-directory\n"
                               "  Read up to %d NUL-terminated relative paths (%d bytes total); no '..' or symlink ancestors.\n"
+                              "  --files0-from-root=DIR anchors source paths there and preserves their relative hierarchy.\n"
                               "  FILE=- reads standard input and cannot prompt with -i.\n",
                       opt.name, TRANSFER_LIST_RECORDS, TRANSFER_LIST_BYTES);
     fprintf(stderr, "usage: %s [--dry-run] [-Rrp] [-i|-f|-n] [-b|--backup=numbered]%s [--] source ... destination\n"
