@@ -38,7 +38,7 @@ struct ImportSource {
         errors = {};
         for (size_t i = 0; i < data.rows.size(); ++i) {
             if (!data.rows[i].result.empty()) rows.push_back(std::move(data.rows[i]));
-            else if (!errors.count++) errors.first = data.entries[i].title;
+            else if (!errors.count++) errors.first = data.entry(i).title;
         }
         return {};
     }
@@ -47,7 +47,8 @@ struct ImportSource {
 struct ImportPreview {
     std::vector<Target> sources;
     std::vector<Record> rows;
-    std::vector<SzpontUI::ListEntry> entries;
+    std::vector<bool> duplicates;
+    bool unique{};
     size_t skipped{}, invalid{}, csv_changes{}, result_bytes{}, result_rows{};
     bool overflow{};
     bool ready() const { return !overflow && !invalid && !rows.empty(); }
@@ -294,34 +295,20 @@ struct SheetImport {
     ImportPreview render(const Snapshot &local) const {
         ImportPreview out;
         out.sources = manifests;
+        out.unique = unique;
         size_t bytes = local.size;
         // Compare expressions, never rounded results. The first occurrence
         // wins, including rows already present in the destination.
         std::set<std::string> seen;
         for (const auto &row : local.records) seen.insert(row.expression);
-        size_t order = 0;
         for (const auto &source : sources) {
             if (!source.included) continue;
             out.sources.push_back(source.target);
-            auto name = std::to_string(++order) + " · " + source.target.path.substr(source.target.path.rfind('/') + 1);
-            if (source.errors.count) {
-                out.invalid += source.errors.count;
-                out.entries.push_back({Msg::invalid_sheet() + name, source.errors.first, {}});
-            }
+            out.invalid += source.errors.count;
             for (const auto &row : source.rows) {
                 bool duplicate = !seen.insert(row.expression).second;
-                bool skip = unique && duplicate;
-                auto label = std::string(skip ? Msg::skip_duplicate() : duplicate ?
-                    (polish() ? "Duplikat · " : "Duplicate · ") : "") + "= " + display(row.result);
-                if (row.corrected_line) label += Msg::corrected_l() + std::to_string(row.corrected_line);
-                label += " · " + name;
-                auto detail = display(row.expression);
-                if (detail.size() > 256) {
-                    detail.resize(SzpontUI::Utf8::previous(detail, 256));
-                    detail += "…";
-                }
-                out.entries.push_back({std::move(label), std::move(detail), {}});
-                if (skip) { ++out.skipped; continue; }
+                out.duplicates.push_back(duplicate);
+                if (unique && duplicate) { ++out.skipped; continue; }
                 if (source.csv && row.corrected_line) ++out.csv_changes;
                 bytes += row.bytes();
                 out.rows.push_back({row.expression, row.result});
@@ -331,6 +318,36 @@ struct SheetImport {
         out.result_rows = local.records.size() + out.rows.size();
         out.overflow = bytes > max_bytes || out.result_rows > max_rows;
         return out;
+    }
+
+    // Only project the worker's decisions; never re-read files or deduplicate
+    // again when a committed profile changes during review.
+    std::vector<SzpontUI::ListEntry> preview_entries() const {
+        std::vector<SzpontUI::ListEntry> entries;
+        entries.reserve(preview->duplicates.size());
+        size_t order = 0, index = 0;
+        for (const auto &source : sources) {
+            if (!source.included) continue;
+            auto name = std::to_string(++order) + " · " + source.target.path.substr(source.target.path.rfind('/') + 1);
+            if (source.errors.count) {
+                entries.push_back({Msg::invalid_sheet() + name, source.errors.first, {}});
+            }
+            for (const auto &row : source.rows) {
+                bool duplicate = preview->duplicates[index++];
+                bool skip = preview->unique && duplicate;
+                auto label = std::string(skip ? Msg::skip_duplicate() : duplicate ?
+                    (polish() ? "Duplikat · " : "Duplicate · ") : "") + "= " + display(row.result);
+                if (row.corrected_line) label += Msg::corrected_l() + std::to_string(row.corrected_line);
+                label += " · " + name;
+                auto detail = display(row.expression);
+                if (detail.size() > 256) {
+                    detail.resize(SzpontUI::Utf8::previous(detail, 256));
+                    detail += "…";
+                }
+                entries.push_back({std::move(label), std::move(detail), {}});
+            }
+        }
+        return entries;
     }
 };
 } // namespace CalcDocument

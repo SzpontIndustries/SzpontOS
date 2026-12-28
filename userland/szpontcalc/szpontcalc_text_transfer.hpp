@@ -18,13 +18,27 @@ struct TextTransfer {
     std::optional<CsvFormat> csv;
     size_t invalid{}, mismatches{};
     std::vector<Record> rows; // empty result denotes an unselectable diagnostic
-    std::vector<SzpontUI::ListEntry> entries;
+    struct Note { size_t line; Msg::Message error; std::string saved; bool pasted; };
+    std::vector<Note> notes;
 
     const char *format_name() const { return utf8_bom ? "UTF-8 + BOM" : encoding_name(encoding); }
 
-    void add(size_t line, Record row, std::string error = {}) {
+    void add(size_t line, Record row, Msg::Message error = {}, std::string saved = {}, bool pasted = false) {
         if (row.result.empty()) ++invalid;
-        else if (!error.empty()) ++mismatches;
+        else if (pasted || (row.corrected_line && !source.path.empty())) ++mismatches;
+        if (saved.size() > 48) saved = saved.substr(0, 48) + "…";
+        notes.push_back({line, std::move(error), std::move(saved), pasted});
+        rows.push_back(std::move(row));
+    }
+
+    SzpontUI::ListEntry entry(size_t index) const {
+        const auto &row = rows[index];
+        const auto &[line, problem, saved, pasted] = notes[index];
+        std::string error = problem();
+        if (pasted) error = Msg::mismatch_calculated() + display(row.result) + Msg::pasted() + saved;
+        else if (row.corrected_line && !source.path.empty())
+            error = Msg::calculated() + display(row.result) + Msg::file() +
+                    (saved.empty() ? (polish() ? "(puste)" : "(empty)") : display(saved));
         auto label = error.empty() ? std::to_string(line) + " · = " + display(row.result) :
                                      Msg::line() + std::to_string(line) + ": " + error;
         auto detail = row.result.empty() ? row.expression : display(row.expression);
@@ -36,8 +50,14 @@ struct TextTransfer {
             detail.resize(SzpontUI::Utf8::previous(detail, 256));
             detail += "…";
         }
-        entries.push_back({std::move(label), std::move(detail), {}});
-        rows.push_back(std::move(row));
+        return {std::move(label), std::move(detail), {}};
+    }
+
+    std::vector<SzpontUI::ListEntry> entries() const {
+        std::vector<SzpontUI::ListEntry> out;
+        out.reserve(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) out.push_back(entry(i));
+        return out;
     }
 };
 
@@ -186,7 +206,7 @@ std::string preview_csv(TextTransfer &transfer, std::string_view bytes, Calculat
     const auto format = *transfer.csv;
     CsvReader reader(format.column);
     auto emit = [&](size_t line, Record row) {
-        auto reject = [&](std::string message) {
+        auto reject = [&](Msg::Message message) {
             std::string detail;
             append_csv(detail, row, format);
             for (auto &c : detail) if (c == '\r' || c == '\n') c = ' ';
@@ -196,9 +216,9 @@ std::string preview_csv(TextTransfer &transfer, std::string_view bytes, Calculat
         // strips trailing padding. Never silently flatten a quoted field.
         if (row.expression.empty() || row.expression.find_first_of("\r\n=") != row.expression.npos ||
             row.expression.back() == ' ' || row.expression.back() == '\t')
-            return reject(polish() ? "Nie można zachować wyrażenia w arkuszu." : "Cannot preserve expression in worksheet.");
+            return reject(Msg::preserve_expression);
         if (!canonicalize_field(row.expression, format.point) || !canonicalize_field(row.result, format.point))
-            return reject(polish() ? "Sprawdź separator dziesiętny." : "Check decimal mark.");
+            return reject(Msg::check_decimal);
         auto saved = std::move(row.result);
         row.result.clear();
         auto error = calculate(row.expression, row.result);
@@ -209,14 +229,11 @@ std::string preview_csv(TextTransfer &transfer, std::string_view bytes, Calculat
         if (saved != row.result) {
             if (!saved.empty() && number(saved).empty()) {
                 row.result = std::move(saved);
-                return reject(Msg::invalid_result_field());
+                return reject(Msg::invalid_result_field);
             }
             row.corrected_line = line;
-            error = Msg::calculated() + display(row.result) + Msg::file() +
-                    (saved.empty() ? (polish() ? "(puste)" : "(empty)") : display(saved.substr(0, 48)));
-            if (saved.size() > 48) error += "…";
         }
-        transfer.add(line, std::move(row), std::move(error));
+        transfer.add(line, std::move(row), {}, std::move(saved));
     };
     do {
         auto chunk = bytes.substr(0, 8192);
@@ -261,7 +278,7 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
                 expression += text[i++];
             }
             if (i == text.size() || (i + 1 < text.size() && text[i + 1] != '\t')) {
-                transfer.add(line, {text, {}}, Msg::invalid_quoted_field());
+                transfer.add(line, {text, {}}, Msg::invalid_quoted_field);
                 continue;
             }
             split = i + 1 == text.size() ? text.npos : i + 1;
@@ -277,7 +294,7 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
                 saved = saved.substr(1, saved.size() - 2);
         }
         if (!canonicalize(expression) || !canonicalize(saved)) {
-            transfer.add(line, {std::move(text), {}}, Msg::expected_digits_after_decimal_separator());
+            transfer.add(line, {std::move(text), {}}, Msg::expected_digits_after_decimal_separator);
             continue;
         }
         Record row{std::move(expression), {}};
@@ -287,16 +304,14 @@ std::string preview_text(TextTransfer &transfer, Calculate calculate, Number num
             // Exact exported results need no second floating-point conversion.
             auto normalized = number(saved);
             if (normalized.empty()) {
-                transfer.add(line, {std::move(text), {}}, Msg::invalid_result_field());
+                transfer.add(line, {std::move(text), {}}, Msg::invalid_result_field);
                 continue;
             }
             if (normalized != row.result) {
                 row.corrected_line = line;
-                diagnostic = Msg::calculated() + display(row.result) + Msg::file() + display(saved.substr(0, 48));
-                if (saved.size() > 48) diagnostic += "…";
             }
         }
-        transfer.add(line, std::move(row), std::move(diagnostic));
+        transfer.add(line, std::move(row), std::move(diagnostic), std::move(saved));
     }
     return transfer.rows.empty() ? Msg::no_nonblank_lines_to_preview() : "";
 }

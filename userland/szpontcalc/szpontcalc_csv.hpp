@@ -8,7 +8,7 @@ namespace CalcDocument {
 
 struct CsvFormat {
     char column = polish_numbers() ? ';' : ',';
-    char point = polish_numbers() ? ',' : '.';
+    char point = column == ';' ? ',' : '.';
 
     void cycle() {
         if (column == ',') point = point == '.' ? ',' : '.';

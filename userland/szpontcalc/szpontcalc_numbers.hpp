@@ -29,7 +29,11 @@ using uint128_t = unsigned __int128;
 } // namespace
 
 inline bool polish_numbers() {
-    return polish();
+    for (auto key : {"LC_ALL", "LC_NUMERIC"}) {
+        const char *value = std::getenv(key);
+        if (value && *value) return is_polish(value);
+    }
+    return is_polish(SzpontUI::ThemeManager::instance().region()->language);
 }
 
 // Only arithmetic is regional. Annotations (including punctuation and
@@ -47,8 +51,9 @@ inline bool canonicalize(std::string &text, bool legacy = false) {
 inline std::string display(std::string text, char separator = polish_numbers() ? ',' : '.') {
     if (separator == ',') {
         std::replace(text.begin(), std::find(text.begin(), text.end(), '#'), '.', ',');
-        auto split = text.find('=');
-        if (split != text.npos) std::replace(text.begin() + split + 1, text.end(), '.', ',');
+        // Comparison views also pass serialized expression/result pairs.
+        auto split = text.rfind(" = ");
+        if (split != text.npos) std::replace(text.begin() + split + 3, text.end(), '.', ',');
     }
     return text;
 }

@@ -1,30 +1,32 @@
 /* SzpontCalc session language and presentation strings. */
 #pragma once
 
+#include <SzpontUI/Theme/Theme.hpp>
 #include <cstdlib>
 #include <string>
 #include <string_view>
 
 namespace CalcDocument {
-// The session launcher exports the active account profile on each launch.
-// Use one immutable choice for UI, worker diagnostics and decimal display.
+// ThemeManager publishes immutable snapshots, including LC_ALL/LC_MESSAGES
+// overrides. Workers can read them without borrowing strings from the UI.
+inline bool is_polish(std::string_view locale) {
+    return locale == "pl" || locale.substr(0, 3) == "pl_";
+}
+
 inline bool polish() {
-    static const bool selected = [] {
-        for (auto key : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
-            const char *value = std::getenv(key);
-            if (value && *value) return std::string_view(value) == "pl_PL.UTF-8";
-        }
-        return false;
-    }();
-    return selected;
+    return is_polish(SzpontUI::ThemeManager::instance().region()->messages);
 }
 
 namespace Msg {
 struct Message {
-    const char *english;
-    const char *polish_text;
+    const char *english = "";
+    const char *polish_text = "";
+    bool empty() const { return !*english; }
     const char *operator()() const { return polish() ? polish_text : english; }
 };
+
+inline constexpr Message preserve_expression{"Cannot preserve expression in worksheet.", "Nie można zachować wyrażenia w arkuszu."};
+inline constexpr Message check_decimal{"Check decimal mark.", "Sprawdź separator dziesiętny."};
 
 struct Count {
     Message one, many;

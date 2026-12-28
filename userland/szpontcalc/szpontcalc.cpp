@@ -66,11 +66,11 @@ public:
         result = sum(0);
         spaces();
         if (error_.empty() && (position_ != text_.size() || !std::isfinite(result)))
-            error_ = Msg::enter_a_valid_expression();
+            error_ = Msg::enter_a_valid_expression;
         return error_.empty();
     }
 
-    const std::string &error() const { return error_; }
+    Msg::Message error() const { return error_; }
 
 private:
     void spaces() {
@@ -101,7 +101,7 @@ private:
             if (op != '*' && op != '/') break;
             ++position_;
             double next = factor(depth);
-            if (op == '/' && next == 0 && error_.empty()) error_ = Msg::cannot_divide_by_zero();
+            if (op == '/' && next == 0 && error_.empty()) error_ = Msg::cannot_divide_by_zero;
             if (!error_.empty()) return 0;
             value = op == '*' ? value * next : value / next;
         }
@@ -110,7 +110,7 @@ private:
 
     double factor(int depth) {
         if (depth > 48 || !error_.empty()) {
-            if (error_.empty()) error_ = Msg::the_expression_is_nested_too();
+            if (error_.empty()) error_ = Msg::the_expression_is_nested_too;
             return 0;
         }
         auto first = peek();
@@ -122,27 +122,28 @@ private:
         } else if (first == '(') {
             ++position_;
             result = sum(depth + 1);
-            if (peek() != ')') { if (error_.empty()) error_ = Msg::a_closing_parenthesis_is_missing(); }
+            if (peek() != ')') { if (error_.empty()) error_ = Msg::a_closing_parenthesis_is_missing; }
             else ++position_;
         } else if (isdigit(static_cast<unsigned char>(first)) || first == '.') {
             const char *start = text_.c_str() + position_;
             const char *end = start;
-            if (!decimal(start, end, result)) error_ = Msg::invalid_or_out_of_range();
+            if (!decimal(start, end, result)) error_ = Msg::invalid_or_out_of_range;
             else if (legacy_) result = strtod(start, nullptr);
             position_ += static_cast<size_t>(end - start);
-        } else error_ = Msg::enter_a_valid_expression();
+        } else error_ = Msg::enter_a_valid_expression;
         while (error_.empty() && peek() == '%') { ++position_; result /= 100; }
         return result;
     }
 
-    std::string text_, error_;
+    std::string text_;
+    Msg::Message error_;
     size_t position_{0};
     bool legacy_;
 };
 
 struct Worksheet : CalcDocument::Snapshot {
     static std::string preview_file(CalcDocument::TextTransfer &data) {
-        return CalcDocument::preview_text(data, [](const auto &text, auto &result) -> std::string {
+        return CalcDocument::preview_text(data, [](const auto &text, auto &result) -> Msg::Message {
             Expression parser(text);
             double value;
             if (!parser.evaluate(value)) return parser.error();
@@ -171,13 +172,13 @@ struct Worksheet : CalcDocument::Snapshot {
         return bytes;
     }
 
-    static std::string parse_row(const std::string &text, size_t line, CalcDocument::Record &row,
+    static Msg::Message parse_row(const std::string &text, size_t line, CalcDocument::Record &row,
                                  std::vector<std::string> *original, bool allow_expression = false) {
         auto split = text.find('=');
-        if (split == std::string::npos && !allow_expression) return Msg::expected_expression_result();
+        if (split == std::string::npos && !allow_expression) return Msg::expected_expression_result;
         row.expression = text.substr(0, split);
         row.expression.erase(row.expression.find_last_not_of(" \t") + 1);
-        if (!canonicalize(row.expression, !allow_expression)) return Msg::expected_digits_after_decimal_separator();
+        if (!canonicalize(row.expression, !allow_expression)) return Msg::expected_digits_after_decimal_separator;
         Expression parser(row.expression);
         double value;
         if (!parser.evaluate(value)) return parser.error();
@@ -188,10 +189,10 @@ struct Worksheet : CalcDocument::Snapshot {
         auto saved = text.substr(split + 1);
         saved.erase(0, saved.find_first_not_of(" \t"));
         saved.erase(saved.find_last_not_of(" \t") + 1);
-        if (!canonicalize(saved)) return Msg::invalid_saved_result();
+        if (!canonicalize(saved)) return Msg::invalid_saved_result;
         const char *tail = nullptr;
         double number;
-        if (!decimal(saved.c_str(), tail, number) || *tail) return Msg::invalid_saved_result();
+        if (!decimal(saved.c_str(), tail, number) || *tail) return Msg::invalid_saved_result;
         row.result = format_result(value);
         if (row.result != saved && row.result != format_result(number)) row.corrected_line = line;
         if (original) original->push_back(row.expression + " = " + saved);
@@ -218,9 +219,7 @@ struct Worksheet : CalcDocument::Snapshot {
                 data.add(line, {std::move(text), {}}, std::move(error));
             } else if (row.corrected_line) {
                 auto saved = text.find_first_not_of(" \t", text.find('=') + 1);
-                auto label = Msg::mismatch_calculated() + display(row.result) + Msg::pasted() + text.substr(saved, 48);
-                if (text.size() - saved > 48) label += "…";
-                data.add(line, std::move(row), std::move(label));
+                data.add(line, std::move(row), {}, text.substr(saved), true);
             } else data.add(line, std::move(row));
         }
         return data.rows.empty() ? Msg::no_calculations_on_the_clipboard() : "";
@@ -254,8 +253,8 @@ struct Worksheet : CalcDocument::Snapshot {
                 CalcDocument::Record row;
                 auto problem = parse_row(text, line, row, original);
                 if (!problem.empty()) {
-                    if (!errors) return where + problem;
-                    if (!errors->count++) errors->first = where + problem;
+                    if (!errors) return where + problem();
+                    if (!errors->count++) errors->first = where + problem();
                 } else {
                     if (row.corrected_line && !first_change) first_change = line;
                     if (!append(std::move(row.expression), std::move(row.result), row.corrected_line))
@@ -340,6 +339,16 @@ protected:
 
 class RowList : public ListBox {
 public:
+    // ListBox::set_entries clears multi-selection even with preserve_view.
+    // Keep the projection separate so relabeling preserves marks and anchor.
+    void set_entries(std::vector<ListEntry> entries, bool preserve_view = false) {
+        rows_ = std::move(entries);
+        ListBox::set_entries({}, preserve_view);
+    }
+    void relabel(std::vector<ListEntry> entries) {
+        rows_ = std::move(entries);
+        update();
+    }
     // ListBox exposes bulk selection through its filtered Select All action.
     // Keep it local so restoring marks never generates another checkpoint.
     void restore_marks(const std::vector<size_t> &indices) {
@@ -351,6 +360,9 @@ public:
     }
     bool restoring() const { return restoring_ != nullptr; }
 protected:
+    std::vector<ListEntry> rows_;
+    int item_count() const override { return static_cast<int>(rows_.size()); }
+    const ListEntry &item_at(int index) const override { return rows_[index]; }
     const std::vector<size_t> *restoring_{};
     bool can_mark(int i) const override {
         return !restoring_ || std::binary_search(restoring_->begin(), restoring_->end(), static_cast<size_t>(i));
@@ -384,6 +396,12 @@ class Calculator final : public Widget {
     // A comparison alone does not accept the disk version at a new path.
     CalcDocument::Target pending_move_{};
     bool recent_failed_{};
+    static constexpr Msg::Message tool_labels_[]{Msg::new_label, Msg::open_prompt, Msg::save, Msg::save_as_prompt,
+        Msg::drafts, Msg::import_label_prompt, Msg::export_label_prompt, Msg::sheets_prompt, Msg::recent, Msg::versions,
+        Msg::saved_sheet, Msg::saved_csv};
+    static constexpr Msg::Message row_labels_[]{Msg::edit, Msg::insert, Msg::delete_label, Msg::up, Msg::down,
+        Msg::undo, Msg::redo, Msg::templates_prompt};
+    ConnectionId region_connection_{};
 public:
     Calculator() : Widget("Calculator") {
         add_child(input_);
@@ -404,7 +422,6 @@ public:
         });
         copy_rows_->on_click.connect([this] { copy_history(); });
         paste_rows_->on_click.connect([this] { paste_history(); });
-        input_->set_placeholder(Msg::enter_an_expression_e_g() + display("3.5 * 12 # Łódź"));
         input_->on_return_pressed.connect([this](const std::string &) { calculate(); });
         input_->on_text_changed.connect([this](const std::string &) { input_changed(); });
         history_->on_activated.connect([this](int index) {
@@ -423,16 +440,15 @@ public:
         });
         copy_->set_enabled(false);
         for (const char *symbol : {"C", "(", ")", "⌫", "7", "8", "9", "÷", "4", "5", "6", "×",
-                                   "1", "2", "3", "−", "0", CalcDocument::polish_numbers() ? "," : ".", "%", "+", "="}) {
+                                   "1", "2", "3", "−", "0", ".", "%", "+", "="}) {
             auto button = std::make_shared<Button>(symbol);
             keys_.push_back(button);
             add_child(button);
             button->on_click.connect([this, symbol]() { press(symbol); });
         }
         keys_.back()->set_style(ButtonStyle::Primary);
-        for (auto label : {Msg::new_label(), Msg::open_prompt(), Msg::save(), Msg::save_as_prompt(), Msg::drafts(), Msg::import_label_prompt(), Msg::export_label_prompt(), Msg::sheets_prompt(), Msg::recent(), Msg::versions(),
-                           Msg::saved_sheet(), Msg::saved_csv()}) {
-            tools_.push_back(std::make_shared<Button>(label));
+        for (auto label : tool_labels_) {
+            tools_.push_back(std::make_shared<Button>(label()));
             add_child(tools_.back());
         }
         tools_[0]->on_click.connect([this] { replace(false); });
@@ -464,8 +480,8 @@ public:
             if (review_->transfer && !review_->transfer->rows.empty()) transfer_heading();
             if (recent_ && !recent_source_ && project_roots_.empty()) recent_buttons(row);
         });
-        for (auto label : {Msg::edit(), Msg::insert(), Msg::delete_label(), Msg::up(), Msg::down(), Msg::undo(), Msg::redo(), Msg::templates_prompt()}) {
-            row_tools_.push_back(std::make_shared<Button>(label));
+        for (auto label : row_labels_) {
+            row_tools_.push_back(std::make_shared<Button>(label()));
             add_child(row_tools_.back());
         }
         row_tools_[0]->on_click.connect([this] { begin_row(false); });
@@ -490,7 +506,15 @@ public:
         dialog_->on_dismissed.connect([this] { if (review_->is_visible()) review_->set_focus(); else input_->set_focus(); });
     }
 
+    ~Calculator() override {
+        ThemeManager::instance().region_changed.disconnect(region_connection_);
+    }
+
     void start(CalcDocument::Target target) {
+        region_connection_ = ThemeManager::instance().region_changed.connect([this](auto) {
+            if (!closed_) refresh_region();
+        });
+        refresh_region();
         input_->set_focus();
         window()->set_close_guard([this] {
             if (closed_) return true;
@@ -820,6 +844,7 @@ private:
         cancel_paste();
         refresh_controls();
         sheet_.input = input_->text();
+        if (!sheet_.edited) canonicalize(sheet_.input, true);
         ++generation_;
         store_checkpoint();
     }
@@ -839,7 +864,7 @@ private:
     }
 
     void input_changed() {
-        if (switching_) { input_->set_text(sheet_.input); return; }
+        if (switching_) { input_->set_text(sheet_.edited ? sheet_.input : display(sheet_.input)); return; }
         sheet_.edited = sheet_.row_input || !input_->text().empty();
         error_.clear();
         checkpoint();
@@ -860,7 +885,35 @@ private:
         if (window()->title() != title) window()->set_title(title);
     }
 
-    void refresh_history() {
+    void refresh_region() {
+        if (!error_.empty() && !expression_error_.empty()) error_ = expression_error_();
+        for (size_t i = 0; i < tools_.size(); ++i) tools_[i]->set_text(tool_labels_[i]());
+        for (size_t i = 0; i < row_tools_.size(); ++i) row_tools_[i]->set_text(row_labels_[i]());
+        copy_->set_text(Msg::copy_result());
+        copy_rows_->set_text(Msg::copy_rows());
+        paste_rows_->set_text(Msg::paste_prompt());
+        keys_[17]->set_text(display("."));
+        input_->set_placeholder(Msg::enter_an_expression_e_g() + display("3.5 * 12 # Łódź"));
+        // set_text resets the caret, selection and undo stack. An in-progress
+        // expression is user text, including incomplete decimal tokens.
+        if (!sheet_.edited && input_->text() != display(sheet_.input)) input_->set_text(display(sheet_.input));
+        history_->relabel(history_entries());
+        refresh_controls();
+        refresh_title();
+        if (review_->is_visible()) {
+            if (review_->transfer) {
+                if (review_->transfer->rows.empty()) encoding_view(true);
+                else transfer_view(true);
+            } else if (batch_) {
+                if (batch_->preview) sheet_preview_view(true);
+                else source_view(review_->selected(), true);
+            }
+        }
+        arrange(bounds());
+        update();
+    }
+
+    std::vector<ListEntry> history_entries() const {
         std::vector<ListEntry> rows;
         rows.reserve(sheet_.records.size());
         for (auto it = sheet_.records.rbegin(); it != sheet_.records.rend(); ++it) {
@@ -870,7 +923,11 @@ private:
             rows.push_back({std::to_string(sheet_.records.size() - rows.size()) + " · " + prefix + display(it->result),
                             display(std::move(detail)), {}});
         }
-        history_->set_entries(std::move(rows), true);
+        return rows;
+    }
+
+    void refresh_history() {
+        history_->set_entries(history_entries(), true);
         size_t selection = sheet_.row_input ? sheet_.row_input->index : sheet_.selection;
         if (!sheet_.records.empty())
             history_->set_selected(static_cast<int>(sheet_.records.size() - 1 - std::min(selection, sheet_.records.size() - 1)));
@@ -883,6 +940,7 @@ private:
     }
 
     void report(std::string message) {
+        expression_error_ = {};
         error_ = std::move(message);
         input_->set_focus();
         update();
@@ -906,8 +964,7 @@ private:
         bind_watch();
         result_ = sheet_.records.empty() ? "" :
             sheet_.records[std::min(sheet_.selection, sheet_.records.size() - 1)].result;
-        if (!sheet_.edited) sheet_.input = display(sheet_.input);
-        input_->set_text(sheet_.input);
+        input_->set_text(sheet_.edited ? sheet_.input : display(sheet_.input));
         error_.clear();
         refresh_history();
     }
@@ -1016,14 +1073,15 @@ private:
     }
 
     void show_review(std::vector<ListEntry> entries, std::string title, const char *first,
-                     const char *second, const char *third) {
-        cancel_paste();
+                     const char *second, const char *third, bool relabel = false) {
         heading_ = std::move(title);
-        for (auto &button : actions_) button->set_enabled(true);
         actions_[0]->set_text(first);
         actions_[1]->set_text(second);
         actions_[2]->set_text(third);
         actions_[3]->set_text(Msg::back());
+        if (relabel) return review_->relabel(std::move(entries));
+        cancel_paste();
+        for (auto &button : actions_) button->set_enabled(true);
         review_->set_entries(std::move(entries));
         review_->set_selected(0);
         review_->set_visible(true);
@@ -2028,22 +2086,25 @@ private:
     }
 
     void show_transfer(CalcDocument::TextTransfer data, bool clipboard = false) {
-        auto entries = std::move(data.entries);
         review_->transfer = std::move(data);
         review_->clipboard = clipboard;
-        bool importing = review_->importing();
         review_->set_multiple(true);
+        transfer_view(false);
+    }
+
+    void transfer_view(bool relabel) {
+        bool importing = review_->importing();
         bool csv = review_->transfer->csv.has_value();
-        show_review(std::move(entries), {}, importing ? Msg::append() : csv ? "CSV…" : Msg::export_txt_prompt(),
+        show_review(review_->transfer->entries(), {}, importing ? Msg::append() : csv ? "CSV…" : Msg::export_txt_prompt(),
                     importing ? Msg::replace_prompt() : csv ? "TXT/TSV" : Msg::export_tsv_prompt(),
-                    importing || csv ? Msg::clear_selection() : "CSV…");
-        if (!importing) {
+                    importing || csv ? Msg::clear_selection() : "CSV…", relabel);
+        if (!importing && !relabel) {
             if (!review_->export_marks.empty()) {
                 review_->set_selected(static_cast<int>(review_->export_marks.front()));
                 review_->restore_marks(review_->export_marks);
             } else review_->set_selected(-1);
         }
-        actions_[3]->set_text(clipboard ? Msg::cancel() : csv ? (CalcDocument::polish() ? "Format…" : "Format…") : Msg::encoding_prompt());
+        actions_[3]->set_text(review_->clipboard ? Msg::cancel() : csv ? "Format…" : Msg::encoding_prompt());
         transfer_heading();
     }
 
@@ -2127,6 +2188,10 @@ private:
         review_->transfer.reset();
         batch_->choosing_encoding.reset();
         batch_->preview.reset();
+        source_view(selected, false);
+    }
+
+    void source_view(int selected, bool relabel) {
         std::vector<ListEntry> entries;
         size_t included = 0;
         std::vector<file_version_t> seen;
@@ -2149,8 +2214,8 @@ private:
             entries.push_back({std::move(label), source.errors.count ? source.errors.first + " · " + source.target.path : source.target.path, {}});
         }
         show_review(std::move(entries), Msg::import_order() + Msg::sources_selected(included),
-                    Msg::preview_import_prompt(), Msg::include_exclude(), Msg::move_up());
-        review_->set_selected(selected);
+                    Msg::preview_import_prompt(), Msg::include_exclude(), Msg::move_up(), relabel);
+        if (!relabel) review_->set_selected(selected);
         actions_[0]->set_enabled(included != 0);
         source_button(selected);
     }
@@ -2177,20 +2242,23 @@ private:
             };
             auto preview = batch->render(local);
             return [this, preview = std::move(preview)]() mutable {
-                auto title = Msg::row_count(preview.result_rows) + " · " + std::to_string(preview.result_bytes) + " B · +" +
-                             std::to_string(preview.rows.size());
-                if (preview.skipped) title += (CalcDocument::polish() ? " · pominięte duplikaty: " : " · duplicates skipped: ") +
-                                              std::to_string(preview.skipped);
-                if (preview.invalid) title += " · " + Msg::invalid(preview.invalid);
-                if (preview.invalid) title += Msg::exclude_invalid_sheets();
-                if (preview.overflow) title = Msg::worksheet_limit_exceeded_detail() + title;
-                auto entries = std::move(preview.entries);
                 batch_->preview = std::move(preview);
-                show_review(std::move(entries), title, Msg::append(), batch_->unique ? Msg::keep_duplicates() : Msg::skip_duplicates(),
-                            Msg::sheets_prompt());
-                actions_[0]->set_enabled(batch_->preview->ready());
+                sheet_preview_view(false);
             };
         }, true);
+    }
+
+    void sheet_preview_view(bool relabel) {
+        const auto &preview = *batch_->preview;
+        auto title = Msg::row_count(preview.result_rows) + " · " + std::to_string(preview.result_bytes) + " B · +" +
+                     std::to_string(preview.rows.size());
+        if (preview.skipped) title += (CalcDocument::polish() ? " · pominięte duplikaty: " : " · duplicates skipped: ") +
+                                      std::to_string(preview.skipped);
+        if (preview.invalid) title += " · " + Msg::invalid(preview.invalid) + Msg::exclude_invalid_sheets();
+        if (preview.overflow) title = Msg::worksheet_limit_exceeded_detail() + title;
+        show_review(batch_->preview_entries(), title, Msg::append(), preview.unique ? Msg::keep_duplicates() : Msg::skip_duplicates(),
+                    Msg::sheets_prompt(), relabel);
+        actions_[0]->set_enabled(preview.ready());
     }
 
     void update_source(size_t row, CalcDocument::ImportSource source) {
@@ -2229,10 +2297,6 @@ private:
         const auto &source = batch_->sources[row];
         batch_->choosing_encoding = row;
         choose_encoding(source.target, *source.encoding, false, source.csv);
-        if (row) {
-            actions_[1]->set_text(Msg::move_up());
-            actions_[1]->set_enabled(true);
-        }
     }
 
     void sheet_action(int action) {
@@ -2313,6 +2377,10 @@ private:
         data.csv = csv;
         if (!data.csv && CalcDocument::import_suffix(data.source.path, ".csv")) data.csv.emplace();
         review_->set_multiple(false);
+        encoding_view(false, previous, bom);
+    }
+
+    void encoding_view(bool relabel, Encoding previous = Encoding::Auto, bool bom = false) {
         bool importing = review_->importing();
         std::vector<ListEntry> entries;
         int selected = 0;
@@ -2327,11 +2395,13 @@ private:
             entries.push_back({CalcDocument::encoding_name(encoding), detail, {}});
         }
         show_review(std::move(entries), importing ? Msg::import_choose_source_encoding() : Msg::export_choose_encoding(),
-                    importing ? Msg::preview() : Msg::select_rows(), "", "");
-        review_->set_selected(selected);
-        actions_[1]->set_enabled(false);
+                    importing ? Msg::preview() : Msg::select_rows(), "", "", relabel);
+        if (!relabel) review_->set_selected(selected);
+        bool movable = batch_ && batch_->choosing_encoding.value_or(0) > 0;
+        if (movable) actions_[1]->set_text(Msg::move_up());
+        actions_[1]->set_enabled(movable);
         actions_[2]->set_enabled(false);
-        if (data.csv) csv_options();
+        if (review_->transfer->csv) csv_options();
     }
 
     void import_text() {
@@ -2405,8 +2475,7 @@ private:
                 checkpoint_pending_ = false;
                 draft_failed_ = status == BindingResult::RetrySync;
                 result_ = sheet_.input;
-                sheet_.input = display(result_);
-                input_->set_text(sheet_.input);
+                input_->set_text(display(result_));
                 error_.clear();
                 refresh_history();
             };
@@ -3180,8 +3249,10 @@ private:
     }
 
     void saved(Action after) {
-        if (sheet_.edited) input_->set_text("");
-        sheet_.input = input_->text();
+        if (sheet_.edited) {
+            input_->set_text("");
+            sheet_.input.clear();
+        }
         sheet_.edited = sheet_.pending_sync = false;
         sheet_.row_input.reset();
         error_.clear();
@@ -3293,6 +3364,7 @@ private:
             if (symbol == "×") symbol = "*";
             else if (symbol == "÷") symbol = "/";
             else if (symbol == "−") symbol = "-";
+            else if (symbol == ".") symbol = display(symbol);
             text += symbol;
         }
         input_->set_text(text);
@@ -3302,24 +3374,24 @@ private:
 
     void calculate() {
         if (switching_ || modal()) return;
+        auto problem = [this](Msg::Message message) {
+            report(message());
+            expression_error_ = message;
+        };
         auto expression = input_->text();
         expression.erase(expression.find_last_not_of(" \t") + 1);
-        if (expression.empty()) return report(Msg::enter_an_expression());
+        if (expression.empty()) return problem(Msg::enter_an_expression);
         if (!Utf8::valid(expression) || expression.find_first_of("\r\n=") != std::string::npos)
-            return report(Msg::enter_a_single_expression());
-        if (!canonicalize(expression)) return report(Msg::expected_digits_after_decimal_separator());
+            return problem(Msg::enter_a_single_expression);
+        if (!canonicalize(expression)) return problem(Msg::expected_digits_after_decimal_separator);
         Expression parser(expression);
         double value;
-        if (!parser.evaluate(value)) {
-            error_ = parser.error();
-            update();
-            return;
-        }
+        if (!parser.evaluate(value)) return problem(parser.error());
         auto edit = sheet_.row_input.value_or(CalcDocument::RowInput{sheet_.records.size(), true});
         size_t before = sheet_.row_input ? edit.index : selected_row().value_or(edit.index);
         if (!sheet_.history.replace(sheet_, edit.index, edit.insert ? 0 : 1,
                             {{std::move(expression), format_result(value), 0}}, before, edit.index))
-            return report(Msg::worksheet_full_save_and_start());
+            return problem(Msg::worksheet_full_save_and_start);
         rows_changed(edit.index);
     }
 
@@ -3357,6 +3429,7 @@ private:
     Published published_sheet_, published_csv_;
     std::vector<LaunchJob> launches_;
     std::string result_, error_;
+    Msg::Message expression_error_;
     Image pending_;
     CalcDocument::Target sync_export_{};
     bool durable_export_{}, keeping_export_{};
