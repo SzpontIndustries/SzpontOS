@@ -40,8 +40,11 @@ struct DuplicateFile {
     Source file;
     file_version_t parent{};
     size_t size{};
+    size_t reclaimable{};
+    bool keep{};
 };
 using DuplicateGroup = std::vector<DuplicateFile>;
+using DuplicateKeepers = std::shared_ptr<std::vector<Source>>;
 
 struct Comparison {
     enum class State : unsigned { Pending, Active, Done, Skipped, Existing, Missing, Creating, NeedsSync, Created };
@@ -122,7 +125,7 @@ struct TrashItem {
     file_version_t files{}, info{};
     // Only for a pending duplicate cleanup, never part of an undo receipt.
     file_version_t source_parent{};
-    Source keeper{};
+    DuplicateKeepers keepers{};
 };
 
 struct Receipt;
@@ -207,6 +210,7 @@ struct Result {
     std::vector<PropertyEntry> properties{};
     std::vector<DocumentTemplate> templates{};
     std::vector<DuplicateGroup> duplicates{};
+    std::vector<Source> completed_duplicates{};
     std::vector<file_version_t> selection_parents{};
     std::shared_ptr<Comparison> comparison{};
     std::vector<DirectoryLevel> levels{};
@@ -298,7 +302,8 @@ struct Request {
     std::vector<PropertyEntry> properties{};
     mode_t permission_mask{}, permission_values{};
     DocumentTemplate document_template{}; // Empty path selects a blank document.
-    Source keeper{}; // Rechecked inside the epoch of a single Trash publication.
+    Source keeper{}; // Other name when splitting a hard link.
+    DuplicateKeepers keepers{}; // Checked inside the epoch of each Trash publication.
     // Ordered with sources on admission. Recovery uses the journal's pinned parents.
     std::vector<file_version_t> source_parents{};
     std::vector<DirectoryLevel> levels{}; // DirectoryTree: empty for preview, frozen plan for execution.

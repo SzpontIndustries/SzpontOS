@@ -185,7 +185,7 @@ struct UndoJournal {
 
     bool decode(std::string &data) {
         unsigned long sum;
-        const bool has_trash = !data.compare(0, 4, "SZU4");
+        const bool has_trash = !data.compare(0, 4, "SZU4") || !data.compare(0, 4, "SZU7");
         const bool legacy_sync = !data.compare(0, 4, "SZU5");
         const bool syncing = legacy_sync || !data.compare(0, 4, "SZU6");
         const bool latest = syncing || !data.compare(0, 4, "SZU3");
@@ -275,7 +275,7 @@ struct UndoJournal {
             records.push_back(std::move(record));
         }
         groups.erase(groups.begin(), groups.end() - records.size());
-        std::string bytes = comparison ? "SZU6" : trash.id ? "SZU4" : active.id ? "SZU3" : "SZU1";
+        std::string bytes = comparison ? "SZU6" : trash.id ? "SZU7" : active.id ? "SZU3" : "SZU1";
         bytes.reserve(size);
         Archive out{bytes, false};
         size_t count = groups.size();

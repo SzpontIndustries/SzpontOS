@@ -2196,11 +2196,12 @@ Result relocate(Progress &progress, const Request &req, const GuardedPath &info,
         if (r.ok && !volume.empty() && req.destination == local_root(volume, true))
             r = check_volume(parent_of(req.destination), req.version.filesystem, true);
         if (r.ok) r = check(info.path, info.version);
-        // Bind the survivor to the same tree epoch as the no-replace move.
-        if (r.ok && !req.keeper.path.empty()) {
+        // Bind every survivor to the same tree epoch as the no-replace move.
+        if (r.ok && req.keepers) for (const auto &keeper : *req.keepers) {
+            if (progress.cancelled()) return cancelled();
             DuplicateSearch::Handle survivor;
             size_t size;
-            if (!survivor.document(req.keeper, size)) return fail(EAGAIN, "kept document changed");
+            if (!survivor.document(keeper, size)) return fail(EAGAIN, "kept document changed");
         }
         if (!r.ok) return r;
         if (!same(from.version, req.directory) || !same(to.version, parent.version)) return fail(EAGAIN, "folder changed");
@@ -2238,6 +2239,7 @@ struct TrashBatch {
     UndoJournal &journal;
     std::map<std::string, file_version_t> directories, created;
     TrashStep *step{};
+    DuplicateKeepers compared{};
     Result prepare(const Trash &, const std::string &, file_version_t, file_version_t);
     Result remember(const Source &folder);
 };

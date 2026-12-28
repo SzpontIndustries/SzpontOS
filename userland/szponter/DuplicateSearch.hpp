@@ -232,11 +232,17 @@ public:
         // Earlier matches may have changed during a long scan of other sizes.
         for (auto &group : result.duplicates) {
             if (progress.stop) break;
-            group.erase(std::remove_if(group.begin(), group.end(), [&](const auto &doc) {
+            group.erase(std::remove_if(group.begin(), group.end(), [&](auto &doc) {
                 if (progress.stop) return true;
                 Handle h;
                 size_t size;
-                if (h.document(doc.file, size) && size == doc.size) return false;
+                struct stat st{};
+                if (h.document(doc.file, size) && size == doc.size && !fstat(h.fd, &st) && h.stable(doc.file)) {
+                    // The scan lists only one name per inode. Any other link keeps its blocks alive.
+                    if (st.st_nlink == 1 && st.st_blocks <= SIZE_MAX / 512)
+                        doc.reclaimable = st.st_blocks * 512;
+                    return false;
+                }
                 incomplete = true;
                 return true;
             }), group.end());
