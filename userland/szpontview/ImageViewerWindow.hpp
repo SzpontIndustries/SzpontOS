@@ -231,6 +231,7 @@ private:
         uint64_t generation{}, ticket{}, revision{};
         bool resume{}, startup{}, clear{}, repair{};
         std::function<bool(const Session &)> validate_tree;
+        std::function<bool()> verify_originals;
         std::shared_ptr<const Files> selection;
         std::shared_ptr<Session> session = std::make_shared<Session>();
         std::shared_ptr<const ProfileVersion> base;

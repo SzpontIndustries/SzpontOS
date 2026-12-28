@@ -1364,7 +1364,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button(tr("Presets…"), [this] { choose_presets(); });
     button(tr("Batch PNG"), [this] { choose_batch(); });
     button(tr("Originals…"), [this] { choose_batch({}, true); });
-    button(tr("Rename F2"), [this] { rename_sources(); });
+    button(tr("Rename/move F2"), [this] { rename_sources(); });
     rename_button_ = controls_.back();
     button(tr("Sheet PNG"), [this] { choose_sheet(); });
     button(tr("PNG log"), [this] {
@@ -9111,12 +9111,13 @@ void ImageViewerWindow::follow_rename(const Session &before, const Session &afte
         if (!absolute(path)) return false;
         auto it = moved.find(path);
         if (it == moved.end()) return false;
+        const auto &old = before.files[it->second];
         const auto &next = after.files[it->second];
-        if (entry.pinned.info.st_mode && !entry.pinned.matches(next.pinned)) return false;
-        if (entry.version.inode && (!next.pinned.matches_token(entry.version) ||
-            next.version.changes != entry.version.changes)) return false;
+        if (entry.pinned.info.st_mode && !entry.pinned.matches(old.pinned)) return false;
+        if (entry.version.inode && (!old.pinned.matches_token(entry.version) ||
+            old.version.changes != entry.version.changes)) return false;
         Snapshot parent;
-        parent.version = next.parent;
+        parent.version = old.parent;
         if (entry.parent.inode && !parent.matches_token(entry.parent)) return false;
         auto edit = entry.edit;
         entry = next;
@@ -9130,7 +9131,10 @@ void ImageViewerWindow::follow_rename(const Session &before, const Session &afte
             if (!follow(entry)) continue;
             problems_.erase(i);
             auto view = slot_views_.find(i);
-            if (view != slot_views_.end()) view->second.path = entry.path;
+            if (view != slot_views_.end()) {
+                view->second.path = entry.path;
+                view->second.version = entry.version;
+            }
         }
         current_->collection = files;
         merge_undo_.reset();

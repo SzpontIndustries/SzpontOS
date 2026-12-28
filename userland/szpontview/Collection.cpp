@@ -832,6 +832,7 @@ int ImageViewerWindow::ProfileTask::run() {
 }
 
 int ImageViewerWindow::ProfileTask::check_sources() {
+    if (verify_originals && !verify_originals()) return EAGAIN;
     if (!repair) return 0;
     for (size_t i = 0; i < session->files.size(); ++i) {
         if (session->skipped.count(i)) continue;
@@ -2161,6 +2162,22 @@ template<class Byte> int transfer(int fd, Byte *data, size_t length) {
         if (n <= 0) return n ? errno : EIO;
         length -= n;
         data += n;
+    }
+    return 0;
+}
+
+// Reopen the staged file for the second pass: compare the stored bytes,
+// not a checksum of the buffers handed to write().
+int copy_or_compare(int source, int destination, off_t size, bool compare) {
+    std::vector<char> buffer(65536), stored(compare ? buffer.size() : 0);
+    while (size > 0) {
+        size_t count = std::min<off_t>(size, buffer.size());
+        if (int error = transfer(source, buffer.data(), count)) return error;
+        if (compare) {
+            if (int error = transfer(destination, stored.data(), count)) return error;
+            if (memcmp(buffer.data(), stored.data(), count)) return EIO;
+        } else if (int error = transfer(destination, static_cast<const char *>(buffer.data()), count)) return error;
+        size -= count;
     }
     return 0;
 }
