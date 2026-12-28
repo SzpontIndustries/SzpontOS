@@ -11,7 +11,7 @@ class RepairPanel final : public Widget {
     int &choice;
     profile_repair_t model{};
     int field{};
-    std::string error;
+    LoginText error;
     std::array<const char *, PROFILE_COUNT> labels;
     std::array<std::shared_ptr<Button>, PROFILE_COUNT> rows;
     std::shared_ptr<Button> next = std::make_shared<Button>();
@@ -37,14 +37,17 @@ class RepairPanel final : public Widget {
         return value;
     }
 
-    void refresh() {
+    void refresh(bool preserve = false) {
+        const int index = list->selected();
+        const std::string current = preserve && index >= 0 && index < (int)matches.size()
+                                  ? matches[index] : model.values[field];
         std::vector<ListEntry> entries;
         matches.clear();
         int selected = 0;
         for (const auto &value : options) {
             auto text = display(field, value);
             if (!filter->text().empty() && !strcasestr(text.c_str(), filter->text().c_str())) continue;
-            if (model.values[field] == value) selected = (int)entries.size();
+            if (current == value) selected = (int)entries.size();
             matches.push_back(value);
             entries.push_back({text, {}, {}});
         }
@@ -80,9 +83,9 @@ class RepairPanel final : public Widget {
             for (int n : session_dpms_minutes) options.push_back(std::to_string(n));
             break;
         }
-        show_page(Pick);
+        matches.clear();
         filter->clear();
-        refresh();
+        show_page(Pick);
         if (options.size() > 30) filter->set_focus();
         else list->set_focus();
     }
@@ -90,7 +93,7 @@ class RepairPanel final : public Widget {
     void select(int index) {
         if (page != Pick || index < 0 || index >= (int)matches.size()) return;
         if (!profile_select(&model, field, matches[index].c_str())) {
-            error = tr("Unavailable value. Choose another.", "Wartość niedostępna. Wybierz inną.");
+            error = {"Unavailable value. Choose another.", "Wartość niedostępna. Wybierz inną."};
             update();
             return;
         }
@@ -106,51 +109,60 @@ class RepairPanel final : public Widget {
         bool uncertain = state == SESSION_UNSYNCED || state == SESSION_UNCERTAIN;
         show_page(uncertain && profile_needs_confirmation(&model) ? ConfirmSync : Failure);
         if (state == SESSION_CONFLICT)
-            error = tr("Settings changed or are busy. Read again.", "Ustawienia zmienione lub zajęte. Ponów odczyt.");
+            error = {"Settings changed or are busy. Read again.", "Ustawienia zmienione lub zajęte. Ponów odczyt."};
         else if (page == ConfirmSync)
-            error = tr("Save not confirmed. Retry verification without rewriting.",
-                       "Zapis niepotwierdzony. Ponów kontrolę bez nadpisywania.");
+            error = {"Save not confirmed. Retry verification without rewriting.",
+                     "Zapis niepotwierdzony. Ponów kontrolę bez nadpisywania."};
         else if (uncertain)
-            error = tr("Backup not confirmed. Profile left unchanged.", "Kopia niepotwierdzona. Profil bez zmian.");
-        else error = tr("Save failed. Check disk space and permissions.", "Błąd zapisu. Sprawdź wolne miejsce i uprawnienia.");
+            error = {"Backup not confirmed. Profile left unchanged.", "Kopia niepotwierdzona. Profil bez zmian."};
+        else error = {"Save failed. Check disk space and permissions.", "Błąd zapisu. Sprawdź wolne miejsce i uprawnienia."};
     }
 
     void show_page(Page target) {
         page = target;
         if (page == Edit) model.restore_good = 0;
         last_good->set_visible(page == Edit && model.good.version.filesystem);
-        error.clear();
+        error = {};
         for (int i = 0; i < PROFILE_COUNT; ++i) {
             rows[i]->set_visible(page == Edit);
-            rows[i]->set_text(display(i, model.values[i]));
         }
         filter->set_visible(page == Pick);
         list->set_visible(page == Pick);
         next->set_enabled(true);
-        next->set_text(page == Pick ? tr("Choose", "Wybierz") : page == Review && model.restore_good ? tr("Restore", "Przywróć") :
-                       page == Review ? tr("Save", "Zapisz") :
-                       page == Edit ? tr("Review", "Podsumuj") : tr("Retry", "Ponów"));
         back->set_visible(page != Failure && page != ConfirmSync);
-        back->set_text(page == Edit ? tr("Retry", "Ponów") : tr("Back", "Wstecz"));
+        translate(tr);
         if (page == Edit) rows[field]->set_focus();
         else cancel->set_focus();
         if (width() && height()) arrange(bounds());
-        update();
     }
 
 public:
-    RepairPanel(LoginLanguage language, int &result) : tr(language), choice(result) {
+    void translate(LoginLanguage language) {
+        tr = language;
+        for (int i = 0; i < PROFILE_COUNT; ++i) rows[i]->set_text(display(i, model.values[i]));
+        last_good->set_text(tr("Preview last good", "Ostatni poprawny profil"));
+        cancel->set_text(tr("Cancel", "Anuluj"));
+        system->set_text(tr("System only", "Systemowe"));
+        filter->set_placeholder(tr("Filter choices", "Filtruj wartości"));
+        next->set_text(page == Pick ? tr("Choose", "Wybierz") : page == Review && model.restore_good ? tr("Restore", "Przywróć") :
+                       page == Review ? tr("Save", "Zapisz") :
+                       page == Edit ? tr("Review", "Podsumuj") : tr("Retry", "Ponów"));
+        back->set_text(page == Edit ? tr("Retry", "Ponów") : tr("Back", "Wstecz"));
         labels = {tr("Language", "Język"), tr("Keyboard layout", "Układ klawiatury"), tr("Time zone", "Strefa czasowa"),
                   tr("Repeat keys", "Powtarzanie klawiszy"), tr("Delay (ms)", "Opóźnienie (ms)"),
                   tr("Rate (Hz)", "Częstotliwość (Hz)"), tr("Pointer acceleration", "Przyspieszenie myszy"),
                   tr("Pointer threshold", "Próg myszy"), tr("Screen off (min)", "Wyłącz ekran (min)")};
+        if (page == Pick) refresh(true);
+        update();
+    }
+
+    RepairPanel(LoginLanguage language, int &result) : tr(language), choice(result) {
         for (int i = 0; i < PROFILE_COUNT; ++i) {
             rows[i] = std::make_shared<Button>();
             rows[i]->on_click.connect([this, i] { pick(i); });
             add_child(rows[i]);
         }
         for (auto button : {cancel, system, back, next, last_good}) add_child(button);
-        last_good->set_text(tr("Preview last good", "Ostatni poprawny profil"));
         last_good->on_click.connect([this] {
             if (page != Edit || !model.good.version.filesystem) return;
             model.restore_good = 1;
@@ -158,22 +170,19 @@ public:
         });
         add_child(filter);
         add_child(list);
-        cancel->set_text(tr("Cancel", "Anuluj"));
-        system->set_text(tr("System only", "Systemowe"));
         next->set_style(ButtonStyle::Primary);
         cancel->on_click.connect([this] { finish(0); });
         system->on_click.connect([this] { finish(SystemProfile); });
         next->on_click.connect([this] { advance(); });
         back->on_click.connect([this] { if (page == Edit) finish(RetryProfile); else show_page(Edit); });
-        filter->set_placeholder(tr("Filter choices", "Filtruj wartości"));
         filter->on_text_changed.connect([this](const std::string &) { refresh(); });
         filter->on_return_pressed.connect([this](const std::string &) { select(list->selected()); });
         list->on_activated.connect([this](int index) { select(index); });
         if (profile_repair_load(&model, getenv("HOME"))) show_page(Edit);
         else {
             show_page(Failure);
-            error = tr("Cannot safely repair this file. Check size and permissions.",
-                       "Nie można naprawić pliku. Sprawdź rozmiar i uprawnienia.");
+            error = {"Cannot safely repair this file. Check size and permissions.",
+                     "Nie można naprawić pliku. Sprawdź rozmiar i uprawnienia."};
         }
     }
 
@@ -210,7 +219,9 @@ public:
                      page == Review ? tr("Confirm repair", "Potwierdź naprawę") :
                      tr("Repair regional settings", "Napraw ustawienia regionalne");
         p.draw_text({card.x + 20, card.y + 8, card.width - 40, 32}, title, theme.title_font(), theme.text_primary());
-        std::string hint = error;
+        std::string hint = tr(error);
+        p.draw_text({card.x + 20, card.bottom() - 19, card.width - 40, 18}, tr("F5: Language", "F5: Język"),
+                    theme.caption_font(), theme.text_secondary(), TextAlignment::Center);
         if (page == Edit) hint = tr("Invalid session.conf. * Suggested defaults. System only skips saving.",
                                     "Błędny session.conf. * Propozycje. Systemowe: sesja bez zapisu.");
         if (page == Review) hint = tr("Private backup: ", "Prywatna kopia: ") + std::string("~/.config/szpontos/") + model.name;
@@ -232,6 +243,7 @@ class ProfileRepairWindow final : public SzpontUI::Window {
 public:
     ProfileRepairWindow(Size size, const char *title, LoginLanguage tr, int &choice)
         : Window(size, title), panel(std::make_shared<RepairPanel>(tr, choice)) { set_root_widget(panel); }
+    void translate(LoginLanguage language) { panel->translate(language); }
     void on_key_down(KeyEvent &event) override {
         if (event.keysym() == XK_Escape) panel->escape();
     }

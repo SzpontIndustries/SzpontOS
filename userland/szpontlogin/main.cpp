@@ -33,12 +33,30 @@
 
 using namespace SzpontUI;
 
+struct LoginText {
+    const char *english = "", *polish = "";
+};
+
 struct LoginLanguage {
     bool polish;
+    const char *operator()(LoginText text) const { return polish ? text.polish : text.english; }
     const char *operator()(const char *english, const char *polish_text) const {
         return polish ? polish_text : english;
     }
 };
+
+static void translate_cancel(DialogPanel &dialog, LoginLanguage tr) {
+    for (const auto &child : dialog.children()) {
+        auto *button = dynamic_cast<Button *>(child.get());
+        if (button && (button->text() == "Cancel" || button->text() == "Anuluj"))
+            button->set_text(tr("Cancel", "Anuluj"));
+    }
+}
+
+static bool language_key(const XEvent &event) {
+    return event.type == KeyPress && !event.xkey.send_event &&
+           event.xkey.keycode == XKeysymToKeycode(X11Backend::instance().display(), XK_F5);
+}
 
 struct LoginConfig {
     std::string session_command{"/usr/bin/szpontdesktop"};
@@ -187,28 +205,27 @@ static bool authenticate_user(const std::string &username, const std::string &pa
     return true;
 }
 
-enum { RetryProfile = 10, SystemProfile = 11, RepairedProfile = 12 };
+enum { RetryProfile = 10, SystemProfile = 11, RepairedProfile = 12, ProfileLanguageChanged = 32 };
 
 #include "ProfileRepair.hpp"
 
 // The privileged greeter stays hidden after Xauthority handoff. Start a fresh
 // X client with the account's credentials and no inherited UI/profile state.
 static int profile_choice(int argc, char **argv) {
-    if (argc != 3 || !getenv("XAUTHORITY") || load_system_session_settings()) return 1;
-    LoginLanguage tr{!strcmp(getenv("LANG"), "pl_PL.UTF-8")};
-    const char *reason;
-    const char *message = tr("Retry recovery or use system settings\nfor this session only, without saving changes.",
-                             "Ponów odzyskiwanie lub użyj ustawień\nsystemowych tylko na czas tej sesji.");
+    if ((argc != 3 && argc != 4) || !getenv("XAUTHORITY") || load_system_session_settings()) return 1;
+    LoginLanguage tr{argc == 4 ? !strcmp(argv[3], "pl") : !strcmp(getenv("LANG"), "pl_PL.UTF-8")};
+    const bool initial_polish = tr.polish;
+    LoginText reason;
     const int failure = atoi(argv[2]);
     switch (failure) {
     case SETTINGS_BAD_PROFILE:
-        reason = tr("Invalid regional settings", "Błędne ustawienia regionalne");
+        reason = {"Invalid regional settings", "Błędne ustawienia regionalne"};
         break;
-    case SETTINGS_BUSY: reason = tr("Settings save in progress", "Trwa zapis ustawień"); break;
-    case SETTINGS_CONFLICT: reason = tr("Conflicting profile changes", "Konflikt zmian profilu"); break;
-    case SETTINGS_INVALID: reason = tr("Damaged settings journal", "Uszkodzony dziennik ustawień"); break;
-    case SETTINGS_OWNER: reason = tr("Unsafe profile permissions", "Nieprawidłowe uprawnienia profilu"); break;
-    case SETTINGS_IO: reason = tr("Profile I/O error", "Błąd odczytu lub zapisu profilu"); break;
+    case SETTINGS_BUSY: reason = {"Settings save in progress", "Trwa zapis ustawień"}; break;
+    case SETTINGS_CONFLICT: reason = {"Conflicting profile changes", "Konflikt zmian profilu"}; break;
+    case SETTINGS_INVALID: reason = {"Damaged settings journal", "Uszkodzony dziennik ustawień"}; break;
+    case SETTINGS_OWNER: reason = {"Unsafe profile permissions", "Nieprawidłowe uprawnienia profilu"}; break;
+    case SETTINGS_IO: reason = {"Profile I/O error", "Błąd odczytu lub zapisu profilu"}; break;
     default: return 1;
     }
     Application app(argc, argv, false);
@@ -216,21 +233,27 @@ static int profile_choice(int argc, char **argv) {
     if (!backend.display()) return 1;
     int choice = 0;
     std::shared_ptr<SzpontUI::Window> window;
+    std::shared_ptr<ProfileRepairWindow> repair;
+    std::shared_ptr<DialogPanel> dialog;
     if (failure == SETTINGS_BAD_PROFILE) {
-        window = std::make_shared<ProfileRepairWindow>(backend.screen_size(), reason, tr, choice);
+        repair = std::make_shared<ProfileRepairWindow>(backend.screen_size(), tr(reason), tr, choice);
+        window = repair;
     } else {
-        window = std::make_shared<SzpontUI::Window>(backend.screen_size(), reason);
-        auto dialog = std::make_shared<DialogPanel>();
+        window = std::make_shared<SzpontUI::Window>(backend.screen_size(), tr(reason));
+        dialog = std::make_shared<DialogPanel>();
         window->set_root_widget(dialog);
-        for (const auto &child : dialog->children()) {
-            auto *button = dynamic_cast<Button *>(child.get());
-            if (button && button->text() == "Cancel") button->set_text(tr("Cancel", "Anuluj"));
-        }
         dialog->on_dismissed.connect([&] { app.quit(); });
-        dialog->present(reason, message,
+    }
+    auto translate = [&] {
+        window->set_title(tr(reason));
+        if (repair) return repair->translate(tr);
+        translate_cancel(*dialog, tr);
+        dialog->present(tr(reason), tr("Retry recovery or use system settings\nfor this session only, without saving changes.\nF5: Language",
+                                      "Ponów odzyskiwanie lub użyj ustawień\nsystemowych tylko na czas tej sesji.\nF5: Język"),
                         tr("Retry", "Ponów"), [&] { choice = RetryProfile; },
                         tr("System only", "Systemowe"), [&] { choice = SystemProfile; });
-    }
+    };
+    if (dialog) translate();
     window->set_app_id("szpontlogin");
     window->set_override_redirect(true);
     window->set_position({0, 0});
@@ -239,12 +262,22 @@ static int profile_choice(int argc, char **argv) {
     if (!handle) return 1;
     XSetInputFocus(backend.display(), handle->x_win, RevertToPointerRoot, CurrentTime);
     XFlush(backend.display());
+    backend.set_raw_event_filter([&](const void *native) {
+        if (!language_key(*static_cast<const XEvent *>(native))) return false;
+        tr.polish = !tr.polish;
+        translate();
+        return true;
+    });
     app.set_timeout(120000, [&] { app.quit(); });
     app.exec();
+    backend.set_raw_event_filter({});
+    // Carry the UI choice across recovery retries only, never into the profile.
+    if ((choice == RetryProfile || choice == RepairedProfile) && tr.polish != initial_polish)
+        return choice | ProfileLanguageChanged;
     return choice;
 }
 
-static int recover_profile(const std::string &home, session_update_t &activated) {
+static int recover_profile(const std::string &home, session_update_t &activated, LoginLanguage language) {
     for (;;) {
         int result = settings_login_capture(home.c_str(), SETTINGS_GRAPHICAL, &activated);
         if (result <= 0) return result;
@@ -252,16 +285,22 @@ static int recover_profile(const std::string &home, session_update_t &activated)
         snprintf(reason, sizeof(reason), "%d", result);
         pid_t pid = fork();
         if (!pid) {
-            execl("/usr/bin/szpontlogin", "szpontlogin", "--profile-choice", reason, (char *)nullptr);
+            execl("/usr/bin/szpontlogin", "szpontlogin", "--profile-choice", reason,
+                  language.polish ? "pl" : "en", (char *)nullptr);
             _exit(1);
         }
         if (pid < 0) return -1;
         int status;
         while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
         if (!WIFEXITED(status)) return -1;
-        if (WEXITSTATUS(status) == SystemProfile) return settings_system_session();
-        if (result == SETTINGS_BAD_PROFILE && WEXITSTATUS(status) == RepairedProfile) continue;
-        if (WEXITSTATUS(status) != RetryProfile) return -1;
+        int choice = WEXITSTATUS(status);
+        if (choice == SystemProfile) return settings_system_session();
+        if (choice & ProfileLanguageChanged) {
+            language.polish = !language.polish;
+            choice &= ~ProfileLanguageChanged;
+        }
+        if (result == SETTINGS_BAD_PROFILE && choice == RepairedProfile) continue;
+        if (choice != RetryProfile) return -1;
     }
 }
 
@@ -273,9 +312,10 @@ class LoginView final : public Widget {
 
 public:
     LoginView(SzpontUI::Window &window, LoginConfig config, LoginLanguage language, const char *system_layout)
-        : Widget("Login"), window_(window), config_(std::move(config)), tr(language), system_layout_(system_layout) {
+        : Widget("Login"), window_(window), config_(std::move(config)), system_language_(language), tr(language),
+          system_layout_(system_layout) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 theme_, power_, installer_, accounts_, password_, layout_, system_only_, safe_display_, skip_autostart_,
+                 language_, theme_, power_, installer_, accounts_, password_, layout_, system_only_, safe_display_, skip_autostart_,
                  sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
             add_child(item);
         }
@@ -295,18 +335,10 @@ public:
         safe_display_->on_toggled.connect([this](bool checked) {
             if (checked) system_only_->set_checked(false);
         });
-        if (config_.title == "Welcome to SzpontOS")
-            config_.title = tr("Welcome to SzpontOS", "Witaj w SzpontOS");
-        // DialogPanel supplies its own cancel button, independent of the action label.
-        for (const auto &child : dialog_->children()) {
-            auto *button = dynamic_cast<Button *>(child.get());
-            if (button && button->text() == "Cancel") button->set_text(tr("Cancel", "Anuluj"));
-        }
         password_->set_password(true);
-        password_->set_placeholder(tr("Password", "Hasło"));
+        language_->on_click.connect([this] { switch_language(); });
         layout_->on_click.connect([this] { switch_layout(); });
         sign_in_->set_style(ButtonStyle::Primary);
-        update_theme_button();
         power_->set_symbol(Symbol::Power);
         accounts_->set_visible(false);
         restart_->set_visible(false);
@@ -351,7 +383,7 @@ public:
         leave_->on_click.connect(console);
         dialog_->on_dismissed.connect([this]() { power_->set_focus(); });
         load_accounts();
-        restore_layout();
+        reset_greeter();
     }
 
     void arrange(Rect bounds) override {
@@ -378,6 +410,7 @@ public:
         skip_autostart_->set_bounds({inner_x, form_y + input_height + 62, inner_width, 24});
         sign_in_->set_bounds({inner_x, form_y + input_height + 44 + extra, inner_width, input_height});
         console_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
+        language_->set_bounds({width() - gutter - 150, 16, 150, 35});
         theme_->set_bounds({gutter, height() - 55, 140, 35});
         installer_->set_bounds({width() / 2 - 100, height() - 55, 200, 35});
         power_->set_bounds({width() - gutter - 140, height() - 55, 140, 35});
@@ -412,19 +445,23 @@ public:
                 update(card_);
             }
         }
-        SessionClock clock(now);
-        if (clock.time != time_ || clock.date != date_) {
-            time_ = clock.time;
-            date_ = clock.date;
-            short_date_ = clock.short_date;
-            update(clock_rect_.expanded_by(Insets{8}));
-        }
+        update_clock(now);
         XkbStateRec state{};
         auto *display = X11Backend::instance().display();
         bool caps = XkbGetState(display, XkbUseCoreKbd, &state) == Success && (state.locked_mods & LockMask);
         if (caps != caps_) {
             caps_ = caps;
             update(status_rect());
+        }
+    }
+
+    void update_clock(time_t now) {
+        SessionClock clock(now);
+        if (clock.time != time_ || clock.date != date_) {
+            time_ = clock.time;
+            date_ = clock.date;
+            short_date_ = clock.short_date;
+            update(clock_rect_.expanded_by(Insets{8}));
         }
     }
 
@@ -453,6 +490,11 @@ public:
         focus_login();
     }
 
+    void switch_language() {
+        if (phase_ != Phase::Idle && phase_ != Phase::Authenticating) return;
+        translate({!tr.polish});
+    }
+
     void reset_session_options() {
         system_only_->set_checked(false);
         safe_display_->set_checked(false);
@@ -471,7 +513,7 @@ public:
                                      ThemeManager::instance().is_dark() ? "dark" : "light", (char *)nullptr);
             _exit(125);
         }
-        if (session_ < 0) return set_status(tr("Cannot start the installer.", "Nie można uruchomić instalatora."), true);
+        if (session_ < 0) return set_status({"Cannot start the installer.", "Nie można uruchomić instalatora."}, true);
         phase_ = Phase::Installer;
         window_.hide();
     }
@@ -530,7 +572,8 @@ protected:
         std::string monogram = users_.empty() ? "S" : users_[selected_].monogram;
         painter.draw_text(avatar, monogram, theme.title_font(), theme.accent(), TextAlignment::Center);
         painter.draw_text({avatar.right() + 12, avatar.y, card_.right() - avatar.right() - 34, 27},
-                          config_.title, theme.title_font(), theme.text_primary());
+                          config_.title == "Welcome to SzpontOS" ? tr("Welcome to SzpontOS", "Witaj w SzpontOS") : config_.title,
+                          theme.title_font(), theme.text_primary());
         painter.draw_text({avatar.right() + 12, avatar.y + 26, card_.right() - avatar.right() - 34, 22},
                           config_.session_name, theme.caption_font(), theme.text_secondary());
         if (!users_.empty() && (users_.size() == 1 || card_.height >= (safe_display_->is_visible() ? 442 : 390))) {
@@ -544,44 +587,74 @@ protected:
                               tr("No accounts are available", "Brak dostępnych kont"), theme.title_font(), theme.text_primary());
         }
 
-        const auto status = status_.empty() && caps_ ? tr("Caps Lock is on", "Caps Lock jest włączony") : status_;
+        const auto status = !*tr(status_) && caps_ ? tr("Caps Lock is on", "Caps Lock jest włączony") : tr(status_);
         painter.draw_text(status_rect(), status, theme.caption_font(),
                           error_ ? theme.danger() : theme.text_secondary());
     }
 
 private:
+    void translate(LoginLanguage language) {
+        tr = language;
+        // Local clock formatting only. LANG, TZ and XKB_DEFAULT_LAYOUT stay system-owned.
+        setlocale(LC_TIME, tr.polish == system_language_.polish ? "" : tr.polish ? "pl_PL.UTF-8" : "en_US.UTF-8");
+        update_clock(time(nullptr));
+        window_.set_title(tr("SzpontOS Sign In", "Logowanie do SzpontOS"));
+        language_->set_text(tr("Language: EN (F5)", "Język: PL (F5)"));
+        password_->set_placeholder(tr("Password", "Hasło"));
+        power_->set_text(tr("Power", "Zasilanie"));
+        installer_->set_text(tr("Install SzpontOS (F8)", "Zainstaluj SzpontOS (F8)"));
+        system_only_->set_text(tr("Use system settings for this session only", "Ustawienia systemowe tylko na tę sesję"));
+        safe_display_->set_text(tr("Skip saved display modes this session", "Pomiń zapisane tryby ekranów w tej sesji"));
+        skip_autostart_->set_text(tr("Skip startup apps this session", "Pomiń autostart w tej sesji"));
+        sign_in_->set_text(tr("Sign in", "Zaloguj się"));
+        restart_->set_text(tr("Restart", "Uruchom ponownie"));
+        power_off_->set_text(tr("Power off", "Wyłącz"));
+        leave_->set_text(tr("Text console", "Konsola tekstowa"));
+        console_->set_text(tr("Return to console", "Wróć do konsoli"));
+        update_theme_button();
+        translate_cancel(*dialog_, tr);
+        if (dialog_->is_visible()) present_power(confirm_off_);
+        update();
+    }
+
     void update_theme_button() {
         bool dark = ThemeManager::instance().is_dark();
         theme_->set_text(dark ? tr("Light theme", "Jasny motyw") : tr("Dark theme", "Ciemny motyw"));
         theme_->set_symbol(dark ? Symbol::Sun : Symbol::Moon);
     }
 
-    void refresh_layout() {
+    bool refresh_layout() {
         auto actual = X11Backend::instance().keyboard_layout();
-        if (actual == active_layout_ && !layout_->text().empty()) return;
+        if (actual == active_layout_ && !layout_->text().empty()) return false;
         password_->clear();
         active_layout_ = std::move(actual);
         layout_->set_text(active_layout_ == "pl" ? "PL (F6)" : active_layout_ == "us" ? "US (F6)" : "? (F6)");
+        return true;
     }
 
     void apply_layout(const std::string &requested) {
         // Only change the running X server. The session profile belongs to the authenticated user.
+        password_->clear();
         bool applied = X11Backend::instance().set_keyboard_layout(requested);
         refresh_layout();
         if (!applied || active_layout_ != requested)
-            set_status(tr("Cannot switch keyboard layout.", "Nie można zmienić układu klawiatury."), true);
+            set_status({"Cannot switch keyboard layout.", "Nie można zmienić układu klawiatury."}, true);
         else set_status({});
     }
 
-    void restore_layout() {
+    void reset_greeter() {
+        password_->clear();
+        reset_session_options();
+        set_status({});
+        translate(system_language_);
         refresh_layout();
         if (active_layout_ != system_layout_) apply_layout(system_layout_);
     }
 
     Rect status_rect() const { return {card_.x + 24, card_.bottom() - 42, card_.width - 48, 24}; }
 
-    void set_status(std::string text, bool error = false) {
-        status_ = std::move(text);
+    void set_status(LoginText text, bool error = false) {
+        status_ = text;
         error_ = error;
         update(status_rect());
     }
@@ -594,7 +667,9 @@ private:
             shadow_inode_ = 0;
             if (!users_.empty()) return;
         }
-        std::string previous = users_.empty() ? config_.default_user : users_[selected_].username;
+        const bool had_user = !users_.empty();
+        const uid_t previous_uid = had_user ? users_[selected_].uid : 0;
+        std::string previous = had_user ? users_[selected_].username : config_.default_user;
         struct stat st;
         shadow_inode_ = lock >= 0 && !lstat("/etc/shadow", &st) ? st.st_ino : 0;
         password_->clear();
@@ -619,28 +694,32 @@ private:
         password_->set_visible(!users_.empty());
         sign_in_->set_visible(!users_.empty());
         console_->set_visible(users_.empty());
+        if (had_user && (users_.empty() || users_[selected_].username != previous || users_[selected_].uid != previous_uid))
+            reset_greeter();
     }
 
     void choose_user(int index) {
         if (busy() || index < 0 || static_cast<size_t>(index) >= users_.size() || selected_ == static_cast<size_t>(index))
             return;
         selected_ = static_cast<size_t>(index);
-        reset_session_options();
-        password_->clear();
-        set_status({});
-        update(card_);
+        reset_greeter();
     }
 
     void confirm_power(bool off) {
         if (busy() || dialog_->is_visible()) return;
         if (restart_->is_visible()) power_->on_click();
+        confirm_off_ = off;
+        present_power(off);
+    }
+
+    void present_power(bool off) {
         dialog_->present(off ? tr("Turn off SzpontOS?", "Wyłączyć SzpontOS?")
                              : tr("Restart SzpontOS?", "Uruchomić SzpontOS ponownie?"),
                          off ? tr("The computer will shut down.", "Komputer zostanie wyłączony.")
                              : tr("The computer will restart.", "Komputer uruchomi się ponownie."),
                          off ? power_off_->text() : restart_->text(), [this, off]() {
             if (kill(1, off ? SIGUSR2 : SIGINT) != 0)
-                set_status(tr("This power action could not be completed.", "Nie udało się wykonać tej operacji."), true);
+                set_status({"This power action could not be completed.", "Nie udało się wykonać tej operacji."}, true);
         });
     }
 
@@ -648,6 +727,12 @@ private:
 
     void sign_in() {
         if (busy() || users_.empty() || console_requested_ || dialog_->is_visible() || restart_->is_visible()) return;
+        // A server-side map change can race the periodic indicator refresh.
+        if (refresh_layout()) {
+            set_status({"Layout changed. Re-enter your password.", "Układ zmieniony. Wpisz hasło ponownie."}, true);
+            password_->set_focus();
+            return;
+        }
         // Consume the choice for this attempt, including pipe/fork failures.
         const auto mode = system_only_->is_checked() ? SessionMode::System :
                           safe_display_->is_checked() ? SessionMode::SafeDisplay : SessionMode::Personal;
@@ -672,7 +757,7 @@ private:
         cancelled_ = false;
         password_->clear();
         sign_in_->set_enabled(false);
-        set_status(tr("Signing in… (Esc to cancel)", "Logowanie… (Esc, aby anulować)"));
+        set_status({"Signing in… (Esc to cancel)", "Logowanie… (Esc, aby anulować)"});
     }
 
     static void send_reply(int fd, Reply message) {
@@ -710,7 +795,7 @@ private:
         // an explicit temporary login skips even the first journal inspection.
         const char *home = getenv("HOME");
         session_update_t activated{};
-        if (!home || *home != '/' || (mode == SessionMode::System ? settings_system_session() : recover_profile(home, activated)))
+        if (!home || *home != '/' || (mode == SessionMode::System ? settings_system_session() : recover_profile(home, activated, tr)))
             fail(Reply::Failed);
 
         const bool desktop = desktop_native_client(session_args_.front().c_str());
@@ -741,9 +826,9 @@ private:
             load_accounts();
             update(card_);
         }
-        set_status(reason == Phase::Rejected ? tr("Sign-in failed. Check your password.", "Logowanie nie powiodło się. Sprawdź hasło.") :
-                   reason == Phase::Interrupted ? tr("Sign-in interrupted.", "Logowanie przerwane.") :
-                   tr("The session could not be started.", "Nie można uruchomić sesji."), true);
+        set_status(reason == Phase::Rejected ? LoginText{"Sign-in failed. Check your password.", "Logowanie nie powiodło się. Sprawdź hasło."} :
+                   reason == Phase::Interrupted ? LoginText{"Sign-in interrupted.", "Logowanie przerwane."} :
+                   LoginText{"The session could not be started.", "Nie można uruchomić sesji."}, true);
         focus_login();
     }
 
@@ -825,47 +910,47 @@ private:
         }
 
         load_accounts();
-        restore_layout();
+        reset_greeter();
         const bool power_off = WIFEXITED(status) && WEXITSTATUS(status) == INSTALL_SESSION_POWER_OFF;
         const bool failed = !power_off && (!WIFEXITED(status) || WEXITSTATUS(status) != 0);
         const bool closed = WIFEXITED(status) && WEXITSTATUS(status) == 1;
-        set_status(power_off ? tr("Installation verified. Shutting down...", "Instalacja sprawdzona. Wyłączanie...") :
-                   !failed ? tr("Installation verified. Power off and remove the ISO.", "Instalacja sprawdzona. Wyłącz komputer i wyjmij ISO.") :
-                   closed ? tr("Installer closed without a verified installation.", "Zamknięto instalator bez weryfikacji instalacji.") :
-                            tr("Installer failed.", "Błąd instalatora."), failed);
+        set_status(power_off ? LoginText{"Installation verified. Shutting down...", "Instalacja sprawdzona. Wyłączanie..."} :
+                   !failed ? LoginText{"Installation verified. Power off and remove the ISO.", "Instalacja sprawdzona. Wyłącz komputer i wyjmij ISO."} :
+                   closed ? LoginText{"Installer closed without a verified installation.", "Zamknięto instalator bez weryfikacji instalacji."} :
+                            LoginText{"Installer failed.", "Błąd instalatora."}, failed);
         phase_ = Phase::Idle;
         window_.show();
         focus_login();
         puts("[szpontlogin] Returned to sign-in.");
         fflush(stdout);
         if (power_off && kill(1, SIGUSR2) != 0)
-            set_status(tr("Power off failed. Use the Power menu.", "Nie udało się wyłączyć. Użyj menu Zasilanie."), true);
+            set_status({"Power off failed. Use the Power menu.", "Nie udało się wyłączyć. Użyj menu Zasilanie."}, true);
     }
 
     SzpontUI::Window &window_;
     LoginConfig config_;
     std::vector<std::string> session_args_;
-    const LoginLanguage tr;
+    const LoginLanguage system_language_;
+    LoginLanguage tr;
     const std::string system_layout_;
     std::string active_layout_;
+    std::shared_ptr<Button> language_{std::make_shared<Button>()};
     std::shared_ptr<Button> layout_{std::make_shared<Button>()};
     std::shared_ptr<Button> theme_{std::make_shared<Button>()};
-    std::shared_ptr<Button> power_{std::make_shared<Button>(tr("Power", "Zasilanie"))};
-    std::shared_ptr<Button> installer_{std::make_shared<Button>(tr("Install SzpontOS (F8)", "Zainstaluj SzpontOS (F8)"))};
+    std::shared_ptr<Button> power_{std::make_shared<Button>()};
+    std::shared_ptr<Button> installer_{std::make_shared<Button>()};
     bool console_requested_{false};
     std::shared_ptr<ListBox> accounts_{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> password_{std::make_shared<TextBox>()};
-    std::shared_ptr<CheckBox> system_only_{std::make_shared<CheckBox>(
-        tr("Use system settings for this session only", "Ustawienia systemowe tylko na tę sesję"))};
-    std::shared_ptr<CheckBox> safe_display_{std::make_shared<CheckBox>(
-        tr("Skip saved display modes this session", "Pomiń zapisane tryby ekranów w tej sesji"))};
-    std::shared_ptr<CheckBox> skip_autostart_{std::make_shared<CheckBox>(
-        tr("Skip startup apps this session", "Pomiń autostart w tej sesji"))};
-    std::shared_ptr<Button> sign_in_{std::make_shared<Button>(tr("Sign in", "Zaloguj się"))};
-    std::shared_ptr<Button> restart_{std::make_shared<Button>(tr("Restart", "Uruchom ponownie"))};
-    std::shared_ptr<Button> power_off_{std::make_shared<Button>(tr("Power off", "Wyłącz"))};
-    std::shared_ptr<Button> leave_{std::make_shared<Button>(tr("Text console", "Konsola tekstowa"))};
-    std::shared_ptr<Button> console_{std::make_shared<Button>(tr("Return to console", "Wróć do konsoli"))};
+    std::shared_ptr<CheckBox> system_only_{std::make_shared<CheckBox>()};
+    std::shared_ptr<CheckBox> safe_display_{std::make_shared<CheckBox>()};
+    std::shared_ptr<CheckBox> skip_autostart_{std::make_shared<CheckBox>()};
+    std::shared_ptr<Button> sign_in_{std::make_shared<Button>()};
+    std::shared_ptr<Button> restart_{std::make_shared<Button>()};
+    std::shared_ptr<Button> power_off_{std::make_shared<Button>()};
+    std::shared_ptr<Button> leave_{std::make_shared<Button>()};
+    std::shared_ptr<Button> console_{std::make_shared<Button>()};
+    bool confirm_off_{false};
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::vector<UserInfo> users_;
     size_t selected_{0};
@@ -873,7 +958,8 @@ private:
     ino_t shadow_inode_{0};
     Rect card_, clock_rect_;
     std::unique_ptr<BitmapSurface> wallpaper_;
-    std::string wallpaper_path_, time_, date_, short_date_, status_;
+    std::string wallpaper_path_, time_, date_, short_date_;
+    LoginText status_;
     pid_t session_{-1};
     Phase phase_{Phase::Idle};
     int reply_{-1};
@@ -927,6 +1013,10 @@ int main(int argc, char **argv) {
     XSelectInput(backend.display(), backend.root_window(), StructureNotifyMask);
     backend.set_raw_event_filter([&](const void *native) {
         const auto &event = *static_cast<const XEvent *>(native);
+        if (language_key(event)) {
+            view->switch_language();
+            return true;
+        }
         if (view->busy() && (event.type == KeyPress || event.type == ButtonPress)) {
             if (event.type == KeyPress && !event.xkey.send_event &&
                 event.xkey.keycode == XKeysymToKeycode(backend.display(), XK_Escape)) view->handle_escape();
