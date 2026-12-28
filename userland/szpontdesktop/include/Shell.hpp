@@ -420,6 +420,7 @@ public:
     void refresh_history();
     std::function<void(size_t)> on_copy;
     std::function<void(std::string)> on_save_document;
+    std::function<void(size_t)> on_save_image;
     std::function<void()> on_cancel_document;
     std::function<void(bool)> on_open_document;
     void document_status(bool saving, std::string path = {});
@@ -435,6 +436,9 @@ protected:
 
 private:
     ClipboardManager &clipboard_;
+    class HistoryList;
+    size_t viewing_image_{};
+    void save_image(size_t id);
     int files_row_{-1};
     bool reviewing_files_{}, checking_files_{};
     ClipboardFiles files_;

@@ -1,5 +1,6 @@
 #pragma once
 #include "ClipboardPins.hpp"
+#include "ClipboardImage.hpp"
 #include "ClipboardPreferences.hpp"
 
 #include <SzpontUI/App/Application.hpp>
@@ -36,6 +37,11 @@ public:
     using Id = size_t;
     static constexpr Id joined = 0; // Reserved for the panel's combined-copy action.
     using Entry = ClipboardEntry;
+    struct HistoryEntry : Entry {
+        std::shared_ptr<const ClipboardImage> image;
+        size_t bytes() const { return image ? image->bytes() : text.size(); }
+    };
+    const ClipboardImage *image(Id id) const;
     using PinState = ClipboardPins::State;
     PinState pin_state() const { return pin_state_; }
     const auto &pins() const { return pins_; }
@@ -48,7 +54,7 @@ public:
     bool edit_pins(PinAction action, Id id = 0, const std::string &name = {});
     enum class Separator { Line, Space, Comma, Empty };
     enum class Result { Empty, Ready, Missing, TooLarge };
-    const std::vector<Entry> &history() const { return history_; }
+    const std::vector<HistoryEntry> &history() const { return history_; }
     const std::vector<Id> &selection() const { return selection_; }
     void toggle(Id id);
     void move(Id id, int direction);
@@ -68,7 +74,9 @@ private:
     void read_generation();
     void reset_history_watch();
     void cancel_history();
-    void remember(const std::string &text);
+    void remember(HistoryEntry entry);
+    void poll_image();
+    void discard_image(Id id);
     using Transaction = ClipboardPreferences::Transaction;
     using PreferenceJob = ClipboardPreferences::PreferenceJob;
     bool start_preference(std::optional<bool> save);
@@ -96,7 +104,11 @@ private:
     std::shared_ptr<PreferenceJob> job_;
     unsigned poll_ticks_{};
     bool readable_{}, initial_{true}, draining_{}, conflict_{};
-    std::vector<Atom> text_targets_;
+    std::vector<Atom> history_targets_;
+    Atom png_{};
+    Id published_image_{};
+    std::shared_ptr<ClipboardDecode> decode_, queued_;
+    static constexpr size_t max_bytes = 1024 * 1024;
     static constexpr size_t max_item = ClipboardPins::max_item;
     std::shared_ptr<ClipboardPins> pin_job_, pin_draft_, pin_probe_;
     std::optional<file_version_t> pin_revision_;
@@ -107,7 +119,7 @@ private:
     void poll_pins();
     void probe_pins();
     Id next_id_{1};
-    std::vector<Entry> history_;
+    std::vector<HistoryEntry> history_;
     std::vector<Id> selection_;
     Separator separator_{Separator::Line};
 };

@@ -16,7 +16,8 @@ namespace SzpontDesktop {
 struct ClipboardDocumentExport {
     enum class Result { Saved, Unsynced, Conflict, NoSpace, Denied, Cancelled, CleanupFailed, Failed };
     SzpontUI::FilePicker::SaveTarget target;
-    std::string text;
+    std::string bytes;
+    bool png{};
     file_version_t published{}, parent{};
     pthread_t thread{};
     std::atomic<bool> cancel{}, done{};
@@ -45,10 +46,10 @@ private:
         return true;
     }
 
-    Result write_text(int fd) const {
-        for (size_t pos = 0; pos < text.size();) {
+    Result write_bytes(int fd) const {
+        for (size_t pos = 0; pos < bytes.size();) {
             if (cancel) return Result::Cancelled;
-            auto n = write(fd, text.data() + pos, std::min<size_t>(16384, text.size() - pos));
+            auto n = write(fd, bytes.data() + pos, std::min<size_t>(16384, bytes.size() - pos));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) return error();
             if (!n) return Result::Failed;
@@ -83,7 +84,7 @@ private:
         if (cancel) return Result::Cancelled;
         int fd = openat(dir, name, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0600);
         if (fd < 0) return error();
-        auto status = write_text(fd);
+        auto status = write_bytes(fd);
         if (fversion(fd, &published)) status = Result::Failed;
         if (close(fd) && status == Result::Saved) status = error();
         if (status == Result::Saved) status = sync(dir) ? publish(dir, temp) : error();
@@ -96,7 +97,7 @@ private:
 
     Result save() {
         const auto &path = target.path;
-        if (text.empty() || text.find('\0') != text.npos || !SzpontUI::Utf8::valid(text) ||
+        if (bytes.empty() || (!png && (bytes.find('\0') != bytes.npos || !SzpontUI::Utf8::valid(bytes))) ||
             path.empty() || path.front() != '/' || path.size() >= PATH_MAX || path.find('\0') != path.npos)
             return Result::Failed;
         if (target.conflict()) return Result::Conflict;

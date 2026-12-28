@@ -3836,10 +3836,33 @@ void LogoutWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_Escape) on_cancel();
 }
 
+class SessionMenu::HistoryList final : public ListBox {
+    SessionMenu &menu_;
+public:
+    explicit HistoryList(SessionMenu &menu) : menu_(menu) {}
+    void on_paint(Painter &painter) override {
+        ListBox::on_paint(painter);
+        if (!menu_.browsing_) return;
+        int line = ThemeManager::instance().control_height() + ui_px(4);
+        auto preview = [&](size_t id, int row) {
+            int y = (row - first_visible()) * line;
+            if (y < 0 || y + line > height()) return;
+            auto *image = menu_.clipboard_.image(id);
+            if (!image) return;
+            const auto &thumb = image->thumbnail;
+            int x = width() - ui_px(16) - 12;
+            painter.draw_bitmap({x - thumb.width()/2, y + (line - thumb.height())/2}, thumb);
+        };
+        if (menu_.viewing_image_) return preview(menu_.viewing_image_, 0);
+        int row = menu_.first_history_entry_;
+        for (auto id : menu_.visible_ids_) preview(id, row++);
+    }
+};
+
 SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell_text("Session", "Sesja")),
     clipboard_(clipboard),
     filter_(std::make_shared<TextBox>()),
-    choices_(std::make_shared<ListBox>()) {
+    choices_(std::make_shared<HistoryList>(*this)) {
     set_override_redirect(true);
     set_visible(false);
     filter_->set_visible(false);
@@ -3899,7 +3922,8 @@ bool SessionMenu::back() {
         return true;
     }
     if (!browsing_) return false;
-    if (discard_pins_) discard_pins_ = false;
+    if (viewing_image_) viewing_image_ = 0;
+    else if (discard_pins_) discard_pins_ = false;
     else if (reviewing_pins_) reviewing_pins_ = false;
     else if (editing_pin_) {
         editing_pin_ = 0;
@@ -3922,6 +3946,7 @@ void SessionMenu::reset_history_panel() {
     browsing_ = removing_ = combining_ = false;
     managing_pins_ = confirm_clear_ = reviewing_pins_ = discard_pins_ = false;
     editing_pin_ = 0;
+    viewing_image_ = 0;
     saved_query_.clear();
     filter_->clear();
     filter_->set_visible(false);
@@ -3958,10 +3983,27 @@ void SessionMenu::edit_pin(size_t id) {
     filter_->set_focus();
 }
 
+void SessionMenu::save_image(size_t id) {
+    if (saving_document_ || !on_save_image || !clipboard_.image(id)) return;
+    dismiss();
+    on_save_image(id);
+}
+
 void SessionMenu::activate_history(int index) {
     using Action = ClipboardManager::PinAction;
     if (index < 0) return;
     if (index == 0) { back(); return; }
+    if (viewing_image_) {
+        auto id = viewing_image_;
+        if (index == 1 && on_copy) {
+            dismiss();
+            return on_copy(id);
+        }
+        if (index == 2) return save_image(id);
+        if (index == 3) clipboard_.remove(id);
+        back();
+        return;
+    }
     if (reviewing_pins_) {
         auto *review = clipboard_.pin_review();
         if (discard_pins_ || index == 1) {
@@ -4051,6 +4093,12 @@ void SessionMenu::activate_history(int index) {
         if (managing_pins_) return edit_pin(entry);
         if (removing_) clipboard_.remove(entry);
         else if (combining_) clipboard_.toggle(entry);
+        else if (clipboard_.image(entry)) {
+            viewing_image_ = entry;
+            refresh_history();
+            choices_->set_selected(1);
+            return;
+        }
         else {
             dismiss();
             if (on_copy) on_copy(entry);
@@ -4425,8 +4473,9 @@ void SessionMenu::open(Rect area, int right_x) {
     retry_row_ = -1;
     visible_ids_.clear();
     const auto &pins = clipboard_.pins();
+    if (viewing_image_ && !clipboard_.image(viewing_image_)) viewing_image_ = 0;
     const bool has_entries = !clipboard_.history().empty() || !pins.empty();
-    filter_->set_visible(browsing_ && !confirm_clear_ && !reviewing_pins_ && (editing_pin_ || has_entries));
+    filter_->set_visible(browsing_ && !viewing_image_ && !confirm_clear_ && !reviewing_pins_ && (editing_pin_ || has_entries));
     using PinState = ClipboardManager::PinState;
     const char *pin_detail = "";
     switch (clipboard_.pin_state()) {
@@ -4439,7 +4488,14 @@ void SessionMenu::open(Rect area, int right_x) {
     case PinState::Unsynced: pin_detail = shell_text("Sync failed", "Błąd synchronizacji"); break;
     }
     if (reviewing_files_) append_files(rows);
-    else if (discard_pins_) {
+    else if (viewing_image_) {
+        rows.push_back({shell_text("‹ Back", "‹ Wstecz"), {}, {}});
+        rows.push_back({shell_text("Copy image", "Kopiuj obraz"), "image/png", {}});
+        rows.push_back({saving_document_ ? shell_text("Saving…", "Zapisywanie…") :
+            shell_text("Save PNG…", "Zapisz PNG…"), "Ctrl+S", {}});
+        rows.push_back({shell_text("Remove from history", "Usuń z historii"), {}, {}});
+        first_history_entry_ = rows.size();
+    } else if (discard_pins_) {
         rows.push_back({shell_text("‹ Cancel", "‹ Anuluj"), {}, {}});
         rows.push_back({shell_text("Discard my changes and reload pins", "Porzuć moje zmiany i odczytaj przypięcia"), {}, {}});
         first_history_entry_ = rows.size();
@@ -4568,7 +4624,20 @@ void SessionMenu::open(Rect area, int right_x) {
             else rows.push_back({action + clipboard_preview(entry.text), {}, {}});
         };
         for (const auto &entry : pins) append(entry);
-        for (const auto &entry : entries) append(entry);
+        for (const auto &entry : entries) {
+            if (!entry.image) {
+                append(entry);
+                continue;
+            }
+            if (managing_pins_ || (combining_ && !removing_)) continue;
+            auto &image = *entry.image;
+            auto label = std::string(shell_text("PNG image", "Obraz PNG")) + " · " + std::to_string(image.width) +
+                         " × " + std::to_string(image.height) + " · " + std::to_string(image.png.size()) + " B";
+            if (!key.empty() && search_key(label).find(key) == key.npos) continue;
+            visible_ids_.push_back(entry.id);
+            if (removing_) rows.push_back({shell_text("Remove: ", "Usuń: ") + label, {}, {}});
+            else rows.push_back({label, shell_text("Copy or save… · Ctrl+S", "Kopiuj lub zapisz… · Ctrl+S"), {}});
+        }
         if (visible_ids_.empty() && has_entries)
             rows.push_back({shell_text("No matches", "Brak wyników"), {}, {}});
     } else {
@@ -4646,7 +4715,10 @@ void SessionMenu::on_paint(Painter &painter) {
 
 void SessionMenu::on_key_down(KeyEvent &event) {
     auto key = event.keysym();
-    if (browsing_ && filter_->is_visible() && event.modifiers().ctrl && (key == XK_f || key == XK_F)) {
+    if (browsing_ && choices_->is_focused() && !removing_ && event.modifiers().ctrl && (key == XK_s || key == XK_S)) {
+        save_image(viewing_image_ ? viewing_image_ : focused_entry());
+        event.accept();
+    } else if (browsing_ && filter_->is_visible() && event.modifiers().ctrl && (key == XK_f || key == XK_F)) {
         filter_->set_focus();
         event.accept();
     } else if (browsing_ && filter_->is_focused() && key == XK_Down) {

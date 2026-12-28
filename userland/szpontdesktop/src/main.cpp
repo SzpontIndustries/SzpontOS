@@ -752,6 +752,7 @@ public:
             read_clipboard_files(std::move(files));
         };
         session_.on_save_document = [this](std::string text) { save_clipboard_document(std::move(text)); };
+        session_.on_save_image = [this](size_t id) { save_clipboard_document({}, id); };
         session_.on_cancel_document = [this] {
             panel_.set_session_active(false);
             if (export_job_) export_job_->cancel = true;
@@ -2010,7 +2011,9 @@ private:
     }
 
     void layout_picker() {
-        if (export_bytes_) picker_->set_title(std::string(shell_text("Save as document", "Zapisz jako dokument")) +
+        if (export_image_) picker_->set_title(std::string(shell_text("Save PNG", "Zapisz PNG")) +
+                                              " · " + std::to_string(export_bytes_) + " B");
+        else if (export_bytes_) picker_->set_title(std::string(shell_text("Save as document", "Zapisz jako dokument")) +
                                               " · " + std::to_string(export_bytes_) + " B · UTF-8");
         else picker_->set_title(shell_text("Open document", "Otwórz dokument"));
         Size size{std::min(workarea_.width, ui_px(720)), std::min(workarea_.height, ui_px(552))};
@@ -2019,25 +2022,38 @@ private:
                                workarea_.y + (workarea_.height - size.height) / 2});
     }
 
-    void save_clipboard_document(std::string text) {
+    void save_clipboard_document(std::string text, size_t image_id = 0) {
         panel_.set_session_active(false);
         if (logout_ != Logout::Idle || export_job_) return;
         if (picker_ && picker_->is_visible()) return focus_popup(*picker_);
-        export_bytes_ = text.size();
-        picker_ = std::make_shared<FilePicker>(shell_text("Save as document", "Zapisz jako dokument"), true,
-                                               shell_text("Clipboard.txt", "Schowek.txt"));
+        auto *image = clipboard_.image(image_id);
+        if (image_id && !image) return;
+        export_image_ = image_id;
+        export_bytes_ = image ? image->png.size() : text.size();
+        picker_ = std::make_shared<FilePicker>(image ? shell_text("Save PNG", "Zapisz PNG") :
+            shell_text("Save as document", "Zapisz jako dokument"), true,
+            image ? shell_text("Clipboard.png", "Schowek.png") : shell_text("Clipboard.txt", "Schowek.txt"));
         picker_->set_override_redirect(true);
-        picker_->set_save_extension(".txt");
+        picker_->set_save_extension(image ? ".png" : ".txt");
+        picker_->set_save_requirements({export_bytes_});
         picker_->on_close.connect([this] {
             if (picker_focused()) wm_.activate_window(wm_.focused_client());
         });
         // Signal copies callbacks during emission. Move the bytes only once,
         // leaving the picker with no clipboard data after approval.
         auto snapshot = std::make_shared<std::string>(std::move(text));
-        picker_->on_save().connect([this, snapshot](const FilePicker::SaveTarget &target) {
-            if (logout_ != Logout::Idle || export_job_ || snapshot->empty()) return;
+        picker_->on_save().connect([this, snapshot, image_id](const FilePicker::SaveTarget &target) {
+            if (logout_ != Logout::Idle || export_job_ || (!image_id && snapshot->empty())) return;
             auto job = std::make_unique<ClipboardDocumentExport>();
-            job->text.swap(*snapshot);
+            // The picker holds only a session ID. Clearing history or evicting
+            // the image while it is open invalidates the pending operation.
+            if (image_id) {
+                auto *current = clipboard_.image(image_id);
+                if (!current || !clipboard_.collecting())
+                    return panel_.report("Clipboard image expired", "Obraz zniknął ze schowka");
+                job->png = true;
+                job->bytes = current->png;
+            } else job->bytes.swap(*snapshot);
             job->target = target;
             if (pthread_create(&job->thread, nullptr, ClipboardDocumentExport::run, job.get()))
                 return panel_.report("Cannot start document save", "Nie można rozpocząć zapisu dokumentu");
@@ -2057,7 +2073,7 @@ private:
         auto job = std::move(export_job_);
         pthread_join(job->thread, nullptr);
         using Result = ClipboardDocumentExport::Result;
-        if (job->result == Result::Saved || job->result == Result::Unsynced)
+        if (!job->png && (job->result == Result::Saved || job->result == Result::Unsynced))
             saved_document_ = {job->target.path, job->published, job->parent};
         session_.document_status(false, saved_document_.path);
         if (logout_ != Logout::Idle) {
@@ -2068,7 +2084,9 @@ private:
             cancel_logout();
         }
         switch (job->result) {
-        case Result::Saved: return panel_.report("Document saved — open from Session", "Zapisano dokument — otwórz z menu Sesja");
+        case Result::Saved:
+            if (job->png) return panel_.report("PNG saved", "Zapisano PNG");
+            return panel_.report("Document saved — open from Session", "Zapisano dokument — otwórz z menu Sesja");
         case Result::Unsynced: return panel_.report("Document published; sync unconfirmed", "Zapisano dokument bez potwierdzenia synchronizacji");
         case Result::Cancelled: return panel_.report("Document save cancelled", "Anulowano zapis dokumentu");
         case Result::Conflict: return panel_.report("Destination changed; save again", "Cel zmieniony — zapisz ponownie");
@@ -2087,6 +2105,7 @@ private:
         panel_.set_session_active(false);
         if (picker_ && picker_->is_visible()) return focus_popup(*picker_);
         export_bytes_ = 0;
+        export_image_ = 0;
         picker_ = std::make_shared<FilePicker>(shell_text("Open document", "Otwórz dokument"), false, "");
         picker_->set_override_redirect(true);
         picker_->set_multiple(true);
@@ -3059,7 +3078,7 @@ private:
     PanelWindow panel_;
     LauncherWindow launcher_;
     std::shared_ptr<FilePicker> picker_;
-    size_t export_bytes_{};
+    size_t export_bytes_{}, export_image_{};
     std::unique_ptr<ClipboardDocumentExport> export_job_;
     TimerId export_timer_{};
     DocumentLaunch::File saved_document_;

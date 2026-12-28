@@ -6,8 +6,169 @@
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 namespace SzpontDesktop {
+
+namespace {
+// Decode only the pixels needed for the preview. The filtered stream has an
+// exact size derived from IHDR (including the seven possible Adam7 passes).
+struct PngPreview {
+    struct Pass { int x, y, dx, dy; };
+    static constexpr Pass passes[] = {{0,0,8,8}, {4,0,8,8}, {0,4,4,8}, {2,0,4,4},
+                                      {0,2,2,4}, {1,0,2,2}, {0,1,1,2}, {0,0,1,1}};
+    int w{}, h{}, depth{}, color{}, channels{}, first{}, end{};
+    std::string_view palette, alpha;
+    std::string compressed;
+
+    static unsigned word(std::string_view s) {
+        unsigned value = 0;
+        for (unsigned char c : s) value = (value << 8) | c;
+        return value;
+    }
+
+    bool parse(std::string_view data) {
+        if (data.size() < 33 || data.substr(0, 8) != "\x89PNG\r\n\x1a\n") return false;
+        data.remove_prefix(8);
+        bool started = false, finished = false;
+        while (data.size() >= 12) {
+            size_t n = word(data.substr(0, 4));
+            if (n > data.size() - 12 || crc32(0, reinterpret_cast<const Bytef *>(data.data() + 4), n + 4) !=
+                word(data.substr(n + 8, 4))) return false;
+            auto type = data.substr(4, 4), chunk = data.substr(8, n);
+            data.remove_prefix(n + 12);
+            for (char c : type) if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z')) return false;
+            if (type[2] & 32) return false;
+            if (started && type != "IDAT") finished = true;
+            if (!w) {
+                if (type != "IHDR" || n != 13) return false;
+                w = word(chunk.substr(0, 4));
+                h = word(chunk.substr(4, 4));
+                depth = uint8_t(chunk[8]);
+                color = uint8_t(chunk[9]);
+                if (w < 1 || h < 1 || w > 8192 || h > 8192 || w * h > (8 << 20) ||
+                    chunk[10] || chunk[11] || uint8_t(chunk[12]) > 1) return false;
+                first = chunk[12] ? 0 : 7;
+                end = chunk[12] ? 7 : 8;
+                if (color == 0 || color == 3) channels = 1;
+                else if (color == 2) channels = 3;
+                else if (color == 4) channels = 2;
+                else if (color == 6) channels = 4;
+                else return false;
+                if (depth != 8 && !(depth == 16 && color != 3) &&
+                    !(channels == 1 && (depth == 1 || depth == 2 || depth == 4))) return false;
+            } else if (type == "PLTE") {
+                if (started || !palette.empty() || !alpha.empty() || !n || n % 3 || n > 768 ||
+                    color == 0 || color == 4 || (color == 3 && n / 3 > (1u << depth))) return false;
+                palette = chunk;
+            } else if (type == "tRNS") {
+                if (started || !alpha.empty() || !n || color > 3 ||
+                    (color == 3 ? n > palette.size() / 3 : n != size_t(channels * 2))) return false;
+                if (color != 3) for (size_t i = 0; i < n; i += 2)
+                    if (word(chunk.substr(i, 2)) >= (1u << depth)) return false;
+                alpha = chunk;
+            } else if (type == "IDAT") {
+                if (finished || (color == 3 && palette.empty())) return false;
+                started = true;
+                compressed.append(chunk);
+            } else if (type == "IEND") return !n && data.empty() && !compressed.empty();
+            else if (!(type[0] & 32)) return false; // Unknown critical chunk or repeated IHDR.
+        }
+        return false;
+    }
+
+    static int paeth(int a, int b, int c) {
+        int da = std::abs(b - c), db = std::abs(a - c), dc = std::abs(a + b - 2 * c);
+        return da <= db && da <= dc ? a : db <= dc ? b : c;
+    }
+
+    unsigned sample(const uint8_t *row, int i) const {
+        if (depth == 16) return row[2*i] * 256 + row[2*i+1];
+        int bit = i * depth;
+        return (row[bit / 8] >> (8 - depth - bit % 8)) & ((1u << depth) - 1);
+    }
+
+    SzpontUI::Color pixel(const uint8_t *row, int x) const {
+        unsigned value[4]{0, 0, 0, 255};
+        if (color == 3) {
+            unsigned index = sample(row, x);
+            for (int i = 0; i < 3; ++i) value[i] = uint8_t(palette[3*index+i]);
+            if (index < alpha.size()) value[3] = uint8_t(alpha[index]);
+        } else {
+            bool transparent = !alpha.empty();
+            for (int i = 0; i < channels; ++i) {
+                auto s = sample(row, x * channels + i);
+                if (transparent && s != word(alpha.substr(i*2, 2))) transparent = false;
+                value[i] = s * 255 / ((1u << depth) - 1);
+            }
+            if (color == 4) value[3] = value[1];
+            if (color == 0 || color == 4) value[1] = value[2] = value[0];
+            if (transparent) value[3] = 0;
+        }
+        // BitmapSurface is composited with PIXMAN_OP_OVER (premultiplied ARGB).
+        for (int i = 0; i < 3; ++i) value[i] = (value[i] * value[3] + 127) / 255;
+        return {uint8_t(value[0]), uint8_t(value[1]), uint8_t(value[2]), uint8_t(value[3])};
+    }
+
+    bool render(SzpontUI::BitmapSurface &thumb, const std::atomic<bool> &cancel) const {
+        int bits = depth * channels, bpp = (bits + 7) / 8;
+        size_t bytes = 0;
+        for (int i = first; i < end; ++i) {
+            auto [x,y,dx,dy] = passes[i];
+            int cols = (w - x + dx - 1) / dx;
+            if (cols) bytes += size_t(1 + (cols * bits + 7) / 8) * ((h - y + dy - 1) / dy);
+        }
+        if (cancel || bytes > (32u << 20) + 65536) return false;
+        std::vector<uint8_t> raw(bytes);
+        uLongf out = bytes;
+        uLong in = compressed.size();
+        if (uncompress2(raw.data(), &out, reinterpret_cast<const Bytef *>(compressed.data()), &in) != Z_OK ||
+            out != bytes || in != compressed.size()) return false;
+        int side = std::max(w, h);
+        thumb.resize(std::max(1, 24*w / side), std::max(1, 24*h / side));
+        auto *p = raw.data();
+        for (int i = first; i < end; ++i) {
+            auto [x,y,dx,dy] = passes[i];
+            int cols = (w - x + dx - 1) / dx, length = (cols * bits + 7) / 8;
+            if (!cols) continue;
+            const uint8_t *above = nullptr;
+            for (int sy = y; sy < h; sy += dy) {
+                unsigned filter = *p++;
+                if (cancel || filter > 4) return false;
+                for (int j = 0; filter && j < length; ++j) {
+                    int a = j >= bpp ? p[j-bpp] : 0, b = above ? above[j] : 0;
+                    int c = above && j >= bpp ? above[j-bpp] : 0;
+                    p[j] += filter == 1 ? a : filter == 2 ? b : filter == 3 ? (a+b)/2 : paeth(a,b,c);
+                }
+                if (color == 3) for (int j = 0; j < cols; ++j)
+                    if (sample(p, j) >= palette.size()/3) return false;
+                for (int ty = 0; ty < thumb.height(); ++ty) {
+                    if ((2*ty+1)*h / (2*thumb.height()) != sy) continue;
+                    for (int tx = 0; tx < thumb.width(); ++tx) {
+                        int sx = (2*tx+1)*w / (2*thumb.width());
+                        if (sx >= x && (sx-x) % dx == 0) thumb.set_pixel(tx, ty, pixel(p, (sx-x)/dx));
+                    }
+                }
+                above = p;
+                p += length;
+            }
+        }
+        return true;
+    }
+};
+} // namespace
+
+void ClipboardDecode::run() try {
+    PngPreview decoder;
+    auto image = std::make_shared<ClipboardImage>();
+    if (cancelled || !decoder.parse(*input) || !decoder.render(image->thumbnail, cancelled) || cancelled) return;
+    image->width = decoder.w;
+    image->height = decoder.h;
+    image->png.assign(input->data(), input->size());
+    result = std::move(image);
+} catch (const std::bad_alloc &) {
+    result.reset();
+}
 
 bool ClipboardManager::start_preference(std::optional<bool> save) {
     job_ = ClipboardPreferences::start(profile_, directory_, transaction_, save);
@@ -48,6 +209,7 @@ void ClipboardManager::accept_preference() {
 
 void ClipboardManager::poll_preference() {
     poll_pins();
+    poll_image();
     const bool was_enabled = collecting();
     const auto previous = preference_;
     const auto base = transaction_;
@@ -104,8 +266,10 @@ void ClipboardManager::initialize() {
     if (window_ && XGetSelectionOwner(display_, manager_) != window_) shutdown();
     if (window_) {
         for (auto name : {"UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "COMPOUND_TEXT", "TEXT"})
-            text_targets_.push_back(XInternAtom(display_, name, False));
-        text_targets_.push_back(XA_STRING);
+            history_targets_.push_back(XInternAtom(display_, name, False));
+        history_targets_.push_back(XA_STRING);
+        png_ = XInternAtom(display_, SzpontUI::X11Backend::png_format, False);
+        history_targets_.push_back(png_);
         watch_ = backend_.watch_clipboard(window_);
         if (watch_.event_type < 0) {
             // Older servers without XFixes can still report owner transitions.
@@ -134,6 +298,8 @@ void ClipboardManager::initialize() {
 }
 
 void ClipboardManager::cancel_history() {
+    queued_.reset();
+    if (decode_) decode_->cancelled = true;
     if (!reading_) return;
     reading_ = 0;
     backend_.cancel_pastes(&reading_);
@@ -152,34 +318,65 @@ void ClipboardManager::read_generation() {
     // Snapshot negotiation checks the complete TARGETS for cut/file offers,
     // pins the source and bounds INCR by the backend's five-second deadline.
     reading_ = watch_.generation;
-    backend_.request_snapshot(window_, owner, text_targets_, [this, owner, generation = reading_](auto formats) {
+    backend_.request_snapshot(window_, owner, history_targets_, [this, owner, generation = reading_](auto formats) {
         if (reading_ != generation || watch_.generation != generation) return;
         reading_ = 0;
-        auto text = formats.find(text_targets_.front());
-        if (can_record() && text != formats.end() && backend_.selection_current(owner))
-            remember(*text->second);
+        if (!can_record() || !backend_.selection_current(owner)) return;
+        if (auto it = formats.find(png_); it != formats.end()) {
+            if (it->second->size() > max_bytes) return;
+            queued_ = std::make_shared<ClipboardDecode>();
+            queued_->input = std::move(it->second);
+            queued_->generation = reading_ = generation;
+            return poll_image();
+        }
+        auto it = formats.find(history_targets_.front());
+        if (it == formats.end()) return;
+        const auto &text = *it->second;
+        if (!text.empty() && text.size() <= max_item && text.find('\0') == text.npos && SzpontUI::Utf8::valid(text))
+            remember({{0, std::string(text.data(), text.size())}, {}});
     }, &reading_);
 }
 
-void ClipboardManager::remember(const std::string &text) {
-    constexpr size_t max_entries = 20, max_bytes = 1024 * 1024;
-    if (text.empty() || text.size() > max_item || text.find('\0') != text.npos || !SzpontUI::Utf8::valid(text)) return;
-    auto duplicate = std::find_if(history_.begin(), history_.end(),
-                                  [&](const Entry &entry) { return entry.text == text; });
+// At most one inflate buffer, even during a burst of ownership changes.
+void ClipboardManager::poll_image() {
+    if (decode_) {
+        if (!decode_->done) return;
+        auto job = std::move(decode_);
+        if (!job->cancelled && job->generation == reading_ && reading_ == watch_.generation) {
+            reading_ = 0;
+            if (job->result && can_record() && backend_.selection_current(watch_.owner))
+                remember({{}, std::move(job->result)});
+        }
+    }
+    if (!queued_) return;
+    if (ClipboardPreferences::start_worker(queued_)) decode_ = std::move(queued_);
+    else {
+        queued_.reset();
+        reading_ = 0;
+    }
+}
+
+void ClipboardManager::remember(HistoryEntry item) {
+    constexpr size_t max_entries = 20;
+    size_t bytes = item.bytes();
+    if (!bytes || bytes > max_bytes) return;
+    auto duplicate = std::find_if(history_.begin(), history_.end(), [&](const HistoryEntry &entry) {
+        return item.image ? entry.image && entry.image->png == item.image->png : !entry.image && entry.text == item.text;
+    });
     if (duplicate != history_.end()) {
         if (duplicate == history_.begin()) return;
         std::rotate(history_.begin(), duplicate, duplicate + 1);
         if (on_history_changed) on_history_changed();
         return;
     }
-    size_t bytes = text.size();
-    for (const auto &entry : history_) bytes += entry.text.size();
+    for (const auto &entry : history_) bytes += entry.bytes();
     while (history_.size() >= max_entries || bytes > max_bytes) {
-        bytes -= history_.back().text.size();
+        bytes -= history_.back().bytes();
+        discard_image(history_.back().id);
         history_.pop_back();
     }
-    // Copy only the normalized bytes, never the transfer's spare capacity or aliases.
-    history_.insert(history_.begin(), Entry{next_id_++, std::string(text.data(), text.size())});
+    item.id = next_id_++;
+    history_.insert(history_.begin(), std::move(item));
     if (on_history_changed) on_history_changed();
 }
 
@@ -206,9 +403,21 @@ void ClipboardManager::retry_preference() {
 }
 
 void ClipboardManager::clear_history() {
+    discard_image(published_image_);
     reset_history_watch();
     reset_selection();
     history_.clear();
+}
+
+void ClipboardManager::discard_image(Id id) {
+    if (!id || id != published_image_) return;
+    backend_.discard_snapshot(publisher_);
+    published_image_ = 0;
+}
+
+const ClipboardImage *ClipboardManager::image(Id id) const {
+    for (const auto &entry : history_) if (entry.id == id) return entry.image.get();
+    return nullptr;
 }
 
 const ClipboardManager::Entry *ClipboardManager::find(Id id) const {
@@ -243,7 +452,7 @@ bool ClipboardManager::edit_pins(PinAction action, Id id, const std::string &nam
         if (action == PinAction::Clear) list.clear();
         else if (action == PinAction::Name) {
             auto *entry = find(id);
-            if (!entry || !ClipboardPins::valid_name(name)) {
+            if (!entry || image(id) || !ClipboardPins::valid_name(name)) {
                 pin_state_ = PinState::Invalid;
                 return false;
             }
@@ -330,11 +539,14 @@ void ClipboardManager::poll_pins() {
 void ClipboardManager::remove(Id id) {
     auto it = std::find_if(history_.begin(), history_.end(), [id](const Entry &e) { return e.id == id; });
     // Leave missing IDs in the draft: never silently publish a partial selection.
-    if (it != history_.end()) history_.erase(it);
+    if (it != history_.end()) {
+        discard_image(id);
+        history_.erase(it);
+    }
 }
 
 void ClipboardManager::toggle(Id id) {
-    if (!find(id)) return;
+    if (!find(id) || image(id)) return;
     auto it = std::find(selection_.begin(), selection_.end(), id);
     if (it != selection_.end()) selection_.erase(it);
     else if (selection_.size() < history_.size() + pins_.size()) selection_.push_back(id);
@@ -369,7 +581,7 @@ ClipboardManager::Result ClipboardManager::compose(std::string *text) const {
     size_t bytes = (selection_.size() - 1) * separator.size();
     for (Id id : selection_) {
         auto *entry = find(id);
-        if (!entry) return Result::Missing;
+        if (!entry || image(id)) return Result::Missing;
         bytes += entry->text.size();
     }
     if (bytes > max_item) return Result::TooLarge;
@@ -394,10 +606,13 @@ bool ClipboardManager::publish(Id id, void *panel_handle) {
     if (id == joined) {
         std::string text;
         if (compose(&text) != Result::Ready || !backend_.copy_text(panel_handle, text)) return false;
+    } else if (auto *png = image(id)) {
+        if (!backend_.copy_data(panel_handle, {{SzpontUI::X11Backend::png_format, png->png}})) return false;
     } else {
         auto *entry = find(id);
         if (!entry || !backend_.copy_text(panel_handle, entry->text)) return false;
     }
+    published_image_ = image(id) ? id : 0;
     publisher_ = static_cast<SzpontUI::X11WindowData *>(panel_handle)->x_win;
     reset_history_watch();
     return true;
@@ -419,6 +634,8 @@ void ClipboardManager::release_selection() {
     if (!window_) return;
     if (monitor_) app_.cancel_timer(monitor_);
     cancel_history();
+    decode_.reset();
+    published_image_ = 0;
     reset_selection();
     history_.clear();
     pins_.clear();
