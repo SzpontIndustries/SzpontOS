@@ -1656,8 +1656,11 @@ private:
         auto count = review_->selected_indices().size();
         heading_ = (review_->clipboard ? std::string("Clipboard") :
                     std::string(review_->importing() ? "Import " : "Export ") +
-                    CalcDocument::encoding_name(review_->transfer->encoding)) + " · " +
-                   std::to_string(count) + " selected · Ctrl/Shift to select · Ctrl+A all valid";
+                    review_->transfer->format_name()) + " · " + std::to_string(count) + " selected";
+        const auto &data = *review_->transfer;
+        if (data.invalid) heading_ += " · " + std::to_string(data.invalid) + " invalid";
+        if (data.mismatches) heading_ += " · " + std::to_string(data.mismatches) + " recalculated";
+        heading_ += " · Ctrl+A all valid";
         actions_[0]->set_enabled(count != 0);
         actions_[1]->set_enabled(count != 0);
         update();
@@ -1672,7 +1675,7 @@ private:
         show_review(std::move(entries), {}, importing ? "Append" : "Export TXT…",
                     importing ? "Replace…" : "Export TSV…", "Clear selection");
         if (!importing) review_->set_selected(static_cast<int>(selected_row().value_or(0)));
-        if (clipboard) actions_[3]->set_text("Cancel");
+        actions_[3]->set_text(clipboard ? "Cancel" : "Encoding…");
         transfer_heading();
     }
 
@@ -1775,22 +1778,32 @@ private:
     }
 
     using Encoding = CalcDocument::TextEncoding;
-    static constexpr Encoding formats_[]{Encoding::Auto, Encoding::Utf8, Encoding::Utf16LE,
-                                         Encoding::Utf16BE, Encoding::Windows1250, Encoding::Iso88592};
+    struct Format { Encoding encoding; bool bom; };
+    static constexpr Format import_formats_[]{{Encoding::Auto, false}, {Encoding::Utf8, false},
+        {Encoding::Utf16LE, false}, {Encoding::Utf16BE, false}, {Encoding::Windows1250, false}, {Encoding::Iso88592, false}};
+    static constexpr Format export_formats_[]{{Encoding::Utf8, false}, {Encoding::Utf8, true},
+        {Encoding::Utf16LE, true}, {Encoding::Utf16BE, true}, {Encoding::Windows1250, false}, {Encoding::Iso88592, false}};
 
-    void choose_encoding(CalcDocument::Target source = {}) {
+    void choose_encoding(CalcDocument::Target source = {}, Encoding previous = Encoding::Auto, bool bom = false) {
         auto &data = review_->transfer.emplace();
         data.source = std::move(source);
+        review_->set_multiple(false);
         bool importing = review_->importing();
         std::vector<ListEntry> entries;
-        for (auto format : formats_) {
-            if (!importing && format == Encoding::Auto) continue;
-            bool wide = format == Encoding::Utf16LE || format == Encoding::Utf16BE;
-            entries.push_back({CalcDocument::encoding_name(format),
-                wide ? (importing ? "With or without BOM" : "With BOM") : "", {}});
+        int selected = 0;
+        for (auto format : importing ? import_formats_ : export_formats_) {
+            auto encoding = format.encoding;
+            if (encoding == previous && (importing || encoding != Encoding::Utf8 || format.bom == bom))
+                selected = static_cast<int>(entries.size());
+            const char *detail = "";
+            if (encoding == Encoding::Auto) detail = "Single-byte encodings require manual selection";
+            else if (!CalcDocument::code_page(encoding))
+                detail = importing ? "With or without BOM" : format.bom ? "With BOM" : "Without BOM";
+            entries.push_back({CalcDocument::encoding_name(encoding), detail, {}});
         }
         show_review(std::move(entries), importing ? "Import · choose source encoding" : "Export · choose encoding",
                     importing ? "Preview" : "Select rows", "", "");
+        review_->set_selected(selected);
         actions_[1]->set_enabled(false);
         actions_[2]->set_enabled(false);
     }
@@ -1814,9 +1827,10 @@ private:
         if (index < 0) return;
         CalcDocument::TextTransfer data;
         data.source = review_->transfer->source;
-        if (!review_->importing()) ++index; // Auto is import-only.
-        if (static_cast<size_t>(index) >= std::size(formats_)) return;
-        data.encoding = formats_[index];
+        const auto &formats = review_->importing() ? import_formats_ : export_formats_;
+        if (static_cast<size_t>(index) >= std::size(formats)) return;
+        data.encoding = formats[index].encoding;
+        data.utf8_bom = data.encoding == Encoding::Utf8 && formats[index].bom;
         if (!review_->importing()) {
             for (const auto &row : sheet_.records) data.add(data.rows.size() + 1, row);
             return show_transfer(std::move(data));
@@ -1828,10 +1842,11 @@ private:
                 if (!parser.evaluate(value)) return parser.error();
                 result = format_result(value);
                 return {};
-            }, [](const std::string &text) {
+            }, [](const std::string &text) -> std::string {
                 const char *end = nullptr;
                 double value;
-                return decimal(text.c_str(), end, value) && !*end;
+                if (!decimal(text.c_str(), end, value) || *end) return {};
+                return format_result(value);
             });
             if (!error.empty()) return [this, error] { dialog_->present("Cannot preview", error, "OK", {}); };
             return [this, data = std::move(data)]() mutable { show_transfer(std::move(data)); };
@@ -1885,13 +1900,14 @@ private:
     void export_selection(std::vector<CalcDocument::Record> rows, bool tsv) {
         std::string extension = tsv ? "tsv" : "txt";
         auto encoding = review_->transfer->encoding;
-        picker_ = std::make_shared<FilePicker>(std::string("Export · ") + CalcDocument::encoding_name(encoding), true, "", window(),
+        bool bom = review_->transfer->utf8_bom;
+        picker_ = std::make_shared<FilePicker>(std::string("Export · ") + review_->transfer->format_name(), true, "", window(),
             std::vector<FilePicker::Filter>{{tsv ? "Tab-separated values" : "Calculation text", {extension}}});
         picker_->set_save_extension(extension);
-        picker_->on_save().connect([this, rows = std::move(rows), tsv, encoding](const auto &target) {
-            command([this, dest = target, sheet = sheet_.target, rows, tsv, encoding](CalcDocument::Draft &) mutable {
+        picker_->on_save().connect([this, rows = std::move(rows), tsv, encoding, bom](const auto &target) {
+            command([this, dest = target, sheet = sheet_.target, rows, tsv, encoding, bom](CalcDocument::Draft &) mutable {
                 bool published;
-                auto error = CalcDocument::export_text(dest, sheet, rows, tsv, published, encoding);
+                auto error = CalcDocument::export_text(dest, sheet, rows, tsv, published, encoding, bom);
                 return [this, error, published, count = rows.size()] {
                     if (!error.empty()) return dialog_->present("Export not confirmed", published ?
                         "File published. Check the destination before retrying export." : error, "OK", {});
@@ -1923,7 +1939,13 @@ private:
 
     void review_action(int index) {
         if (busy()) return;
-        if (index == 3) return end_review();
+        if (index == 3) {
+            if (review_->transfer && !review_->clipboard && !review_->transfer->rows.empty()) {
+                const auto &data = *review_->transfer;
+                return choose_encoding(data.source, data.encoding, data.utf8_bom);
+            }
+            return end_review();
+        }
         if (!project_roots_.empty()) return project_action(index);
         if (!versions_.empty()) return version_action(index);
         if (recent_) return recent_action(index);

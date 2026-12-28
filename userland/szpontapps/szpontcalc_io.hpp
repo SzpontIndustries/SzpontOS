@@ -31,7 +31,8 @@ std::string save_document(Target &target, const Sheet &sheet, bool &published, L
 
 // Export never adopts the published version as a worksheet or draft binding.
 inline std::string export_text(Target &dest, const Target &sheet, const std::vector<Record> &rows,
-                               bool tsv, bool &published, TextEncoding encoding = TextEncoding::Utf8) {
+                               bool tsv, bool &published, TextEncoding encoding = TextEncoding::Utf8,
+                               bool utf8_bom = false) {
     published = false;
     if (rows.empty()) return "Select calculations first.";
     if (auto home = std::getenv("HOME"); home && *home == '/') {
@@ -45,8 +46,9 @@ inline std::string export_text(Target &dest, const Target &sheet, const std::vec
                                            sheet.path.substr(sheet.path.rfind('/') + 1))))
         return "Choose a destination other than the current worksheet.";
     std::string bytes;
-    auto error = encode_transfer(encode_text(rows, tsv), encoding, bytes);
+    auto error = encode_transfer(encode_text(rows, tsv), encoding, bytes, utf8_bom);
     if (!error.empty()) return error;
+    if (bytes.size() > max_transfer_bytes) return "Export exceeds the import size limit.";
     error = save_sheet(dest, bytes, published);
     if (published && !error.empty()) error = confirm_sync(dest);
     return error;
