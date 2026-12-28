@@ -3,6 +3,7 @@
 #include "ConflictComparison.hpp"
 #include "DuplicateSearch.hpp"
 #include "ClipboardDocument.hpp"
+#include "DocumentExportPlan.hpp"
 
 #include <cerrno>
 #include <cstdlib>
@@ -4400,8 +4401,7 @@ Result Executor::join(RemovePlan &plan) {
     plan = std::move(request_.plan);
     request_.resume.clear();
     request_.planned.clear();
-    std::string{}.swap(request_.clipboard_bytes);
-    progress_.check_owner = 0;
+    request_.clipboard_bytes.reset();
     if (!progress_.count && result_.ok && !result_.published && progress_.cancelled()) return cancelled();
     return std::move(result_);
 }

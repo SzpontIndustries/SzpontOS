@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Locale.hpp"
+#include "DocumentExportPlan.hpp"
 
 #include "../szpontdesktop/src/OpenCollectionRoot.hpp"
 #include <SzpontUI/Widgets/Controls.hpp>
@@ -122,21 +123,25 @@ inline int load(const File &source, std::vector<Record> &files, std::string &iss
     return 0;
 }
 
-// Publication and durability are separate outcomes: never retry a successful
-// rename just because the directory barrier failed.
-inline int save(const Target &target, const std::vector<Record> &files, bool &published,
-                const File *source, std::atomic_flag &commit_gate,
-                const SzpontDesktop::OpenCollectionRoot &base, bool relative) {
-    published = false;
-    if (files.empty() || files.size() > max_paths || !valid(target.path)) return EINVAL;
+struct ExportPlan {
+    std::vector<Record> files;
     std::string bytes;
-    const bool positions = positioned(target.path);
+    std::optional<File> source;
+    SzpontDesktop::OpenCollectionRoot base;
+    bool positions{}, relative{};
+    size_t prefix{};
+
+    int encode();
+};
+
+inline int ExportPlan::encode() {
+    if (files.empty() || files.size() > max_paths) return EINVAL;
+    bytes.clear();
     if (relative && (!positions || base.path().empty())) return EINVAL;
-    const size_t prefix = relative ? base.path().size() + (base.path() != "/") : 0;
+    prefix = relative ? base.path().size() + (base.path() != "/") : 0;
     for (const auto &record : files) {
         const auto &file = record.file;
-        if (!valid(file.path) || file.path == target.path ||
-            (target.version && matches(file.version, *target.version, false))) return EINVAL;
+        if (!valid(file.path) || file.path.find('\0') != file.path.npos) return EINVAL;
         if (relative && (!base.contains(file.path) ||
             !base.valid_record(std::string_view(file.path).substr(prefix)))) return EINVAL;
         bytes.append(file.path, prefix).push_back('\0');
@@ -147,26 +152,46 @@ inline int save(const Target &target, const std::vector<Record> &files, bool &pu
         }
         if (bytes.size() > max_bytes) return EFBIG;
     }
-    if (target.conflict()) return EAGAIN;
-    if (target.version && access(target.path.c_str(), W_OK)) return errno;
+    return 0;
+}
+
+// Publication and durability are separate outcomes: never retry a successful
+// rename just because the directory barrier failed.
+inline int save(const Target &target, const ExportPlan &plan, bool &published, std::atomic_flag &commit_gate) {
+    published = false;
+    const auto &[files, bytes, source, base, positions, relative, prefix] = plan;
+    if (bytes.empty() || !valid(target.path) || positioned(target.path) != positions) return EINVAL;
+    auto aliases = [&](const File &file) {
+        return file.path == target.path || (target.version && matches(file.version, *target.version, false));
+    };
+    if (source && aliases(*source)) return EINVAL;
+    for (const auto &record : files) if (aliases(record.file)) return EINVAL;
     auto dir = folder(target.path);
     int parent = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (parent < 0) return errno;
     file_version_t id{}, staged{};
     int error = 0;
     if (fversion(parent, &id) || !matches(id, target.parent, false)) error = EAGAIN;
+    if (!error) error = check_export_destination(parent, dir, target.path, bool(target.version), bytes.size());
+    if (!error && target.conflict()) error = EAGAIN;
     auto temp = target.path.substr(0, target.path.rfind('/') + 1) + ".sz-list-XXXXXX";
     int fd = error ? -1 : mkstemp(temp.data());
     if (fd < 0 && !error) error = errno;
     if (fd >= 0) {
-        for (size_t pos = 0; pos < bytes.size();) {
+        if (fversion(fd, &staged)) error = errno;
+        else if (staged.changes) { staged = {}; error = EAGAIN; }
+        for (size_t pos = 0; !error && pos < bytes.size();) {
             auto n = write(fd, bytes.data() + pos, bytes.size() - pos);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { error = n ? errno : EIO; break; }
             pos += n;
+            ++staged.changes;
         }
-        if (fversion(fd, &staged) && !error) error = errno;
         if (!error && fsync(fd)) error = errno;
+        struct stat st{};
+        file_version_t written{};
+        if (!error && (fstat(fd, &st) || fversion(fd, &written))) error = errno;
+        if (!error && (st.st_nlink != 1 || size_t(st.st_size) != bytes.size() || !matches(written, staged))) error = EAGAIN;
         if (close(fd) && !error) error = errno;
     }
     if (!error && fsync(parent)) error = errno;
@@ -196,7 +221,9 @@ inline int save(const Target &target, const std::vector<Record> &files, bool &pu
                     if (access(file.path.c_str(), R_OK)) return errno;
                     last = &file;
                 }
-                if ((source && !current(*source)) || target.conflict()) return EAGAIN;
+                if (source && !current(*source)) return EAGAIN;
+                if (int rc = check_export_destination(parent, dir, target.path, bool(target.version), 0)) return rc;
+                if (target.conflict()) return EAGAIN;
                 // Escape and the first publication attempt compete for this gate.
                 if (!attempt && commit_gate.test_and_set()) return ECANCELED;
             }
@@ -211,7 +238,13 @@ inline int save(const Target &target, const std::vector<Record> &files, bool &pu
     if (!error) {
         published = true;
         if (fsync(parent)) error = errno;
-    } else if (staged.filesystem) change(false);
+    } else if (staged.filesystem) {
+        // A late filesystem error can arrive after the rename took effect.
+        file_version_t named{};
+        if (!szpont_lversion(target.path.c_str(), &named) && matches(named, staged) &&
+            szpont_lversion(temp.c_str(), &named) && errno == ENOENT) published = true;
+        else change(false);
+    }
     if (close(parent) && !error) error = errno;
     return error;
 }

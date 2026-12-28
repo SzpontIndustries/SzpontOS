@@ -288,9 +288,6 @@ struct Progress {
     std::atomic<size_t> count{}; // Recovery discovers the batch on the worker.
     std::atomic<bool> stop{};
     std::atomic<Decision> decision{Decision::Waiting};
-    // X11 belongs to the GUI thread. Request a final owner check after staging.
-    std::atomic<unsigned long> check_owner{};
-    std::atomic<bool> owner_current{};
     // Published by conflict_item; immutable until the UI answers via decision.
     Conflict conflict{};
     bool skip_identical{}; // Worker only; never persisted as consent on resume.
@@ -340,7 +337,7 @@ struct Request {
     file_version_t target_version{}; // Zero means absent at comparison time.
     bool skip_active{}; // Explicit confirmation to retire just the interrupted copy.
     unsigned long clipboard_owner{};
-    std::string clipboard_bytes{};
+    std::shared_ptr<const std::string> clipboard_bytes{};
     bool clipboard_png{};
     std::string old_prefix{};
     std::vector<LinkProposal> repairs{};
@@ -374,7 +371,6 @@ public:
     const Progress &progress() const { return progress_; }
     void cancel();
     void resolve(Decision decision) { progress_.decision = decision; }
-    void confirm_owner(bool current) { progress_.owner_current = current; progress_.check_owner = 0; }
     std::string conflict_name(size_t item) const;
     Result join(RemovePlan &plan);
 

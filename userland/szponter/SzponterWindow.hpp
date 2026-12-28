@@ -211,7 +211,7 @@ private:
     SzpontUI::Button export_all_positions_{tr("Export all matches (.positions0)…", "Eksportuj wszystkie trafienia (.positions0)…")};
     void pick_manifest(bool save, bool all, bool positions = false, const OccurrencePanel *panel = nullptr, bool transfer = false);
     void pick_manifest_root(std::shared_ptr<Search> job, bool destination);
-    void show_manifest_picker(std::shared_ptr<Search> job, bool save, bool all, bool positions);
+    void show_manifest_picker(std::shared_ptr<Search> job, bool all = false);
     void start_manifest(std::shared_ptr<Search> job);
     void finish_manifest();
     void accept_collection(std::shared_ptr<Search> job);
@@ -432,6 +432,9 @@ private:
         bool cut{};
     } conflict_;
     void choose_clipboard_document(Paste request, SzpontUI::X11Backend::SelectionData data);
+    using ClipboardSnapshot = std::shared_ptr<const SzpontUI::X11Backend::SelectionData>;
+    void pick_clipboard_target(ClipboardSnapshot snapshot, std::string initial);
+    void save_clipboard_document(ClipboardSnapshot snapshot, SzpontUI::FilePicker::SaveTarget target);
     void receive_paste(Paste request, const std::string &name, const SzpontUI::X11Backend::SelectionData &data);
     void paste_status(const std::string &message);
     using Completion = std::function<void(FileOperations::Result, FileOperations::RemovePlan, bool)>;

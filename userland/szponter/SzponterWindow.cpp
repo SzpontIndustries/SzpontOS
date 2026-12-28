@@ -3233,6 +3233,9 @@ struct SzponterWindow::Search {
     bool hidden{}, incomplete{}, started{}, contents{}, exact{};
     std::optional<FilePicker::OpenFile> source;
     std::optional<FilePicker::SaveTarget> destination;
+    std::shared_ptr<const DocumentManifest::ExportPlan> plan;
+    bool exporting{}, exporting_positions{};
+    int save_error{};
     std::vector<DocumentManifest::Record> paths;
     std::optional<DocumentManifest::File> position_source;
     std::map<std::string, std::shared_ptr<const OccurrencePage>> matches;
@@ -3246,6 +3249,7 @@ struct SzponterWindow::Search {
 
     void process_manifest() {
         namespace M = DocumentManifest;
+        if (destination) return publish_manifest();
         if (source) {
             if (int rc = M::load(*source, paths, message, bool(transfer))) {
                 if (message.empty()) message = std::string(tr("Cannot read document list: ", "Nie można odczytać listy dokumentów: ")) + error_text(rc);
@@ -3253,7 +3257,8 @@ struct SzponterWindow::Search {
             }
             if (M::positioned(source->path)) position_source = source;
         }
-        SzpontDesktop::OpenCollectionRoot base;
+        auto prepared = std::make_shared<M::ExportPlan>();
+        auto &base = prepared->base;
         if (transfer) {
             const auto &folder = transfer->base;
             if (!base.prepare(folder.path.c_str(), true) || base.path() != folder.path ||
@@ -3277,7 +3282,6 @@ struct SzponterWindow::Search {
             return;
         }
         const bool relative = source && paths.front().file.path.front() != '/';
-        const bool exporting_positions = destination && M::positioned(destination->path);
         if ((relative || exporting_positions) && (!base.prepare(root.c_str(), relative || relative_export) ||
             !same_object(identity, base.version()))) {
             message = tr("Base folder changed or linked. Choose again.", "Katalog bazowy zmieniony lub dowiązany. Wybierz ponownie.");
@@ -3345,7 +3349,7 @@ struct SzponterWindow::Search {
                 reject(tr("Changed, linked or unsupported document", "Dokument zmieniony, dowiązany lub nieobsługiwany"));
                 continue;
             }
-            if (!destination) {
+            if (!exporting) {
                 item.match_line = record.line;
                 item.match_column = record.column;
                 if (record.line) item.record = record.ordinal;
@@ -3372,22 +3376,35 @@ struct SzponterWindow::Search {
             }
             if (output.size() > M::max_paths) { message = tr("More than 4096 records.", "Ponad 4096 wpisów."); return; }
         }
-        if (position_source && !destination) validate_positions();
+        if (position_source && !exporting) validate_positions();
         if ((source && !M::current(*source)) || (position_source && !M::current(*position_source)) || !base.current())
             message = tr("Document list or base folder changed. Choose again.", "Lista lub baza zmieniona. Wybierz ponownie.");
-        if (!destination || !failures.empty() || !message.empty() || cancelled) return;
+        if (!exporting || !failures.empty() || !message.empty() || cancelled) return;
+        prepared->files = std::move(output);
+        prepared->source = position_source;
+        prepared->positions = exporting_positions;
+        prepared->relative = relative_export;
+        if (int rc = prepared->encode()) {
+            message = rc == EFBIG ? tr("List exceeds 512 KiB. Select fewer matches.", "Lista przekracza 512 KiB. Wybierz mniej trafień.") :
+                                    tr("Invalid document list.", "Nieprawidłowa lista dokumentów.");
+            return;
+        }
+        plan = std::move(prepared);
+    }
+
+    void publish_manifest() {
         bool published = false;
-        int rc = M::save(*destination, output, published, position_source ? &*position_source : nullptr,
-                         commit_gate, base, relative_export);
+        int rc = DocumentManifest::save(*destination, *plan, published, commit_gate);
+        save_error = rc;
         sync_failed = published && rc;
         if (sync_failed) message = tr("List published, but directory sync failed: ", "Lista opublikowana, błąd synchronizacji katalogu: ");
         else if (rc == EAGAIN || rc == EEXIST) message = tr("Document or destination changed. Choose again: ", "Dokument lub cel zmieniony. Wybierz ponownie: ");
         else if (rc == EFBIG) message = tr("List exceeds 512 KiB. Select fewer matches: ", "Lista przekracza 512 KiB. Wybierz mniej trafień: ");
         else if (rc) message = tr("Cannot save document list: ", "Nie można zapisać listy dokumentów: ");
-        else message = message_text(M::positioned(destination->path)
+        else message = message_text(plan->positions
             ? tr("Saved %1 positions to %2", "Zapisano pozycje (%1) w %2")
             : tr("Saved %1 documents to %2", "Zapisano dokumenty (%1) w %2"),
-            std::to_string(output.size()), destination->path);
+            std::to_string(plan->files.size()), destination->path);
         if (rc) message += error_text(rc);
     }
 
@@ -3427,7 +3444,7 @@ struct SzponterWindow::Search {
 
     size_t boundary{};
     const std::atomic<bool> *launch_cancelled{};
-    bool positions_only() const { return destination || launch_cancelled; }
+    bool positions_only() const { return exporting || launch_cancelled; }
     bool backwards{};
     std::optional<FileItem> page_item;
 
@@ -3844,6 +3861,9 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Oc
     job->identity = directory_;
     job->generation = navigation_;
     job->trash = trash_root_;
+    job->exporting = save;
+    job->exporting_positions = positions;
+    if (save) job->position_source = collection_source_ ? collection_source_ : position_source_;
     if (transfer) job->transfer = std::make_shared<FileOperations::ManifestTransfer>();
     if (panel) {
         const auto &item = panel->item;
@@ -3859,7 +3879,6 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Oc
     } else if (save) {
         if ((all || positions) && (!recursive_ || search_pending_ || (job_ && !collection_) || scan_))
             return paste_status(tr("Wait for search to finish.", "Poczekaj na koniec wyszukiwania."));
-        job->position_source = position_source_;
         if (positions && !collection_) {
             auto text = trim(search_->text());
             if (text.empty()) return paste_status(tr("Search for document text first.", "Najpierw wyszukaj tekst w dokumentach."));
@@ -3882,31 +3901,39 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Oc
     }
     if (positions) {
         bool partial = !collection_ && (search_incomplete_ || search_pending_ || job_ || scan_);
-        auto choose = [this, job, all](bool relative) {
+        auto choose = [this, job](bool relative) {
             job->relative_export = relative;
-            show_manifest_picker(job, true, all, true);
+            start_manifest(job);
         };
         return dialog_->present(partial ? tr("Incomplete search — export found hits?", "Wyszukiwanie niepełne — eksportować znalezione trafienia?") : tr("Export text positions", "Eksportuj pozycje tekstu"),
             tr("Relative paths use this folder (--base-directory):\n", "Baza ścieżek względnych (--base-directory):\n") + FileOperations::encode_path(job->root),
             tr("Absolute", "Bezwzględne"), [choose] { choose(false); }, tr("Relative", "Względne"), [choose] { choose(true); });
     }
-    show_manifest_picker(job, save, all, false);
+    if (save) return start_manifest(job);
+    show_manifest_picker(job, all);
 }
 
-void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool save, bool all, bool positions) {
-    if (closing_ || manifest_ || job->generation != navigation_) return paste_status(tr("Folder changed. Choose again.", "Katalog zmieniony. Wybierz ponownie."));
-    auto title = positions ? (job->relative_export ? tr("Save relative matches", "Zapisz trafienia względne") : tr("Save absolute matches", "Zapisz trafienia bezwzględne")) :
+void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool all) {
+    const bool save = bool(job->plan);
+    const bool positions = save && job->plan->positions;
+    if (closing_ || manifest_ || (!save && job->generation != navigation_)) return paste_status(tr("Folder changed. Choose again.", "Katalog zmieniony. Wybierz ponownie."));
+    auto title = positions ? (job->plan->relative ? tr("Save relative matches", "Zapisz trafienia względne") : tr("Save absolute matches", "Zapisz trafienia bezwzględne")) :
         save ? tr("Save document list", "Zapisz listę dokumentów") : all ? tr("Collect documents", "Zbierz dokumenty") : job->transfer ? tr("Transfer .files0", "Transfer .files0") : tr("Import .files0 or .positions0", "Importuj .files0 lub .positions0");
     manifest_picker_ = std::make_shared<FilePicker>(title, save, positions ? "matches.positions0" : save ? "documents.files0" : "", this);
     if (save) {
+        paste_status({});
+        manifest_picker_->set_save_requirements({job->plan->bytes.size()});
         manifest_picker_->set_save_extension(positions ? ".positions0" : ".files0");
         manifest_picker_->on_save().connect([this, job, positions](const FilePicker::SaveTarget &target) {
-            if (closing_ || protected_path(target.path)) return paste_status(tr("Cannot save here.", "Nie można tu zapisać."));
-            if (DocumentManifest::positioned(target.path) != positions) return paste_status(tr("Use the selected list extension.", "Użyj wybranego rozszerzenia listy."));
+            if (closing_) return;
+            if (protected_path(target.path) || DocumentManifest::positioned(target.path) != positions)
+                return dialog_->present(tr("Cannot save here.", "Nie można tu zapisać."), target.path,
+                    tr("Save as…", "Zapisz jako…"), [this, job] { show_manifest_picker(job); });
             job->destination = target;
             if (!target.version) return start_manifest(job);
             dialog_->present(tr("Replace existing file?", "Zastąpić istniejący plik?"), target.path + tr("\nThe previous contents will be replaced.", "\nPoprzednia zawartość zostanie zastąpiona."),
-                             tr("Replace", "Zastąp"), [this, job] { start_manifest(job); });
+                             tr("Replace", "Zastąp"), [this, job] { start_manifest(job); },
+                             tr("Save as…", "Zapisz jako…"), [this, job] { show_manifest_picker(job); });
         });
     } else {
         manifest_picker_->set_multiple(true); // Receive the approved file and parent identities.
@@ -3954,8 +3981,16 @@ void SzponterWindow::pick_manifest_root(std::shared_ptr<Search> job, bool destin
 }
 
 void SzponterWindow::start_manifest(std::shared_ptr<Search> job) {
-    if (manifest_ || closing_ || request_ || executor_.active() || job->generation != navigation_)
+    if (manifest_ || closing_ || request_ || executor_.active() || (!job->plan && job->generation != navigation_))
         return paste_status(tr("Folder or operation changed. Choose again.", "Katalog lub operacja zmienione. Wybierz ponownie."));
+    if (job->plan) {
+        // A new thread and cancellation gate per attempt; only the snapshot is shared.
+        auto attempt = std::make_shared<Search>();
+        attempt->plan = job->plan;
+        attempt->destination = job->destination;
+        attempt->exporting = true;
+        job = std::move(attempt);
+    }
     if (int rc = job->start()) return paste_status(std::string(tr("Cannot process document list: ", "Nie można przetworzyć listy dokumentów: ")) + error_text(rc));
     manifest_ = std::move(job);
     paste_status(tr("Checking document list… · Esc to cancel", "Sprawdzanie listy… · Esc anuluje"));
@@ -3969,13 +4004,19 @@ void SzponterWindow::finish_manifest() {
     manifest_timer_ = 0;
     auto job = std::move(manifest_);
     if (manifest_picker_ && !manifest_picker_->is_visible()) manifest_picker_.reset();
-    if (job->cancelled) return paste_status(job->destination ? tr("Export cancelled.", "Eksport anulowany.") : tr("Import cancelled.", "Import anulowany."));
+    if (job->cancelled) return paste_status(job->exporting ? tr("Export cancelled.", "Eksport anulowany.") : tr("Import cancelled.", "Import anulowany."));
     if (job->sync_failed) {
         FileOperations::Result report;
         report.detail = tr("Document list synchronization unconfirmed", "Synchronizacja listy niepotwierdzona");
         report.report = {job->destination->path, job->message, tr("Check the published list before saving again.", "Sprawdź opublikowaną listę przed ponownym zapisem.")};
         return show_report(std::move(report), {});
     }
+    if (job->save_error) {
+        return dialog_->present(tr("List not saved", "Lista niezapisana"), job->message + "\n" + job->destination->path,
+            tr("Retry", "Ponów"), [this, job] { start_manifest(job); },
+            tr("Save as…", "Zapisz jako…"), [this, job] { show_manifest_picker(job); });
+    }
+    if (job->plan && !job->destination) return show_manifest_picker(job);
     if (!job->message.empty()) return paste_status(job->message);
     if (job->transfer) {
         if (job->generation != navigation_ || closing_ || request_ || waiting_ || executor_.active() || !current_directory())
@@ -3995,7 +4036,7 @@ void SzponterWindow::finish_manifest() {
     if (job->failures.empty()) return accept_collection(std::move(job));
     paste_status(tr("Some documents are unavailable.", "Część dokumentów jest niedostępna."));
     FileOperations::Result report;
-    report.detail = job->destination ? tr("List not saved — check selection", "Lista niezapisana — sprawdź zaznaczenie") :
+    report.detail = job->exporting ? tr("List not saved — check selection", "Lista niezapisana — sprawdź zaznaczenie") :
         std::to_string(job->failures.size()) + tr(" unavailable · ", " niedostępnych · ") + std::to_string(job->documents.size()) + tr(" ready", " gotowych");
     report.report = std::move(job->failures);
     show_report(std::move(report), {});
@@ -6245,8 +6286,6 @@ void SzponterWindow::poll_operation() {
     auto phase = p.phase.load();
     if (phase != Phase::Finished) {
         if (closing_) executor_.cancel();
-        if (auto owner = p.check_owner.load())
-            executor_.confirm_owner(!closing_ && X11Backend::instance().selection_current(owner));
         if (properties_->scanning) {
             properties_->progress = (p.stop ? tr("Cancelling… ", "Anulowanie… ") : operation_label_ + "… ") +
                 (active_operation_ == Operation::Measure ? measurement_text(p) :
@@ -6576,36 +6615,52 @@ void SzponterWindow::choose_clipboard_document(Paste request, X11Backend::Select
     if (data.bytes.empty() || data.bytes.size() > X11Backend::clipboard_limit)
         return paste_status(tr("Empty or oversized clipboard document.", "Pusty lub zbyt duży dokument w schowku."));
     bool png = data.format == X11Backend::png_format;
-    std::string title = png ? tr("PNG image", "Obraz PNG") : tr("UTF-8 text", "Tekst UTF-8");
-    title += " · " + std::to_string(data.bytes.size()) + tr(" B · Save from clipboard", " B · Zapisz ze schowka");
     auto initial = (current_path_ == "/" ? "" : current_path_) + std::string(png ? "/Obraz.png" : "/Notatka.txt");
+    pick_clipboard_target(std::make_shared<const X11Backend::SelectionData>(std::move(data)), initial);
+}
+
+void SzponterWindow::pick_clipboard_target(ClipboardSnapshot snapshot, std::string initial) {
+    bool png = snapshot->format == X11Backend::png_format;
+    std::string title = png ? tr("PNG image", "Obraz PNG") : tr("UTF-8 text", "Tekst UTF-8");
+    title += " · " + std::to_string(snapshot->bytes.size()) + tr(" B · Save from clipboard", " B · Zapisz ze schowka");
     manifest_picker_ = std::make_shared<FilePicker>(title, true, initial, this);
     manifest_picker_->set_save_extension(png ? ".png" : ".txt");
-    auto snapshot = std::make_shared<X11Backend::SelectionData>(std::move(data));
-    manifest_picker_->on_save().connect([this, request, snapshot, png](const FilePicker::SaveTarget &target) {
-        if (closing_ || request_ || executor_.active() || request.navigation != navigation_ || !current_directory() ||
-            !X11Backend::instance().selection_current(snapshot->owner))
-            return paste_status(tr("Clipboard or folder changed. Paste again.", "Schowek lub katalog zmienił się. Ponów wklejanie."));
-        if (protected_path(target.path) || !target.parent.filesystem || (target.version && !target.version->filesystem))
-            return paste_status(tr("Cannot safely save a document here.", "Nie można bezpiecznie zapisać dokumentu w tym miejscu."));
-        FileOperations::Request job{Operation::ClipboardDocument, {}, target.path, {}, target.parent};
-        if (target.version) job.target_version = *target.version;
-        job.clipboard_owner = snapshot->owner;
-        job.clipboard_png = png;
-        job.clipboard_bytes = std::move(snapshot->bytes);
-        cancel_open();
-        start_operation(std::move(job), [this, parent = target.parent](auto result, auto, bool current) {
-            if (result.skipped) return paste_status(tr("Document save skipped.", "Pominięto zapis dokumentu."));
-            if (!result.published) return paste_status(result.detail);
-            auto message = result.sync_failed ? tr("Document saved but sync failed: ", "Zapisano dokument, ale synchronizacja nie powiodła się: ") + result.detail :
-                           !result.ok ? tr("Document saved with warning: ", "Zapisano dokument z ostrzeżeniem: ") + result.detail :
-                                        tr("Saved: ", "Zapisano: ") + result.published_name;
-            if (current && same_object(parent, directory_))
-                refresh_operation(message, result.published_name, result.created);
-            else paste_status(message);
-        });
+    manifest_picker_->set_save_requirements({snapshot->bytes.size()});
+    manifest_picker_->on_save().connect([this, snapshot](const FilePicker::SaveTarget &target) {
+        save_clipboard_document(snapshot, target);
     });
     manifest_picker_->show();
+}
+
+void SzponterWindow::save_clipboard_document(ClipboardSnapshot snapshot, FilePicker::SaveTarget target) {
+    if (closing_ || request_ || executor_.active() || manifest_) return;
+    if (protected_path(target.path) || !target.parent.filesystem || (target.version && !target.version->filesystem))
+        return dialog_->present(tr("Cannot safely save a document here.", "Nie można bezpiecznie zapisać dokumentu w tym miejscu."), target.path,
+            tr("Save as…", "Zapisz jako…"), [this, snapshot, target] { pick_clipboard_target(snapshot, target.path.substr(target.path.rfind('/') + 1)); });
+    FileOperations::Request job{Operation::ClipboardDocument, {}, target.path, {}, target.parent};
+    if (target.version) job.target_version = *target.version;
+    job.clipboard_owner = snapshot->owner;
+    job.clipboard_png = snapshot->format == X11Backend::png_format;
+    job.clipboard_bytes = std::shared_ptr<const std::string>(snapshot, &snapshot->bytes);
+    cancel_open();
+    start_operation(std::move(job), [this, snapshot, target](auto result, auto, bool current) {
+        if (manifest_picker_ && !manifest_picker_->is_visible()) manifest_picker_.reset();
+        if (result.skipped) return paste_status(tr("Document save skipped.", "Pominięto zapis dokumentu."));
+        if (!result.published) {
+            if (result.error == ECANCELED || result.error == EINVAL) return paste_status(result.detail);
+            return dialog_->present(tr("Document not saved", "Dokument niezapisany"), result.detail + "\n" + target.path,
+                tr("Retry", "Ponów"), [this, snapshot, target] { save_clipboard_document(snapshot, target); },
+                tr("Save as…", "Zapisz jako…"), [this, snapshot, target] {
+                    pick_clipboard_target(snapshot, target.path.substr(target.path.rfind('/') + 1));
+                });
+        }
+        auto message = result.sync_failed ? tr("Document saved but sync failed: ", "Zapisano dokument, ale synchronizacja nie powiodła się: ") + result.detail :
+                       !result.ok ? tr("Document saved with warning: ", "Zapisano dokument z ostrzeżeniem: ") + result.detail :
+                                    tr("Saved: ", "Zapisano: ") + result.published_name;
+        if (current && same_object(target.parent, directory_))
+            refresh_operation(message, result.published_name, result.created);
+        else paste_status(message);
+    });
 }
 
 void SzponterWindow::paste_clipboard(const std::string &requested_name, bool document_only) {

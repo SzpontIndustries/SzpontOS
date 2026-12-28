@@ -1,9 +1,10 @@
 Result clipboard_document(Progress &p, const Request &req) {
-    const auto &bytes = req.clipboard_bytes;
     const auto &path = req.destination;
-    if (!req.clipboard_owner || bytes.empty() || bytes.size() > (8u << 20) || !req.directory.filesystem ||
+    if (!req.clipboard_owner || !req.clipboard_bytes || req.clipboard_bytes->empty() ||
+        req.clipboard_bytes->size() > (8u << 20) || !req.directory.filesystem ||
         !fits(path) || path.front() != '/' || path.find('\0') != std::string::npos || reserved_trash_path(path))
         return fail(EINVAL, tr("Invalid clipboard document or destination", "Błędny dokument schowka lub cel"));
+    const auto &bytes = *req.clipboard_bytes;
     p.phase = Phase::Verifying;
     p.total_entries = 1;
     p.total_bytes = bytes.size();
@@ -51,6 +52,15 @@ Result clipboard_document(Progress &p, const Request &req) {
     int dir = retry([&] { return open(parent.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); });
     if (dir < 0) return fail(errno, tr("open destination folder", "otwieranie katalogu docelowego"));
     r = check(parent.path, parent.version, dir);
+    auto verify = [&](size_t pending) {
+        if (int error = check_export_destination(dir, parent.path, target.path, replace.filesystem, pending))
+            return fail(error, tr("check destination space and access", "kontrola miejsca i dostępu do celu"));
+        if (replace.filesystem) return check(target.path, replace);
+        struct stat st{};
+        if (!lstat(target.path.c_str(), &st)) return fail(EEXIST, tr("destination appeared", "cel pojawił się"));
+        return errno == ENOENT ? ok() : fail(errno, tr("inspect destination", "sprawdzanie celu"));
+    };
+    if (r.ok) r = verify(bytes.size());
     if (r.ok && p.cancelled()) r = cancelled();
     int fd = -1;
     if (r.ok) {
@@ -86,12 +96,7 @@ Result clipboard_document(Progress &p, const Request &req) {
     flush(dir, r);
 
     bool published = false;
-    if (r.ok && !p.stop) {
-        p.phase = Phase::Verifying;
-        p.check_owner = req.clipboard_owner;
-        while (p.check_owner && !p.stop) usleep(5000);
-        if (!p.owner_current) r = fail(EAGAIN, tr("Clipboard owner changed", "Właściciel schowka zmieniony"));
-    }
+    p.phase = Phase::Verifying;
     if (p.stop) r = cancelled();
     for (int attempt = 0; r.ok && attempt < 8; ++attempt) {
         auto epoch = szpont_tree_epoch();
@@ -99,6 +104,7 @@ Result clipboard_document(Progress &p, const Request &req) {
         Source current;
         r = pin_parent(target.path, current, parent.version);
         if (r.ok && !same(current.version, parent.version)) r = fail(EAGAIN, tr("destination folder changed", "katalog docelowy zmieniony"));
+        if (r.ok) r = verify(0);
         if (!r.ok) break;
         if (!p.commit()) { r = cancelled(); break; }
         p.phase = Phase::Publishing;
