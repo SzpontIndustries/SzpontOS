@@ -9,6 +9,7 @@
 #include <optional>
 #include <utility>
 #include <deque>
+#include <list>
 #include <vector>
 #include <pthread.h>
 #include <stdio.h>
@@ -405,7 +406,8 @@ public:
     bool toggle(size_t offset);
     std::vector<size_t> positions() const;
     void edit(const SzpontUI::TextArea::Change &change, std::string_view result);
-    void replace(std::string_view before, std::string_view after, Bookmarks &other);
+    void prepare(std::string_view before, std::string_view after, const Bookmarks &current, const Bookmarks &other);
+    void exchange(Bookmarks &other, Bookmarks &prepared) noexcept;
     void save(SessionTab &view, std::string_view text) const;
     void restore(const SessionTab &view, const Document &doc, std::string_view text);
 private:
@@ -676,16 +678,19 @@ public:
     DocumentIO &operator=(const DocumentIO &) = delete;
     int fd() const { return fd_; }
     void submit(std::unique_ptr<FileJob> job);
-    std::deque<std::unique_ptr<FileJob>> take();
+    using Jobs = std::list<std::unique_ptr<FileJob>>;
+    void submit(Jobs &jobs);
+    Jobs take();
     void stop();
 private:
     void work();
+    void enqueue(Jobs &jobs);
     int fd_{-1};
     pthread_t thread_{};
     pthread_mutex_t mutex_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t wake_ = PTHREAD_COND_INITIALIZER;
     bool stopping_{false};
-    std::deque<std::unique_ptr<FileJob>> pending_, done_;
+    Jobs pending_, done_;
 };
 
 } // namespace SzpontEdit

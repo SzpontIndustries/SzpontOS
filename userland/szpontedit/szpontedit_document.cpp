@@ -2713,10 +2713,10 @@ void Bookmarks::edit(const SzpontUI::TextArea::Change &change, std::string_view 
     }
 }
 
-void Bookmarks::replace(std::string_view before, std::string_view after, Bookmarks &other) {
+void Bookmarks::prepare(std::string_view before, std::string_view after, const Bookmarks &current, const Bookmarks &other) {
     // The two TextAreas on either side of a merge have separate undo stacks.
     Snapshot next;
-    for (auto mark : anchors_) {
+    for (auto mark : current.anchors_) {
         auto it = std::find_if(other.anchors_.begin(), other.anchors_.end(), [&](auto a) { return a.id == mark.id; });
         if (it != other.anchors_.end()) next.push_back(*it);
         else {
@@ -2727,9 +2727,15 @@ void Bookmarks::replace(std::string_view before, std::string_view after, Bookmar
             next.push_back({mark.id, at.value_or(std::string::npos)});
         }
     }
+    anchors_ = std::move(next);
+}
+
+void Bookmarks::exchange(Bookmarks &other, Bookmarks &prepared) noexcept {
     other.serial_ = serial_;
-    other.anchors_ = std::move(next);
-    std::swap(*this, other);
+    other.anchors_.swap(anchors_);
+    anchors_.swap(prepared.anchors_);
+    undo_.swap(other.undo_);
+    redo_.swap(other.redo_);
 }
 
 void Bookmarks::save(SessionTab &view, std::string_view text) const {
@@ -7774,7 +7780,20 @@ DocumentIO::~DocumentIO() {
 }
 
 void DocumentIO::submit(std::unique_ptr<FileJob> job) {
+    Jobs jobs;
+    jobs.push_back(std::move(job));
+    submit(jobs);
+}
+
+void DocumentIO::submit(Jobs &jobs) {
     pthread_mutex_lock(&mutex_);
+    while (!jobs.empty()) enqueue(jobs);
+    pthread_cond_signal(&wake_);
+    pthread_mutex_unlock(&mutex_);
+}
+
+void DocumentIO::enqueue(Jobs &jobs) {
+    auto &job = jobs.front();
     if (job->op == Operation::SaveSession && !pending_.empty() && pending_.back()->op == Operation::SaveSession)
         pending_.pop_back();
     for (auto it = pending_.begin(); it != pending_.end();) {
@@ -7791,12 +7810,11 @@ void DocumentIO::submit(std::unique_ptr<FileJob> job) {
         if (obsolete) it = pending_.erase(it);
         else ++it;
     }
-    pending_.push_back(std::move(job));
-    pthread_cond_signal(&wake_);
-    pthread_mutex_unlock(&mutex_);
+    pending_.splice(pending_.end(), jobs, jobs.begin());
 }
 
 void DocumentIO::work() {
+    Jobs running;
     for (;;) {
         pthread_mutex_lock(&mutex_);
         while (pending_.empty() && !stopping_) pthread_cond_wait(&wake_, &mutex_);
@@ -7804,21 +7822,20 @@ void DocumentIO::work() {
             pthread_mutex_unlock(&mutex_);
             return;
         }
-        auto job = std::move(pending_.front());
-        pending_.pop_front();
+        running.splice(running.end(), pending_, pending_.begin());
         pthread_mutex_unlock(&mutex_);
-        job->run();
+        running.front()->run();
         pthread_mutex_lock(&mutex_);
-        done_.push_back(std::move(job));
+        done_.splice(done_.end(), running);
         pthread_mutex_unlock(&mutex_);
         while (eventfd_write(fd_, 1) < 0 && errno == EINTR) {}
     }
 }
 
-std::deque<std::unique_ptr<FileJob>> DocumentIO::take() {
+DocumentIO::Jobs DocumentIO::take() {
     eventfd_t count;
     while (eventfd_read(fd_, &count) < 0 && errno == EINTR) {}
-    std::deque<std::unique_ptr<FileJob>> jobs;
+    Jobs jobs;
     pthread_mutex_lock(&mutex_);
     jobs.swap(done_);
     pthread_mutex_unlock(&mutex_);

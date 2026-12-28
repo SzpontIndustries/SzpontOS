@@ -370,6 +370,7 @@ struct TabSearch final : SearchTask {
         std::vector<TextArea::Match> hits;
         TextArea::Replacement edit;
         size_t header{};
+        bool unchanged{};
     };
     struct Row {
         size_t group, hit;
@@ -398,7 +399,7 @@ struct TabSearch final : SearchTask {
         return result;
     }
 
-    void run() override {
+    void run() override try {
         const auto deadline = search_millis() + 4000;
         RegexSearch search(query, match_case, !regex);
         if (!search.error().empty()) { error = search.error(); return; }
@@ -424,7 +425,7 @@ struct TabSearch final : SearchTask {
                 if (doc.edit.metadata.before == doc.edit.metadata.after &&
                     !text.compare(hits.front().start, hits.back().end - hits.front().start, doc.edit.text)) {
                     count -= hits.size();
-                    hits.clear();
+                    doc.unchanged = true;
                 }
                 continue;
             }
@@ -450,6 +451,8 @@ struct TabSearch final : SearchTask {
             if (!preview) doc.buffer = {};
         }
         if (!count) error = applying ? "No changes needed." : "No match found.";
+    } catch (const std::bad_alloc &) {
+        error = "Out of memory";
     }
 };
 
@@ -1608,6 +1611,7 @@ public:
     void reveal_active();
     void choose_source(Editor &target);
     void search_tabs(Editor &editor, bool preview);
+    void replace_group(TabSearch *plan, bool redo);
     void bookmarks(int direction, bool append = false);
     void positions_saved(unsigned long owner, const FileJob &job, const std::shared_ptr<const Document> &document);
     void toggle_bookmark();
@@ -1724,6 +1728,8 @@ private:
     void refresh_results();
     std::shared_ptr<TabSearch> results_;
     bool searching_{};
+    uint64_t replacement_serial_{};
+    std::vector<unsigned long> replacement_tabs_;
     std::shared_ptr<ListBox> matches_{std::make_shared<ListBox>()};
     std::shared_ptr<Button> visit_{std::make_shared<Button>("Go to hit")};
     std::shared_ptr<Button> toggle_{std::make_shared<Button>("Toggle row")};
@@ -1860,7 +1866,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id, BufferHistory::Budget &budget)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), history_(budget), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, undo_group_, redo_group_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, recreate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, workspaces_,
@@ -2189,6 +2195,8 @@ public:
         reveal_file_->on_click.connect([this]() { tabs_.reveal_active(); });
         undo_->on_click.connect([this]() { if (document_->preview) page(true); else history(false); });
         redo_->on_click.connect([this]() { if (document_->preview) page(false); else history(true); });
+        undo_group_->on_click.connect([this]() { tabs_.replace_group(nullptr, false); });
+        redo_group_->on_click.connect([this]() { tabs_.replace_group(nullptr, true); });
         mark_button_->on_click.connect([this]() { tabs_.toggle_bookmark(); });
         marks_button_->on_click.connect([this]() { tabs_.bookmarks(0); });
         find_->on_click.connect([this]() { show_search(!query_->is_visible()); });
@@ -2533,7 +2541,7 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, insert_, recent_, workspaces_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
+        for (auto &button : {new_, open_, insert_, recent_, workspaces_, pair_, versions_, reload_, save_, save_as_, move_, reveal_file_, nano_, undo_, redo_, undo_group_, redo_group_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
             int w = std::min(std::max(1, width() - 2 * pad), button->measure(bounds.size()).width);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
@@ -2676,31 +2684,68 @@ protected:
     }
 
 private:
+    // Use TextArea's own splice and selection translation on an unattached
+    // widget. Its temporary undo entry must not duplicate the history edge.
+    bool stage_replacement(TabSearch::Group &doc, BufferHistory::Step &step, std::string &error) {
+        auto area = std::make_shared<TextArea>();
+        area->set_bounds(text_->bounds());
+        area->set_line_numbers(text_->line_numbers());
+        area->set_word_wrap(text_->word_wrap());
+        area->set_text(doc.buffer.text);
+        if (area->text() != doc.buffer.text || !area->restore_view(text_->view_state())) return false;
+        area->set_match_index([ranges = std::move(doc.hits)](const auto &, size_t, size_t, auto &hits) mutable {
+            hits = std::move(ranges);
+        });
+        area->on_edit.connect([&doc](const TextArea::Change &change) { doc.buffer.edit(change); });
+        if (!area->apply_replacement(std::move(doc.edit), true) || area->text() != doc.buffer.text ||
+            !doc.buffer.valid_edit(error)) return false;
+        auto view = area->view_state();
+        area->on_edit.clear();
+        area->set_search({}, match_case_);
+        area->set_text(doc.buffer.text);
+        if (!area->restore_view(view)) return false;
+        connect_area(area);
+        step.create(std::move(doc.buffer), std::move(area), view);
+        return true;
+    }
+
     void replace_buffer(Buffer next) {
         auto area = std::make_shared<TextArea>();
         area->set_text(next.text); // Initialize before connecting change signals.
         connect_area(area);
-        history_.push(std::move(next), std::move(area));
-        cross_boundary(true);
+        BufferHistory::Step step;
+        step.create(std::move(next), std::move(area));
+        cross_boundary(true, step);
     }
 
-    void cross_boundary(bool redo) {
-        auto bounds = text_->bounds();
-        bool wrap = text_->word_wrap(), numbers = text_->line_numbers();
-        X11Backend::instance().cancel_pastes(text_.get());
-        text_->set_search({}, match_case_);
-        text_host_->remove_child(text_);
-        auto view = history_.cross(redo, buffer_, bookmarks_, text_);
-        text_host_->add_child(text_);
-        text_->set_bounds(bounds);
-        text_->set_line_numbers(numbers);
-        text_->set_word_wrap(wrap);
-        text_->restore_view(view);
-        if (query_->is_visible()) refresh_search();
-        else text_->set_search({}, match_case_);
+    void cross_boundary(bool redo, BufferHistory::Step &step) {
+        auto previous = text_;
+        history_.prepare(step, redo, buffer_, bookmarks_, *text_);
+        history_.commit(step, buffer_, bookmarks_, text_);
+        history_.trim();
+        attach_area(previous);
+        restore_area(previous, step.incoming);
         focus_editor();
         changed();
         tabs_.checkpoint();
+    }
+
+    void attach_area(const std::shared_ptr<TextArea> &previous) {
+        X11Backend::instance().cancel_pastes(previous.get());
+        text_host_->remove_child(previous);
+        text_host_->add_child(text_);
+    }
+
+    void restore_area(const std::shared_ptr<TextArea> &previous, TextArea::ViewState view) {
+        previous->set_search({}, match_case_);
+        previous->limit_to_selection(false);
+        text_->set_bounds(previous->bounds());
+        text_->set_line_numbers(previous->line_numbers());
+        text_->set_word_wrap(previous->word_wrap());
+        text_->set_show_invisibles(previous->show_invisibles());
+        text_->restore_view(view);
+        if (query_->is_visible()) refresh_search();
+        else text_->set_search({}, match_case_);
     }
 
     void history(bool redo) {
@@ -2715,7 +2760,8 @@ private:
             return;
         }
         if (!history_.can_cross(redo)) return;
-        cross_boundary(redo);
+        BufferHistory::Step step;
+        cross_boundary(redo, step);
         status(redo ? "Buffer change reapplied." : "Previous buffer restored.");
     }
 
@@ -2762,7 +2808,7 @@ private:
         iso_->set_accent(buffer_.encoding == Encoding::Iso88592);
     }
 
-    void changed() {
+    void changed(bool published = false) {
         if (rejected_edit_) {
             auto view = *rejected_edit_;
             rejected_edit_.reset();
@@ -2775,7 +2821,7 @@ private:
             picker_revision_->store(true);
             picker_revision_.reset();
         }
-        ++revision_;
+        if (!published) ++revision_;
         if (paused_save_) clear_space();
         tabs_.invalidate_source(id_);
         tabs_.refresh_disk();
@@ -2785,6 +2831,7 @@ private:
         title();
         update();
         schedule_autosave();
+        if (published) return;
         if (dirty()) schedule_recovery();
         else if (recovery_published_ && !saving_ && !closing_) retire_session();
     }
@@ -5457,6 +5504,8 @@ private:
     std::optional<NanoWatch> nano_watch_;
     std::shared_ptr<Button> undo_{std::make_shared<Button>("Undo")};
     std::shared_ptr<Button> redo_{std::make_shared<Button>("Redo")};
+    std::shared_ptr<Button> undo_group_{std::make_shared<Button>("Undo group")};
+    std::shared_ptr<Button> redo_group_{std::make_shared<Button>("Redo group")};
     std::shared_ptr<Button> mark_button_{std::make_shared<Button>("Mark (Ctrl+F2)")};
     std::shared_ptr<Button> marks_button_{std::make_shared<Button>("Bookmarks…")};
     std::shared_ptr<Button> find_{std::make_shared<Button>("Find")};
@@ -5706,7 +5755,7 @@ void EditorTabs::bookmarks(int direction, bool append) {
     editor.status("Bookmarks · F2: next · Shift+F2: previous · Ctrl+F2: toggle");
 }
 
-void EditorTabs::search_tabs(Editor &editor, bool preview) {
+void EditorTabs::search_tabs(Editor &editor, bool preview) try {
     if (blocked()) return;
     if (searching_) return editor.status("Wait for the current search to finish.");
     auto plan = std::make_shared<TabSearch>();
@@ -5726,15 +5775,20 @@ void EditorTabs::search_tabs(Editor &editor, bool preview) {
                                 tab->document_, tab->buffer_, {}, {}});
     }
     submit_search(std::move(plan));
+} catch (const std::bad_alloc &) {
+    editor.status("Out of memory", true);
 }
 
-void EditorTabs::submit_search(std::shared_ptr<TabSearch> plan) {
+void EditorTabs::submit_search(std::shared_ptr<TabSearch> plan) try {
     show_results(false);
     searching_ = true;
     window_.editor->status(plan->applying ? "Checking selected changes…" : "Searching open tabs…");
     auto job = std::make_unique<FileJob>(Operation::SearchTabs, 0, 0);
     job->search = std::move(plan);
     io_.submit(std::move(job));
+} catch (const std::bad_alloc &) {
+    searching_ = false;
+    window_.editor->status("Out of memory", true);
 }
 
 void EditorTabs::show_results(bool visible) {
@@ -5851,7 +5905,7 @@ void EditorTabs::visit_result(int index) {
     tab->text_->set_search({}, tab->match_case_);
 }
 
-void EditorTabs::finish_search(std::shared_ptr<TabSearch> plan) {
+void EditorTabs::finish_search(std::shared_ptr<TabSearch> plan) try {
     searching_ = false;
     auto *editor = window_.editor;
     if (!editor) return;
@@ -5871,42 +5925,127 @@ void EditorTabs::finish_search(std::shared_ptr<TabSearch> plan) {
         return editor->status(std::to_string(results_->count) + msg_id(" matches in open tabs."));
     }
 
-    // Validate the entire selection before recording any history. No event
-    // loop turns between the last check and the per-document splices.
-    if (batch_ != Batch::Idle || restoring_ || (watch_fd_ >= 0 && !drain_events()))
+    replace_group(plan.get(), true);
+} catch (const std::bad_alloc &) {
+    show_results(false);
+    window_.editor->status("Out of memory", true);
+}
+
+void EditorTabs::replace_group(TabSearch *plan, bool redo) try {
+    auto *editor = window_.editor;
+    if (blocked()) return;
+    if (searching_ || batch_ != Batch::Idle || restoring_ || (watch_fd_ >= 0 && !drain_events()))
         return editor->status("Workspace busy. Preview again.", true);
-    for (auto &doc : plan->groups) {
-        if (doc.hits.empty()) continue;
+
+    struct Member {
+        Editor *tab;
+        TabSearch::Group *doc;
+        std::shared_ptr<TextArea> previous;
+        BufferHistory::Step step;
+        std::shared_ptr<RecoveryStore> retired;
+        bool dirty{};
+    };
+    // A manual save may legitimately rebind the baseline. The identity of
+    // the adjacent history edge, not equality of text, authorizes replay.
+    std::vector<TabSearch::Group> replay;
+    if (!plan) {
+        if (replacement_tabs_.empty()) return editor->status("No replacement group.", true);
+        for (auto id : replacement_tabs_) {
+            auto *tab = source(id);
+            if (!tab) return editor->status("Group unavailable. A tab was closed.", true);
+            if (!tab->history_.at(redo, replacement_serial_))
+                return editor->status("Group unavailable. Check local edits and undo history.", true);
+            replay.push_back({id, tab->generation_, tab->revision_, tab->watch_serial_, tab->document_, {}, {}, {}});
+        }
+    }
+    auto current = [](Editor *tab, const TabSearch::Group &doc) {
+        return tab && !tab->closing_ && !tab->saving_ && !tab->modal() && !tab->deferred_ &&
+            (!tab->interactive_ || tab->interactive_->first != tab->generation_) &&
+            tab->generation_ == doc.generation && tab->revision_ == doc.revision && tab->document_ == doc.base &&
+            tab->watch_serial_ == doc.watch && !tab->move_cookie_ && !doc.base->unresolved && !doc.base->sync_pending &&
+            !doc.base->preview && !tab->conflict_ && tab->observed_.change == DiskChange::Unchanged;
+    };
+    std::list<Member> members;
+    std::vector<unsigned long> ids;
+    DocumentIO::Jobs jobs;
+    size_t remaining = BufferHistory::Budget::limit, inverse = remaining;
+    for (auto &doc : plan ? plan->groups : replay) {
+        if (plan && doc.hits.empty()) continue;
         auto *tab = source(doc.id);
-        if (!tab || tab->closing_ || tab->saving_ || tab->modal() || tab->deferred_ ||
-            (tab->interactive_ && tab->interactive_->first == tab->generation_) ||
-            tab->generation_ != doc.generation || tab->revision_ != doc.revision || tab->document_ != doc.base ||
-            tab->watch_serial_ != doc.watch || tab->move_cookie_ || doc.base->unresolved ||
-            tab->observed_.change != DiskChange::Unchanged || tab->text_->text() != doc.buffer.text ||
+        if (!current(tab, doc) || (plan && (tab->text_->text() != doc.buffer.text ||
             tab->buffer_.endings != doc.buffer.endings || tab->buffer_.encoding != doc.buffer.encoding ||
-            tab->buffer_.preferred != doc.buffer.preferred)
+            tab->buffer_.preferred != doc.buffer.preferred || tab->buffer_.converted != doc.buffer.converted)))
             return editor->status("Tab or disk changed. Preview again.", true);
-        auto disk = doc.base->inspect();
+        auto &member = members.emplace_back();
+        member.tab = tab;
+        member.doc = &doc;
+        member.previous = tab->text_;
+        if (doc.unchanged) continue;
+        ids.push_back(doc.id);
+        std::string error;
+        if (plan && !tab->stage_replacement(doc, member.step, error))
+            return editor->status(error.empty() ? "Invalid replacement. Preview again." : error, true);
+        const auto &next = tab->history_.prepare(member.step, redo, tab->buffer_, tab->bookmarks_, *tab->text_);
+        if (member.step.charge > remaining || member.step.inverse_charge > inverse)
+            return editor->status("Group exceeds undo budget. Select fewer tabs.", true);
+        remaining -= member.step.charge;
+        inverse -= member.step.inverse_charge;
+        member.dirty = tab->kept_local_ || doc.base->dirty(next);
+        if (member.dirty || tab->recovery_published_) {
+            auto job = tab->request(member.dirty ? Operation::Publish : Operation::Remove);
+            job->revision = doc.revision + 1;
+            job->store = tab->recovery_;
+            if (member.dirty) job->buffer = next;
+            else member.retired = std::make_shared<RecoveryStore>();
+            jobs.push_back(std::move(job));
+        }
+    }
+    auto message = plan ? msg_id("Replaced: ") + std::to_string(plan->count) + msg_id(". Ctrl+Alt+Z/Y: group undo/redo. Save manually.") :
+        redo ? msg_id("Group reapplied. Save manually.") : msg_id("Group undone. Save manually.");
+    for (auto &member : members) {
+        auto disk = member.doc->base->inspect();
         if (disk.change != DiskChange::Unchanged) {
-            tab->inspected(disk);
+            member.tab->inspected(disk);
             return editor->status("Disk conflict. Review before replacing.", true);
         }
     }
-    for (auto &doc : plan->groups) {
-        if (doc.hits.empty()) continue;
-        auto *tab = source(doc.id);
-        if (tab->query_->is_visible()) tab->show_search(false);
-        tab->text_->set_match_index([ranges = std::move(doc.hits)](const auto &, size_t, size_t, auto &hits) mutable {
-            hits = std::move(ranges);
-        });
+    if (watch_fd_ >= 0 && !drain_events()) return editor->status("Workspace busy. Preview again.", true);
+    for (auto &member : members)
+        if (!current(member.tab, *member.doc)) return editor->status("Tab or disk changed. Preview again.", true);
+
+    // No callbacks or allocations between the first and last model swaps.
+    replacement_tabs_.swap(ids);
+    replacement_serial_ = ++buffer_budget_.serial;
+    for (auto &member : members) {
+        if (member.doc->unchanged) continue;
+        auto *tab = member.tab;
+        tab->history_.commit(member.step, tab->buffer_, tab->bookmarks_, tab->text_, replacement_serial_);
+        ++tab->revision_;
         tab->autosave_paused_ = true;
-        tab->cancel_autosave();
-        bool applied = tab->text_->apply_replacement(std::move(doc.edit), true);
-        tab->text_->set_search({}, tab->match_case_);
-        if (!applied) return editor->status("Invalid replacement. Preview again.", true);
+        tab->recovery_published_ = member.dirty;
+        if (member.retired) tab->recovery_.swap(member.retired);
     }
+    editor->history_.trim();
+    if (!jobs.empty()) io_.submit(jobs);
+    for (auto &member : members) {
+        if (member.doc->unchanged) continue;
+        auto *tab = member.tab;
+        tab->cancel_autosave();
+        tab->cancel_recovery();
+        tab->attach_area(member.previous);
+    }
+    for (auto &member : members) {
+        if (member.doc->unchanged) continue;
+        auto *tab = member.tab;
+        if (tab->query_->is_visible()) tab->show_search(false);
+        tab->restore_area(member.previous, member.step.incoming);
+        tab->changed(true);
+    }
+    checkpoint();
     editor->focus_editor();
-    editor->status(msg_id("Replaced: ") + std::to_string(plan->count) + msg_id(". Ctrl+Z per tab. Save manually."));
+    editor->status(std::move(message));
+} catch (const std::bad_alloc &) {
+    window_.editor->status("Out of memory", true);
 }
 
 EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budget)
@@ -6613,6 +6752,10 @@ bool EditorTabs::shortcut(XKeyEvent key) {
     const bool readonly = editor->document_->preview && window_.focused_widget() == editor->text_.get();
     if (!ctrl && !readonly) return false;
     auto sym = XLookupKeysym(&key, 0);
+    if (ctrl && (key.state & Mod1Mask) && (sym == XK_z || sym == XK_y)) {
+        replace_group(nullptr, sym == XK_y || (key.state & ShiftMask));
+        return true;
+    }
     if (readonly) {
         if (sym == XK_BackSpace || sym == XK_Delete || sym == XK_Return || sym == XK_KP_Enter ||
             ((key.state & Mod1Mask) && (sym == XK_Up || sym == XK_Down))) return true;

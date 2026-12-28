@@ -1,7 +1,7 @@
 #pragma once
 
 #include "szpontedit_document.hpp"
-#include <deque>
+#include <list>
 #include <utility>
 
 namespace SzpontEdit {
@@ -33,12 +33,13 @@ class BufferHistory {
         Native native;
         Area::ViewState view{};
     };
-    std::deque<Edge> past_, future_;
+    std::list<Edge> past_, future_;
 
 public:
     // Shared by all windows on the UI thread. Only detached areas count
     // against this budget; the open documents have their own native limits.
     struct Budget {
+        static constexpr size_t limit = 128 * 1024 * 1024;
         uint64_t serial{};
         std::vector<BufferHistory *> histories;
     };
@@ -91,31 +92,56 @@ public:
         live_.undo = 0;
     }
 
-    void push(Buffer next, std::shared_ptr<Area> area) {
-        future_.clear();
-        // A boundary after native undo supersedes the widget's private redo
-        // tail, even if the new boundary is later evicted under pressure.
-        live_.redo = 0;
-        auto &edge = future_.emplace_back();
-        edge.serial = ++budget_.serial;
-        edge.buffer = std::move(next);
-        edge.area = std::move(area);
+    bool at(bool redo, uint64_t serial) const {
+        return can_cross(redo) && (redo ? future_ : past_).back().serial == serial;
     }
 
-    Area::ViewState cross(bool redo, Buffer &buffer, Bookmarks &marks, std::shared_ptr<Area> &area) {
-        auto &from = redo ? future_ : past_;
-        auto &to = redo ? past_ : future_;
+    // Allocate a new node outside both stacks. Existing boundaries are only
+    // borrowed during preparation; even the native redo tail stays intact.
+    struct Step {
+        std::list<Edge> fresh;
+        Bookmarks mapped;
+        Area::ViewState outgoing{}, incoming{};
+        size_t charge{}, inverse_charge{};
+        bool redo{};
+
+        void create(Buffer next, std::shared_ptr<Area> area, Area::ViewState view = {}) {
+            auto &edge = fresh.emplace_back();
+            edge.buffer = std::move(next);
+            edge.area = std::move(area);
+            edge.view = view;
+        }
+    };
+
+    const Buffer &prepare(Step &step, bool redo, const Buffer &buffer, const Bookmarks &marks, Area &area) {
+        auto &edge = (step.fresh.empty() ? (redo ? future_ : past_) : step.fresh).back();
+        step.redo = redo;
+        step.outgoing = area.view_state();
+        step.incoming = edge.view;
+        step.charge = live_.charge(buffer, area);
+        step.inverse_charge = edge.native.charge(edge.buffer, *edge.area);
+        step.mapped.prepare(buffer.text, edge.buffer.text, marks, edge.marks);
+        return edge.buffer;
+    }
+
+    void commit(Step &step, Buffer &buffer, Bookmarks &marks, std::shared_ptr<Area> &area, uint64_t serial = 0) noexcept {
+        if (!step.fresh.empty()) {
+            future_.clear();
+            live_.redo = 0;
+            future_.splice(future_.end(), step.fresh);
+            if (!serial) serial = ++budget_.serial;
+        }
+        auto &from = step.redo ? future_ : past_;
+        auto &to = step.redo ? past_ : future_;
         auto &edge = from.back();
-        auto view = std::exchange(edge.view, area->view_state());
-        edge.charge = live_.charge(buffer, *area);
-        marks.replace(buffer.text, edge.buffer.text, edge.marks);
+        if (serial) edge.serial = serial;
+        edge.view = step.outgoing;
+        edge.charge = step.charge;
+        marks.exchange(edge.marks, step.mapped);
         std::swap(buffer, edge.buffer);
         std::swap(live_, edge.native);
         area.swap(edge.area);
-        to.push_back(std::move(edge));
-        from.pop_back();
-        trim();
-        return view;
+        to.splice(to.end(), from, std::prev(from.end()));
     }
 
 private:
@@ -129,14 +155,17 @@ private:
     }
 
     // Only trim from the outside: never join non-adjacent revisions.
-    uint64_t oldest() const {
-        if (!past_.empty()) return past_.front().serial;
-        return future_.empty() ? UINT64_MAX : future_.front().serial;
+    bool past_first() const {
+        return future_.empty() || (!past_.empty() && past_.front().serial < future_.front().serial);
     }
-    void evict() { (past_.empty() ? future_ : past_).pop_front(); }
+    uint64_t oldest() const {
+        const auto &stack = past_first() ? past_ : future_;
+        return stack.empty() ? UINT64_MAX : stack.front().serial;
+    }
+    void evict() { (past_first() ? past_ : future_).pop_front(); }
 
-    void trim() {
-        constexpr size_t limit = 128 * 1024 * 1024;
+public:
+    void trim() noexcept {
         for (;;) {
             size_t total = 0;
             auto *victim = this;
@@ -144,7 +173,7 @@ private:
                 total += history->bytes();
                 if (history->oldest() < victim->oldest()) victim = history;
             }
-            if (total <= limit) return;
+            if (total <= Budget::limit) return;
             victim->evict();
         }
     }
