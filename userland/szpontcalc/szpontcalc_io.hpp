@@ -108,61 +108,40 @@ inline bool local_import_path(const std::string &path) {
            realpath(path.c_str(), resolved) && path == resolved;
 }
 
-// Pin the complete list before parsing rows. A manifest is an input too:
-// replacing it after review must invalidate the selection it supplied.
-inline std::string expand_import(const std::vector<Target> &inputs, std::vector<Target> &files,
-                                 std::vector<Target> &manifests) {
-    constexpr size_t manifest_limit = 256 * 1024;
-    size_t remaining = manifest_limit;
-    if (inputs.empty() || inputs.size() > max_import_files) return Msg::choose_1_to_256_files();
-    auto pin = [](Target &target) -> std::string {
-        if (!SzpontUI::Utf8::valid(target.path)) return Msg::invalid_utf_8_in_file();
-        if (!local_import_path(target.path)) return Msg::choose_an_accessible_local_path() + target.path;
-        auto disk = observe(target.path);
-        if (disk.error || (target.version && !disk.matches(target)))
-            return Msg::file_unavailable_or_changed_select() + target.path;
-        target.parent = disk.parent;
-        target.version = disk.file;
-        return {};
-    };
-    for (auto input : inputs) {
-        if (auto error = pin(input); !error.empty()) return error;
-        if (!import_suffix(input.path, ".files0")) {
-            if (files.size() >= max_import_files) return Msg::select_at_most_256_sources();
-            files.push_back(std::move(input));
-            continue;
+inline bool worksheet_name(const std::string &name) {
+    return import_suffix(name, ".txt") || import_suffix(name, ".csv") || import_suffix(name, ".tsv") ||
+           import_suffix(name, ".calc") || import_suffix(name, ".szcalc");
+}
+
+// Resolve lexically before touching any manifest-supplied path. Never let
+// realpath turn a traversal or a symlink into an approved spelling.
+inline std::string project_path(const std::string &root, const std::string &name, std::string &out) {
+    if (name.empty() || name.find("://") != name.npos) return Msg::expected_a_local_filename();
+    std::string path = name.front() == '/' ? "" : root;
+    for (size_t start = 0; start < name.size();) {
+        auto end = name.find('/', start);
+        auto part = name.substr(start, end - start);
+        if (part == "..") return Msg::outside_base();
+        if (!part.empty() && part != ".") {
+            if (path != "/") path += '/';
+            path += part;
         }
-        std::string bytes;
-        if (auto error = read_sheet(input, bytes, remaining); !error.empty()) return error + "\n" + input.path;
-        remaining -= bytes.size();
-        size_t record = 1;
-        auto problem = [&](const std::string &reason) {
-            return Msg::record() + std::to_string(record) + ": " + reason + input.path;
-        };
-        if (bytes.empty()) return problem(Msg::expected_nul_terminated_paths());
-        auto base = folder(input.path);
-        if (base != "/") base += '/';
-        for (size_t pos = 0; pos < bytes.size(); ++record) {
-            if (files.size() >= max_import_files) return problem(std::string(Msg::select_at_most_256_sources()) + "\n");
-            auto end = bytes.find('\0', pos);
-            if (end == bytes.npos) return problem(Msg::expected_nul_terminated_paths());
-            if (end == pos || end - pos >= PATH_MAX) return problem(Msg::empty_or_oversized_path());
-            auto name = bytes.substr(pos, end - pos);
-            pos = end + 1;
-            if (name.front() != '/') {
-                size_t start = 0;
-                while (!name.compare(start, 2, "./")) start += 2;
-                if (start == name.size() || name[start] == '/' || name.find("://") != name.npos)
-                    return problem(Msg::expected_a_local_filename());
-                name = base + name.substr(start);
-            }
-            if (import_suffix(name, ".files0")) return problem(Msg::nested_collections_are_not_supported());
-            Target file{std::move(name), {}, std::nullopt};
-            if (auto error = pin(file); !error.empty()) return problem(error + "\n");
-            files.push_back(std::move(file));
-        }
-        manifests.push_back(std::move(input));
+        if (end == name.npos) break;
+        start = end + 1;
     }
+    if (path.empty()) path = "/";
+    if (root != "/" && path != root && path.compare(0, root.size() + 1, root + "/")) return Msg::outside_base();
+    if (path.size() >= PATH_MAX) return Msg::empty_or_oversized_path();
+    // Check each intermediate component before looking up its children.
+    // The root itself is pinned by the picker or the manifest's parent.
+    size_t start = root == "/" ? 1 : root.size() + 1;
+    for (auto slash = path.find('/', start); slash != path.npos; slash = path.find('/', slash + 1)) {
+        struct stat st{};
+        if (lstat(path.substr(0, slash).c_str(), &st)) return failure(errno);
+        if (S_ISLNK(st.st_mode)) return Msg::import_link();
+        if (!S_ISDIR(st.st_mode)) return Msg::expected_a_local_filename();
+    }
+    out = std::move(path);
     return {};
 }
 

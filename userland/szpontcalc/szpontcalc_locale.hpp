@@ -32,8 +32,14 @@ inline constexpr Message check_decimal{"Check decimal mark.", "Sprawdź separato
 inline constexpr Message decimal_mark{"Decimal mark", "Separator dziesiętny"};
 inline constexpr Message changed_import{"The source changed. Reload it to review the current version?", "Źródło zmieniło się. Wczytać ponownie, aby sprawdzić aktualną wersję?"};
 inline constexpr Message import_new{"Import to new sheet", "Importuj do nowego arkusza"};
-inline constexpr Message relative_paths{"Relative paths: use each manifest's folder or choose a shared base?",
-                                        "Ścieżki względne: użyć folderu każdego manifestu czy wybrać wspólną bazę?"};
+inline constexpr Message relative_paths{"Read files and subfolders only within each manifest's folder or choose a shared base?",
+                                        "Czytać pliki i podfoldery tylko w folderze każdego manifestu czy wybrać wspólną bazę?"};
+inline constexpr Message outside_base{"Path outside the approved base", "Ścieżka poza zatwierdzoną bazą"};
+inline constexpr Message import_link{"Symlink or cycle blocked", "Zablokowano dowiązanie lub cykl"};
+inline constexpr Message scan_project{"Scanning worksheets… Esc to cancel", "Wyszukiwanie arkuszy… Esc anuluje"};
+inline constexpr Message retry_project{"Rescan project", "Ponów skanowanie"};
+inline constexpr Message overlap{"Duplicate or overlapping tree skipped", "Pominięto duplikat lub wspólną gałąź"};
+inline constexpr Message import_depth{"Folder depth exceeds 16", "Głębokość folderów przekracza 16"};
 inline constexpr Message manifest_folder{"Manifest folder", "Folder manifestu"};
 inline constexpr Message choose_base{"Choose base…", "Wybierz bazę…"};
 inline constexpr Message repair_source{"Repair source", "Napraw źródło"};

@@ -5,6 +5,7 @@
 
 #include "szpontcalc_io.hpp"
 #include <algorithm>
+#include <atomic>
 #include <dirent.h>
 #include <set>
 
@@ -22,6 +23,8 @@ struct RowErrors {
 struct ImportSource {
     Target target;
     std::string relative_base;
+    char tsv_point{};
+    bool branch{};
     std::vector<Record> rows;
     RowErrors errors;
     size_t input_bytes{};
@@ -35,6 +38,7 @@ struct ImportSource {
         data.source = target;
         data.encoding = choice;
         data.csv = csv;
+        data.tsv_point = tsv_point;
         auto error = Worksheet::preview_file(data);
         if (!error.empty()) return error;
         encoding = data.encoding;
@@ -64,6 +68,10 @@ struct SheetImport {
     struct Directory { std::string path; file_version_t version; bool scanned = true; };
     std::vector<Directory> directories;
     std::string suggested_base;
+    std::vector<Target> roots;
+    std::shared_ptr<std::atomic<bool>> cancelled;
+    size_t scan_budget = 4096, overlaps{};
+    bool full{};
     size_t manifest_budget = 256 * 1024;
     std::optional<size_t> choosing_encoding;
     bool unique = true;
@@ -86,12 +94,13 @@ struct SheetImport {
 
     bool current_project() const {
         for (const auto &dir : directories) {
+            if (cancelled && cancelled->load()) return false;
             file_version_t now{};
             if (!local_import_path(dir.path) || szpont_lversion(dir.path.c_str(), &now) ||
                 !same(now, dir.version) || (dir.scanned && now.changes != dir.version.changes)) return false;
         }
         for (const auto &manifest : manifests)
-            if (!local_import_path(manifest.path) || !current(manifest)) return false;
+            if ((cancelled && cancelled->load()) || !local_import_path(manifest.path) || !current(manifest)) return false;
         return true;
     }
 
@@ -110,146 +119,200 @@ struct SheetImport {
         if (!SzpontUI::Utf8::valid(file.path)) return Msg::invalid_utf_8_in_file();
         if (!local_import_path(file.path)) return Msg::choose_an_accessible_local_path();
         auto disk = observe(file.path);
+        if (disk.error == EACCES || disk.error == EPERM) return failure(disk.error);
         if (disk.error || (file.version && !disk.matches(file))) return Msg::file_unavailable_or_changed_select();
         file.parent = disk.parent;
         file.version = disk.file;
         return {};
     }
 
-    // Keep each occurrence as a separate choice. Relative records are pinned
-    // only after the user has approved their base, never against the cwd.
-    std::string collect(Target input) {
-        if (sources.size() >= max_import_files) return Msg::select_at_most_256_sources();
-        auto error = pin(input);
-        if (!error.empty() || !import_suffix(input.path, ".files0")) {
-            auto &source = sources.emplace_back();
-            source.target = std::move(input);
-            if (!error.empty()) {
-                source.target.version.reset();
-                source.errors = {1, error};
-            }
-            return {};
+    bool stopped() const { return full || (cancelled && cancelled->load()); }
+
+    void problem(const std::string &path, std::string reason) {
+        if (stopped()) return;
+        if (sources.size() >= max_import_files) {
+            reason = Msg::select_at_most_256_sources();
+            full = true;
         }
+        auto &source = sources.emplace_back();
+        source.target.path = path;
+        source.branch = true;
+        source.errors = {1, std::move(reason)};
+    }
+
+    bool room(const std::string &path) {
+        if (stopped()) return false;
+        if (sources.size() < max_import_files) return true;
+        problem(path, Msg::select_at_most_256_sources());
+        return false;
+    }
+
+    // Even absolute records wait for the base decision. The manifest itself
+    // is pinned before showing that dialog, including its parent identity.
+    void collect(Target input) {
+        for (const auto &prior : manifests)
+            if (same(*prior.version, *input.version)) { ++overlaps; return; }
         std::string bytes;
-        if (auto problem = read_sheet(input, bytes, manifest_budget); !problem.empty()) return problem + "\n" + input.path;
+        if (auto error = read_sheet(input, bytes, manifest_budget); !error.empty())
+            return problem(input.path, error);
         manifest_budget -= bytes.size();
-        if (bytes.empty() || bytes.back() != '\0') return Msg::expected_nul_terminated_paths() + input.path;
-        for (size_t pos = 0; pos < bytes.size();) {
-            if (sources.size() >= max_import_files) return Msg::select_at_most_256_sources();
+        if (bytes.empty() || bytes.back() != '\0') return problem(input.path, Msg::expected_nul_terminated_paths());
+        manifests.push_back(input);
+        auto root = folder(input.path);
+        if (suggested_base.empty()) suggested_base = root;
+        for (size_t pos = 0; pos < bytes.size() && room(input.path);) {
             auto end = bytes.find('\0', pos);
-            if (end == pos || end - pos >= PATH_MAX) return Msg::empty_or_oversized_path() + input.path;
             auto name = bytes.substr(pos, end - pos);
             pos = end + 1;
-            if (!SzpontUI::Utf8::valid(name)) return Msg::invalid_utf_8_in_file() + input.path;
-            auto &source = sources.emplace_back();
-            auto &path = source.target.path;
-            path = std::move(name);
-            if (import_suffix(path, ".files0")) source.errors = {1, Msg::nested_collections_are_not_supported()};
-            else if (path.front() == '/') {
-                if (auto problem = pin(source.target); !problem.empty()) source.errors = {1, problem};
-            } else {
-                size_t start = 0;
-                while (!path.compare(start, 2, "./")) start += 2;
-                path.erase(0, start);
-                if (path.empty() || path.front() == '/' || path.find("://") != path.npos ||
-                    ("/" + path + "/").find("/../") != path.npos) {
-                    source.errors = {1, Msg::expected_a_local_filename()};
-                    continue;
-                }
-                source.relative_base = folder(input.path);
-                if (suggested_base.empty()) suggested_base = source.relative_base;
+            if (name.empty() || name.size() >= PATH_MAX) problem(input.path, Msg::empty_or_oversized_path());
+            else if (!SzpontUI::Utf8::valid(name)) problem(input.path, Msg::invalid_utf_8_in_file());
+            else {
+                auto &record = sources.emplace_back();
+                record.target.path = std::move(name);
+                record.relative_base = root;
             }
         }
-        manifests.push_back(std::move(input));
-        return {};
+    }
+
+    // The first pass discovers manifests only in explicitly selected trees.
+    // The second pass expands their records, never following another manifest.
+    void visit(Target input, unsigned depth, bool record) {
+        const auto &path = input.path;
+        if (stopped()) return;
+        if (!SzpontUI::Utf8::valid(path)) return problem(Msg::invalid_utf_8_in_file(), Msg::expected_a_local_filename());
+        if (path.empty() || path.front() != '/' || path.find('\0') != path.npos)
+            return problem(path, Msg::expected_a_local_filename());
+        if (path.size() >= PATH_MAX) return problem(path, Msg::empty_or_oversized_path());
+        struct stat st{};
+        if (lstat(path.c_str(), &st)) return problem(path, errno == ELOOP ? Msg::import_link() : failure(errno));
+        if (S_ISLNK(st.st_mode)) return problem(path, Msg::import_link());
+        if (!S_ISDIR(st.st_mode)) {
+            bool manifest = import_suffix(path, ".files0");
+            if (depth && !worksheet_name(path) && (!manifest || record)) return;
+            if (manifest && record) return problem(path, Msg::nested_collections_are_not_supported());
+            if (!S_ISREG(st.st_mode)) return problem(path, Msg::expected_a_local_filename());
+            if (auto error = pin(input); !error.empty()) return problem(path, error);
+            if (manifest) return collect(std::move(input));
+            add_file(std::move(input));
+            return;
+        }
+        if (depth > 16) return problem(path, Msg::import_depth());
+        file_version_t version{};
+        if (!local_import_path(path)) return problem(path, Msg::import_link());
+        if (szpont_lversion(path.c_str(), &version)) return problem(path, failure(errno));
+        if (input.version && !current(input)) return problem(path, failure(EAGAIN));
+        for (const auto &dir : directories)
+            if (dir.scanned && same(dir.version, version)) { ++overlaps; return; }
+        if (directories.size() >= 512) return problem(path, Msg::folder_search_incomplete());
+        auto dir = opendir(path.c_str());
+        if (!dir) return problem(path, failure(errno));
+        file_version_t opened{};
+        if (fversion(dirfd(dir), &opened) || !same(opened, version) || opened.changes != version.changes) {
+            closedir(dir);
+            return problem(path, failure(EAGAIN));
+        }
+        std::vector<std::string> names;
+        std::string error;
+        while (!stopped()) {
+            errno = 0;
+            auto entry = readdir(dir);
+            if (!entry) {
+                if (errno) error = failure(errno);
+                break;
+            }
+            std::string name = entry->d_name;
+            if (name == "." || name == "..") continue;
+            if (!scan_budget) { error = Msg::folder_search_incomplete(); break; }
+            --scan_budget;
+            if (!name.empty() && name.front() != '.') names.push_back(std::move(name));
+        }
+        closedir(dir);
+        if (stopped()) return;
+        if (!error.empty()) return problem(path, error);
+        directories.push_back({path, version});
+        std::sort(names.begin(), names.end());
+        size_t before = sources.size(), skipped = overlaps;
+        for (const auto &name : names) {
+            if (stopped()) break;
+            visit({(path == "/" ? path : path + "/") + name, {}, {}}, depth + 1, record);
+        }
+        if (!depth && !stopped() && before == sources.size() && skipped == overlaps)
+            problem(path, polish() ? "Brak arkuszy w folderze." : "No worksheets in folder.");
+    }
+
+    void add_file(Target file) {
+        for (const auto &source : sources)
+            if (source.target.version && same(*source.target.version, *file.version)) { ++overlaps; return; }
+        if (room(file.path)) sources.emplace_back().target = std::move(file);
     }
 
     std::string prepare(const std::vector<Target> &inputs) {
         if (inputs.empty() || inputs.size() > max_import_files) return Msg::choose_1_to_256_files();
-        size_t scan_budget = 4096;
-        for (const auto &input : inputs) {
-            struct stat st{};
-            if (!SzpontUI::Utf8::valid(input.path)) return Msg::invalid_utf_8_in_file();
-            if (!local_import_path(input.path) || lstat(input.path.c_str(), &st) || !S_ISDIR(st.st_mode)) {
-                if (auto error = collect(input); !error.empty()) return error;
-                continue;
-            }
-            file_version_t version{};
-            if (szpont_lversion(input.path.c_str(), &version) || (input.version && !current(input))) {
-                if (sources.size() >= max_import_files) return Msg::select_at_most_256_sources();
-                auto &source = sources.emplace_back();
-                source.target.path = input.path;
-                source.errors = {1, failure(EAGAIN)};
-                continue;
-            }
-            directories.push_back({input.path, version});
-            auto dir = opendir(input.path.c_str());
-            if (!dir) return failure(errno) + "\n" + input.path;
-            std::vector<std::string> names;
-            std::string error;
-            for (;;) {
-                errno = 0;
-                auto entry = readdir(dir);
-                if (!entry) {
-                    if (errno) error = failure(errno);
-                    break;
-                }
-                if (!scan_budget) { error = Msg::folder_search_incomplete(); break; }
-                --scan_budget;
-                std::string name = entry->d_name;
-                if (name.empty() || name.front() == '.') continue;
-                if (import_suffix(name, ".txt") || import_suffix(name, ".tsv") || import_suffix(name, ".csv") ||
-                    import_suffix(name, ".szcalc") || import_suffix(name, ".calc") || import_suffix(name, ".files0"))
-                    names.push_back(std::move(name));
-                if (names.size() + sources.size() > max_import_files) { error = Msg::select_at_most_256_sources(); break; }
-            }
-            closedir(dir);
-            if (!error.empty()) return error + "\n" + input.path;
-            if (names.empty()) {
-                if (sources.size() >= max_import_files) return Msg::select_at_most_256_sources();
-                auto &source = sources.emplace_back();
-                source.target.path = input.path;
-                source.errors = {1, polish() ? "Brak arkuszy w folderze." : "No worksheets in folder."};
-            }
-            std::sort(names.begin(), names.end());
-            for (const auto &name : names) {
-                auto path = input.path == "/" ? "/" + name : input.path + "/" + name;
-                if (auto problem = collect({path, {}, {}}); !problem.empty()) return problem;
-            }
+        roots = inputs;
+        for (const auto &input : roots) {
+            if (stopped()) break;
+            visit(input, 0, false);
         }
         return {};
     }
 
     template<class Worksheet>
-    std::string load(std::optional<Directory> base = {}) {
+    std::string load(std::optional<Directory> base = {}, const SheetImport *previous = nullptr) {
         if (base) {
             struct stat st{};
             if (!local_import_path(base->path) || lstat(base->path.c_str(), &st) || !S_ISDIR(st.st_mode))
                 return failure(EAGAIN);
-            // A lookup root is not a directory listing. Adding a repaired
-            // worksheet there must not invalidate unrelated pinned records.
             base->scanned = false;
             directories.push_back(*base);
         }
         if (!current_project()) return failure(EAGAIN);
-        for (auto &source : sources) {
-            if (source.relative_base.empty()) continue;
-            const auto &root = base ? base->path : source.relative_base;
-            source.target.path = (root == "/" ? root : root + "/") + source.target.path;
-            if (auto problem = pin(source.target); !problem.empty()) source.errors = {1, problem};
+        std::vector<ImportSource> pending;
+        pending.swap(sources);
+        full = false;
+        for (auto &item : pending) {
+            if (stopped()) break;
+            if (item.relative_base.empty()) {
+                if (item.errors.count) problem(item.target.path, item.errors.first);
+                else add_file(std::move(item.target));
+                continue;
+            }
+            const auto &root = base ? base->path : item.relative_base;
+            std::string path;
+            auto error = project_path(root, item.target.path, path);
+            if (!error.empty()) problem(item.target.path, error);
+            else visit({std::move(path), {}, {}}, 0, true);
         }
         size_t remaining = max_transfer_bytes;
         for (auto &source : sources) {
+            if (cancelled && cancelled->load()) return {};
+            if (previous) {
+                for (const auto &old : previous->sources) {
+                    if (old.target.path != source.target.path) continue;
+                    source.included = old.included;
+                    if (!old.errors.count && old.target.version && source.target.version &&
+                        same(old.target.parent, source.target.parent) &&
+                        same(*old.target.version, *source.target.version) &&
+                        old.target.version->changes == source.target.version->changes && old.input_bytes <= remaining)
+                        source = old;
+                    break;
+                }
+            }
             if (source.errors.count) continue;
-            if (auto limit = load_one<Worksheet>(source, remaining); !limit.empty()) return limit;
+            std::string limit;
+            if (!source.input_bytes) limit = load_one<Worksheet>(source, remaining);
+            if (limit.empty()) limit = check_limits();
+            if (!limit.empty()) {
+                source.rows.clear();
+                source.input_bytes = 0;
+                source.encoding.reset();
+                source.branch = true;
+                source.errors = {1, limit};
+            }
             remaining -= source.input_bytes;
-            if (auto limit = check_limits(); !limit.empty()) return limit;
         }
         return current_project() ? check_limits() : failure(EAGAIN);
     }
 
-    // Only a batch budget violation aborts loading. Keep per-file failures
-    // in order, including files that disappeared after the base dialog.
     template<class Worksheet>
     static std::string load_one(ImportSource &source, size_t remaining) {
         auto &file = source.target;
@@ -289,6 +352,9 @@ struct SheetImport {
     std::string replacement(size_t index, ImportSource &candidate) const {
         if (import_suffix(candidate.target.path, ".files0")) return Msg::nested_collections_are_not_supported();
         if (auto error = pin(candidate.target); !error.empty()) return error;
+        for (size_t i = 0; i < sources.size(); ++i)
+            if (i != index && sources[i].target.version && same(*sources[i].target.version, *candidate.target.version))
+                return Msg::overlap();
         size_t remaining = max_transfer_bytes;
         for (size_t i = 0; i < sources.size(); ++i)
             if (i != index) remaining -= sources[i].input_bytes;

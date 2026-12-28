@@ -548,7 +548,11 @@ public:
         window()->set_close_guard([this] {
             if (closed_) return true;
             if (modal()) return false;
-            if (working_) { close_requested_ = true; return false; }
+            if (working_) {
+                if (scanning_) scanning_->store(true);
+                close_requested_ = true;
+                return false;
+            }
             if (pending_ && !keeping_export_) {
                 pending_export(true);
                 return false;
@@ -712,6 +716,11 @@ public:
 
 protected:
     void on_key_down(KeyEvent &event) override {
+        if (scanning_ && event.keysym() == XK_Escape) {
+            scanning_->store(true);
+            event.accept();
+            return;
+        }
         if (review_->is_visible()) {
             if (!busy() && event.keysym() == XK_Escape) { end_review(); event.accept(); }
             return;
@@ -848,7 +857,7 @@ private:
         switching_ = switching;
         for (auto &tool : tools_) tool->set_enabled(false);
         if (switching) {
-            window()->set_focused_widget(nullptr);
+            if (!scanning_) window()->set_focused_widget(nullptr);
             input_->set_enabled(false);
             history_->set_enabled(false);
             for (auto &key : keys_) key->set_enabled(false);
@@ -2274,11 +2283,38 @@ private:
         picker_->show();
     }
 
+    void scan_sheets(const std::shared_ptr<CalcDocument::SheetImport> &plan, CalcDocument::Executor::Work work) {
+        if (working_ || io_.fd() < 0) return report(Msg::worksheet_i_o_unavailable());
+        scanning_ = plan->cancelled = std::make_shared<std::atomic<bool>>(false);
+        int selected = review_->selected();
+        present_review([this](bool relabel) {
+            show_review({}, Msg::scan_project(), "", "", "", relabel);
+            for (int i = 0; i < 3; ++i) actions_[i]->set_enabled(false);
+            actions_[3]->set_text(Msg::cancel());
+        });
+        command([this, selected, work = std::move(work)](CalcDocument::Draft &draft) {
+            auto done = work(draft);
+            return [this, selected, done = std::move(done)] {
+                bool cancelled = scanning_->load();
+                scanning_.reset();
+                if (batch_) show_sources(selected);
+                else {
+                    review_view_ = {};
+                    review_->set_visible(false);
+                    arrange(bounds());
+                    input_->set_focus();
+                    update();
+                }
+                if (!cancelled) done();
+            };
+        }, true);
+    }
+
     void load_sheets(std::vector<FilePicker::OpenFile> files,
                      std::optional<X11Backend::SelectionData> data = {}, std::vector<std::string> paths = {}) {
-        command([this, files = std::move(files), data = std::move(data), paths = std::move(paths)]
+        auto batch = std::make_shared<CalcDocument::SheetImport>();
+        scan_sheets(batch, [this, batch, prior = batch_, files = std::move(files), data = std::move(data), paths = std::move(paths)]
                 (CalcDocument::Draft &) mutable -> Action {
-            auto batch = std::make_shared<CalcDocument::SheetImport>();
             std::string error;
             auto owner = data ? data->owner : 0;
             if (data) {
@@ -2286,6 +2322,7 @@ private:
                 data.reset();
             }
             std::vector<CalcDocument::Target> inputs;
+            if (prior) inputs = prior->roots;
             for (auto &path : paths) inputs.push_back({std::move(path), {}, std::nullopt});
             for (auto &file : files) inputs.push_back({std::move(file.path), file.parent, file.version});
             if (error.empty()) error = batch->prepare(inputs);
@@ -2307,13 +2344,13 @@ private:
                         picker_->show();
                     });
             };
-        }, true);
+        });
     }
 
     void read_sources(std::shared_ptr<CalcDocument::SheetImport> batch, Window_X11 owner,
                       std::optional<CalcDocument::SheetImport::Directory> base = {}) {
-        command([this, batch, owner, base](CalcDocument::Draft &) {
-            auto error = batch->load<Worksheet>(base);
+        scan_sheets(batch, [this, batch, owner, base, prior = batch_](CalcDocument::Draft &) {
+            auto error = batch->load<Worksheet>(base, prior.get());
             return [this, batch, owner, error] {
                 if (!error.empty()) return dialog_->present(Msg::import_cancelled, error, "OK", {});
                 if (owner && !X11Backend::instance().selection_current(owner))
@@ -2321,14 +2358,14 @@ private:
                 batch_ = batch;
                 show_sources(0);
             };
-        }, true);
+        });
     }
 
     void source_button(int row) {
         if (row < 0 || static_cast<size_t>(row) >= batch_->sources.size()) return;
         const auto &source = batch_->sources[row];
         if (source.errors.count) {
-            actions_[2]->set_text(CalcDocument::polish() ? "Napraw…" : "Repair…");
+            actions_[2]->set_text(source.branch ? Msg::retry_project() : CalcDocument::polish() ? "Napraw…" : "Repair…");
             actions_[2]->set_enabled(true);
             return;
         }
@@ -2347,17 +2384,11 @@ private:
     void source_view(int selected, bool relabel) {
         std::vector<ListEntry> entries;
         size_t included = 0;
-        std::vector<file_version_t> seen;
         for (const auto &source : batch_->sources) {
             auto label = source.included ? std::to_string(++included) : Msg::excluded();
-            if (source.target.version) {
-                auto version = *source.target.version;
-                if (std::any_of(seen.begin(), seen.end(), [&](const auto &other) { return CalcDocument::same(version, other); }))
-                    label += CalcDocument::polish() ? " · duplikat" : " · duplicate";
-                seen.push_back(version);
-            }
             if (source.encoding) {
                 if (source.csv) label += " · " + source.csv->description() + " · ";
+                else if (source.tsv_point) label += tsv_description(source.tsv_point) + " · ";
                 else label += CalcDocument::import_suffix(source.target.path, ".tsv") ? " · TSV · " : " · TXT · ";
                 label += CalcDocument::encoding_name(*source.encoding);
             } else label += Msg::worksheet();
@@ -2366,7 +2397,9 @@ private:
                      source.target.path.substr(source.target.path.rfind('/') + 1);
             entries.push_back({std::move(label), source.errors.count ? source.errors.first + " · " + source.target.path : source.target.path, {}});
         }
-        show_review(std::move(entries), Msg::import_order() + Msg::sources_selected(included),
+        auto title = Msg::import_order() + Msg::sources_selected(included);
+        if (batch_->overlaps) title += std::string(" · ") + Msg::overlap() + ": " + std::to_string(batch_->overlaps);
+        show_review(std::move(entries), title,
                     Msg::preview_import_prompt(), Msg::include_exclude(), Msg::move_up(), relabel);
         if (!relabel) review_->set_selected(selected);
         actions_[0]->set_enabled(included != 0);
@@ -2376,8 +2409,9 @@ private:
     void preview_sheets() {
         command([this, batch = batch_, local = sheet_](CalcDocument::Draft &) -> Action {
             if (!batch->current_project()) return [this] {
-                end_review();
-                dialog_->present(Msg::import_cancelled, Msg::source_or_worksheet_changed_check, "OK", {});
+                show_sources(0);
+                dialog_->present(Msg::import_cancelled, Msg::source_or_worksheet_changed_check,
+                                 Msg::retry_project, [this] { load_sheets({}); });
             };
             std::vector<size_t> stale;
             for (size_t i = 0; i < batch->sources.size(); ++i) {
@@ -2449,7 +2483,7 @@ private:
     void source_format(size_t row) {
         const auto &source = batch_->sources[row];
         batch_->choosing_encoding = row;
-        choose_encoding(source.target, *source.encoding, false, source.csv);
+        choose_encoding(source.target, *source.encoding, false, source.csv, source.tsv_point);
     }
 
     void sheet_action(int action) {
@@ -2462,9 +2496,11 @@ private:
             }
             int index = review_->selected();
             if (action || index < 0 || static_cast<size_t>(index) >= std::size(import_formats_)) return;
-            command([this, row, source = batch_->sources[row], csv = review_->transfer->csv, encoding = import_formats_[index].encoding]
+            command([this, row, source = batch_->sources[row], csv = review_->transfer->csv,
+                     point = review_->transfer->tsv_point, encoding = import_formats_[index].encoding]
                     (CalcDocument::Draft &) mutable -> Action {
                 source.csv = csv;
+                source.tsv_point = point;
                 auto error = source.read_text<Worksheet>(encoding);
                 return [this, row, error, source = std::move(source)]() mutable {
                     if (!error.empty()) return dialog_->present(Msg::cannot_preview, error, "OK", {});
@@ -2489,6 +2525,7 @@ private:
         if (row < 0 || static_cast<size_t>(row) >= sources.size()) return;
         if (action == 1) sources[row].included = !sources[row].included;
         else if (sources[row].errors.count) {
+            if (sources[row].branch) return load_sheets({});
             if (!sources[row].encoding) return replace_source(row);
             return dialog_->present(Msg::repair_source, sources[row].errors.first,
                 sources[row].csv ? Msg::Message{"CSV…", "CSV…"} : Msg::encoding_prompt, [this, row] { source_format(row); },
@@ -2533,7 +2570,7 @@ private:
         data.source = std::move(source);
         data.csv = csv;
         if (!data.csv && CalcDocument::import_suffix(data.source.path, ".csv")) data.csv.emplace();
-        if (review_->launched_import && !data.csv)
+        if (!data.csv && (review_->launched_import || (batch_ && CalcDocument::import_suffix(data.source.path, ".tsv"))))
             data.tsv_point = tsv_point ? tsv_point : CalcDocument::polish_numbers() ? ',' : '.';
         review_->set_multiple(false);
         encoding_view(false, previous, bom);
@@ -3209,6 +3246,7 @@ private:
     }
 
     void review_action(int index) {
+        if (scanning_ && index == 3) return scanning_->store(true);
         if (busy()) return;
         if (index == 2 && review_->transfer && review_->transfer->rows.empty() && review_->transfer->tsv_point) {
             auto &point = review_->transfer->tsv_point;
@@ -3625,6 +3663,7 @@ private:
     std::shared_ptr<FilePicker> picker_;
     std::shared_ptr<ReviewList> review_{std::make_shared<ReviewList>()};
     std::shared_ptr<CalcDocument::SheetImport> batch_;
+    std::shared_ptr<std::atomic<bool>> scanning_;
     std::vector<std::shared_ptr<Button>> actions_;
     std::vector<CalcDocument::Target> candidates_;
     std::vector<CalcDocument::Target> locations_;
