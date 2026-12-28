@@ -47,6 +47,7 @@ struct GrepMatchReport {
     std::string bytes;
     std::vector<Record> records;
     std::vector<size_t> hits;
+    size_t record_number{}; // Zero for stream/header errors before the first record.
     bool with_lines{};
 
     bool read_report(int fd, size_t limit, size_t max_records) {
@@ -73,7 +74,9 @@ struct GrepMatchReport {
             return !s.empty() && s.front() != '0' && Position::number(s, value);
         };
         if (!field(tag) || tag != "SZGREP1") return false;
-        while (field(tag)) {
+        for (;;) {
+            record_number = records.size() + 1;
+            if (!field(tag)) return false;
             if (tag == "COMPLETE") {
                 size_t m{}, c{};
                 return number(m) && number(c) && input.empty() && m == hits.size() &&
@@ -98,7 +101,6 @@ struct GrepMatchReport {
             }
             hits.push_back(records.size() - 1);
         }
-        return false;
     }
 
     // A run of context can bridge two matching lines. Attach it to both,
@@ -118,18 +120,19 @@ struct GrepMatchReport {
             };
             while (left && records[left - 1].context() && adjacent(left - 1)) --left;
             while (right < records.size() && records[right].context() && adjacent(right - 1)) ++right;
-            if (left > covered) return false;
+            if (left > covered) { record_number = covered + 1; return false; }
             covered = right;
             size_t first = i;
             for (; i < end; ++i) {
                 auto &hit = records[i];
-                if (with_lines && hit.text.empty() && hit.end) return false;
+                if (with_lines && hit.text.empty() && hit.end) { record_number = i + 1; return false; }
                 hit.before = left;
                 hit.first = first;
                 hit.last = end;
                 hit.after = right;
             }
         }
+        record_number = covered + 1;
         return covered == records.size();
     }
 };

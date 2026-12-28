@@ -42,7 +42,10 @@ constexpr const char *usage =
     "       xdg-open [--review] [--print0 | --choose | --app ID] --match-report-from=FILE\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
     "       xdg-open --show-in-folder --files0-from=FILE\n"
+    "       xdg-open --show-in-folder [--preview | --review] (--positions0-from=FILE | --match-report-from=FILE)\n"
     "  --show-in-folder       Open each containing folder once; select matching documents in Szponter\n"
+    "                         Validate every position; select each file once. Use --review to pick hits.\n"
+    "  --preview              List verified folders and selections for positions or matches without launching.\n"
     "  --clipboard-files      Use local X11 clipboard files instead of --files0-from (no --base-directory).\n"
     "                         Cut never moves files. Same review, filters, reports and journal options.\n"
     "                         5 seconds per transfer, 8 MiB encoded, 4096 paths / 512 KiB decoded.\n"
@@ -117,7 +120,7 @@ constexpr const char *usage =
 
 struct Options {
     int nano_completion{-1};
-    static constexpr size_t max_paths = 4096, max_bytes = 512 * 1024;
+    static constexpr size_t max_paths = OpenPositionBatch::max_records, max_bytes = OpenPositionBatch::max_bytes;
     Mode mode{Mode::Open};
     Position position;
     bool remember{};
@@ -137,6 +140,8 @@ struct Options {
     std::vector<std::string> operands;
     std::vector<DocumentLaunch::File> approved;
     bool folder{};
+    bool preview{};
+    bool reveal_positions() const { return folder && positioned_list; }
     bool review{};
     const char *state{}, *resume{}, *review_state{}, *discard{};
     const char *replacement{};
@@ -224,6 +229,7 @@ struct Options {
                 if (++i == argc || !Position::number(argv[i], value)) return invalid_position();
             }
             else if (arg == "--show-in-folder" && !folder) folder = true;
+            else if (arg == "--preview" && !preview) preview = true;
             else if (arg == "--review" && !review) review = true;
             else if (arg == "--non-interactive" && !non_interactive) non_interactive = true;
             else if (arg == "--retry-unknown" && !retry_unknown) retry_unknown = true;
@@ -307,9 +313,15 @@ struct Options {
             return false;
         if (grep) {
             if (base_directory || remember) return false;
-            if (!filtering() && !failures.name && !non_interactive) review = true;
+            if (!folder && !filtering() && !failures.name && !non_interactive) review = true;
         }
-        if (positioned_list && (position.line || position.column || folder ||
+        if (preview && (!reveal_positions() || review || remaining0)) return false;
+        // Neither durable format can replay folders with per-record positions.
+        if (reveal_positions() && (state || failures.name)) {
+            fputs("xdg-open: revealing positions does not support --state or --report; use --remaining0\n", stderr);
+            return false;
+        }
+        if (positioned_list && (position.line || position.column ||
                                 mode == Mode::List || mode == Mode::Query || mode == Mode::Reset)) return false;
         if (export_pending && ((!review_state && !failures.inspect) || apply || replacement || failures.accept)) return false;
         if (!failures.expected_revision.empty() && !failures.retry) return false;
@@ -335,7 +347,7 @@ struct Options {
         if (mode == Mode::Print0 && !review) return false;
         if (remaining0 && mode != Mode::Open && mode != Mode::Choose && mode != Mode::App) return false;
         if (review || filtering()) {
-            if (folder || remember || position.line || position.column ||
+            if ((folder && !reveal_positions()) || remember || position.line || position.column ||
                 (review && (filtering() || mode == Mode::List || mode == Mode::Query || mode == Mode::Reset))) return false;
         }
         if (review || filtering() || remaining0 || state || failures.name) {
@@ -350,7 +362,7 @@ struct Options {
             }
         }
         if (folder && (position.line || position.column || remember || mode != Mode::Open)) {
-            fputs("xdg-open: --show-in-folder cannot be combined with text positions or application association options\n", stderr);
+            fputs("xdg-open: --show-in-folder cannot be combined with a single position or application association options\n", stderr);
             return false;
         }
         if (position.line || position.column) {
@@ -383,7 +395,10 @@ struct Options {
         }
         if (grep) {
             if (!grep->read_report(fd, max_bytes, max_paths)) {
-                fputs("xdg-open: invalid, incomplete or oversized SZGREP1 report; no documents opened\n", stderr);
+                if (grep->record_number)
+                    fprintf(stderr, "xdg-open: invalid or incomplete SZGREP1 record %zu (limit 4096); no documents opened\n",
+                            grep->record_number);
+                else fputs("xdg-open: unreadable SZGREP1 report, invalid header or input exceeds 512 KiB; no documents opened\n", stderr);
                 return false;
             }
             grep->index();
@@ -587,7 +602,7 @@ struct OpenDocument : Document {
             if (!prepare(("./" + arg).c_str())) return false;
         } else if (!prepare(arg.c_str())) return false;
         if (options.failures.name) source_mime = mime;
-        if (!options.folder) return true;
+        if (!options.folder || options.positioned_list) return true;
         if (mime == "inode/directory") return fail("--show-in-folder requires a regular document");
         folder = true;
         mime = "inode/directory";
@@ -611,6 +626,9 @@ struct OpenDocument : Document {
 
 struct Handler {
     XdgApp app;
+    static bool reveals(const XdgApp &app) {
+        return !app.terminal && app.id == "szponter" && app.exec == "/usr/bin/szponter %F";
+    }
     std::vector<XdgApp> candidates;
     size_t count{};
     bool selected{};
@@ -765,21 +783,27 @@ struct Batch {
     size_t handed_off{};
     bool rejected{};
 
+    // Retain all hits as guards and for --remaining0. Only the outgoing
+    // selection collapses repeated names within this verified directory.
+    std::vector<DocumentLaunch::File> selection(size_t start, size_t count) const {
+        std::vector<DocumentLaunch::File> files;
+        std::set<std::string_view> names;
+        for (size_t i = start; i < start + count; ++i) {
+            const auto &doc = documents[i];
+            auto leaf = std::string_view(doc.path).substr(doc.path.rfind('/') + 1);
+            if (names.insert(leaf).second) files.push_back({doc.path, doc.version, doc.directory});
+        }
+        return files;
+    }
+
     pid_t hand_off(size_t start, size_t count, const std::vector<DocumentLaunch::File> &files,
                    const std::string &terminal, int completion) const {
         const auto &app = handler->app;
-        if (!documents[start].folder || app.terminal || app.id != "szponter" ||
-            app.exec != "/usr/bin/szponter %F")
+        if (!documents[start].folder || !Handler::reveals(app))
             return app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached, completion);
 
-        std::vector<DocumentLaunch::File> selection;
-        selection.reserve(count);
-        for (size_t i = start; i < start + count; ++i) {
-            const auto &doc = documents[i];
-            selection.push_back({doc.path, doc.version, doc.directory});
-        }
         std::vector<std::string> args;
-        int fd = Szponter::RevealSelection::prepare(files.front(), selection, args);
+        int fd = Szponter::RevealSelection::prepare(files.front(), selection(start, count), args);
         if (fd < 0) return -1;
         auto pid = XdgApp::launch_command(std::move(args), app.path, XdgApp::LaunchMode::Detached);
         int error = errno;
@@ -792,6 +816,9 @@ struct Batch {
                  size_t *rejected = nullptr) const {
         auto invalid = [&](size_t i) {
             if (rejected) *rejected = i;
+            const auto &doc = documents[i];
+            if (doc.folder && doc.position.line)
+                fprintf(stderr, "xdg-open: stale selection at record %zu: %s\n", doc.input_index + 1, printable(doc.path).c_str());
             return documents[i].invalid();
         };
         std::set<std::string> types;
@@ -819,7 +846,8 @@ struct Batch {
             if (mode == Mode::Reset) break;
             std::vector<XdgApp> apps;
             XdgRegistry::Version version;
-            if (int error = resolve("xdg-open", mime, apps, mode == Mode::Open, version)) return error;
+            const bool reveal = documents[start].folder && documents[start].position.line;
+            if (int error = resolve("xdg-open", mime, apps, mode == Mode::Open && !reveal, version)) return error;
             if (std::none_of(apps.begin(), apps.end(), [&](const auto &app) {
                 return Handler::key(app) == Handler::key(handler->app);
             })) {
@@ -1116,6 +1144,8 @@ int main(int argc, char **argv) {
             doc.fail("path too long for --remaining0");
             return DocumentError;
         }
+        if (options.reveal_positions() && !ready)
+            fprintf(stderr, "xdg-open: cannot reveal record %zu: %s\n", i + 1, printable(record).c_str());
         if ((options.review || report.name) && !ready) {
             if (!report.name && !options.root.current()) return DocumentError;
             ++review.errors;
@@ -1135,7 +1165,9 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!doc.valid_position_type()) {
-            doc.fail("a position requires a text document");
+            if (options.reveal_positions())
+                fprintf(stderr, "xdg-open: record %zu requires a text document: %s\n", i + 1, printable(record).c_str());
+            else doc.fail("a position requires a text document");
             if (!report.name && !options.review) return doc.invalid();
             report.mark(i, report.Recognition);
             review.failure = DocumentError;
@@ -1143,9 +1175,14 @@ int main(int argc, char **argv) {
             documents.pop_back();
             continue;
         }
+        // Route only after checking the source MIME and any grep snapshot.
+        if (options.reveal_positions()) {
+            doc.folder = true;
+            doc.mime = "inode/directory";
+        }
     }
 
-    if (options.grep && !options.review && !options.filtering()) {
+    if (options.grep && !options.folder && !options.review && !options.filtering()) {
         if (int error = resolve_encodings(documents, handlers, options, review)) return error;
         if (!report.name && review.failure) return review.failure;
     }
@@ -1194,8 +1231,15 @@ int main(int argc, char **argv) {
             choices[mime] = {};
             continue;
         }
-        int error = resolve("xdg-open", mime, apps, mode == Mode::Open || mode == Mode::Query, versions[mime]);
-        if (!error && options.review && options.positioned_list) {
+        bool only_default = (mode == Mode::Open && !options.reveal_positions()) || mode == Mode::Query;
+        int error = resolve("xdg-open", mime, apps, only_default, versions[mime]);
+        if (!error && options.reveal_positions()) {
+            auto receiver = std::find_if(apps.begin(), apps.end(), Handler::reveals);
+            if (receiver == apps.end()) {
+                fputs("xdg-open: Szponter selection handler unavailable\n", stderr);
+                error = AssociationError;
+            } else std::iter_swap(apps.begin(), receiver);
+        } else if (!error && options.review && options.positioned_list) {
             apps.erase(std::remove_if(apps.begin(), apps.end(), [](const XdgApp &app) {
                 return app.position_format() == XdgApp::PositionFormat::Unsupported;
             }), apps.end());
@@ -1248,7 +1292,7 @@ int main(int argc, char **argv) {
             }
         }
         if (!error && options.review) error = review.confirm(types, handlers, documents, false);
-        if (!error && options.review && options.grep) error = resolve_encodings(documents, handlers, options, review);
+        if (!error && options.review && options.grep && !options.folder) error = resolve_encodings(documents, handlers, options, review);
         close(tty);
         review.tty = -1;
         if (!error && options.clipboard && !options.clipboard->confirm()) error = Conflict;
@@ -1322,6 +1366,15 @@ int main(int argc, char **argv) {
         batch->documents.push_back(std::move(doc));
     }
     if (mode == Mode::Reset) return publish(batches, mode, choices, versions);
+    if (options.preview) {
+        if (int error = validate_selection(batches, mode)) return error;
+        for (const auto &batch : batches) {
+            if (printf("folder\t%s\n", printable(batch.documents.front().parent).c_str()) < 0) return DocumentError;
+            for (const auto &file : batch.selection(0, batch.documents.size()))
+                if (printf("select\t%s\n", printable(file.path).c_str()) < 0) return DocumentError;
+        }
+        return fflush(stdout) ? int(DocumentError) : review.failure;
+    }
     const auto terminal = DesktopConfig::load().terminal;
     if (options.state && options.review && options.positioned_list) {
         // Compact only after review, so skipped records cannot be resumed.

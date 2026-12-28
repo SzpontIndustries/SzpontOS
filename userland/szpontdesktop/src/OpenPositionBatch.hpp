@@ -18,6 +18,8 @@ class OpenPositionBatch {
     bool encoded{};
 
 public:
+    static constexpr size_t max_records = 4096, max_bytes = 512 * 1024;
+
     bool add(const std::string &path, const file_version_t &version, size_t line, size_t column,
              std::string_view encoding = {}, std::string *stream = nullptr) {
         if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX || path.find('\0') != path.npos ||
@@ -32,7 +34,7 @@ public:
         const size_t size = path.size() + row.size() + col.size() + 3 +
             (encoded ? encoding.size() + 66 + (records ? 0 : DocumentLaunch::position_header.size()) : 0);
         auto key = std::make_tuple(version.filesystem, version.inode, version.generation);
-        if (records == 4096 || size > 512 * 1024 - bytes || (tabs.size() == 512 && !tabs.count(key))) {
+        if (records == max_records || size > max_bytes - bytes || (tabs.size() == 512 && !tabs.count(key))) {
             errno = E2BIG;
             return false;
         }
