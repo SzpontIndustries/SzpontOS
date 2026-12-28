@@ -7,6 +7,7 @@
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include <SzpontUI/Core/String.hpp>
 #include "szpontedit_document.hpp"
+#include "szpontedit_locale.hpp"
 #include "szpontedit_buffer_history.hpp"
 #include "szpontedit_save_batch.hpp"
 #include "szpontedit_file_list.hpp"
@@ -466,12 +467,12 @@ public:
         bool pair = job_->op == Operation::CompareDocument;
         for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!pair);
         copy->set_visible(!pair || job_->version_preview);
-        copy->set_text(job_->version_preview ? "Open copy" : "Save copy");
+        copy->set_text(std::string(tr(job_->version_preview ? "Open copy" : "Save copy")));
         for (auto &button : {mark_, apply, group}) button->set_visible(pair && !job_->version_preview);
         arrange(bounds());
         index_ = first_ = offset_ = 0;
         reload->set_enabled(true);
-        overwrite->set_text(job_->offer_split ? "Split link…" : "Overwrite");
+        overwrite->set_text(std::string(tr(job_->offer_split ? "Split link…" : "Overwrite")));
         overwrite->set_enabled(job_->offer_split || (job_->overwrite_blocked.empty() &&
             (pair || !job_->base->recovered || job_->base->same_identity(job_->document))));
         previous_->set_enabled(job_->fragments.size() > 1);
@@ -597,7 +598,7 @@ private:
             mark_->set_enabled(!items.empty());
             apply->set_enabled(!items.empty());
             bool marked = !items.empty() && items[index_].selected;
-            mark_->set_text(marked ? "Unmark" : "Mark");
+            mark_->set_text(std::string(tr(marked ? "Unmark" : "Mark")));
             mark_->set_accent(marked);
             group->set_text("Apply marked (" + std::to_string(count) + ")");
             group->set_enabled(count > 0);
@@ -672,7 +673,7 @@ public:
         observed_at = job.requested_at;
         version = job.recent_version;
         history->set_enabled(readable);
-        history->set_text(!readable ? "History unavailable" : enabled ? "Disable history…" : "Enable history");
+        history->set_text(std::string(tr(!readable ? "History unavailable" : enabled ? "Disable history…" : "Enable history")));
         closed_mode = job.closed_mode;
         closed_tabs.clear();
         ids.clear();
@@ -711,14 +712,14 @@ public:
         history->set_visible(!versions && !report && !choosing);
         switch_list->set_visible(history->is_visible());
         repair->set_visible(history->is_visible() || (report && !collection));
-        switch_list->set_text(closed_mode ? "Recent documents" : "Closed tabs");
+        switch_list->set_text(std::string(tr(closed_mode ? "Recent documents" : "Closed tabs")));
         locate->set_visible(history->is_visible());
         for (auto &button : {open, forget, clear}) button->set_enabled(true);
         bool available = !versions || !rows.empty();
         open->set_visible(!report && available);
-        open->set_text(versions ? "Preview" : choosing ? "Compare" : "Open");
-        forget->set_text(versions ? "Open copy" : "Remove (Del)");
-        restore->set_text(versions ? "Restore to buffer…" : "Restore session");
+        open->set_text(std::string(tr(versions ? "Preview" : choosing ? "Compare" : "Open")));
+        forget->set_text(std::string(tr(versions ? "Open copy" : "Remove (Del)")));
+        restore->set_text(std::string(tr(versions ? "Restore to buffer…" : "Restore session")));
         clear->set_text(versions ? (versions->damaged_archive ? "Reset archive" : "Clear versions") : "Clear all");
         bool account = versions && versions->op == Operation::ListArchive;
         forget->set_visible(!report && !choosing && available);
@@ -823,7 +824,7 @@ public:
 
     void preview(CleanupPreview result) {
         plan = std::move(result);
-        scope_->set_text(options.selection ? "Scope: selection" : "Scope: document");
+        scope_->set_text(std::string(tr(options.selection ? "Scope: selection" : "Scope: document")));
         auto toggle = [](Button &button, const char *label, bool enabled) {
             button.set_text(std::string(enabled ? "[x] " : "[ ] ") + label);
             button.set_accent(enabled);
@@ -902,7 +903,7 @@ class Editor;
 
 class EditorWindow final : public SzpontUI::Window {
 public:
-    EditorWindow() : Window({ui_px(707), ui_px(492)}, "Text Editor") {}
+    EditorWindow() : Window({ui_px(707), ui_px(492)}, std::string(tr("Text Editor"))) {}
     Editor *editor{nullptr};
     std::function<void()> review_disk;
     void focus_ready();
@@ -3406,6 +3407,9 @@ private:
     }
 
     void status(std::string text, bool error = false) {
+        // FileJob errors are produced by the document worker; translate at
+        // the UI boundary so the worker remains independent of session state.
+        text = std::string(tr(text));
         status_ = std::move(text);
         error_ = error;
         update(status_rect_);

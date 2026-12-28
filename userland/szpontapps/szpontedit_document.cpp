@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include "szpontedit_document.hpp"
+#include "szpontedit_locale.hpp"
 #include "szpontedit_batch_journal.hpp"
 #include "LegacyText.hpp"
 #include "XdgApp.hpp"
@@ -387,6 +388,7 @@ bool report_conflict(Conflict conflict, Phase phase, std::string &error) {
     case Conflict::None:
         return false;
     }
+    error = std::string(tr(error));
     std::printf("[SzpontEdit] Save rejected: %s\n", reason);
     return true;
 }
@@ -423,6 +425,7 @@ bool report_save_error(int cause, const char *operation, std::string &error) {
     default:
         error += ". The original was kept. Save again or use Save as.";
     }
+    error = std::string(tr(error));
     return false;
 }
 
@@ -439,6 +442,7 @@ static bool live_submission(const Publication &attempt) {
 StoreResult reconcile(const Directory &dir, const Publication &attempt, std::string &error, bool *changed = nullptr) {
     const auto &target = attempt.target;
     error = "Save outcome unknown. Save again to inspect, or save a copy.";
+    error = std::string(tr(error));
     file_version_t start{}, end{}, leaf{};
     if (!live_submission(attempt) || !dir.valid() ||
         !same_generation(dir.id, target.parent) || fversion(dir.fd, &start))
