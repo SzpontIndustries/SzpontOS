@@ -243,13 +243,17 @@ static std::string probe_document(const std::string &path, bool text_name, int &
     if (!error && n != std::min(size, sizeof(buf))) error = EIO;
     if (close(fd) && !error) error = errno;
     if (error) return {};
+    std::string_view sample(reinterpret_cast<const char *>(buf), n);
+    // Only the report importer validates records and COMPLETE before opening hits.
+    if (manifest && std::string_view(manifest) == XdgRegistry::grep_report_mime)
+        return sample.substr(0, XdgRegistry::grep_report_header.size()) == XdgRegistry::grep_report_header
+                   ? manifest : std::string{};
     // The first path fits in the probe. Leave record and coordinate validation
     // to the importer; never dispatch a broken list as a plain text document.
     if (manifest) return n && buf[0] && memchr(buf, 0, n) ? manifest : std::string{};
     if (png_header(buf, n)) return "image/png";
     if (jpeg_header(buf, n, size)) return "image/jpeg";
     if (bmp_header(buf, n, size)) return "image/bmp";
-    std::string_view sample(reinterpret_cast<const char *>(buf), n);
     if (CalcWork::has_header(sample)) return XdgRegistry::calc_work_mime;
     if (sample.substr(0, XdgRegistry::settings_header.size()) == XdgRegistry::settings_header)
         return XdgRegistry::settings_mime;
@@ -453,7 +457,7 @@ std::string_view XdgRegistry::document_parent(std::string_view mime) {
 const std::vector<std::string> &XdgRegistry::document_types() {
     static const auto types = [] {
         std::vector<std::string> result{"text/plain", "image/png", "image/jpeg", "image/bmp", "inode/directory",
-                                        settings_mime, calc_work_mime, files_mime, positions_mime};
+                                        settings_mime, calc_work_mime, files_mime, positions_mime, grep_report_mime};
         const auto &db = mime_db();
         std::set<std::string> seen(result.begin(), result.end());
         for (const auto &format : text_formats) {
@@ -497,10 +501,12 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     auto kind = DocumentLaunch::manifest(name);
     const char *manifest = kind == DocumentLaunch::Manifest::Files ? files_mime :
                            kind == DocumentLaunch::Manifest::Positions ? positions_mime : nullptr;
-    if (manifest && probe_path.empty()) return manifest;
+    if (ext == ".szgrep" || ext == ".szgrep1") manifest = grep_report_mime;
+    if (manifest) return probe_path.empty() ? manifest : probe_document(probe_path, false, error, manifest);
     const auto &db = mime_db();
     auto named = db.match(name.substr(name.rfind('/') + 1));
-    if (named == calc_mime || named == calc_work_mime || named == "application/x-desktop" || named == "application/x-executable" ||
+    if (named == grep_report_mime || named == calc_mime || named == calc_work_mime ||
+        named == "application/x-desktop" || named == "application/x-executable" ||
         named == "application/x-sharedlib" || named.compare(0, 6, "inode/") == 0) named.clear();
     if (named.empty()) named = db.canonical(named_text_type(name, ext));
     if (probe_path.empty()) {
@@ -513,8 +519,7 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     }
     auto family = db.lineage(named);
     bool text = family.back() == "text/plain";
-    auto detected = probe_document(probe_path, text, error, manifest);
-    if (manifest) return detected;
+    auto detected = probe_document(probe_path, text, error, nullptr);
     if (detected.empty() || detected == "inode/directory" || detected == settings_mime || detected == calc_mime ||
         detected == calc_work_mime || detected == "image/png" || detected == "image/jpeg" || detected == "image/bmp") return detected;
     if (detected == "application/octet-stream" || detected == "text/plain") {

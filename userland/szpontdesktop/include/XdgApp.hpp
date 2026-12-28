@@ -195,6 +195,8 @@ public:
                                   bool preview, Audit &issues);
     static constexpr const char *settings_mime = "application/x-szpont-settings";
     static constexpr std::string_view settings_header = "SzpontSettings/1\n";
+    static constexpr const char *grep_report_mime = "application/x-szpont-grep-report";
+    static constexpr std::string_view grep_report_header{"SZGREP1", 8}; // Include the field delimiter.
     static constexpr const char *calc_mime = "application/x-szpontcalc";
     static constexpr const char *calc_work_mime = "application/x-szpontcalc-work";
     static constexpr std::string_view calc_header = "SzpontCalc 1";

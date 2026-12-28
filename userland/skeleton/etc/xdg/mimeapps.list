@@ -1,6 +1,7 @@
 [Default Applications]
 application/x-szpont-files0=szponter.desktop;
 application/x-szpont-positions0=szponter.desktop;
+application/x-szpont-grep-report=szpontedit-matches.desktop;
 text/plain=szpontedit.desktop;
 text/tab-separated-values=szpontedit.desktop;
 application/x-szpontcalc=szpontcalc.desktop;

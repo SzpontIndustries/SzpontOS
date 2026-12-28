@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=SzpontEdit Search Results
+Name[pl]=Wyniki wyszukiwania SzpontEdit
+Comment=Review search matches and context from a SZGREP1 report
+Comment[pl]=Przeglądaj trafienia i kontekst z raportu SZGREP1
+Exec=/usr/bin/szpontedit --match-report-from=%f
+MimeType=application/x-szpont-grep-report;
+Icon=text-editor
+Categories=Utility;TextEditor;
+StartupWMClass=szpontedit
+NoDisplay=true
+Terminal=false
