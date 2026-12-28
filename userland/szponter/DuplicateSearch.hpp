@@ -79,23 +79,71 @@ struct Handle {
     }
 };
 
-enum class Match { Equal, Different, Unavailable };
+// Forward-only cursor, also used for the disjoint head and tail samples.
+// lseek changes the file position; payload reads always use pread.
+struct Range {
+    size_t end{};
+    bool hole{};
 
-inline Match compare(Progress &p, const Source &a, const Source &b) {
+    bool locate(Progress &p, int fd, size_t at, size_t size) {
+        if (p.stop) return false;
+        if (at < end) return true;
+        auto seek = [&](int mode) {
+            off_t next;
+            do { next = lseek(fd, at, mode); } while (next < 0 && errno == EINTR && !p.stop);
+            return next;
+        };
+        auto next = seek(SEEK_DATA);
+        if (next < 0 && errno == ENXIO) {
+            hole = true;
+            end = size;
+            return true;
+        }
+        hole = next >= 0 && size_t(next) > at;
+        if (next >= 0 && size_t(next) == at) next = seek(SEEK_HOLE);
+        if (next < 0) {
+            if (errno != EINVAL && errno != ENOTSUP && errno != ENOSYS && errno != ESPIPE) return false;
+            end = size; // No range support: read the rest of this file sequentially.
+            return true;
+        }
+        end = size_t(next);
+        return end > at && (hole ? end < size : end <= size);
+    }
+};
+
+enum class Match { Equal, Different, Unavailable, LeftUnavailable };
+
+inline Match compare_pair(Progress &p, const Source &a, const Source &b) {
     Handle left, right;
     size_t x, y;
-    if (identity(a.version) == identity(b.version) || !left.document(a, x) || !right.document(b, y))
-        return Match::Unavailable;
+    if (p.stop || identity(a.version) == identity(b.version)) return Match::Unavailable;
+    if (!left.document(a, x)) return Match::LeftUnavailable;
+    if (!right.document(b, y)) return Match::Unavailable;
     if (x != y) return Match::Different;
+    Range l, r;
     char first[32768], second[32768];
+    static constexpr char zeros[sizeof(first)]{};
     for (size_t offset = 0; offset < x;) {
-        auto length = std::min(sizeof(first), x - offset);
-        if (!left.read_at(p, first, length, offset) || !right.read_at(p, second, length, offset))
-            return Match::Unavailable;
-        if (memcmp(first, second, length)) return Match::Different;
+        if (!l.locate(p, left.fd, offset, x)) return Match::LeftUnavailable;
+        if (!r.locate(p, right.fd, offset, x)) return Match::Unavailable;
+        auto end = std::min(l.end, r.end);
+        if (l.hole && r.hole) {
+            offset = end;
+            continue;
+        }
+        auto length = std::min(sizeof(first), end - offset);
+        if (!l.hole && !left.read_at(p, first, length, offset)) return Match::LeftUnavailable;
+        if (!r.hole && !right.read_at(p, second, length, offset)) return Match::Unavailable;
+        if (memcmp(l.hole ? zeros : first, r.hole ? zeros : second, length)) return Match::Different;
         offset += length;
     }
-    return !p.stop && left.stable(a) && right.stable(b) ? Match::Equal : Match::Unavailable;
+    if (!left.stable(a)) return Match::LeftUnavailable;
+    return !p.stop && right.stable(b) ? Match::Equal : Match::Unavailable;
+}
+
+inline Match compare(Progress &p, const Source &a, const Source &b) {
+    auto match = compare_pair(p, a, b);
+    return match == Match::LeftUnavailable ? Match::Unavailable : match;
 }
 
 // Only a rejection filter. Even a matching fingerprint must pass compare().
@@ -105,19 +153,31 @@ inline bool fingerprint(Progress &p, const DuplicateFile &file, unsigned long &h
     if (!input.document(file.file, size) || size != file.size) return false;
     char buffer[32768];
     hash = 14695981039346656037UL;
-    auto part = [&](size_t start, size_t length) {
-        if (!input.read_at(p, buffer, length, start)) return false;
-        for (size_t i = 0; i < length; ++i) hash = (hash ^ (unsigned char)buffer[i]) * 1099511628211UL;
+    constexpr unsigned long prime = 1099511628211UL;
+    Range range;
+    auto part = [&](size_t at, size_t limit) {
+        while (at < limit) {
+            if (!range.locate(p, input.fd, at, size)) return false;
+            auto end = std::min(range.end, limit);
+            if (range.hole) {
+                // FNV-1a on n zero bytes multiplies by prime^n modulo 2^64.
+                auto factor = prime;
+                for (size_t n = end - at; n; n >>= 1) {
+                    if (n & 1) hash *= factor;
+                    factor *= factor;
+                }
+                at = end;
+                continue;
+            }
+            auto length = std::min(sizeof(buffer), end - at);
+            if (!input.read_at(p, buffer, length, at)) return false;
+            for (size_t i = 0; i < length; ++i) hash = (hash ^ (unsigned char)buffer[i]) * prime;
+            at += length;
+        }
         return true;
     };
-    if (!full && size > 8192)
-        return part(0, 4096) && part(size - 4096, 4096) && input.stable(file.file);
-    for (size_t at = 0; at < size;) {
-        auto n = std::min(sizeof(buffer), size - at);
-        if (!part(at, n)) return false;
-        at += n;
-    }
-    return input.stable(file.file);
+    bool ok = !full && size > 8192 ? part(0, 4096) && part(size - 4096, size) : part(0, size);
+    return ok && !p.stop && input.stable(file.file);
 }
 
 class Scan {
@@ -137,13 +197,27 @@ class Scan {
             unsigned long hash = 0;
             if (full && !fingerprint(progress, file, hash, true)) { incomplete = true; continue; }
             auto &groups = buckets[hash];
-            auto it = std::find_if(groups.begin(), groups.end(), [&](const auto &group) {
-                if (progress.stop) return true;
-                auto match = compare(progress, group.front().file, file.file);
-                if (match == Match::Unavailable) incomplete = true;
-                return match == Match::Equal;
-            });
+            auto it = groups.begin();
+            bool skip = false;
+            while (it != groups.end()) {
+                auto match = compare_pair(progress, it->front().file, file.file);
+                if (progress.stop) return;
+                if (match == Match::Equal) break;
+                if (match == Match::Different) { ++it; continue; }
+                incomplete = true;
+                if (match == Match::Unavailable) { skip = true; break; }
+                // The representative failed. Retry with a previously verified
+                // peer, counting only groups with at least two surviving names.
+                if (it->size() == 1) {
+                    it = groups.erase(it);
+                } else {
+                    count -= it->size() == 2 ? 2 : 1;
+                    it->front() = std::move(it->back());
+                    it->pop_back();
+                }
+            }
             if (progress.stop) return;
+            if (skip) continue;
             if (it == groups.end()) {
                 groups.emplace_back().push_back(std::move(file));
                 continue;
