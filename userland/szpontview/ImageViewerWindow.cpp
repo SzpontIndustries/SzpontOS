@@ -1969,7 +1969,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     file_version_t link_parent{};
     std::vector<std::pair<size_t, Match>> links;
     std::shared_ptr<CheckBox> replace_files = std::make_shared<CheckBox>(tr("Replace existing files (ask first)"));
-    enum class Operation { Load, Forget, Plan, Begin, ExportRow, Open, Reveal, List, Copy, QueueUndo, UndoRow,
+    enum class Operation { Load, Forget, Plan, Begin, ExportRow, Open, Reveal, ReviewList, List, Copy, QueueUndo, UndoRow,
                            PlanRecovery, RecoverRow, FindLinks, ApplyLinks } operation = Operation::Load;
     // A separate, transient result list. Only the original rows may be checkpointed.
     std::vector<size_t> recovery_indices;
@@ -1987,6 +1987,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
     ImageViewerWindow &owner;
     std::shared_ptr<FilePicker> picker;
     std::shared_ptr<ListExport> results;
+    std::shared_ptr<DialogPanel> list_mode = std::make_shared<DialogPanel>();
+    std::shared_ptr<TransferWindow> manifest;
+    bool manifest_busy{};
+    void review_manifest(const std::shared_ptr<ListExport> &review);
+    void finish_manifest(int error, const std::shared_ptr<ListExport> &job);
     std::unique_ptr<FileCopy> clipboard;
     std::set<int> selected_rows;
     bool recorded{}, blocked{}, confirm_forget{};
@@ -2229,8 +2234,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
             begin(false);
         });
         cancel->on_click.connect([this] { close(); });
+        add_child(list_mode);
         set_close_guard([this] {
             if (picker && picker->is_visible()) return false;
+            if (list_mode->is_visible()) { list_mode->dismiss(); return false; }
+            if (!active && manifest_busy) return false;
             if (!active) return true;
             interrupt();
             message->set_text(tr("Cancelling…"));
@@ -2382,6 +2390,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
             bool saved = idle && std::any_of(recovered.begin(), recovered.end(), [](const Row &r) { return r.confirmed(); });
             open_results->set_enabled(saved);
             reveal->set_enabled(saved);
+            save_paths->set_enabled(saved);
+        }
+        if (manifest_busy) {
+            for (auto button : {history, fresh, undo_marked, undo_all, resume_undo, recover, forget, replace,
+                                save_paths, copy_results, compare, browse, relink, open_results, reveal, retry, recheck,
+                                back, action}) button->set_enabled(false);
+            copies->set_enabled(false);
+            replace_files->set_enabled(false);
+            list->set_enabled(false);
         }
         update();
     }
@@ -2567,25 +2584,63 @@ struct ImageViewerWindow::BatchWindow final : Window {
         results = std::make_shared<ListExport>();
         if (op == Operation::Copy) clipboard = std::make_unique<FileCopy>();
         if (op != Operation::List) return run_results();
-        picker = std::make_shared<FilePicker>(tr("Export confirmed image paths"), true, "exports.files0", this,
-                                               std::vector<FilePicker::Filter>{{tr("NUL paths"), {".files0"}}});
-        picker->set_save_extension(".files0");
-        picker->on_save().connect([this](const FilePicker::SaveTarget &target) {
-            if (target.version) return message->set_text(tr("Choose an unused name for the result list."));
-            results->target = target;
-            run_results();
-        });
-        picker->on_close.connect([this] { controls(); });
-        for (auto button : {open_results, copy_results, reveal, save_paths, retry, action, back, replace, forget,
-                            history, fresh, undo_marked, undo_all, resume_undo, recover}) button->set_enabled(false);
-        list->set_enabled(false);
-        picker->show();
+        operation = Operation::ReviewList;
+        list_mode->arrange({0, 0, width(), height()});
+        list_mode->present(tr("NUL path list"), tr("Portable lists use paths relative to a folder you choose.\nAbsolute lists use the original paths."),
+            tr("Choose base…"), [this] {
+                auto initial = parent_path(result_rows()[*selected_rows.begin()].path);
+                picker = std::make_shared<FilePicker>(tr("Choose collection base folder"), false, initial, this);
+                picker->choose_directory().connect([this](const std::string &path, file_version_t token) {
+                    results->base = std::make_shared<PortableCollection>();
+                    if (!results->base->pin(path, &token)) return message->set_text(tr(PortableCollection::changed));
+                    run_results();
+                });
+                picker->on_close.connect([this] { manifest_busy = false; controls(); });
+                picker->show();
+                manifest_busy = true;
+                controls();
+            }, tr("Absolute paths"), [this] { run_results(); });
     } catch (const std::bad_alloc &) { controls(); message->set_text(tr("Not enough memory for selection")); }
 
     void run_results() {
         auto job = std::make_shared<Export>();
         job->batch_step = [this](Worker &engine, Export &task) {
             results->ticket = task.generation;
+            if (operation == Operation::ReviewList || operation == Operation::List) {
+                if (!journal.current()) return EAGAIN;
+                // Verify copies: a failed handoff must not rewrite the batch or recovery plan.
+                size_t pos = 0;
+                for (int index : selected_rows) {
+                    if (task.cancelled) return ECANCELED;
+                    size_t i = pos++;
+                    if (operation == Operation::List && !results->include[i]) continue;
+                    auto row = result_rows()[index];
+                    Snapshot pin;
+                    bool valid = row.confirmed() && verify(row, task, &pin) && S_ISREG(pin.info.st_mode);
+                    if (task.cancelled) return ECANCELED;
+                    if (operation == Operation::List) {
+                        if (!valid || !results->files[i].pinned.matches(pin)) return EAGAIN;
+                    } else {
+                        results->files.push_back({{row.path, row.staged, binding(row)}, pin});
+                        results->include.push_back(valid);
+                    }
+                }
+                if (task.cancelled) return ECANCELED;
+                if (operation == Operation::ReviewList) {
+                    if (int error = results->inspect(engine.generation)) return error;
+                    for (size_t i = 0; i < results->states.size(); ++i)
+                        if (!results->include[i] && results->states[i] == Entry::Valid) results->states[i] = Entry::Changed;
+                    return journal.current() ? 0 : EAGAIN;
+                }
+                // Protect all reserved output and original names in the writer's final epoch check.
+                for (const auto *group : {&rows, &recovered, &prior_rows})
+                    for (const auto &row : *group) if (!row.path.empty())
+                        results->files.push_back({{row.path, row.staged, binding(row)}, {}});
+                results->files.insert(results->files.end(), sources->begin(), sources->end());
+                results->include.resize(results->files.size(), false);
+                if (!journal.current()) return EAGAIN;
+                return results->save(engine.generation);
+            }
             for (int index : selected_rows) {
                 auto &row = result_rows()[index];
                 Snapshot pin;
@@ -2597,16 +2652,6 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     if (!absolute(output.path)) return EINVAL;
                     if (int error = clipboard->add(output)) return error;
                 }
-            }
-            if (operation == Operation::List) {
-                results->include.assign(results->files.size(), true);
-                // Protect unselected outputs and original names too, including
-                // missing members, in the list writer's final epoch check.
-                for (const auto &row : rows) if (!row.path.empty())
-                    results->files.push_back({{row.path, row.staged, binding(row)}, {}});
-                results->files.insert(results->files.end(), sources->begin(), sources->end());
-                results->include.resize(results->files.size(), false);
-                return results->save(engine.generation);
             }
             auto cancelled = [&] { return task.cancelled || engine.generation != task.generation; };
             Handoff::Input input;
@@ -2638,10 +2683,10 @@ struct ImageViewerWindow::BatchWindow final : Window {
         auto verified = std::move(results);
         auto copy = std::move(clipboard);
         controls();
+        if (operation == Operation::ReviewList || operation == Operation::List) return finish_manifest(error, verified);
         if (error) {
             if (recovered.empty()) report(false); else recovery_report();
             if (copy && !copy->problem.empty()) return message->set_text(copy->problem);
-            if (verified->phase == ListExport::Published) return message->set_text(tr("List published; directory sync failed"));
             if (operation == Operation::Reveal && error != EAGAIN) return message->set_text(Handoff::diagnosis(error));
             return message->set_text(error == EAGAIN ? tr("File or destination changed. Verify batch and select again.") :
                 error == E2BIG ? tr("Selection too large; select fewer files.") : viewer_error(error));
@@ -2662,7 +2707,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 return message->set_text(tr("Cannot open the result collection"));
         }
         message->set_text(std::to_string(selected_rows.size()) + (operation == Operation::Open ? tr(" images opened in a new collection") :
-            operation == Operation::Reveal ? tr(" images sent to Szponter") : tr(" image paths exported to ") + verified->target.path));
+            tr(" images sent to Szponter")));
     } catch (const std::bad_alloc &) { message->set_text(tr("Not enough memory for the result collection")); }
     static std::string image_extension(const std::string &path) {
         auto dot = path.rfind('.');
@@ -3828,7 +3873,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         }
         if (operation == Operation::PlanRecovery || operation == Operation::RecoverRow) return finish_recovery(*job);
         if (operation == Operation::Copy) return finish_results(job->cancelled ? ECANCELED : job->error);
-        if (operation == Operation::Open || operation == Operation::Reveal || operation == Operation::List)
+        if (operation == Operation::Open || operation == Operation::Reveal || operation == Operation::List || operation == Operation::ReviewList)
             return finish_results(job->error);
         if (journal_error || ((operation == Operation::Load || operation == Operation::Forget || operation == Operation::Begin) && job->error)) {
             bool retry_plan = operation == Operation::Begin && job->checkpoint_unchanged &&
@@ -4247,7 +4292,125 @@ struct ImageViewerWindow::TransferWindow : Window {
     void on_key_down(KeyEvent &event) override {
         if (event.keysym() == XK_Escape) close();
     }
+    void show_paths(const ListExport &job, int selected) {
+        std::vector<ListEntry> items;
+        for (size_t i = 0; i < job.files.size(); ++i) {
+            const char *tag = job.states[i] == Entry::Missing ? tr("[Missing] ") :
+                              job.states[i] == Entry::Changed ? tr("[Changed] ") : tr("[Valid] ");
+            auto name = job.files[i].path;
+            if (job.base) {
+                auto relative = job.base->relative(name);
+                if (relative.empty()) tag = tr("[Outside base] ");
+                else name = std::move(relative);
+            }
+            items.push_back({tag + name, {}, {}});
+        }
+        list->set_entries(std::move(items));
+        list->set_selected(selected);
+        hint->set_text(tr("Ctrl/Shift to select. Disk paths only; edits are not saved."));
+        action->set_enabled(true);
+        secondary->set_enabled(true);
+    }
+    struct Selection {
+        size_t bytes{};
+        std::string counts;
+        bool skip{};
+    };
+    Selection select_paths(ListExport &job, bool all) {
+        size_t valid = 0, missing = 0, changed = 0, bytes = 0;
+        job.include.assign(job.files.size(), false);
+        for (size_t i = 0; i < job.files.size(); ++i) {
+            if (!all && !list->selected_indices().count(i)) continue;
+            if (job.states[i] == Entry::Missing) ++missing;
+            else if (job.states[i] == Entry::Changed) ++changed;
+            else {
+                job.include[i] = true;
+                ++valid;
+                bytes += (job.base ? job.base->relative(job.files[i].path).size() : job.files[i].path.size()) + 1;
+            }
+        }
+        auto counts = std::to_string(valid) + tr(" valid · ") + std::to_string(missing) + tr(" missing · ") +
+                      std::to_string(changed) + tr(" changed");
+        if (!valid) hint->set_text(counts + tr(" — select valid images."));
+        else if (valid > CollectionInput::max_records || bytes > CollectionInput::max_bytes)
+            hint->set_text(tr("Select fewer images (4096 paths / 512 KiB including NULs)."));
+        else return {bytes, counts, missing || changed};
+        return {};
+    }
 };
+
+void ImageViewerWindow::BatchWindow::review_manifest(const std::shared_ptr<ListExport> &review) {
+    manifest = std::make_shared<TransferWindow>(tr("Export confirmed image paths"), tr("Export selected…"),
+                                                std::vector<ListEntry>{}, -1, true);
+    manifest->show_paths(*review, -1);
+    auto valid = std::count(review->states.begin(), review->states.end(), Entry::Valid);
+    manifest->hint->set_text(std::to_string(valid) + tr(" valid · ") +
+        (review->base ? review->base->root() : tr("Absolute paths")));
+    manifest->secondary->set_text(tr("Export all in order…"));
+    auto select = [this, review](bool all) {
+        if (active || (picker && picker->is_visible())) return;
+        auto selection = manifest->select_paths(*review, all);
+        if (!selection.bytes) return;
+        manifest->hint->set_text(selection.counts + " · " + std::to_string(selection.bytes) + " B");
+        picker = std::make_shared<FilePicker>(tr("Export confirmed image paths"), true, "exports.files0", manifest.get(),
+                                              std::vector<FilePicker::Filter>{{tr("NUL paths"), {".files0"}}});
+        picker->set_save_extension(".files0");
+        picker->set_save_requirements({selection.bytes});
+        picker->on_save().connect([this, review](const FilePicker::SaveTarget &target) {
+            if (target.version) return manifest->hint->set_text(tr("Choose an unused name for the result list."));
+            // Each retry gets its own publication phase, leaving the review and its marks intact.
+            results = std::make_shared<ListExport>();
+            results->base = review->base;
+            results->files = review->files;
+            results->include = review->include;
+            results->target = target;
+            operation = Operation::List;
+            run_results();
+            manifest->list->set_enabled(false);
+            manifest->action->set_enabled(false);
+            manifest->secondary->set_enabled(false);
+            manifest->hint->set_text(tr("Checking selected file versions and checksums…"));
+        });
+        picker->on_close.connect([this] {
+            if (!active) manifest->list->set_enabled(true);
+        });
+        manifest->list->set_enabled(false);
+        picker->show();
+    };
+    manifest->action->on_click.connect([select] { select(false); });
+    manifest->secondary->on_click.connect([select] { select(true); });
+    manifest->set_close_guard([this] {
+        if (active) interrupt();
+        return !active && !(picker && picker->is_visible());
+    });
+    manifest->on_close.connect([this] { manifest_busy = false; controls(); });
+    manifest->show();
+    manifest_busy = true;
+    controls();
+}
+
+void ImageViewerWindow::BatchWindow::finish_manifest(int error, const std::shared_ptr<ListExport> &job) {
+    if (!error && operation == Operation::ReviewList) {
+        review_manifest(job);
+        return message->set_text(tr("Export confirmed image paths"));
+    }
+    if (job->phase == ListExport::Published) {
+        manifest->close();
+        if (error) return message->set_text(tr("List published; directory sync failed"));
+        return message->set_text(std::to_string(std::count(job->include.begin(), job->include.end(), true)) +
+                                 tr(" image paths exported to ") + job->target.path);
+    }
+    auto reason = job->base && !job->base->current() ? tr(PortableCollection::changed) :
+                  error == EAGAIN ? tr("Source or target changed; review again") :
+                  error == ECANCELED ? tr("List export cancelled") : viewer_error(error);
+    message->set_text(reason);
+    if (operation == Operation::List) {
+        manifest->list->set_enabled(true);
+        manifest->action->set_enabled(true);
+        manifest->secondary->set_enabled(true);
+        manifest->hint->set_text(reason);
+    }
+}
 
 void ImageViewerWindow::choose_list_mode(const std::string &initial, std::function<void(Base)> proceed) {
     auto ticket = worker_ticket();
@@ -4448,26 +4611,12 @@ void ImageViewerWindow::choose_list_export(Base base) try {
     auto select = [this, job, ui = options.get()](bool all) {
         if (!session_current(job->ticket) || loading_ || exporting_ || confirm_->is_visible() ||
             (picker_ && picker_->is_visible())) return ui->hint->set_text(tr("View changed or busy. Reopen export."));
-        size_t valid = 0, missing = 0, changed = 0, bytes = 0;
-        job->include.assign(job->files.size(), false);
-        for (size_t i = 0; i < job->files.size(); ++i) {
-            if (!all && !ui->list->selected_indices().count(i)) continue;
-            if (job->states[i] == Entry::Missing) ++missing;
-            else if (job->states[i] == Entry::Changed) ++changed;
-            else {
-                job->include[i] = true;
-                ++valid;
-                bytes += (job->base ? job->base->relative(job->files[i].path).size() : job->files[i].path.size()) + 1;
-            }
-        }
-        auto counts = std::to_string(valid) + tr(" valid · ") + std::to_string(missing) + tr(" missing · ") +
-                      std::to_string(changed) + tr(" changed");
-        if (!valid) return ui->hint->set_text(counts + tr(" — select valid images."));
-        if (valid > CollectionInput::max_records || bytes > CollectionInput::max_bytes)
-            return ui->hint->set_text(tr("Select fewer images (4096 paths / 512 KiB including NULs)."));
+        auto selection = ui->select_paths(*job, all);
+        if (!selection.bytes) return;
         picker_ = std::make_shared<FilePicker>(tr("Export NUL path list"), true, "images.files0", this,
                                                std::vector<FilePicker::Filter>{{tr("NUL paths"), {".files0"}}});
-        picker_->on_save().connect([this, job, counts, skip = missing || changed](const auto &target) {
+        picker_->set_save_requirements({selection.bytes});
+        picker_->on_save().connect([this, job, counts = selection.counts, skip = selection.skip](const auto &target) {
             if (!session_current(job->ticket)) return (void)fail(target.path, tr("View changed; export cancelled"));
             job->target = target;
             confirm_->present(target.version ? tr("Replace existing list?") : tr("Export disk paths?"),
@@ -4487,23 +4636,7 @@ void ImageViewerWindow::choose_list_export(Base base) try {
             options->reviewing = false;
             if (!options->is_visible()) return;
             if (error) return options->hint->set_text(error == EAGAIN ? tr(PortableCollection::changed) : viewer_error(error));
-            std::vector<ListEntry> items;
-            for (size_t i = 0; i < job->files.size(); ++i) {
-                const char *tag = job->states[i] == Entry::Missing ? tr("[Missing] ") :
-                                  job->states[i] == Entry::Changed ? tr("[Changed] ") : tr("[Valid] ");
-                auto name = job->files[i].path;
-                if (job->base) {
-                    auto relative = job->base->relative(name);
-                    if (relative.empty()) tag = tr("[Outside base] ");
-                    else name = std::move(relative);
-                }
-                items.push_back({tag + name, {}, {}});
-            }
-            options->list->set_entries(std::move(items));
-            options->list->set_selected(active);
-            options->hint->set_text(tr("Ctrl/Shift to select. Disk paths only; edits are not saved."));
-            options->action->set_enabled(true);
-            options->secondary->set_enabled(true);
+            options->show_paths(*job, active);
         });
     transfer_window_ = options;
     options->show();
