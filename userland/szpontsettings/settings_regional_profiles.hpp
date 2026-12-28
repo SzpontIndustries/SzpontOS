@@ -21,8 +21,8 @@ inline void copy(session_settings_t &to, const session_settings_t &from, unsigne
 
 struct Undo {
     Values before, after;
-    file_version_t parent;
-    unsigned rows;
+    file_version_t parent{}, version{};
+    unsigned rows{};
 
     unsigned available(const Values &disk, const Values &base, const Values &draft, const Values &live) const {
         unsigned safe = rows;
@@ -39,6 +39,7 @@ struct Selection {
     file_version_t parent{}, version{}, collection{};
     std::string name;
     SzpontSession::FileSnapshot source;
+    file_version_t history{};
 
     bool verify(SettingsPresets::Store &store) const {
         if (undo) return true;

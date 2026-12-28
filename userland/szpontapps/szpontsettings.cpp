@@ -21,7 +21,7 @@
 #include "settings_draft_recovery.hpp"
 #include "settings_backup_comparison.hpp"
 #include "settings_shortcut_draft.hpp"
-#include "settings_regional_profiles.hpp"
+#include "settings_regional_undo.hpp"
 #include "settings_pins_transfer.hpp"
 #include "settings_folder_migration.hpp"
 #include "Config.hpp"
@@ -9111,6 +9111,7 @@ private:
     FileSnapshot region_file_;
     RegionalProfiles::Values region_values_{};
     std::optional<RegionalProfiles::Undo> previous_region_;
+    file_version_t region_history_{};
     std::shared_ptr<Switch> region_undo_{std::make_shared<Switch>("", false)};
     std::shared_ptr<Button> region_apply_;
     session_settings_t region_disk_{};
@@ -9139,11 +9140,24 @@ private:
 
     void read_region_state() {
         auto home = getenv("HOME");
-        int fd = session_lock_profile(home, LOCK_SH);
+        previous_region_.reset();
+        region_history_ = {};
+        SettingsJournal account;
+        int fd = account.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path())
+            ? session_lock_profile(home, LOCK_EX) : -1;
         session_update_t file{};
         region_disk_ = session_settings(1);
         region_readable_ = fd >= 0 && !session_begin_profile(home, fd, &file, &region_disk_) && session_matches(&file, &file.base);
+        if (region_readable_) {
+            RegionalProfiles::UndoJournal history;
+            if (history.load(file, RegionalProfiles::values(region_disk_)) && !history.invalid) {
+                previous_region_ = std::move(history.previous);
+                region_history_ = history.revision();
+            } else set_status(tr("Cannot verify regional undo history."), true);
+        }
+        if (!previous_region_) region_undo_->set_checked(false, false);
         if (fd >= 0) close(fd);
+        account.release();
         region_parent_ = file.parent;
         region_version_ = file.base;
         region_live_ = live_region(region_disk_);
@@ -9159,7 +9173,7 @@ private:
         const auto &target = undo ? previous_region_->before : region_values_;
         unsigned available = valid ? ~0u : 0;
         if (undo) available = region_readable_ && session_same_object(&previous_region_->parent, &region_parent_)
-            ? previous_region_->available(disk, saved, draft, region_live_) : 0;
+            ? previous_region_->available(disk, saved, draft, region_live_) & ~RegionalProfiles::unavailable(target) : 0;
         region_rows_ = 0;
         bool selected = false;
         for (int i = 0; i < RegionalProfiles::count; ++i) {
@@ -9298,8 +9312,14 @@ private:
     void switch_region() {
         if (saving_ || recovering() || pending_mode_ || trial_launching_ || !region_readable_ || !region_rows_) return;
         bool undo = region_undo_->is_checked() && previous_region_;
+        if (undo && (region_rows_ & ~previous_region_->available(RegionalProfiles::values(region_disk_),
+                RegionalProfiles::values(saved_region_), RegionalProfiles::values(pending_region_), live_region(region_disk_)))) {
+            read_region_state();
+            region_details();
+            return set_status(tr("Settings changed. Refresh and try again."), true);
+        }
         RegionalProfiles::Selection selection{region_rows_, undo, region_parent_, region_version_, regions_generation_,
-                                               region_name_, region_file_};
+                                               region_name_, region_file_, region_history_};
         auto next = region_disk_;
         if (!RegionalProfiles::merge(undo ? previous_region_->before : region_values_, selection.rows, next))
             return set_status(tr("Invalid or unavailable"), true);
@@ -9313,9 +9333,10 @@ private:
         }
         mode_dialog_->present(tr(undo ? "Undo selected changes" : "Switch selected fields now"),
             summary + tr("\nOnly changed rows replace draft values."), tr("Apply"),
-            [this, selection, next, base = region_disk_, form = pending_region_] {
+            [this, selection, next, base = region_disk_, form = pending_region_, saved = saved_region_, live = region_live_] {
                 if (saving_ || recovering() || pending_mode_ || migration_busy_ || trial_launching_ || shortcut_timer_) return;
-                if (session_difference(&form, &pending_region_) || region_live_ != live_region(base))
+                if (session_difference(&form, &pending_region_) || session_difference(&saved, &saved_region_) ||
+                    live != live_region(base) || live != region_live_)
                     return set_status(tr("Settings changed. Refresh and try again."), true);
                 if (!flush_draft()) return;
                 invalidate_catalog();
@@ -11394,6 +11415,7 @@ private:
         }
 
         session_update_t session_update_{};
+        RegionalProfiles::UndoJournal region_history;
 
         bool prepare_session() {
             session_conflicts_ = 0;
@@ -11884,6 +11906,10 @@ private:
             if (draft.terminal && !TerminalProfiles::prepare_disk(draft.terminal_draft, draft.saved_terminal_,
                                                                   terminal_merge_, save_error_)) return false;
             if (!prepare_session()) return false;
+            if (draft.session && !region_history.load(session_update_, RegionalProfiles::values(session_choices_.reviewed))) {
+                save_error_ = tr("Cannot verify regional undo history.");
+                return false;
+            }
             session_lock_.release();
             if (draft.mode.empty()) return true;
             if (!display_before.capture(std::string(getenv("HOME")) + "/.szpontos-display")) {
@@ -11901,6 +11927,11 @@ private:
             if (!check_imports(false) || !stable_history()) return false;
             auto previewed = merged_region_;
             if (cancelled || !prepare_session()) return false;
+            if (draft.session && !region_history.prepare(session_update_, RegionalProfiles::values(session_choices_.reviewed),
+                                                         RegionalProfiles::values(merged_region_), draft.regional)) {
+                save_error_ = tr("Settings changed. Refresh and try again.");
+                return false;
+            }
             // Acquire after the keyboard prompt, in profile → collection order.
             if (draft.regional && !draft.regional->verify(regions)) {
                 save_error_ = tr(SettingsPresets::io_error);
@@ -12017,7 +12048,13 @@ private:
                 save_error_ = tr(editor_error);
                 return false;
             }
+            if (draft.session && !region_history.stage(session_update_)) {
+                save_error_ = tr("Cannot save regional undo history.");
+                return false;
+            }
             if (cancelled || !journal.commit()) return false;
+            if (draft.session && !journal.error && !region_history.finish(session_update_))
+                journal.error = "Settings saved. Restart Settings to verify regional undo history.";
             if (draft.bookmarks) {
                 auto desired = draft.bookmarks->plan.result();
                 std::string error;
@@ -12603,27 +12640,15 @@ private:
         }
         bool regional = tx.draft.regional || ((mask & Region) && region_dirty_) || !tx.draft.dirs_path.empty();
         if (tx.draft.session) {
-            auto before = RegionalProfiles::values(tx.session_choices_.reviewed);
-            auto after = RegionalProfiles::values(tx.merged_region_);
+            previous_region_.reset(); // Refresh from the committed account under both locks.
             if (tx.draft.regional) {
                 unsigned rows = tx.draft.regional->rows;
-                if (!tx.draft.regional->undo) {
-                    previous_region_ = RegionalProfiles::Undo{before, after, tx.session_update_.parent, rows};
-                } else if (previous_region_) {
-                    previous_region_->rows &= ~rows;
-                    if (!previous_region_->rows) previous_region_.reset();
-                }
                 RegionalProfiles::copy(saved_region_, tx.merged_region_, rows);
                 RegionalProfiles::copy(pending_region_, tx.merged_region_, rows);
                 region_undo_->set_checked(false, false);
                 sync_display_input();
                 sync_region();
                 region_changed();
-            } else if (previous_region_) {
-                // Later ordinary saves must never become part of this undo.
-                for (int i = 0; i < RegionalProfiles::count; ++i)
-                    if (before[i] != after[i]) previous_region_->rows &= ~(1u << i);
-                if (!previous_region_->rows) previous_region_.reset();
             }
             copy_sections(saved_region_, tx.merged_region_, mask);
             copy_sections(pending_region_, tx.merged_region_, mask);
