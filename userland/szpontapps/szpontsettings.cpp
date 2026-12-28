@@ -20,6 +20,7 @@
 #include "settings_backup_journal.hpp"
 #include "settings_history_export.hpp"
 #include "settings_draft_recovery.hpp"
+#include "settings_shortcut_draft.hpp"
 #include "settings_regional_profiles.hpp"
 #include "settings_pins_transfer.hpp"
 #include "settings_folder_migration.hpp"
@@ -1939,7 +1940,7 @@ private:
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
                dirs_dirty() || emulator_draft_ || viewer_draft_ || editor_draft_ || clip_draft_ || search_draft_ ||
                catalogs_[0].draft || catalogs_[1].draft || bookmark_draft_ || workspace_draft_ || !app_drafts_.empty() ||
-               !rule_edit_.changes.empty() || !startup_drafts_.empty() || !mode_key_.empty();
+               shortcut_draft_ || !rule_edit_.changes.empty() || !startup_drafts_.empty() || !mode_key_.empty();
     }
 
     void preview_terminal() {
@@ -4698,6 +4699,10 @@ private:
     }
 
     Keys::Profile shortcuts_;
+    Bindings::Snapshot shortcut_base_;
+    bool shortcut_readable_{};
+    std::optional<SettingsDraft::Shortcuts> shortcut_draft_;
+    SettingsDraft::Shortcuts interrupted_keys_;
     Bindings::Section backup_keys_;
     FileSnapshot import_log_, reviewed_import_;
     Bindings::Section recovery_other_, suspended_keys_;
@@ -4826,6 +4831,7 @@ private:
 
     void import_keys() {
         if (saving_ || recovering() || shortcut_timer_ || (!portable_ && !recovery_other_) || !keys_readable_) return;
+        if (shortcut_draft_) return set_status(tr("Apply or revert shortcut edits first."), true);
         if (!recovery_other_ && import_log_.base.filesystem)
             return set_status(tr("Interrupted shortcut import. Review keyboard shortcuts below."), true);
         const auto &source = recovery_other_ ? reviewed_import_ : preset_file_;
@@ -4883,8 +4889,11 @@ private:
     }
 
     void read_shortcuts() {
-        bool damaged = false;
-        shortcuts_ = Keys::load(false, &damaged);
+        if (!shortcut_draft_) {
+            shortcut_base_ = {};
+            shortcut_readable_ = shortcut_base_.capture();
+        }
+        shortcuts_ = shortcut_draft_ ? shortcut_draft_->desired : shortcut_base_.profile;
         int row = std::max(0, shortcut_list_->selected());
         std::vector<ListEntry> entries;
         for (auto &def : Keys::definitions) {
@@ -4895,16 +4904,22 @@ private:
         shortcut_list_->set_entries(std::move(entries), true);
         shortcut_list_->set_selected(row);
         select_shortcut(row);
-        if (damaged && !session_system_only()) set_status(tr("Shortcut profile unreadable. Restore defaults to repair it."), true);
+        if (!shortcut_readable_ && !session_system_only()) set_status(tr("Shortcut profile unreadable. Restore defaults to repair it."), true);
     }
 
     void shortcut_reply(Keys::Reply reply) {
         if (shortcut_timer_) Application::instance()->cancel_timer(shortcut_timer_);
         shortcut_timer_ = 0;
-        bool accepted = reply == Keys::Reply::Saved || reply == Keys::Reply::Unsynced;
-        bool published = (accepted || reply == Keys::Reply::Waiting) && shortcut_token_ &&
-                         Keys::load().revision == std::to_string(shortcut_token_);
+        auto token = shortcut_token_;
         shortcut_token_ = 0;
+        if (transaction_ && (transaction_->phase == Phase::Shortcuts || transaction_->phase == Phase::RestoreKeys)) {
+            transaction_->keys_reply = reply;
+            transaction_->keys_token = token;
+            return transaction_->resume(Phase::Committing);
+        }
+        bool accepted = reply == Keys::Reply::Saved || reply == Keys::Reply::Unsynced;
+        bool published = (accepted || reply == Keys::Reply::Waiting) && token &&
+                         Keys::load().revision == std::to_string(token);
         bool uncertain = reply == Keys::Reply::Waiting || (accepted && !published) || reply == Keys::Reply::Unsynced;
         bool ok = !key_history_ || key_history_->finish(published, uncertain);
         key_history_.reset();
@@ -4926,6 +4941,7 @@ private:
         if (shortcut_timer_ || saving_ || recovering()) return;
         if (session_system_only()) return set_status(tr("Profile protected"), true);
         auto next = reset ? Keys::Profile{} : shortcuts_;
+        const SzpontDesktop::XdgApp *selected_app = nullptr;
         if (!reset) {
             int row = shortcut_list_->selected();
             if (row < 0 || size_t(row) >= next.keys.size()) return;
@@ -4937,17 +4953,35 @@ private:
             if (other >= 0) return set_status(tr("Shortcut already used by") + ": " + tr(Keys::definitions[other].label), true);
             next.keys[row] = text;
             int app = shortcut_apps_->selected();
-            if (def.action == Keys::Action::Launch && app >= 0 && size_t(app) < catalog_.size())
-                next.apps[def.index] = catalog_[app].id;
+            if (def.action == Keys::Action::Launch) {
+                if (app < 0 || size_t(app) >= catalog_.size()) return set_status(tr("Unavailable"), true);
+                selected_app = &catalog_[app];
+                next.apps[def.index] = selected_app->id;
+            }
         }
-        Bindings::Snapshot base;
-        if (!base.capture()) {
+        if (!shortcut_base_.matches()) return set_status(tr(keys_changed), true);
+        if (!shortcut_readable_) {
+            // Only an explicit repair can replace an undecodable profile.
             if (!reset) return set_status(tr(keys_changed), true);
-            base.profile = shortcuts_;
-            return submit_keys(std::move(next), base, true);
+            return submit_keys(std::move(next), shortcut_base_, true);
         }
-        if (base.profile.revision != shortcuts_.revision) return set_status(tr(keys_changed), true);
-        submit_keys(std::move(next), base);
+        SettingsDraft::Shortcuts edit{shortcut_base_, std::move(next), {}};
+        if (shortcut_draft_) edit.apps = shortcut_draft_->apps;
+        SettingsPins::Preview menu;
+        if (reset || selected_app) menu.scan();
+        if (selected_app) {
+            auto app = XdgRegistry::find_by_id(menu.menu, selected_app->id);
+            if (!app || app->id != selected_app->id || app->desktop_file != selected_app->desktop_file ||
+                app->exec != selected_app->exec || app->try_exec != selected_app->try_exec ||
+                app->path != selected_app->path || app->terminal != selected_app->terminal)
+                return set_status(tr("Shortcut or application changed. Review and retry."), true);
+        }
+        if (!edit.bind(menu.available) || !edit.current()) return set_status(tr("Shortcut or application changed. Review and retry."), true);
+        if (edit.dirty()) shortcut_draft_ = std::move(edit);
+        else shortcut_draft_.reset();
+        read_shortcuts();
+        mark_dirty(false);
+        set_status(tr(shortcut_draft_ ? "Fields copied to draft. Review changes before applying." : "Changes reverted."));
     }
 
     void submit_keys(Keys::Profile next, const Bindings::Snapshot &base, bool repair = false,
@@ -4990,6 +5024,10 @@ private:
             }
             key_history_ = std::move(history);
         }
+        send_keys(next, token, owner);
+    }
+
+    void send_keys(const Keys::Profile &next, uint64_t token, X11WindowData *owner) {
         // The WM reads the account-owned proposal, never settings supplied by X clients.
         if (Keys::save(next, true) != Keys::Reply::Saved) return shortcut_reply(Keys::Reply::Failed);
         auto &backend = X11Backend::instance();
@@ -5016,16 +5054,16 @@ private:
         XFlush(backend.display());
         shortcut_token_ = token;
         shortcut_timer_ = Application::instance()->set_timeout(5000, [this] { shortcut_reply(Keys::Reply::Waiting); });
-        show_key_preview();
+        if (!transaction_) show_key_preview();
     }
 
     std::shared_ptr<SectionCard> shortcut_card() {
-        auto card = std::make_shared<SectionCard>("Keyboard shortcuts", "Save one action now or restore all shortcuts for this account.");
+        auto card = std::make_shared<SectionCard>("Keyboard shortcuts", "Stage shortcuts, then use Apply to activate them.");
         shortcut_list_->on_selected.connect([this](int row) { select_shortcut(row); });
         card->add_full_widget(shortcut_list_, 180);
         card->add_row("Shortcut", "Alt+Tab, Ctrl+Shift+F2, Super+Left", shortcut_text_);
         card->add_full_widget(shortcut_apps_, 110);
-        auto save = button("Save shortcut"), reset = button("Restore shortcuts");
+        auto save = button("Stage shortcut"), reset = button("Restore shortcuts");
         save->on_click.connect([this] { write_shortcut(false); });
         reset->on_click.connect([this] {
             mode_dialog_->present(tr("Restore shortcuts"), tr("Reset all keys and launch applications?"),
@@ -8575,7 +8613,7 @@ private:
         Look = 1, Term = 2, Region = 4, Input = 8, Screen = 16, Startup = 32,
         Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048, Workspaces = 4096, Editor = 8192,
         DirectoryPlaces = 16384, Assignments = 32768, SnippetSection = 65536, LauncherSection = 131072,
-        FileSearchSection = 262144, TermSearchSection = 524288
+        FileSearchSection = 262144, TermSearchSection = 524288, ShortcutSection = 1048576
     };
     static Section catalog_section(Searches::App app) { return app == Searches::Files ? FileSearchSection : TermSearchSection; }
     void reset_catalog(Searches::App app) {
@@ -8705,6 +8743,7 @@ private:
 
     SettingsDraft::Edits draft_edits() const {
         SettingsDraft::Edits edits;
+        if (shortcut_draft_) shortcut_draft_->append(edits);
         auto base = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
         auto fields = current_preset().fields();
         for (size_t i = 0; i < fields.size(); ++i) {
@@ -8790,6 +8829,7 @@ private:
         if (section == DirectoryPlaces) return "Directory bookmarks";
         if (section == Editor) return "SzpontEdit";
         if (section == Workspaces) return "Workspaces";
+        if (section == ShortcutSection) return "Keyboard shortcuts";
         if (section == Assignments) return "Workspace rules";
         return section == Look ? "Appearance" : section == Term ? "Terminal" :
             section == Region ? "Region & Language" : section == Input ? "Keyboard & Pointer" :
@@ -8880,6 +8920,23 @@ private:
         };
         auto preset = current_preset().fields();
         for (const auto &field : preset) offer(field.label, field_section(field), tr(field.label), field.value);
+        interrupted_keys_ = {};
+        if (has_prefix(SettingsDraft::shortcut_prefix) && interrupted_keys_.base.capture()) {
+            SettingsPins::Preview menu;
+            menu.scan();
+            interrupted_keys_.apps.entries = std::move(menu.available);
+            auto &edit = interrupted_keys_;
+            edit.desired = edit.base.profile;
+            for (size_t i = 0; i < edit.desired.keys.size(); ++i) {
+                const auto &def = Keys::definitions[i];
+                auto key = SettingsDraft::shortcut_key(def.id);
+                auto it = interrupted_.find(key);
+                if (it == interrupted_.end() || !edit.set(edit.desired, i, it->second.base) ||
+                    !edit.set(edit.desired, i, it->second.value)) continue;
+                if (def.action == Keys::Action::Launch && !edit.apps.entries.count(edit.desired.apps[def.index])) continue;
+                offer(key, ShortcutSection, tr(def.label), edit.field(edit.base.profile, i), edit.context(i));
+            }
+        }
         interrupted_screen_.reset();
         if (auto it = interrupted_.find("mode"); it != interrupted_.end()) {
             refresh_modes();
@@ -8992,6 +9049,22 @@ private:
         }
         if (selected.count("editor") && !interrupted_editor_.matches()) return select_tab(review_tab_);
         if (selected.empty()) return discard_interrupted();
+        std::optional<SettingsDraft::Shortcuts> shortcuts;
+        for (size_t i = 0; i < std::size(Keys::definitions); ++i) {
+            auto it = selected.find(SettingsDraft::shortcut_key(Keys::definitions[i].id));
+            if (it == selected.end()) continue;
+            if (!shortcuts) shortcuts = SettingsDraft::Shortcuts{interrupted_keys_.base, interrupted_keys_.base.profile, {}};
+            if (!shortcuts->set(shortcuts->desired, i, it->second)) return set_status(tr(SettingsTransfer::invalid), true);
+        }
+        if (shortcuts) {
+            // Validate the complete selection, allowing swaps but not half a swap.
+            const auto &next = shortcuts->desired;
+            for (size_t i = 0; i < next.keys.size(); ++i) {
+                int other = next.conflict(i, Keys::parse(next.keys[i]));
+                if (other >= 0) return set_status(tr("Shortcut already used by") + ": " + tr(Keys::definitions[other].label), true);
+            }
+            if (!shortcuts->bind(interrupted_keys_.apps.entries) || !shortcuts->current()) return select_tab(review_tab_);
+        }
         std::optional<WorkspaceImport> workspaces;
         for (unsigned i = 0; i <= Desks::count; ++i) {
             auto it = selected.find(workspace_key(i));
@@ -9042,6 +9115,12 @@ private:
             if (key.front() == '@') rule_edit_.set(interrupted_rules_, key.substr(1), value[0] - '0');
         }
         if (selected.count("editor")) editor_draft_ = EditorImport{interrupted_editor_, selected.at("editor"), {}};
+        if (shortcuts && shortcuts->dirty()) {
+            shortcut_base_ = shortcuts->base;
+            shortcut_readable_ = true;
+            shortcut_draft_ = std::move(shortcuts);
+            read_shortcuts();
+        }
         if (selected.count("viewer")) viewer_draft_ = ViewerImport{viewer_base_, *interrupted_viewer_, {}};
         if (workspaces) workspace_draft_ = std::move(workspaces);
         auto text = [&](int key, const std::shared_ptr<TextBox> &box) {
@@ -9102,6 +9181,11 @@ private:
         };
         auto before = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
         auto after = current_preset().fields();
+        if (shortcut_draft_) {
+            const auto &edit = *shortcut_draft_;
+            for (size_t i = 0; i < edit.desired.keys.size(); ++i) if (edit.changed(i))
+                add(ShortcutSection, tr(Keys::definitions[i].label), edit.field(edit.base.profile, i), edit.field(edit.desired, i));
+        }
         for (size_t i = 0; i < before.size(); ++i) {
             const auto &field = after[i];
             if (before[i].value == field.value) continue;
@@ -9272,6 +9356,7 @@ private:
         if (mask & DirectoryPlaces) { bookmark_draft_.reset(); read_bookmarks(); }
         if (mask & Viewer) viewer_draft_.reset();
         if (mask & Workspaces) workspace_draft_.reset();
+        if (mask & ShortcutSection) { shortcut_draft_.reset(); read_shortcuts(); }
         if (mask & Assignments) rule_edit_ = {};
         if (mask & Services) {
             sync_configs(HostFile, ServicesFile);
@@ -9324,7 +9409,7 @@ private:
             return;
         }
         if (active_tab_ == apps_tab_ && editing_emulator_) return discard_emulator();
-        if (active_tab_ == desktop_tab_) { rule_edit_ = {}; refresh_rules(); }
+        if (active_tab_ == desktop_tab_) { rule_edit_ = {}; refresh_rules(); shortcut_draft_.reset(); read_shortcuts(); }
         if (active_tab_ == startup_tab_ || active_tab_ == apps_tab_) return refresh_catalog(true);
         if (catalog_pending_ && catalog_view_ == CatalogView::Defaults) invalidate_catalog();
         if (active_tab_ == terminal_tab_) {
@@ -9511,6 +9596,7 @@ private:
             std::string input_prompt{};
             std::vector<Trial::Approval> tested_handlers{};
             std::optional<RegionalProfiles::Selection> regional{};
+            std::optional<SettingsDraft::Shortcuts> shortcuts{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -9530,7 +9616,7 @@ private:
         SettingsPresets::Draft prior;
 
         bool needs_history() const {
-            return draft.has_catalogs() || draft.searches || draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.editor || draft.workspaces || draft.bookmarks || draft.rules || !draft.mode.empty() ||
+            return draft.shortcuts || draft.has_catalogs() || draft.searches || draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.editor || draft.workspaces || draft.bookmarks || draft.rules || !draft.mode.empty() ||
                    !draft.apps.empty() || !draft.startup_drafts.empty();
         }
 
@@ -9653,7 +9739,8 @@ private:
             for (auto app : Searches::apps) if (draft.catalogs[app] && !draft.catalogs[app]->base.export_to(app, catalogs)) return false;
             Bindings::Snapshot key_snapshot;
             Bindings::Section keys;
-            if (key_snapshot.capture()) {
+            if (draft.shortcuts) key_snapshot = draft.shortcuts->base;
+            if (draft.shortcuts || key_snapshot.capture()) {
                 keys = key_snapshot.profile;
                 history_versions[key_snapshot.path] = key_snapshot.version;
             }
@@ -10473,6 +10560,16 @@ private:
                 save_error_ = tr(workspace_error);
                 return false;
             }
+            if (draft.shortcuts) {
+                if (!(keys_applied ? published_keys.matches() : draft.shortcuts->base.matches())) {
+                    save_error_ = tr(keys_changed);
+                    return false;
+                }
+                if (!draft.shortcuts->apps.changed().empty()) {
+                    save_error_ = tr("Shortcut or application changed. Review and retry.");
+                    return false;
+                }
+            }
             if (!check_pins() || !check_folders()) return false;
             for (const auto &[id, guard] : draft.startup_imports) {
                 if (!guard.source.matches(guard.source.base)) {
@@ -10644,7 +10741,11 @@ private:
 
         // Only the worker touches the journal. At each handoff it parks without
         // holding the mailbox mutex, so a WM timeout can always cancel promptly.
-        enum class Phase { Checking, Keyboard, Preview, Writing, Published, Committing, Undoing, Done };
+        enum class Phase { Checking, Keyboard, Preview, Writing, Published, Committing, Shortcuts, RestoreKeys, Undoing, Done };
+        Keys::Reply keys_reply{Keys::Reply::Failed};
+        uint64_t keys_token{};
+        Bindings::Snapshot published_keys, restored_keys;
+        bool keys_applied{}, keys_restored{}, keys_uncertain{};
         std::atomic<Phase> phase{Phase::Checking};
         std::atomic<bool> cancelled{false};
         bool committed{}, restored{true};
@@ -10665,12 +10766,37 @@ private:
             pthread_mutex_lock(&mutex);
             if (next == Phase::Undoing) cancelled = true;
             else if (!cancelled && (((phase == Phase::Keyboard || phase == Phase::Preview) && next == Phase::Writing) ||
-                                    (phase == Phase::Published && next == Phase::Committing))) phase = next;
+                                    ((phase == Phase::Published || phase == Phase::Shortcuts || phase == Phase::RestoreKeys) &&
+                                     next == Phase::Committing))) phase = next;
             pthread_cond_signal(&wake);
             pthread_mutex_unlock(&mutex);
         }
 
+        // Only the WM can test X grabs and publish the account profile. A
+        // matching reply alone is insufficient: verify both sides of the CAS.
+        bool publish_keys(bool undo) {
+            const auto &edit = *draft.shortcuts;
+            const auto &from = undo ? published_keys : edit.base;
+            const auto &to = undo ? edit.base.profile : edit.desired;
+            auto &result = undo ? restored_keys : published_keys;
+            if (!from.matches()) { save_error_ = tr(keys_changed); return false; }
+            if (!handoff(undo ? Phase::RestoreKeys : Phase::Shortcuts)) return false;
+            bool accepted = keys_reply == Keys::Reply::Saved || keys_reply == Keys::Reply::Unsynced;
+            keys_uncertain = keys_reply == Keys::Reply::Waiting || keys_reply == Keys::Reply::Unsynced;
+            if ((accepted || keys_reply == Keys::Reply::Waiting) && keys_token && result.capture() &&
+                result.profile.revision == std::to_string(keys_token) && result.profile.base == from.profile.revision &&
+                result.profile.keys == to.keys && result.profile.apps == to.apps) return true;
+            save_error_ = tr(keys_reply == Keys::Reply::Busy ? "X11 shortcut unavailable. Previous bindings kept." :
+                             keys_reply == Keys::Reply::Waiting ? "No desktop confirmation. Check the saved shortcuts." :
+                             keys_reply == Keys::Reply::Failed ? "Could not save shortcuts." : keys_changed);
+            return false;
+        }
+
         bool commit_account() {
+            if (draft.shortcuts) {
+                keys_applied = publish_keys(false);
+                if (!keys_applied || !verify()) return false;
+            }
             // Hold the same per-account lock as file pickers through commit.
             // Recheck the reviewed paths against the final XDG configuration.
             ProfileIO::ProfileFile places(Places::name());
@@ -10743,6 +10869,12 @@ private:
                 committed = publish(regions) && handoff(Phase::Published) && track_display() && verify() && !cancelled && commit_account();
             }
             if (!committed) {
+                if (keys_applied) {
+                    // Never compensate over a later writer. A successful undo
+                    // has its own revision; rebase the retained draft on it.
+                    keys_restored = publish_keys(true);
+                    if (!keys_restored || keys_uncertain) restored = false;
+                }
                 if (cancelled && importing()) save_error_ = tr("Wallpaper import cancelled.");
                 phase = Phase::Undoing;
                 for (auto it = undo_.rbegin(); it != undo_.rend(); ++it)
@@ -10775,7 +10907,7 @@ private:
             }
             // The journal commit is irreversible. A failed history rename
             // must never initiate rollback or expose an uncommitted stage.
-            history_warning = !history.finish(committed);
+            history_warning = !history.finish(committed || (keys_applied && !keys_restored));
             if (mime_published && (committed || mime_rolled_back) && mime_history.finish(committed))
                 mime_warning = history_warning = true;
             finish_wallpaper();
@@ -11037,6 +11169,20 @@ private:
         auto &tx = *transaction_;
         auto phase = tx.phase.load();
         const bool stale = generation != generation_ || session_difference(&pending_region_, &tx.draft.form_region);
+        if (phase == Phase::Shortcuts || phase == Phase::RestoreKeys) {
+            if (shortcut_timer_ || tx.cancelled) return;
+            const auto &edit = *tx.draft.shortcuts;
+            bool undo = phase == Phase::RestoreKeys;
+            const auto &from = undo ? tx.published_keys : edit.base;
+            if (!from.matches()) return shortcut_reply(Keys::Reply::Changed);
+            auto *owner = static_cast<X11WindowData *>(window_.backend_handle());
+            uint64_t token{};
+            if (!owner || getentropy(&token, sizeof token) || !token) return shortcut_reply(Keys::Reply::Failed);
+            auto next = undo ? edit.base.profile : edit.desired;
+            next.base = from.profile.revision;
+            next.revision = std::to_string(token);
+            return send_keys(next, token, owner);
+        }
         if (tx.draft.input_action != LiveAction::None) {
             if (stale && phase != Phase::Done) tx.resume(Phase::Undoing);
             return advance_input(tx, phase);
@@ -11070,7 +11216,13 @@ private:
             auto finished = std::move(transaction_);
             mode_wait_->set_visible(false);
             window_.set_focus_scope(nullptr);
-            if (tx.committed && (tx.journal.error || tx.history_warning || tx.workspace_unsynced || tx.rules_unsynced || tx.editor_unsynced)) draft_store_.preserve();
+            if (tx.keys_restored && shortcut_draft_) shortcut_base_ = shortcut_draft_->base = tx.restored_keys;
+            if (tx.committed && (tx.keys_uncertain || tx.journal.error || tx.history_warning || tx.workspace_unsynced || tx.rules_unsynced || tx.editor_unsynced)) draft_store_.preserve();
+            if (tx.committed && tx.keys_applied) {
+                shortcut_draft_.reset();
+                read_shortcuts();
+                reset_key_preview();
+            }
             if (tx.committed && tx.draft.session && (!tx.draft.regional || (tx.draft.regional->rows & (1u << PROFILE_LANGUAGE))))
                 apply_language(tx.merged_region_);
             if (tx.committed && !stale) finish_save(tx);
@@ -11083,6 +11235,8 @@ private:
             if (tx.committed && tx.history_warning) set_status(tr(tx.mime_warning ? "Settings saved. Check association history before retrying." :
                 "Settings saved. Restore point publication could not be confirmed."), true);
             if (tx.workspace_failed) set_status(tr("Workspaces not saved. Draft retained. Review the current profile."), true);
+            if (tx.committed && tx.keys_uncertain) set_status(tr(tx.keys_reply == Keys::Reply::Waiting ?
+                "No desktop confirmation. Check the saved shortcuts." : "Shortcuts active but disk sync failed."), true);
             if (tx.workspace_unsynced) set_status(tr("Workspaces published. Synchronization not confirmed."), true);
             if (tx.rules_failed) set_status(tr(rule_error), true);
             if (tx.rules_unsynced) set_status(tr("Workspace rules published. Synchronization not confirmed."), true);
@@ -11133,6 +11287,7 @@ private:
         bool close_after = close_after_save_;
         saving_ = close_after_save_ = false;
         if (!restored) draft_store_.preserve();
+        else if (tx.keys_restored) flush_draft();
         // The WM reverted the trial (or track_display undid a late Keep).
         // Do not retry a rejected preset mode on the next unrelated Apply.
         if (!stale && imported_screen_ && imported_screen_->named && !tx.draft.mode.empty() &&
@@ -11365,7 +11520,7 @@ private:
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         if (!flush_draft()) close_after_save_ = false;
         update();
-        if (tx.journal.error || tx.history_warning || tx.workspace_failed || tx.workspace_unsynced || tx.rules_failed || tx.rules_unsynced ||
+        if (tx.keys_uncertain || tx.journal.error || tx.history_warning || tx.workspace_failed || tx.workspace_unsynced || tx.rules_failed || tx.rules_unsynced ||
             tx.editor_failed || tx.editor_unsynced || tx.bookmarks_failed || tx.bookmarks_unsynced) close_after_save_ = false;
         if (close_after_save_) {
             close_after_save_ = false;
@@ -11498,6 +11653,7 @@ private:
             draft.imports.push_back(bookmark_draft_->guard);
         }
         if ((applying_ & Assignments) && !rule_edit_.changes.empty()) draft.rules = rule_edit_;
+        if ((applying_ & ShortcutSection) && shortcut_draft_) draft.shortcuts = shortcut_draft_;
         if ((applying_ & Workspaces) && workspace_draft_) {
             draft.workspaces = workspace_draft_;
             if (!workspace_draft_->guard.source.empty()) draft.imports.push_back(workspace_draft_->guard);

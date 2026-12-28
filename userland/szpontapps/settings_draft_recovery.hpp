@@ -9,6 +9,11 @@ struct Edit {
 };
 using Edits = std::map<std::string, Edit>;
 
+// Keep the store envelope compatible with older drafts. Action IDs are
+// stable across desktop releases; array positions and translated labels aren't.
+inline constexpr char shortcut_prefix[] = "shortcut/1:";
+inline std::string shortcut_key(const char *action) { return std::string(shortcut_prefix) + action; }
+
 // The preset schema supplies the field order and all typed value checks. Only
 // reconstruct a full preset in memory, overlaying edits on today's account.
 inline std::string preset(const std::vector<SettingsPresets::Field> &fields) {
