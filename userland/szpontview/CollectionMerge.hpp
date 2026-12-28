@@ -235,13 +235,19 @@ struct ImageViewerWindow::MergeWindow final : Window {
     }
 };
 
-bool ImageViewerWindow::check_trash_source(const Entry &entry, uint64_t ticket) {
+// Shared by selective Trash recovery and saved collection reconciliation.
+// Decode only the original; validate the entire branch, including redo frames.
+bool ImageViewerWindow::check_trash_source(const Entry &entry, uint64_t ticket, PngSize *decoded) {
     Worker::Job job;
     job.generation = ticket;
     job.document = std::make_shared<Document>();
     job.document->path = entry.path;
     job.document->collection = std::make_shared<Files>(1, entry);
-    return worker_->decode(job) && (!entry.edit || job.document->original.oriented_size() == entry.edit->reference);
+    if (!worker_->decode(job)) return false;
+    auto size = job.document->original.oriented_size();
+    if (decoded) *decoded = size;
+    History history;
+    return size.valid() && (!entry.edit || entry.edit->restore(size, history));
 }
 
 void ImageViewerWindow::preview_trash_merge(const NamedList &archive, std::shared_ptr<Session> incoming) try {

@@ -691,6 +691,8 @@ struct ImageViewerWindow::CollectionJournal {
                 return error;
             }
         }
+        // Staging and archiving can take time. Recheck before the durable intent.
+        if (int error = task.check_sources()) return error;
         // Bind the pending decision to the prepared inode before an intent
         // can make it visible, including a crash inside store(guard, ...).
         if (task.original) {
@@ -809,6 +811,20 @@ int ImageViewerWindow::ProfileTask::run() {
         }
     }
     return result;
+}
+
+int ImageViewerWindow::ProfileTask::check_sources() {
+    if (!repair) return 0;
+    for (size_t i = 0; i < session->files.size(); ++i) {
+        if (session->skipped.count(i)) continue;
+        const auto &entry = session->files[i];
+        Snapshot named;
+        if (entry.audit(named) != Entry::Valid) {
+            message = tr("Image or folder changed: ") + entry.path;
+            return ENOENT;
+        }
+    }
+    return 0;
 }
 
 int ImageViewerWindow::ProfileTask::execute() {
@@ -930,19 +946,7 @@ int ImageViewerWindow::ProfileTask::execute() {
         if (named) wrap(bytes, clear ? std::string{} : target.name);
         candidate->bytes.swap(bytes);
     }
-    if (repair) {
-        // Repeat on a write retry, never after a possible publication. Skipped
-        // slots keep their original records and are not part of the approval.
-        for (size_t i = 0; i < session->files.size(); ++i) {
-            if (session->skipped.count(i)) continue;
-            const auto &entry = session->files[i];
-            Snapshot named;
-            if (!named.lookup(entry.path) || !entry.accepts(named)) {
-                message = tr("Image or folder changed: ") + entry.path;
-                return ENOENT;
-            }
-        }
-    }
+    if (int error = check_sources()) return error;
     // A no-op still needs the locked version and source checks above. Keep
     // the actual disk token for subsequent saves and conflict recovery.
     if ((operation == Library::Update || (!named && !clear)) && candidate->bytes == observed.bytes) {
@@ -1895,7 +1899,7 @@ bool ImageViewerWindow::Session::probe(size_t index, const std::string &path, co
     const bool changed = replaced || !approved;
     Entry candidate{{path, named.token(), parent.token()}, named};
     if (approved) candidate.edit = entry.edit;
-    if (folder || changed) changes.push_back({index, std::move(candidate), replaced, changed});
+    if (folder || changed) changes.push_back({index, std::move(candidate), replaced});
     else entry = std::move(candidate);
     return true;
 }
@@ -1913,7 +1917,7 @@ void ImageViewerWindow::Session::inspect(const std::atomic<uint64_t> &generation
 
 // A picker file anchors the destination directory. Only direct siblings
 // from the same saved directory participate; never do a global prefix swap.
-int ImageViewerWindow::Session::locate(const FilePicker::OpenFile &choice, bool group) {
+int ImageViewerWindow::Session::locate_folder(const FilePicker::OpenFile &choice) {
     if (choice.path.empty() || choice.path.front() != '/' || !choice.parent.inode) return EINVAL;
     const auto first = *missing.begin();
     const auto source = folder_of(files[first].path);
@@ -1924,101 +1928,23 @@ int ImageViewerWindow::Session::locate(const FilePicker::OpenFile &choice, bool 
     for (auto i : missing) {
         const auto &old = files[i].path;
         if (folder_of(old) != source) continue;
-        const auto path = group ? destination + old.substr(old.rfind('/') + 1) : choice.path;
+        const auto path = destination + old.substr(old.rfind('/') + 1);
         if (probe(i, path, &choice.parent) && path == choice.path && !changes.back().candidate.pinned.matches(anchor))
             return EIO;
-        if (!group) break;
     }
     Snapshot after;
     if (!after.lookup(choice.path) || !after.matches(anchor) || !after.matches_choice(choice)) return EIO;
     return 0;
 }
 
-void ImageViewerWindow::Session::accept(Match &match) {
-    repaired += missing.erase(match.index);
-    files[match.index] = std::move(match.candidate);
-}
-
-void ImageViewerWindow::choose_repair(const std::shared_ptr<Session> &session, bool group) try {
-    if (refresh_blocked() || profile_busy_ || !session_current(session->ticket)) return;
-    const auto &old = session->files[*session->missing.begin()].path;
-    picker_ = std::make_shared<FilePicker>(group ? tr("Choose any file in the new folder") : tr("Locate ") + filename_only(old),
-                                          false, "", this);
-    picker_->set_multiple(true); // on_paths supplies the verified file and folder tokens.
-    picker_->on_paths.connect([this, session, group](const Collection &choices) {
-        if (choices.size() != 1) { fail(tr("collection"), tr("Select one file · Resume to retry")); return; }
-        if (refresh_blocked() || profile_busy_ || !session_current(session->ticket) ||
-            session->profile_generation != profile_generation_ || session->edit_generation != edit_generation_) return;
-        try {
-            dispatch([session, group, choice = choices.front()] { return session->locate(choice, group); },
-                [this, session, revision = worker_revision()](int error) {
-                    profile_busy_ = false;
-                    update();
-                    if (refresh_blocked() || !session_current(session->ticket) || revision != worker_revision()) return;
-                    if (error) { fail(tr("collection"), tr("Cannot verify selection · Resume to retry")); return; }
-                    auto count = session->changes.size();
-                    auto changed = std::count_if(session->changes.begin(), session->changes.end(),
-                                                 [](const auto &match) { return match.changed; });
-                    if (!count) {
-                        confirm_->present(tr("No matching images"), tr("Check the folder or locate a renamed file."),
-                                          tr("Try again"), [this, session] { review_collection(session); });
-                        return;
-                    }
-                    auto summary = std::to_string(count) + tr(" found · ") + std::to_string(changed) +
-                        tr(" changed/replaced · ") + std::to_string(session->missing.size() - count) + tr(" missing");
-                    const auto lost = std::count_if(session->changes.begin(), session->changes.end(),
-                        [&](const auto &match) { return session->files[match.index].edit && !match.candidate.edit; });
-                    if (lost) summary += "\n" + std::to_string(lost) + tr(" will lose saved edits and history.");
-                    confirm_->present(tr("Repair saved paths?"), summary + "\n" + session->changes.front().candidate.path,
-                        changed ? tr("Approve all") : tr("Use matches"), [this, session] {
-                            for (auto &match : session->changes) session->accept(match);
-                            session->changes.clear();
-                            review_collection(session);
-                        }, tr("Review each"), [this, session] { review_collection(session); });
-                });
-            profile_busy_ = true;
-            update();
-        } catch (const std::bad_alloc &) { fail(tr("collection"), tr("Not enough memory to check paths")); }
-    });
-    picker_->show();
-} catch (const std::bad_alloc &) { fail(tr("collection"), tr("Not enough memory to locate images")); }
+#include "CollectionReconciliation.hpp"
 
 void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &session) try {
     if (!session_current(session->ticket) || session->profile_generation != profile_generation_ ||
         session->edit_generation != edit_generation_ || refresh_blocked() || profile_busy_) return;
-    if (session->cursor < session->changes.size()) {
-        auto &match = session->changes[session->cursor];
-        confirm_->present(match.replaced ? tr("Image or folder replaced") : match.changed ? tr("Saved image changed") : tr("Moved image"),
-            session->files[match.index].path + tr("\nUse: ") + match.candidate.path +
-                (session->files[match.index].edit && !match.candidate.edit ? tr("\nInclude without previous edits and history?") : ""), tr("Include"),
-            [this, session] { session->accept(session->changes[session->cursor++]); review_collection(session); }, tr("Skip"),
-            [this, session, index = match.index] {
-                ++session->cursor;
-                session->missing.erase(index);
-                session->skipped.insert(index);
-                review_collection(session);
-            });
-        return;
-    }
-    session->cursor = 0;
-    session->changes.clear();
-    if (!session->missing.empty()) {
-        const auto &path = session->files[*session->missing.begin()].path;
-        confirm_->present(tr("Missing images: ") + std::to_string(session->missing.size()),
-            path + tr("\nFind this file or match names in a new folder."), tr("Locate"), [this, session] {
-                confirm_->present(tr("Locate missing image"), session->files[*session->missing.begin()].path +
-                    tr("\nFor a folder, select any file inside it."), tr("New folder"), [this, session] { choose_repair(session, true); },
-                    tr("One file"), [this, session] { choose_repair(session, false); });
-            }, tr("Skip…"), [this, session] {
-                confirm_->present(tr("Skip missing images?"), session->files[*session->missing.begin()].path +
-                    tr("\nSkipped paths stay in the saved list."), tr("Skip one"), [this, session] {
-                        session->skipped.insert(session->missing.extract(session->missing.begin()));
-                        review_collection(session);
-                    }, tr("Skip all"), [this, session] {
-                        session->skipped.merge(session->missing);
-                        review_collection(session);
-                    });
-            });
+    if (!session->changes.empty() || !session->missing.empty()) {
+        library_window_ = std::make_shared<Reconciliation>(*this, session);
+        library_window_->show();
         return;
     }
     if (session->restore_target) {
@@ -2052,7 +1978,8 @@ void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &sessio
     }
     if (!session->repaired || session->named.slot == temporary_selection) return open_reviewed(session);
     confirm_->present(tr("Save repaired collection?"), std::to_string(session->repaired) + tr(" repaired · ") +
-        std::to_string(session->skipped.size()) + tr(" skipped\nSkipped paths stay in the saved list."), tr("Save & open"),
+        std::to_string(session->skipped.size() - session->kept.size()) + tr(" skipped\nSkipped paths stay in the saved list.") +
+        "\n" + tr("The current version will be archived."), tr("Save & open"),
         [this, session] {
             if (refresh_blocked() || profile_busy_ || (session->named.slot < 0 && !profile_base_) || !session_current(session->ticket) ||
                 session->profile_generation != profile_generation_ || session->edit_generation != edit_generation_) return;
@@ -2103,6 +2030,19 @@ void ImageViewerWindow::review_draft(const std::shared_ptr<Session> &session, si
 } catch (const std::bad_alloc &) { fail(tr("recovery"), tr("Not enough memory to review edits")); }
 
 void ImageViewerWindow::open_reviewed(const std::shared_ptr<Session> &session) {
+    if (!session->kept.empty()) {
+        if (session->skipped.size() == session->files.size()) {
+            status_ = session->report();
+            update();
+            return;
+        }
+        if (session->skipped.count(session->active)) {
+            session->view = {};
+            do session->active = (session->active + 1) % session->files.size();
+            while (session->skipped.count(session->active));
+        }
+        for (auto i : session->kept) session->skipped.erase(i);
+    }
     if (session->draft.record) {
         auto deferred = std::make_shared<std::map<size_t, Entry>>();
         std::set<size_t> pending;

@@ -172,12 +172,13 @@ private:
         NamedList named;
         Presentation view;
         Files files;
-        size_t active{}, cursor{}, repaired{};
+        size_t active{}, repaired{};
         std::set<size_t> missing, skipped;
+        std::set<size_t> kept; // Unapproved slots retained in the live list, never the initial image.
         struct Match {
             size_t index;
             Entry candidate;
-            bool replaced, changed;
+            bool replaced;
         };
         std::vector<Match> changes;
         uint64_t ticket{}, lease{}, profile_generation{}, edit_generation{};
@@ -187,8 +188,7 @@ private:
         bool decode(const std::string &data, bool full = false, std::vector<uint32_t> *originals = nullptr);
         void inspect(const std::atomic<uint64_t> &generation);
         bool probe(size_t index, const std::string &path, const file_version_t *folder = nullptr);
-        int locate(const SzpontUI::FilePicker::OpenFile &choice, bool group);
-        void accept(Match &match);
+        int locate_folder(const SzpontUI::FilePicker::OpenFile &choice);
         std::string report() const;
     };
     struct ProfileVersion {
@@ -221,6 +221,7 @@ private:
         int persist(bool publishing);
         int restore(const std::shared_ptr<Recovery> &record);
         int execute();
+        int check_sources();
         bool open_disk{};
         int scan();
         enum class Action { Read, Save, Clear, Verify, Sync } action{Action::Read};
@@ -251,8 +252,9 @@ private:
     uint64_t worker_revision() const;
     struct LibraryWindow;
     struct TrashSelection;
+    struct Reconciliation;
     void inspect_trash(const NamedList &row);
-    bool check_trash_source(const Entry &entry, uint64_t ticket);
+    bool check_trash_source(const Entry &entry, uint64_t ticket, PngSize *decoded = nullptr);
     void preview_trash_merge(const NamedList &archive, std::shared_ptr<Session> incoming);
     struct Versions;
     struct Project;
@@ -289,7 +291,6 @@ private:
     void choose_tree(std::shared_ptr<Session> saved = {});
     void run_tree(const std::shared_ptr<Relocation> &job, bool publish);
     bool relocating_{};
-    void choose_repair(const std::shared_ptr<Session> &session, bool group);
     void open_reviewed(const std::shared_ptr<Session> &session);
     bool session_current(uint64_t ticket) const;
     struct Resize {
