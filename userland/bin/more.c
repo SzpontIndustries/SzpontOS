@@ -15,6 +15,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <wchar.h>
+#include "more_encoding.h"
 
 enum { BLOCK = 16384, HISTORY = 2 * 1024 * 1024, MAX_ROWS = 512, QUERY = 512 };
 static int tty, rows, cols;
@@ -90,7 +91,7 @@ static int leave(void) {
 static struct {
     int fd, error;
     bool file, eof, pending;
-    enum { UNKNOWN, UTF8, UTF16LE, UTF16BE } encoding;
+    enum { UNKNOWN, UTF8, UTF16LE, UTF16BE, WINDOWS1250, LATIN2 } encoding;
     const char *problem;
     off_t problem_at;
     off_t first, end, block;
@@ -156,7 +157,29 @@ static void detect_encoding(void) {
             return;
         }
     }
-    src.encoding = UTF8;
+    /* Prefer valid UTF-8. Only classify legacy data once enough bytes are
+     * available to validate the prefix, or the input has reached EOF. */
+    if (!src.eof && src.end - src.first < 4) { src.pending = true; return; }
+    bool valid = true;
+    off_t p = src.first;
+    while (p < src.end) {
+        unsigned char c = (unsigned char)byte_at(p);
+        size_t need = c < 0x80 ? 1 : c >= 0xc2 && c <= 0xdf ? 2 :
+                      c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
+        if (!need || p + (off_t)need > src.end) { if (!src.eof && need) break; valid = false; break; }
+        for (size_t i = 1; i < need; ++i) {
+            int b = byte_at(p + i);
+            if (b < 0x80 || b > 0xbf) { valid = false; break; }
+            if (i == 1 && ((c == 0xe0 && b < 0xa0) || (c == 0xed && b > 0x9f) ||
+                           (c == 0xf0 && b < 0x90) || (c == 0xf4 && b > 0x8f))) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) break;
+        p += need;
+    }
+    src.encoding = valid ? UTF8 : WINDOWS1250;
 }
 
 static int unit_at(off_t pos) {
@@ -188,8 +211,18 @@ static bool decode_error(off_t pos, const char *problem) {
 static bool decode(off_t pos, scalar_t *s) {
     if (pos >= src.end) return false;
     if (src.encoding == UNKNOWN) { src.pending = true; return false; }
+    if (src.encoding == WINDOWS1250 || src.encoding == LATIN2) {
+        int b = byte_at(pos);
+        if (b < 0) return false;
+        s->wc = b < 128 ? b : (src.encoding == WINDOWS1250 ? more_cp1250[b - 128] : more_latin2[b - 128]);
+        mbstate_t state = {0};
+        s->len = wcrtomb(s->bytes, s->wc, &state);
+        if (s->len == (size_t)-1 || s->len > sizeof s->bytes) return decode_error(pos, "cannot encode scalar");
+        s->next = pos + 1;
+        return true;
+    }
     mbstate_t state = {0};
-    if (src.encoding == UTF8) {
+            if (src.encoding == UTF8 || src.encoding == WINDOWS1250 || src.encoding == LATIN2) {
         for (size_t i = 0; i < sizeof s->bytes; ++i) {
             int b = byte_at(pos + i);
             if (b < 0) {
@@ -232,7 +265,7 @@ static bool decode(off_t pos, scalar_t *s) {
 
 /* Recover the previous scalar using the same malformed-byte policy as decode. */
 static off_t previous(off_t end) {
-    if (src.encoding != UTF8) {
+    if (src.encoding == UTF16LE || src.encoding == UTF16BE) {
         off_t p = end - 2;
         int u = unit_at(p);
         return u >= 0xdc00 && u <= 0xdfff && p >= src.first + 2 ? p - 2 : p;
@@ -272,7 +305,7 @@ static off_t row(off_t pos, bool paint) {
         if (c == '\r') {
             int following = unit_at(s.next);
             if (following < 0 && !src.eof) { src.pending = true; break; }
-            if (following == '\n') { pos = s.next + (src.encoding == UTF8 ? 1 : 2); break; }
+            if (following == '\n') { pos = s.next + ((src.encoding == UTF16LE || src.encoding == UTF16BE) ? 2 : 1); break; }
         }
         int width;
         if (c == '\t') {
@@ -306,7 +339,7 @@ static off_t row(off_t pos, bool paint) {
 static off_t rewind_rows(off_t anchor, int count) {
     off_t p = anchor, starts[MAX_ROWS + 1];
     int lines = count;
-    int step = src.encoding == UTF8 ? 1 : 2;
+    int step = (src.encoding == UTF16LE || src.encoding == UTF16BE) ? 2 : 1;
     while (p - src.first >= step) {
         int c = unit_at(p - step);
         if (c < 0 || (c == '\n' && lines-- == 0)) break;
@@ -602,8 +635,8 @@ static int page(int fd, const char *name) {
             waiting = (bottom >= src.end || src.pending) && !src.eof;
             dirty = false;
             status(editing ? prompt : message ? message : waiting ? "Reading...  q quit" :
-                   bottom >= src.end ? "(END)  b back  /? search  n/N repeat  m/' mark  v edit  q quit" :
-                   "--More--  Space next  b back  /? search  n/N repeat  m/' mark  v edit  q quit");
+                    bottom >= src.end ? "(END)  b back  /? search  n/N repeat  e encoding  m/' mark  v edit  q quit" :
+                    "--More--  Space next  b back  /? search  n/N repeat  e encoding  m/' mark  v edit  q quit");
         }
         if (src.error || suspend_job || exiting || resize) continue;
         off_t old_end = src.end;
@@ -681,6 +714,19 @@ static int page(int fd, const char *name) {
             match = -1;
             break;
         case 'g': top = src.first; match = -1; break;
+        case 'e': {
+            position_t keep = position(top);
+            static const int encodings[] = {UTF8, UTF16LE, UTF16BE, WINDOWS1250, LATIN2};
+            size_t i = 0;
+            while (i < sizeof encodings / sizeof *encodings && encodings[i] != (int)src.encoding) ++i;
+            src.encoding = encodings[(i + 1) % (sizeof encodings / sizeof *encodings)];
+            src.pending = false;
+            top = locate(keep);
+            match = -1;
+            message = src.encoding == UTF8 ? "Encoding: UTF-8" : src.encoding == UTF16LE ? "Encoding: UTF-16LE" :
+                      src.encoding == UTF16BE ? "Encoding: UTF-16BE" : src.encoding == WINDOWS1250 ? "Encoding: Windows-1250" : "Encoding: ISO-8859-2";
+            break;
+        }
         case 'm': case '\'':
             if (!src.file) { message = "Marks unavailable on streams"; break; }
             mark_command = key;
@@ -731,7 +777,21 @@ static int page(int fd, const char *name) {
 }
 
 int main(int argc, char **argv) {
-    int first = argc > 1 && !strcmp(argv[1], "--") ? 2 : 1;
+    int first = 1, selected = UNKNOWN;
+    while (first < argc) {
+        if (!strcmp(argv[first], "--")) { ++first; break; }
+        if (!strcmp(argv[first], "--encoding") && first + 1 < argc) {
+            const char *e = argv[first + 1];
+            if (!strcmp(e, "auto")) selected = UNKNOWN;
+            else if (!strcmp(e, "utf-8") || !strcmp(e, "utf8")) selected = UTF8;
+            else if (!strcmp(e, "utf-16le")) selected = UTF16LE;
+            else if (!strcmp(e, "utf-16be")) selected = UTF16BE;
+            else if (!strcmp(e, "windows-1250") || !strcmp(e, "cp1250")) selected = WINDOWS1250;
+            else if (!strcmp(e, "iso-8859-2") || !strcmp(e, "latin2")) selected = LATIN2;
+            else { fprintf(stderr, "more: unknown encoding: %s\n", e); return 2; }
+            first += 2;
+        } else break;
+    }
     bool interactive = isatty(STDOUT_FILENO);
     if (interactive) {
         setlocale(LC_CTYPE, "C.UTF-8");
@@ -754,6 +814,7 @@ int main(int argc, char **argv) {
             result = 1;
         } else {
             src.problem = NULL;
+            src.encoding = selected;
             int rc = interactive ? enter() : 0;
             if (!rc) rc = interactive ? page(fd, standard ? NULL : name) : copy_input(fd);
             int error = errno;
