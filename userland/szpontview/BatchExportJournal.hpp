@@ -41,6 +41,8 @@ public:
     // Orthogonal to the recipe version: paths carry their own directory
     // identity, and a redirected copy may still own its old private payload.
     static constexpr uint32_t routed = 0x80000000u;
+    // PNG recipes with the same replacement tokens and retained slots as SPC1.
+    static constexpr uint32_t replacements = 0x40000000u;
     static constexpr uint32_t legacy_pages = 0x31505053; // SPP1: one edited index
     static constexpr uint32_t pages_format = 0x32505053; // SPP2: optional frame per input
     explicit BatchExportJournal(bool originals = false, bool pages = false)
@@ -50,6 +52,9 @@ public:
     static constexpr unsigned groups = 16;
     unsigned index() const { return slot; }
     std::string backup(size_t row) const { return name + "-old-" + std::to_string(row); }
+    std::string backup_path(size_t row) const {
+        return SzpontUI::ProfileIO::profile_directory() + "/" + backup(row) + ".conf";
+    }
     bool current() const {
         file_version_t v{};
         auto path = SzpontUI::ProfileIO::profile_directory() + "/" + name + ".conf";

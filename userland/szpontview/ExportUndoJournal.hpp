@@ -41,8 +41,16 @@ struct ExportUndoJournal {
         return 0;
     }
     bool current(unsigned slot) const {
+        return current_path(path(slot));
+    }
+    bool current_path(const std::string &name) const {
         file_version_t named{};
-        return !szpont_lversion(path(slot).c_str(), &named) && same(named, payload);
+        return !szpont_lversion(name.c_str(), &named) && same(named, payload);
+    }
+    bool available(const BatchExportJournal &group, size_t row, int fd, const std::atomic<bool> &cancelled) const {
+        file_version_t actual{};
+        return phase == Prepared && fd >= 0 && !fversion(fd, &actual) && same(actual, payload) &&
+               verified(fd, cancelled) && current_path(group.backup_path(row)) && group.current();
     }
     bool verified(int fd, const std::atomic<bool> &cancelled) const {
         struct stat st{};
