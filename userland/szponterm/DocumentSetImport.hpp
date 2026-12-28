@@ -17,6 +17,8 @@
 
 namespace SzponTerm {
 
+struct JournalFile;
+
 struct DocumentTarget {
     // Anchor the tab by its first pane, as in saved layouts, and pin the selected PTY separately.
     std::weak_ptr<SzpontTerminal::TerminalWidget> first, view;
@@ -31,7 +33,7 @@ struct DocumentSetImport {
     // change how the editor interprets the entire file.
     static constexpr size_t document_limit = 16 * 1024 * 1024;
     size_t read_budget = 64 * 1024 * 1024;
-    enum class Result { Unattempted, Opened, Failed, Conflict, Resolved };
+    enum class Result { Unattempted, Opened, Failed, Conflict, Resolved, Starting };
     struct Row {
         std::string source, path, position, error;
         std::string directory, hint, encoding, context;
@@ -40,6 +42,7 @@ struct DocumentSetImport {
         file_version_t version{}, parent{};
         long line{}, column{};
         bool selected{}, duplicate{}, another_position{}, verified{};
+        bool queued{}, ambiguous{};
         Result result{Result::Unattempted};
         std::string version_error(const file_version_t &current) const {
             if (!SzpontDesktop::DocumentLaunch::same_object(version, current)) return "Document replaced";
@@ -49,6 +52,10 @@ struct DocumentSetImport {
             error = std::move(reason);
             result = Result::Conflict;
             selected = false;
+        }
+        void unconfirmed() {
+            ambiguous = true;
+            conflict("Launch unconfirmed; check for an open editor");
         }
         bool selectable(bool report) const {
             return verified && !duplicate && (result == Result::Resolved ||
@@ -77,6 +84,9 @@ struct DocumentSetImport {
     std::deque<Hits> editor_batches;
     size_t cursor{};
     bool report{}, editor{}, positioned{}, rooted{};
+    bool versioned_input{}, recovering{}, missing_list{}, journal_failed{};
+    file_version_t queue_revision{};
+    std::shared_ptr<JournalFile> lease;
     std::atomic<bool> cancelled{}, done{};
     pthread_t worker{};
     std::string problem;
@@ -98,8 +108,10 @@ struct DocumentSetImport {
 
     bool current_list() const {
         file_version_t token{};
-        return !szpont_lversion(list_directory.c_str(), &token) &&
-               SzpontDesktop::DocumentLaunch::same_object(list_parent, token) && inspect(list, token) &&
+        if (szpont_lversion(list_directory.c_str(), &token) ||
+            !SzpontDesktop::DocumentLaunch::same_object(list_parent, token)) return false;
+        if (missing_list) return szpont_lversion(list.c_str(), &token) && errno == ENOENT;
+        return inspect(list, token) &&
                SzpontDesktop::DocumentLaunch::same_object(version, token) && version.changes == token.changes;
     }
 
@@ -149,6 +161,7 @@ struct DocumentSetImport {
         namespace Launch = SzpontDesktop::DocumentLaunch;
         positioned = positions;
         const bool versioned = positions && !bytes.empty() && !bytes.front();
+        versioned_input = versioned;
         if (versioned) {
             if (bytes.substr(0, Launch::position_header.size()) != Launch::position_header)
                 return "Invalid position metadata";
@@ -396,7 +409,7 @@ struct DocumentSetImport {
         // Spend the shared budget in manifest order rather than inode order.
         std::map<decltype(rows.front().key()), size_t> indices;
         std::vector<Hits> groups;
-        for (auto &row : rows) if (row.error.empty()) {
+        for (auto &row : rows) if (row.error.empty() && row.result != Result::Opened) {
             auto [it, fresh] = indices.emplace(row.key(), groups.size());
             if (fresh) groups.emplace_back();
             groups[it->second].push_back(&row);
@@ -430,7 +443,7 @@ struct DocumentSetImport {
             }
         }
         std::map<decltype(rows.front().key()), std::set<std::pair<long, long>>> seen;
-        for (auto &row : rows) if (row.error.empty()) {
+        for (auto &row : rows) if (row.error.empty() && row.result != Result::Opened) {
             auto &positions = seen[row.key()];
             row.duplicate = !positions.emplace(row.line, row.column).second;
             row.another_position = !row.duplicate && positions.size() > 1;

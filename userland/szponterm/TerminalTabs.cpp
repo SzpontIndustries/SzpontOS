@@ -1,5 +1,6 @@
 #include "TerminalTabs.hpp"
 #include "DocumentSetImport.hpp"
+#include "DocumentQueue.hpp"
 #include "../lib/libszpontterminal/src/ExportRecovery.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../szpontdesktop/src/OpenPositionBatch.hpp"
@@ -123,7 +124,7 @@ std::string prepare_directory(SessionDirectory &dir) {
     }
 }
 
-enum class ProfileKind { Automatic, Sets, History, Restore };
+enum class ProfileKind { Automatic, Sets, History, Restore, Documents };
 
 std::string session_path(ProfileKind kind) {
     const char *state = getenv("XDG_STATE_HOME");
@@ -137,6 +138,7 @@ std::string session_path(ProfileKind kind) {
     if (dir.size() + 24 >= 256 || !ProfileIO::make_directory(dir) || lstat(dir.c_str(), &st) ||
         !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return {};
     if (kind == ProfileKind::Restore) return dir + "/restore";
+    if (kind == ProfileKind::Documents) return dir + "/documents";
     return dir + (kind == ProfileKind::History ? "/history" : kind == ProfileKind::Sets ? "/sets" : "/session");
 }
 
@@ -958,52 +960,37 @@ static void identify_layout(Layouts &layouts) {
     }
 }
 
-struct RestoreOperation {
-    Profile file{ProfileKind::Restore};
+struct JournalFile {
+    Profile file;
     file_version_t revision{};
-    Journal log;
     int guard{-1};
-    std::shared_ptr<SessionSet> group;
-    bool bound{}, dirty{}, dispatching{};
+    bool dirty{}, corrupt{};
 
-    ~RestoreOperation() { if (guard >= 0) close(guard); }
+    explicit JournalFile(ProfileKind kind) : file(kind) {}
+    ~JournalFile() { if (guard >= 0) close(guard); }
 
     // Keep a separate inode locked through atomic replacements. The kernel
     // releases this lease on exit/crash; neither a recycled PID nor a past
     // confirmation can prove that a PTY is still alive.
-    bool acquire() {
+    bool load(std::string &bytes, size_t limit) {
         if (!file.pin()) return false;
         guard = open((file.path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         struct stat st{};
         if (guard < 0 || fstat(guard, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
             (st.st_mode & 077) || flock(guard, LOCK_EX | LOCK_NB)) return false;
-        std::string bytes;
-        if (!read_private(file.path, revision, bytes, Journal::limit(max_profile) + 8) || !file.pin()) return false;
+        if (!read_private(file.path, revision, bytes, limit + 8) || !file.pin()) return false;
         if (!revision.filesystem) return true;
+        corrupt = true;
         if (bytes.size() < 8) return false;
         uint64_t sum = 0;
         for (unsigned i = 0; i < 8; ++i) sum |= uint64_t(uint8_t(bytes[bytes.size()-8+i])) << (8*i);
         bytes.resize(bytes.size() - 8);
-        Layouts original;
-        if (checksum(bytes) != sum || !log.decode(bytes, max_profile) || (!log.key.empty() && !valid_set(log.key)) ||
-            !decode_layout(log.source, original) || original.size() != log.windows.size()) return false;
-        identify_layout(original);
-        for (size_t i = 0; i < original.size(); ++i) {
-            auto &w = log.windows[i];
-            auto &layout = original[i];
-            if (w.id != layout.id || w.panes.size() != layout.dirs.size()) return false;
-            uint64_t tab = 0;
-            for (size_t j = 0; j < w.panes.size(); ++j) {
-                if (layout.dirs[j].slot.first()) tab = layout.dirs[j].id;
-                if (w.panes[j].id != layout.dirs[j].id || w.panes[j].tab != tab) return false;
-            }
-        }
-        return true;
+        corrupt = checksum(bytes) != sum;
+        return !corrupt;
     }
 
-    bool checkpoint() {
+    bool store(std::string bytes) {
         dirty = true;
-        std::string bytes = log.encode();
         auto sum = checksum(bytes);
         for (unsigned i = 0; i < 8; ++i) bytes.push_back(char(sum >> (8*i)));
         auto temp = file.path + ".XXXXXX";
@@ -1022,6 +1009,36 @@ struct RestoreOperation {
         if (revision.filesystem && !file.change(file.path, nullptr, revision)) return false;
         revision = {};
         return sync_parent_directory(file.path);
+    }
+
+};
+
+struct RestoreOperation : JournalFile {
+    Journal log;
+    std::shared_ptr<SessionSet> group;
+    bool bound{}, dispatching{};
+
+    RestoreOperation() : JournalFile(ProfileKind::Restore) {}
+    bool checkpoint() { return store(log.encode()); }
+    bool acquire() {
+        std::string bytes;
+        if (!load(bytes, Journal::limit(max_profile))) return false;
+        if (!revision.filesystem) return true;
+        Layouts original;
+        if (!log.decode(bytes, max_profile) || (!log.key.empty() && !valid_set(log.key)) ||
+            !decode_layout(log.source, original) || original.size() != log.windows.size()) return false;
+        identify_layout(original);
+        for (size_t i = 0; i < original.size(); ++i) {
+            auto &w = log.windows[i];
+            auto &layout = original[i];
+            if (w.id != layout.id || w.panes.size() != layout.dirs.size()) return false;
+            uint64_t tab = 0;
+            for (size_t j = 0; j < w.panes.size(); ++j) {
+                if (layout.dirs[j].slot.first()) tab = layout.dirs[j].id;
+                if (w.panes[j].id != layout.dirs[j].id || w.panes[j].tab != tab) return false;
+            }
+        }
+        return true;
     }
 
     bool matches_disk() const {
@@ -4232,17 +4249,131 @@ bool Workspace::editing_in_nano(const file_version_t &version, const std::string
 static std::string document_list_error(const DocumentSetImport &draft);
 static std::string document_error(const DocumentSetImport::Row &row);
 
+static bool claim_documents(DocumentSetImport &draft) {
+    auto file = std::make_shared<JournalFile>(ProfileKind::Documents);
+    std::string bytes;
+    if (!file->load(bytes, DocumentQueue::limit) || !same_version(file->revision, draft.queue_revision)) return false;
+    draft.lease = std::move(file);
+    return true;
+}
+
+static bool checkpoint_documents(DocumentSetImport &draft) {
+    if (draft.journal_failed) return false;
+    auto bytes = DocumentQueue::encode(draft);
+    if (bytes.size() > DocumentQueue::limit || !draft.lease->store(std::move(bytes))) {
+        draft.journal_failed = true;
+        return false;
+    }
+    draft.queue_revision = draft.lease->revision;
+    return true;
+}
+
+static bool remaining_documents(const DocumentSetImport &draft) {
+    return std::any_of(draft.rows.begin(), draft.rows.end(), [](const auto &r) {
+        return r.queued && r.result != DocumentSetImport::Result::Opened;
+    });
+}
+
+void TerminalTabs::recover_documents(bool startup) {
+    if (closing_window_ || dialog_->is_visible() || session_busy()) return;
+    workspace_.checked_documents = true;
+    auto file = std::make_shared<JournalFile>(ProfileKind::Documents);
+    std::string bytes;
+    auto draft = std::make_shared<DocumentSetImport>();
+    const bool loaded = file->load(bytes, DocumentQueue::limit);
+    if (!loaded || (file->revision.filesystem && !DocumentQueue::decode(bytes, *draft))) {
+        if (file->corrupt || loaded) {
+            dialog_->present(msg("Document queue busy or unreadable."), msg("Discard document queue?"),
+                msg("Discard"), [this, file] {
+                    if (!file->erase()) session_notice(msg("Cannot sync document queue."));
+                }, msg("Cancel"), {});
+            return;
+        }
+        if (!startup || (errno != EWOULDBLOCK && errno != EAGAIN))
+            session_notice(msg("Document queue busy or unreadable."));
+        return;
+    }
+    if (!file->revision.filesystem || !remaining_documents(*draft)) {
+        if (file->revision.filesystem && !file->erase()) return session_notice(msg("Cannot sync document queue."));
+        if (!startup) session_notice(msg("No unfinished documents."));
+        return;
+    }
+    draft->queue_revision = file->revision;
+    scan_documents(std::move(draft));
+}
+
+void TerminalTabs::discard_documents(std::shared_ptr<DocumentSetImport> draft) {
+    dialog_->dismiss();
+    dialog_->present(msg("Discard document queue?"), msg("Open editors stay active. Pending launches will be forgotten."),
+        msg("Discard"), [this, draft] {
+            if (!claim_documents(*draft)) return session_notice(msg("Document queue busy or changed. Review it again."));
+            auto file = std::move(draft->lease);
+            if (!file->erase()) return session_notice(msg("Cannot sync document queue."));
+            document_report_.reset();
+        }, msg("Back"), [this, draft] { preview_ = draft; review_documents(); });
+}
+
+static void rescan_queue(DocumentSetImport &d) {
+    using Result = DocumentSetImport::Result;
+    // Never re-import a changed manifest. Rebind its guard only after marking
+    // every remaining approval for explicit, individual review.
+    auto issue = document_list_error(d);
+    if (!issue.empty()) {
+        SessionDirectory base{d.base_source};
+        if (prepare_directory(base).empty()) d.base = base;
+        file_version_t version{}, parent{};
+        if (!szpont_lversion(d.list_directory.c_str(), &parent)) {
+            if (DocumentSetImport::inspect(d.list, version)) {
+                d.list_parent = parent;
+                d.version = version;
+            } else if (szpont_lversion(d.list.c_str(), &version) && errno == ENOENT) {
+                // A temporary manifest may be gone. Only the reviewed snapshot
+                // can be used, and only while the name remains absent.
+                d.list_parent = parent;
+                d.missing_list = true;
+            }
+        }
+    }
+    auto approved = d.rows;
+    for (auto &row : d.rows) {
+        if (row.result == Result::Opened || row.result == Result::Conflict) continue;
+        auto error = issue.empty() ? document_error(row) : issue;
+        if (!error.empty()) row.conflict(error);
+        else if (d.rooted && !under_prefix(row.path, d.base.path)) row.conflict("Outside base directory");
+    }
+    d.analyze();
+    for (size_t i = 0; i < d.rows.size() && !d.cancelled; ++i) {
+        auto &row = d.rows[i];
+        auto &old = approved[i];
+        if (row.result == Result::Opened || row.result == Result::Conflict) continue;
+        auto error = row.error.empty() ? document_error(row) : row.error;
+        if (error.empty() && (!row.verified || row.encoding != old.encoding || row.bom != old.bom ||
+                              row.nano_column != old.nano_column)) error = "Review required";
+        if (!error.empty()) {
+            row = std::move(old);
+            row.conflict(error);
+        } else {
+            row.selected = false;
+            if (row.result == Result::Failed) row.error = "Launch failed";
+        }
+    }
+}
+
 void TerminalTabs::load_documents(DocumentTarget target, const std::string &path, bool positions,
                                   const std::string &base, const std::string &title, file_version_t expected) {
     if (closing_window_ || dialog_->is_visible() || session_busy()) return;
     auto draft = std::make_shared<DocumentSetImport>();
     draft->target = std::move(target);
-    draft->list = path;
-    auto slash = path.rfind('/');
-    draft->list_directory = slash == path.npos ? "." : path.substr(0, slash ? slash : 1);
+    char cwd[PATH_MAX];
+    if (path.empty() || !getcwd(cwd, sizeof(cwd))) return launch_error(msg("Invalid path"));
+    auto absolute = [&](const std::string &name) {
+        return !name.empty() && name.front() == '/' ? name : std::string(cwd) + (strcmp(cwd, "/") ? "/" : "") + name;
+    };
+    draft->list = absolute(path);
+    draft->list_directory = draft->list.substr(0, std::max<size_t>(1, draft->list.rfind('/')));
     draft->title = title;
     draft->base.path = base.empty() ? (tabs_.empty() ? "." : current()->working_directory()) : base;
-    draft->base_source = draft->base.path;
+    draft->base_source = absolute(draft->base.path);
     auto problem = prepare_directory(draft->base);
     if (!problem.empty()) return launch_error(msg("Base folder: ") + diagnostic(problem));
     if (szpont_lversion(draft->list_directory.c_str(), &draft->list_parent) ||
@@ -4258,6 +4389,11 @@ void TerminalTabs::scan_documents(std::shared_ptr<DocumentSetImport> draft) {
         auto &d = *static_cast<DocumentSetImport *>(arg);
         file_version_t version{};
         std::string bytes;
+        if (d.recovering) {
+            rescan_queue(d);
+            d.done = true;
+            return nullptr;
+        }
         if (d.original) {
             if ((d.problem = document_list_error(d)).empty()) d.prepare_review();
         } else if (!read_snapshot(d.list, version, bytes, DocumentSetImport::byte_limit, false) || !same_version(version, d.version))
@@ -4328,15 +4464,16 @@ static std::string document_error(const DocumentSetImport::Row &row) {
 
 namespace {
 using EditorGroup = DocumentSetImport::Hits;
+enum class EditorReceipt { Failed, Sent, Unknown };
 
 // Wait only for the detached receiver's exec receipt, never for the editor window.
-bool exec_editor(const DocumentSetImport &draft, const EditorGroup &group, char **argv, int input) {
+EditorReceipt exec_editor(const DocumentSetImport &draft, const EditorGroup &group, char **argv, int input) {
     int receipt[2];
-    if (pipe2(receipt, O_CLOEXEC)) return false;
+    if (pipe2(receipt, O_CLOEXEC)) return EditorReceipt::Failed;
     if (receipt[1] <= STDERR_FILENO) {
         int copy = fcntl(receipt[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
         close(receipt[1]);
-        if (copy < 0) { close(receipt[0]); return false; }
+        if (copy < 0) { close(receipt[0]); return EditorReceipt::Failed; }
         receipt[1] = copy;
     }
     pid_t child = fork();
@@ -4372,10 +4509,12 @@ bool exec_editor(const DocumentSetImport &draft, const EditorGroup &group, char 
     ssize_t n;
     do { n = read(receipt[0], &error, 1); } while (n < 0 && errno == EINTR);
     close(receipt[0]);
-    return waited > 0 && WIFEXITED(status) && !WEXITSTATUS(status) && n == 0;
+    if (child < 0 || n > 0 || (waited > 0 && WIFEXITED(status) && WEXITSTATUS(status)))
+        return EditorReceipt::Failed;
+    return waited > 0 && WIFEXITED(status) && n == 0 ? EditorReceipt::Sent : EditorReceipt::Unknown;
 }
 
-bool dispatch_editor(const DocumentSetImport &draft, const EditorGroup &group) {
+EditorReceipt dispatch_editor(const DocumentSetImport &draft, const EditorGroup &group) {
     namespace Launch = SzpontDesktop::DocumentLaunch;
     // Use xdg-open's sealed SZPOS1 transport for conversions as well: the
     // plain argv envelope carries identities but no code page.
@@ -4389,13 +4528,13 @@ bool dispatch_editor(const DocumentSetImport &draft, const EditorGroup &group) {
                          size_t(std::max(1L, row->column)), row->encoding});
         if (!positions) args.push_back(row->path);
     }
-    if (!positions && !Launch::attach(args, files)) return false;
+    if (!positions && !Launch::attach(args, files)) return EditorReceipt::Failed;
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
     int input = -1;
-    if (positions && (input = SzpontDesktop::OpenPositionBatch::input(files)) < 0) return false;
-    bool sent = exec_editor(draft, group, argv.data(), input);
+    if (positions && (input = SzpontDesktop::OpenPositionBatch::input(files)) < 0) return EditorReceipt::Failed;
+    auto sent = exec_editor(draft, group, argv.data(), input);
     if (input >= 0) close(input);
     return sent;
 }
@@ -4420,11 +4559,14 @@ void TerminalTabs::open_editor_batch(DocumentSetImport &draft) {
         return true;
     }), group.end());
     if (group.empty()) return;
-    bool sent = dispatch_editor(draft, group);
-    if (!sent) problem = document_list_error(draft);
+    for (auto row : group) row->result = Result::Starting;
+    if (!checkpoint_documents(draft)) return;
+    auto receipt = dispatch_editor(draft, group);
+    if (receipt == EditorReceipt::Failed) problem = document_list_error(draft);
     for (auto row : group) {
         row->error.clear();
-        if (sent) row->result = Result::Opened;
+        if (receipt == EditorReceipt::Sent) row->result = Result::Opened;
+        else if (receipt == EditorReceipt::Unknown) row->unconfirmed();
         else if (auto error = problem.empty() ? document_error(*row) : problem; !error.empty()) {
             row->conflict(error);
         } else {
@@ -4432,6 +4574,7 @@ void TerminalTabs::open_editor_batch(DocumentSetImport &draft) {
             row->error = "Launch failed";
         }
     }
+    checkpoint_documents(draft);
 }
 
 namespace {
@@ -4519,6 +4662,7 @@ void TerminalTabs::recheck_document(std::shared_ptr<DocumentSetImport> original,
     scan->version = original->version;
     scan->list_directory = original->list_directory;
     scan->list_parent = original->list_parent;
+    scan->missing_list = original->missing_list;
     scan->base = original->base;
     scan->base_source = original->base_source;
     scan->rooted = original->rooted;
@@ -4589,7 +4733,7 @@ void TerminalTabs::review_conflict(int index) {
             if (!error.empty()) entries.push_back({row.position + " · " + reason_text(error), row.context, {}});
             else {
                 auto barrier = row.nano_barrier(nano_utf8_locale());
-                std::string route = scan.original->editor || barrier ? "SzpontEdit" : "nano";
+                std::string route = scan.original->editor || (old.queued && old.in_editor) || barrier ? "SzpontEdit" : "nano";
                 if (barrier) route += " · " + std::string(tr(barrier));
                 auto action = &row == &current ? std::string(tr("Accept version from beginning")) :
                                                 tr("Accept version at ") + row.position;
@@ -4639,6 +4783,7 @@ void TerminalTabs::select_conflict(int index) {
     if (!scan->problem.empty()) return review_conflict(1);
     if (!original->positioned) {
         candidate.line = candidate.column = 0;
+        candidate.nano_column = 0;
         candidate.position.clear();
         candidate.zero_width_hit = false;
     }
@@ -4647,7 +4792,8 @@ void TerminalTabs::select_conflict(int index) {
         if (row.result == DocumentSetImport::Result::Failed) row.selected = false;
     candidate.result = DocumentSetImport::Result::Resolved;
     candidate.selected = true;
-    candidate.in_editor = original->editor || candidate.nano_barrier(nano_utf8_locale());
+    candidate.queued = old.queued;
+    candidate.in_editor = original->editor || (old.queued && old.in_editor) || candidate.nano_barrier(nano_utf8_locale());
     old = std::move(candidate);
     dialog_->dismiss();
     back();
@@ -4659,7 +4805,7 @@ void TerminalTabs::review_documents(int index) {
     if (!dialog_->is_visible()) {
         add_child(dialog_);
         dialog_->arrange({0, 0, width(), height()});
-        dialog_->present(draft.editor ? msg("SzpontEdit launch report") :
+        dialog_->present(draft.recovering ? msg("Unfinished documents") : draft.editor ? msg("SzpontEdit launch report") :
                          draft.report ? msg("Document launch report") : msg("Document list"), "", msg("Cancel"), {});
     }
     using Result = DocumentSetImport::Result;
@@ -4682,7 +4828,7 @@ void TerminalTabs::review_documents(int index) {
         if (row.selected && !row.in_editor) ++terminals;
     }
     std::vector<ListEntry> entries;
-    auto action = (draft.report ? tr("Retry ") : tr("Open ")) + std::to_string(selected);
+    auto action = (draft.recovering ? tr("Resume ") : draft.report ? tr("Retry ") : tr("Open ")) + std::to_string(selected);
     auto route = terminals && terminals < selected ? " · nano + SzpontEdit" :
                  terminals ? tr(" in nano") : selected ? tr(" in SzpontEdit") : "";
     entries.push_back({action + route, "nano: " + std::to_string(terminals) + " · SzpontEdit: " + std::to_string(selected - terminals) +
@@ -4698,11 +4844,12 @@ void TerminalTabs::review_documents(int index) {
                            tr(" / Pane ") + std::to_string(target.pane + 1), {}});
     else entries.push_back({draft.list, {}, {}});
     entries.push_back({tr("Clear selection"), tr("Select a row to toggle"), {}});
-    entries.push_back({draft.editor ? tr("Select failed") : draft.report ? tr("Select failed up to limit") : tr("Select first position per file"),
+    entries.push_back({draft.recovering ? tr("Select ready up to limit") : draft.editor ? tr("Select failed") : draft.report ? tr("Select failed up to limit") : tr("Select first position per file"),
                        draft.report ? "" : std::to_string(unavailable + conflicts) + tr(" unavailable"), {}});
     if (draft.positioned && !draft.report) entries.push_back({tr("Select all positions"), {}, {}});
-    entries.push_back({tr("Base: ") + draft.base.path, {}, {}});
+    entries.push_back({tr("Base: ") + draft.base.path, draft.versioned_input ? "SZPOS1" : draft.positioned ? "positions0" : "files0", {}});
     entries.push_back({tr("Cancel"), {}, {}});
+    if (draft.queue_revision.filesystem) entries.push_back({tr("Discard document queue…"), draft.list, {}});
     size_t n = 0;
     for (const auto &row : draft.rows) {
         auto label = std::to_string(++n) + (!row.selectable(draft.report) ? "  " : row.selected ? " [x] " : " [ ] ");
@@ -4713,14 +4860,15 @@ void TerminalTabs::review_documents(int index) {
             label += tr("Recheck document… ");
             status = tr("Conflict: ") + status;
         }
-        else if (row.result == Result::Resolved) status = tr("Version accepted");
+        else if (row.result == Result::Resolved) status = draft.recovering ? tr("Waiting") : tr("Version accepted");
         else if (row.result == Result::Failed) status = tr("Retry: ") + status;
         else if (status.empty() && row.duplicate) status = tr("Duplicate");
         else if (status.empty() && draft.report) status = tr("Skipped");
         else if (status.empty() && row.another_position) status = tr("Another position");
         if (!row.encoding.empty() && (row.error != "Binary data" || row.bom)) {
             if (!status.empty()) status += " · ";
-            if (row.verified && !row.duplicate && row.result != Result::Conflict) {
+            if (row.queued && !row.verified) status += row.in_editor ? "SzpontEdit · " : "nano · ";
+            else if (row.verified && !row.duplicate && row.result != Result::Conflict) {
                 if (row.in_editor) {
                     status += "SzpontEdit · ";
                     if (auto reason = row.nano_barrier(utf8)) status += std::string(tr(reason)) + " · ";
@@ -4752,6 +4900,7 @@ void TerminalTabs::select_document(int index) {
     const int base = first + 1 + (draft->positioned && !draft->report);
     if (index < 0 || index == base || (index == insert && (draft->report || draft->target.tab < 0))) return;
     if (index == base + 1) return dialog_->dismiss();
+    if (index == base + 2 && draft->queue_revision.filesystem) return discard_documents(draft);
     if (index <= insert) {
         size_t count = std::count_if(draft->rows.begin(), draft->rows.end(), [](auto &r) { return r.selected; });
         if (!count || session_busy()) return review_documents(index);
@@ -4761,15 +4910,24 @@ void TerminalTabs::select_document(int index) {
         }
         dialog_->dismiss();
         if (index == insert) return insert_documents(*draft);
+        if (!claim_documents(*draft)) return launch_error(msg("Document queue busy or changed. Review it again."));
         if (index == 1) {
             draft->editor = true;
             for (auto &row : draft->rows) if (row.selected) row.in_editor = true;
         }
+        for (auto &row : draft->rows) if (row.selected) row.queued = true;
         draft->cancelled = false;
+        draft->journal_failed = false;
+        workspace_.checked_documents = true;
+        DocumentSetImport check;
+        if (!DocumentQueue::decode(DocumentQueue::encode(*draft), check) || !checkpoint_documents(*draft)) {
+            draft->lease.reset();
+            return launch_error(msg("Cannot sync document queue."));
+        }
         queue_editor_batches(*draft);
         draft->cursor = 0;
         launching_ = std::move(draft);
-        dialog_->present(msg("Opening documents…"), msg("Cancel skips pending documents. Open tabs stay active."), msg("Cancel"), {});
+        dialog_->present(msg("Opening documents…"), msg("Cancel keeps pending documents for later."), msg("Cancel"), {});
         return next_document();
     }
     if (index < base) {
@@ -4780,7 +4938,7 @@ void TerminalTabs::select_document(int index) {
             if (row.selected && !row.in_editor) --remaining;
         }
     } else {
-        auto record = size_t(index - base - 2);
+        auto record = size_t(index - base - 2 - bool(draft->queue_revision.filesystem));
         if (record >= draft->rows.size()) return;
         auto &row = draft->rows[record];
         if (row.result == DocumentSetImport::Result::Conflict && !session_busy())
@@ -4793,7 +4951,7 @@ void TerminalTabs::select_document(int index) {
 
 void TerminalTabs::next_document() {
     auto &batch = *launching_;
-    if (batch.cancelled || close_after_spawn_) {
+    if (batch.cancelled || close_after_spawn_ || batch.journal_failed) {
         batch.editor_batches.clear();
         for (auto &row : batch.rows) if (row.selected && row.selectable(batch.report)) {
             row.result = DocumentSetImport::Result::Failed;
@@ -4845,13 +5003,30 @@ void TerminalTabs::next_document() {
         if (batch.positioned) args.push_back(row.nano_position());
         args.push_back(row.path);
         auto title = batch.title.empty() ? row.path.substr(row.path.rfind('/') + 1) : batch.title;
+        row.result = DocumentSetImport::Result::Starting;
+        if (!checkpoint_documents(batch)) break;
+        row.error = document_list_error(batch);
+        if (row.error.empty()) row.error = document_error(row);
+        if (!row.error.empty()) {
+            row.result = DocumentSetImport::Result::Conflict;
+            continue;
+        }
         return start_tab(args, title, batch.base);
     }
     auto done = std::move(launching_);
+    if (checkpoint_documents(*done) && !remaining_documents(*done)) {
+        done->journal_failed = !done->lease->erase();
+        done->queue_revision = {};
+    }
+    done->lease.reset();
     if (!done->cancelled && dialog_->is_visible()) dialog_->dismiss();
     if (close_after_spawn_) {
         close_after_spawn_ = false;
         return close_window();
+    }
+    if (done->journal_failed) {
+        document_report_.reset();
+        return launch_error(msg("Cannot sync document queue."));
     }
     if (std::any_of(done->rows.begin(), done->rows.end(), [](const auto &row) {
             return !row.error.empty() || row.result == DocumentSetImport::Result::Resolved;
@@ -5355,16 +5530,20 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
             auto &row = batch->rows[batch->cursor - 1];
             if (ok) {
                 row.result = DocumentSetImport::Result::Opened;
+                checkpoint_documents(*batch);
                 self->attach_tab(std::move(tab), false);
                 return self->next_document();
             }
+            const bool uncertain = errno == EPROTO || errno == ETIMEDOUT;
             row.error = document_list_error(*batch);
             if (row.error.empty()) row.error = document_error(row);
-            if (!row.error.empty()) row.result = DocumentSetImport::Result::Conflict;
+            if (uncertain) row.unconfirmed();
+            else if (!row.error.empty()) row.result = DocumentSetImport::Result::Conflict;
             else {
                 row.result = DocumentSetImport::Result::Failed;
                 row.error = tab->start_error().empty() ? "Nano launch failed" : tab->start_error();
             }
+            checkpoint_documents(*batch);
             std::fprintf(stderr, "szponterm: record %zu: %s\n", batch->cursor, row.error.c_str());
             // Immediate PTY failures must not recurse through the entire list.
             self->pending_ = std::move(tab);
@@ -5497,6 +5676,7 @@ void TerminalTabs::show_actions(Tab tab) {
     action("Choose Session Folders…", [](TerminalTabs &t) { t.browse_folders(FolderScope::Selection); });
     action("Open Copied Locations in Tabs…", [](TerminalTabs &t) { t.choose_project(true); });
     action("Open Project Folders (.files0)…", [](TerminalTabs &t) { t.choose_project(false); });
+    action("Resume document queue…", [](TerminalTabs &t) { t.recover_documents(false); });
     if (document_report_) action(document_report_->editor ? "SzpontEdit launch report" : "Document launch report", [](TerminalTabs &t) {
         if (t.closing_window_ || t.dialog_->is_visible() || t.session_busy()) return;
         t.preview_ = t.document_report_;
@@ -5689,6 +5869,8 @@ void TerminalTabs::adopt_tab(Tab tab, bool shell, bool background, std::optional
         // visible panes and refresh all surviving shells at close review.
         if (!directory_timer_) directory_timer_ = Application::instance()->set_interval(1000, [weak = weak_from_this()] {
             auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+            if (self && !self->workspace_.isolated && !self->workspace_.checked_documents &&
+                !self->tabs_.empty() && !self->sessions_->is_visible()) self->recover_documents(true);
             if (self && !self->closing_window_ && !self->tabs_.empty())
                 for (const auto &pane : self->tabs_[self->active_tab_].panes) self->remember_directory(pane.view);
             if (self && self->closed_tabs_ && self->sessions_->is_visible() && !self->workspace_.history->timer) {

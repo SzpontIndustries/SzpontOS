@@ -54,6 +54,7 @@ struct SessionSet : LayoutIds {
 };
 
 struct Workspace {
+    bool checked_documents{};
     SzpontUI::Size size;
     bool isolated{}; // Command and explicit-directory launches never own the account session.
     bool save_on_close{}, partial_restore{};
@@ -130,6 +131,8 @@ private:
                    SessionDirectory directory, HistoryEntry reopening = {}, int completion = -1);
     void restore_next();
     void choose_documents(bool positions);
+    void recover_documents(bool startup);
+    void discard_documents(std::shared_ptr<DocumentSetImport> draft);
     DocumentTarget document_target();
     void load_documents(DocumentTarget target, const std::string &path, bool positions,
                         const std::string &base, const std::string &title, file_version_t expected);
