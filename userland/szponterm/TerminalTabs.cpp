@@ -4274,6 +4274,17 @@ static bool remaining_documents(const DocumentSetImport &draft) {
     });
 }
 
+// Preview and repair dialogs do not hold the account lock. Compare the
+// revision again before committing a scan or accepting a replacement.
+static bool save_document_review(DocumentSetImport &draft) {
+    if (!claim_documents(draft)) return false;
+    draft.journal_failed = false;
+    DocumentSetImport check;
+    bool saved = DocumentQueue::decode(DocumentQueue::encode(draft), check) && checkpoint_documents(draft);
+    draft.lease.reset();
+    return saved;
+}
+
 void TerminalTabs::recover_documents(bool startup) {
     if (closing_window_ || dialog_->is_visible() || session_busy()) return;
     workspace_.checked_documents = true;
@@ -4324,6 +4335,7 @@ static void rescan_queue(DocumentSetImport &d) {
         file_version_t version{}, parent{};
         if (!szpont_lversion(d.list_directory.c_str(), &parent)) {
             if (DocumentSetImport::inspect(d.list, version)) {
+                d.missing_list = false;
                 d.list_parent = parent;
                 d.version = version;
             } else if (szpont_lversion(d.list.c_str(), &version) && errno == ENOENT) {
@@ -4337,6 +4349,7 @@ static void rescan_queue(DocumentSetImport &d) {
     auto approved = d.rows;
     for (auto &row : d.rows) {
         if (row.result == Result::Opened || row.result == Result::Conflict) continue;
+        row.error.clear();
         auto error = issue.empty() ? document_error(row) : issue;
         if (!error.empty()) row.conflict(error);
         else if (d.rooted && !under_prefix(row.path, d.base.path)) row.conflict("Outside base directory");
@@ -4354,7 +4367,7 @@ static void rescan_queue(DocumentSetImport &d) {
             row.conflict(error);
         } else {
             row.selected = false;
-            if (row.result == Result::Failed) row.error = "Launch failed";
+            if (row.result == Result::Failed) row.error = old.error.empty() ? "Launch failed" : old.error;
         }
     }
 }
@@ -4406,6 +4419,10 @@ void TerminalTabs::scan_documents(std::shared_ptr<DocumentSetImport> draft) {
                 if (row.error.empty()) {
                     if (auto error = document_error(row); !error.empty()) row.conflict(error);
                 }
+                if (!d.original && row.queued) {
+                    if (!row.error.empty()) row.conflict(row.error);
+                    else if (row.duplicate) row.queued = false;
+                }
             }
             d.problem = document_list_error(d);
         }
@@ -4439,6 +4456,14 @@ void TerminalTabs::scan_documents(std::shared_ptr<DocumentSetImport> draft) {
         }
         self->dialog_->dismiss();
         if (!draft->original && !draft->problem.empty()) return self->launch_error(diagnostic(draft->problem));
+        if (!draft->original && !draft->recovering &&
+            std::any_of(draft->rows.begin(), draft->rows.end(), [](const auto &row) {
+                return row.queued && row.result == DocumentSetImport::Result::Conflict;
+            })) {
+            // Even an entirely missing set has no launch to trigger a checkpoint.
+            draft->journal_failed = !save_document_review(*draft);
+            if (!draft->journal_failed) self->workspace_.checked_documents = true;
+        }
         self->preview_ = draft;
         self->review_documents();
     });
@@ -4558,20 +4583,27 @@ void TerminalTabs::open_editor_batch(DocumentSetImport &draft) {
         row->conflict(error);
         return true;
     }), group.end());
-    if (group.empty()) return;
-    for (auto row : group) row->result = Result::Starting;
+    if (group.empty()) {
+        checkpoint_documents(draft);
+        return;
+    }
+    for (auto row : group) row->starting();
     if (!checkpoint_documents(draft)) return;
     auto receipt = dispatch_editor(draft, group);
     if (receipt == EditorReceipt::Failed) problem = document_list_error(draft);
     for (auto row : group) {
         row->error.clear();
-        if (receipt == EditorReceipt::Sent) row->result = Result::Opened;
-        else if (receipt == EditorReceipt::Unknown) row->unconfirmed();
-        else if (auto error = problem.empty() ? document_error(*row) : problem; !error.empty()) {
-            row->conflict(error);
-        } else {
-            row->result = Result::Failed;
-            row->error = "Launch failed";
+        if (receipt == EditorReceipt::Sent) {
+            row->finish(DocumentQueue::Receipt::Opened);
+            row->result = Result::Opened;
+        } else if (receipt == EditorReceipt::Unknown) row->unconfirmed();
+        else {
+            row->finish(DocumentQueue::Receipt::Failed);
+            if (auto error = problem.empty() ? document_error(*row) : problem; !error.empty()) row->conflict(error);
+            else {
+                row->result = Result::Failed;
+                row->error = "Launch failed";
+            }
         }
     }
     checkpoint_documents(draft);
@@ -4713,7 +4745,7 @@ void TerminalTabs::review_conflict(int index) {
                ":" + std::to_string(row.version.generation) + ":" + std::to_string(row.version.changes);
     };
     std::vector<ListEntry> entries{
-        {tr("Back"), "#" + std::to_string(scan.record + 1) + " · " + reason_text(old.error), {}},
+        {tr("Back"), "#" + std::to_string(old.ordinal) + " · " + reason_text(old.error), {}},
         {tr("Rescan current file"), folder_label(scan.replacement), {}},
         {tr("Locate moved file…"), tr("Base: ") + scan.base.path, {}},
         {tr("Previous version: ") + folder_label(old.source), describe(old) + " " + old.position + " " + old.context, {}}
@@ -4733,7 +4765,7 @@ void TerminalTabs::review_conflict(int index) {
             if (!error.empty()) entries.push_back({row.position + " · " + reason_text(error), row.context, {}});
             else {
                 auto barrier = row.nano_barrier(nano_utf8_locale());
-                std::string route = scan.original->editor || (old.queued && old.in_editor) || barrier ? "SzpontEdit" : "nano";
+                std::string route = scan.original->editor || barrier ? "SzpontEdit" : "nano";
                 if (barrier) route += " · " + std::string(tr(barrier));
                 auto action = &row == &current ? std::string(tr("Accept version from beginning")) :
                                                 tr("Accept version at ") + row.position;
@@ -4793,8 +4825,17 @@ void TerminalTabs::select_conflict(int index) {
     candidate.result = DocumentSetImport::Result::Resolved;
     candidate.selected = true;
     candidate.queued = old.queued;
-    candidate.in_editor = original->editor || (old.queued && old.in_editor) || candidate.nano_barrier(nano_utf8_locale());
+    candidate.ordinal = old.ordinal;
+    candidate.attempts = old.attempts;
+    candidate.in_editor = original->editor || candidate.nano_barrier(nano_utf8_locale());
+    auto previous = std::move(old);
     old = std::move(candidate);
+    if (!save_document_review(*original)) {
+        candidate = std::move(old);
+        old = std::move(previous);
+        scan->problem = "Cannot sync document queue.";
+        return review_conflict(1);
+    }
     dialog_->dismiss();
     back();
 }
@@ -4833,7 +4874,8 @@ void TerminalTabs::review_documents(int index) {
                  terminals ? tr(" in nano") : selected ? tr(" in SzpontEdit") : "";
     entries.push_back({action + route, "nano: " + std::to_string(terminals) + " · SzpontEdit: " + std::to_string(selected - terminals) +
                        " · " + (terminals > capacity ? tr("Tab limit · ") : "") + std::to_string(capacity) + tr(" free"), {}});
-    if (!draft.report) entries.push_back({action + tr(" in SzpontEdit"), draft.list, {}});
+    if (!draft.report) entries.push_back({action + tr(" in SzpontEdit"), draft.journal_failed ?
+        tr("Document queue busy or changed. Review it again.") : draft.list, {}});
     const auto &target = draft.target;
     if (draft.report)
         entries.push_back({tr("Opened ") + std::to_string(opened) + tr(", failed ") + std::to_string(failed),
@@ -4850,9 +4892,8 @@ void TerminalTabs::review_documents(int index) {
     entries.push_back({tr("Base: ") + draft.base.path, draft.versioned_input ? "SZPOS1" : draft.positioned ? "positions0" : "files0", {}});
     entries.push_back({tr("Cancel"), {}, {}});
     if (draft.queue_revision.filesystem) entries.push_back({tr("Discard document queue…"), draft.list, {}});
-    size_t n = 0;
     for (const auto &row : draft.rows) {
-        auto label = std::to_string(++n) + (!row.selectable(draft.report) ? "  " : row.selected ? " [x] " : " [ ] ");
+        auto label = std::to_string(row.ordinal) + (!row.selectable(draft.report) ? "  " : row.selected ? " [x] " : " [ ] ");
         if (!row.position.empty()) label += row.position + "  ";
         auto status = reason_text(row.error);
         if (row.result == Result::Opened) status = tr("Opened");
@@ -4860,7 +4901,7 @@ void TerminalTabs::review_documents(int index) {
             label += tr("Recheck document… ");
             status = tr("Conflict: ") + status;
         }
-        else if (row.result == Result::Resolved) status = draft.recovering ? tr("Waiting") : tr("Version accepted");
+        else if (row.result == Result::Resolved) status = draft.report ? tr("Waiting") : tr("Version accepted");
         else if (row.result == Result::Failed) status = tr("Retry: ") + status;
         else if (status.empty() && row.duplicate) status = tr("Duplicate");
         else if (status.empty() && draft.report) status = tr("Skipped");
@@ -4881,6 +4922,14 @@ void TerminalTabs::review_documents(int index) {
             status += row.encoding;
             if (row.bom) status += " BOM";
             if (row.verified && !row.context.empty()) status += " · " + row.context;
+        }
+        if (!row.attempts.empty()) {
+            status += " · " + std::string(tr("Attempts: ")) + std::to_string(row.attempts.size());
+            const auto &last = row.attempts.back();
+            status += last.editor ? " · SzpontEdit: " : " · nano: ";
+            status += last.receipt == DocumentQueue::Receipt::Opened ? tr("Opened") :
+                      last.receipt == DocumentQueue::Receipt::Failed ? tr("Launch failed") :
+                      tr("Launch unconfirmed; check for an open editor");
         }
         label += folder_label(row.source);
         if (!row.path.empty() && row.version.filesystem && row.source != row.path) label += " → " + row.path;
@@ -4915,7 +4964,11 @@ void TerminalTabs::select_document(int index) {
             draft->editor = true;
             for (auto &row : draft->rows) if (row.selected) row.in_editor = true;
         }
-        for (auto &row : draft->rows) if (row.selected) row.queued = true;
+        for (auto &row : draft->rows) if (row.queued && !row.selected &&
+            row.result == DocumentSetImport::Result::Unattempted) {
+            row.result = DocumentSetImport::Result::Resolved;
+            row.in_editor = draft->editor || row.nano_barrier(nano_utf8_locale());
+        }
         draft->cancelled = false;
         draft->journal_failed = false;
         workspace_.checked_documents = true;
@@ -4954,8 +5007,10 @@ void TerminalTabs::next_document() {
     if (batch.cancelled || close_after_spawn_ || batch.journal_failed) {
         batch.editor_batches.clear();
         for (auto &row : batch.rows) if (row.selected && row.selectable(batch.report)) {
-            row.result = DocumentSetImport::Result::Failed;
-            row.error = "Interrupted";
+            // No handoff was attempted. Preserve any earlier failure receipt.
+            row.selected = false;
+            if (row.result == DocumentSetImport::Result::Unattempted)
+                row.result = DocumentSetImport::Result::Resolved;
         }
         batch.cursor = batch.rows.size();
     } else if (!batch.editor_batches.empty()) {
@@ -4975,7 +5030,7 @@ void TerminalTabs::next_document() {
         if (row.error.empty()) row.error = document_error(row);
         if (!row.error.empty()) {
             row.result = DocumentSetImport::Result::Conflict;
-            std::fprintf(stderr, "szponterm: record %zu: %s\n", batch.cursor, row.error.c_str());
+            std::fprintf(stderr, "szponterm: record %zu: %s\n", row.ordinal, row.error.c_str());
             continue;
         }
         if (workspace_.editing_in_nano(row.version, row.path)) {
@@ -5003,12 +5058,14 @@ void TerminalTabs::next_document() {
         if (batch.positioned) args.push_back(row.nano_position());
         args.push_back(row.path);
         auto title = batch.title.empty() ? row.path.substr(row.path.rfind('/') + 1) : batch.title;
-        row.result = DocumentSetImport::Result::Starting;
+        row.starting();
         if (!checkpoint_documents(batch)) break;
         row.error = document_list_error(batch);
         if (row.error.empty()) row.error = document_error(row);
         if (!row.error.empty()) {
+            row.finish(DocumentQueue::Receipt::Failed);
             row.result = DocumentSetImport::Result::Conflict;
+            if (!checkpoint_documents(batch)) break;
             continue;
         }
         return start_tab(args, title, batch.base);
@@ -5529,12 +5586,14 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
         if (auto batch = self->launching_) {
             auto &row = batch->rows[batch->cursor - 1];
             if (ok) {
+                row.finish(DocumentQueue::Receipt::Opened);
                 row.result = DocumentSetImport::Result::Opened;
                 checkpoint_documents(*batch);
                 self->attach_tab(std::move(tab), false);
                 return self->next_document();
             }
             const bool uncertain = errno == EPROTO || errno == ETIMEDOUT;
+            if (!uncertain) row.finish(DocumentQueue::Receipt::Failed);
             row.error = document_list_error(*batch);
             if (row.error.empty()) row.error = document_error(row);
             if (uncertain) row.unconfirmed();
@@ -5544,7 +5603,7 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
                 row.error = tab->start_error().empty() ? "Nano launch failed" : tab->start_error();
             }
             checkpoint_documents(*batch);
-            std::fprintf(stderr, "szponterm: record %zu: %s\n", batch->cursor, row.error.c_str());
+            std::fprintf(stderr, "szponterm: record %zu: %s\n", row.ordinal, row.error.c_str());
             // Immediate PTY failures must not recurse through the entire list.
             self->pending_ = std::move(tab);
             Application::instance()->set_timeout(0, [weak] {
@@ -5676,7 +5735,7 @@ void TerminalTabs::show_actions(Tab tab) {
     action("Choose Session Folders…", [](TerminalTabs &t) { t.browse_folders(FolderScope::Selection); });
     action("Open Copied Locations in Tabs…", [](TerminalTabs &t) { t.choose_project(true); });
     action("Open Project Folders (.files0)…", [](TerminalTabs &t) { t.choose_project(false); });
-    action("Resume document queue…", [](TerminalTabs &t) { t.recover_documents(false); });
+    action("Resume document import…", [](TerminalTabs &t) { t.recover_documents(false); });
     if (document_report_) action(document_report_->editor ? "SzpontEdit launch report" : "Document launch report", [](TerminalTabs &t) {
         if (t.closing_window_ || t.dialog_->is_visible() || t.session_busy()) return;
         t.preview_ = t.document_report_;

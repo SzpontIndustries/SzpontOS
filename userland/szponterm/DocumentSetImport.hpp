@@ -35,6 +35,21 @@ struct DocumentSetImport {
     size_t read_budget = 64 * 1024 * 1024;
     enum class Result { Unattempted, Opened, Failed, Conflict, Resolved, Starting };
     struct Row {
+        size_t ordinal{};
+        // One receipt per dispatch, including attempts before relocation. A
+        // pending receipt on disk is never evidence that exec failed.
+        enum class Receipt : unsigned char { Pending, Failed, Unknown, Opened };
+        struct Attempt { bool editor; Receipt receipt; };
+        std::vector<Attempt> attempts;
+        void starting() {
+            attempts.push_back({in_editor, Receipt::Pending});
+            error.clear();
+            result = Result::Starting;
+        }
+        void finish(Receipt receipt) {
+            if (!attempts.empty() && attempts.back().receipt == Receipt::Pending)
+                attempts.back().receipt = receipt;
+        }
         std::string source, path, position, error;
         std::string directory, hint, encoding, context;
         size_t nano_column{};
@@ -54,6 +69,7 @@ struct DocumentSetImport {
             selected = false;
         }
         void unconfirmed() {
+            finish(Receipt::Unknown);
             ambiguous = true;
             conflict("Launch unconfirmed; check for an open editor");
         }
@@ -181,6 +197,7 @@ struct DocumentSetImport {
             if (!take(name) || (positions && (!take(line) || !take(column))) || (versioned && !take(details)))
                 return "Incomplete NUL record #" + std::to_string(rows.size() + 1);
             auto &row = rows.emplace_back();
+            row.ordinal = rows.size();
             if (name.empty() || name.size() >= PATH_MAX || !SzpontUI::Utf8::valid(std::string(name)) ||
                 std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; })) {
                 row.error = "Invalid path";
@@ -203,7 +220,15 @@ struct DocumentSetImport {
                 continue;
             }
             if (name.front() != '/') row.source = base.path + (base.path == "/" ? "" : "/") + row.source;
+            if (row.source.size() >= PATH_MAX) {
+                row.error = "Invalid path";
+                continue;
+            }
             resolve(row, rooted, versioned);
+            // Only structurally valid records can be repaired. Never persist
+            // control characters introduced by a symlink target.
+            if (row.error == "Invalid path") row.path.clear();
+            row.queued = true;
         }
         return rows.empty() ? "Empty document list." : "";
     }
