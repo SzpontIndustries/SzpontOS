@@ -8,6 +8,7 @@
 #include <SzpontUI/Theme/Theme.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <SzpontUI/DirectoryBookmarks.hpp>
+#include "FilePickerLocale.hpp"
 #include "PickerLocations.hpp"
 #include "PickerBookmarkRepair.hpp"
 #include "../../../../szpontdesktop/include/LegacyText.hpp"
@@ -232,9 +233,41 @@ void ListBox::on_mouse_wheel(MouseEvent &event) {
     update();
 }
 
+// Wrap by rendered advances, keeping a long unbroken filename on grapheme
+// boundaries. The last row is bounded so it never covers the action buttons.
+static void draw_message(Painter &p, Rect area, std::string_view text, const Font &font, Color color, int rows) {
+    if (area.width <= 0 || area.height <= 0 || text.empty()) return;
+    p.push_clip(area);
+    area.height /= rows;
+    for (; rows && !text.empty(); --rows, area.y += area.height) {
+        auto line = text.substr(0, text.find('\n'));
+        bool last = rows == 1 && line.size() < text.size();
+        if (last || p.measure_text(line, font).width > area.width) {
+            int width = area.width - (rows == 1 ? p.measure_text("…", font).width : 0);
+            size_t lo = 0, hi = line.size();
+            while (lo < hi) {
+                size_t mid = (lo + hi + 1) / 2;
+                size_t end = Utf8::grapheme_ceil(line, mid);
+                if (p.measure_text(line.substr(0, end), font).width <= width) lo = end;
+                else hi = mid - 1;
+            }
+            if (rows == 1) {
+                p.draw_text(area, std::string(line.substr(0, lo)) + "…", font, color);
+                break;
+            }
+            auto space = line.rfind(' ', lo);
+            line = line.substr(0, space && space != line.npos ? space : lo);
+        }
+        p.draw_text(area, line, font, color);
+        text.remove_prefix(line.size());
+        if (!text.empty() && (text.front() == ' ' || text.front() == '\n')) text.remove_prefix(1);
+    }
+    p.pop_clip();
+}
+
 DialogPanel::DialogPanel() : Widget("DialogPanel"),
     alternative_(std::make_shared<Button>()),
-    cancel_(std::make_shared<Button>("Cancel")), confirm_(std::make_shared<Button>()) {
+    cancel_(std::make_shared<Button>(picker_text("Cancel"))), confirm_(std::make_shared<Button>()) {
     add_child(cancel_);
     add_child(alternative_);
     alternative_->set_visible(false);
@@ -286,8 +319,8 @@ void DialogPanel::dismiss() {
 
 void DialogPanel::arrange(Rect bounds) {
     Widget::arrange(bounds);
-    int width = std::min(bounds.width - ui_px(24), ui_px(460));
-    int height = std::min(bounds.height, ui_px(180));
+    int width = std::min(bounds.width - ui_px(24), ui_px(600));
+    int height = std::min(bounds.height, ui_px(222));
     card_ = {(bounds.width - width) / 2, (bounds.height - height) / 2, width, height};
     int button_height = ThemeManager::instance().control_height();
     int x = card_.x + ui_px(20);
@@ -309,13 +342,8 @@ void DialogPanel::on_paint(Painter &painter) {
     painter.draw_rounded_rect(card_, theme.corner_radius_card(), theme.surface_border());
     painter.draw_text({card_.x + ui_px(20), card_.y + ui_px(13), card_.width - ui_px(40), ui_px(38)},
                       title_, theme.title_font(), theme.text_primary());
-    auto split = message_.find('\n');
-    painter.draw_text({card_.x + ui_px(20), card_.y + ui_px(53), card_.width - ui_px(40), ui_px(24)},
-                      message_.substr(0, split), theme.default_font(), theme.text_secondary());
-    if (split != std::string::npos) {
-        painter.draw_text({card_.x + ui_px(20), card_.y + ui_px(77), card_.width - ui_px(40), ui_px(24)},
-                          message_.substr(split + 1), theme.default_font(), theme.text_secondary());
-    }
+    draw_message(painter, {card_.x + ui_px(20), card_.y + ui_px(53), card_.width - ui_px(40),
+                 cancel_->bounds().y - card_.y - ui_px(60)}, message_, theme.default_font(), theme.text_secondary(), 4);
 }
 
 void DialogPanel::on_key_down(KeyEvent &event) {
@@ -862,11 +890,11 @@ struct PickerSnapshot {
             char date[48];
             struct tm local{};
             std::string detail = localtime_r(&st.st_mtim.tv_sec, &local) &&
-                strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local) ? date : "Unknown date";
-            if (folder) detail += " · Folder";
+                strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local) ? date : picker_text("Unknown date");
+            if (folder) detail += picker_text(" · Folder");
             else {
                 detail += " · " + std::to_string(st.st_size) + " B · ";
-                detail += type.empty() ? "File" : type;
+                detail += type.empty() ? picker_text("File") : type;
             }
             if (!relative.empty()) detail += " · " + relative;
             return {{std::move(name), std::move(detail), folder ? ":folder" : ":file"},
@@ -967,7 +995,7 @@ struct DocumentPreview {
 
     static DocumentPreview identify(std::string_view bytes) {
         auto starts = [&](std::string_view magic) { return bytes.substr(0, magic.size()) == magic; };
-        if (bytes.empty()) return {"Empty file", {}};
+        if (bytes.empty()) return {picker_text("Empty file"), {}};
         if (starts("\x89PNG\r\n\x1a\n")) {
             auto dimension = [&](size_t offset) {
                 unsigned value = 0;
@@ -1078,7 +1106,7 @@ struct DocumentPreview {
         bytes.remove_prefix(wide ? 2 : bom ? 3 : 0);
         const auto sample = bytes;
         if (!wide && partial) bytes = utf8_prefix(bytes);
-        auto binary = [] { return DocumentPreview{"Binary data", {}}; };
+        auto binary = [] { return DocumentPreview{picker_text("Binary data"), {}}; };
         if (!wide && !Utf8::valid(bytes)) {
             if (bom) return binary();
             bytes = sample;
@@ -1571,9 +1599,9 @@ struct PickerIO {
                             }
                             int error = read_document(doc.path, now);
                             draft->notes.emplace_back(error ? document_error(error) :
-                                !doc.approved.same_parent(now) ? "Folder replaced" :
-                                !doc.approved.file.same_revision(now.file) ? "File changed" :
-                                draft->pending[i] ? "Review again" : "Current");
+                                !doc.approved.same_parent(now) ? picker_text("Folder replaced") :
+                                !doc.approved.file.same_revision(now.file) ? picker_text("File changed") :
+                                draft->pending[i] ? picker_text("Review again") : picker_text("Current"));
                         }
                     }
                 } catch (const std::bad_alloc &) { draft->error = ENOMEM; }
@@ -1659,7 +1687,7 @@ struct PickerIO {
                         if (bookmarks->loaded)
                             bookmarks->labels = ProfileIO::read_profile<PickerBookmarkRepair::Labels>(
                                 PickerBookmarkRepair::profile(bookmarks->account), {}, PickerBookmarkRepair::read_labels);
-                    } else bookmarks->error = "Bookmark profile unavailable.";
+                    } else bookmarks->error = picker_text("Bookmark profile unavailable.");
                     if (!bookmarks->folder.empty() && check_folder(bookmarks->folder, bookmarks->expected)) {
                         bookmarks->changed = true;
                         bookmarks->suggestion = PickerLocations::relocated(bookmarks->folder, bookmarks->displayed,
@@ -1678,7 +1706,7 @@ struct PickerIO {
                         }
                     }
                 }
-                catch (const std::bad_alloc &) { bookmarks->loaded = false; bookmarks->error = "Out of memory"; }
+                catch (const std::bad_alloc &) { bookmarks->loaded = false; bookmarks->error = picker_text("Out of memory"); }
                 pthread_mutex_lock(&mutex);
                 bookmark_ready = std::move(bookmarks);
                 pthread_mutex_unlock(&mutex);
@@ -1733,10 +1761,10 @@ struct PickerIO {
                         probe.target = join_path(job->target, job->save_probe);
                         probe.save_extension = job->probe_extension;
                         probe.parent = job->snapshot.folder;
-                        if (int rc = execute(probe)) job->probe_message = std::strerror(rc);
+                        if (int rc = execute(probe)) job->probe_message = picker_error(rc);
                         else if (!probe.accepted || probe.parent.link.inode || (probe.checked && probe.checked->link.inode))
-                            job->probe_message = "Choose a regular file without links.";
-                        else if (probe.checked) job->probe_message = "File exists. Review before replacing.";
+                            job->probe_message = picker_text("Choose a regular file without links.");
+                        else if (probe.checked) job->probe_message = picker_text("File exists. Review before replacing.");
                     }
                     // A failed removal or repair must not suppress an unrelated
                     // open. The close fence drains it first, and Add rechecks
@@ -2210,7 +2238,7 @@ struct PickerIO {
             auto location = std::make_shared<PickerSnapshot::Location>(PickerSnapshot::Location{std::move(child), parent});
             auto row = PickerSnapshot::Row::scanned(std::move(name), std::move(key), identity, st, std::move(location), relative);
             if (job.by_content)
-                row.entry.detail = "Line " + std::to_string(budget.literal.hit) + " · " + budget.literal.excerpt + " · " + relative;
+                row.entry.detail = picker_text("Line ") + std::to_string(budget.literal.hit) + " · " + budget.literal.excerpt + " · " + relative;
             results.push_back(std::make_shared<PickerSnapshot::Row>(std::move(row)));
         }
         job.limited = true;
@@ -2308,12 +2336,12 @@ struct PickerIO {
 
     static const char *document_error(int error) {
         switch (error) {
-            case ENOENT: case ENOTDIR: return "File or folder missing";
-            case EAGAIN: return "Changed during check; check again";
-            case EACCES: case EPERM: return "Cannot read document";
-            case EINVAL: return "Not a regular file";
-            case ENAMETOOLONG: return "Path too long";
-            default: return "Cannot verify document";
+            case ENOENT: case ENOTDIR: return picker_text("File or folder missing");
+            case EAGAIN: return picker_text("Changed during check; check again");
+            case EACCES: case EPERM: return picker_text("Cannot read document");
+            case EINVAL: return picker_text("Not a regular file");
+            case ENAMETOOLONG: return picker_text("Path too long");
+            default: return picker_text("Cannot verify document");
         }
     }
 
@@ -2331,15 +2359,15 @@ struct PickerIO {
             DocumentVersion version;
             const char *issue = nullptr;
             if (job.filter && !job.filter->matches_extension(picker_key(path.substr(path.rfind('/') + 1))))
-                issue = "Outside file type filter";
+                issue = picker_text("Outside file type filter");
             else if (int error = read_document(path, version)) issue = document_error(error);
             else {
                 const auto &file = version.file;
                 const auto &source = file.link.inode ? file.link : file.object;
                 if (token.filesystem && (!PickerIdentity::same(token, source) || token.changes != source.changes))
-                    issue = "Changed since copying";
+                    issue = picker_text("Changed since copying");
                 else if (!selection.parents.empty() && !PickerIdentity::same(selection.parents[i], version.parent.object))
-                    issue = "Folder replaced since cutting";
+                    issue = picker_text("Folder replaced since cutting");
                 auto duplicate = [&](const CollectedDocument &doc) {
                     return doc.path == path || PickerIdentity::same(doc.approved.file.object, file.object);
                 };
@@ -2349,7 +2377,7 @@ struct PickerIO {
                     continue;
                 }
             }
-            if (issue) job.skipped_files.push_back({std::string("Skipped: ") + issue, path, ":file"});
+            if (issue) job.skipped_files.push_back({std::string(picker_text("Skipped: ")) + issue, path, ":file"});
             else job.documents.push_back({std::move(path), version});
         }
         return existing.size() + job.documents.size() > FilePicker::collection_limit ? E2BIG : 0;
@@ -2364,15 +2392,15 @@ struct PickerIO {
             DocumentVersion current;
             if (job.filter && (!job.filter_from || i >= *job.filter_from) &&
                 !job.filter->matches_extension(picker_key(doc.path.substr(doc.path.rfind('/') + 1))))
-                job.issues[i].reason = "Outside file type filter";
+                job.issues[i].reason = picker_text("Outside file type filter");
             else if (int error = read_document(doc.path, current))
                 job.issues[i].reason = document_error(error);
             else if (!doc.approved.same_parent(current))
-                job.issues[i] = {"Folder replaced", current};
+                job.issues[i] = {picker_text("Folder replaced"), current};
             else if (!(doc.approved.file == current.file))
-                job.issues[i] = {"File replaced", current};
+                job.issues[i] = {picker_text("File replaced"), current};
             else if (!doc.approved.file.same_revision(current.file))
-                job.issues[i] = {"File changed", current};
+                job.issues[i] = {picker_text("File changed"), current};
             else job.paths.push_back({doc.path, current.file.object, current.parent.object});
         }
         if (job.relocation) {
@@ -2437,12 +2465,12 @@ struct PickerIO {
         job.remember = data.enabled;
         if (job.submitted_history && data.enabled) {
             job.failure = job.displayed_epoch == data.epoch ? job.submitted_history->outcome(data, job.pruning) :
-                          "History reset elsewhere. Review again.";
+                          picker_text("History reset elsewhere. Review again.");
         }
         if (!data.enabled || job.displayed_epoch != data.epoch) job.history_review.reset();
         if (job.repaired && (job.displayed_epoch != data.epoch || !data.enabled ||
             std::find(data.entries.begin(), data.entries.end(), *job.repaired) == data.entries.end())) {
-            job.failure = "History or document changed. Locate again.";
+            job.failure = picker_text("History or document changed. Locate again.");
             job.repaired.reset();
         }
         job.displayed_epoch = data.epoch;
@@ -2460,20 +2488,20 @@ struct PickerIO {
                 job.history_review->originals.push_back(item);
             }
             if (job.repaired && item == *job.repaired) job.selected = int(job.snapshot.results.size());
-            row->entry = {std::move(name), (!valid ? "Unavailable or replaced · " : row->changed ? "Changed · " : "") +
+            row->entry = {std::move(name), (!valid ? picker_text("Unavailable or replaced · ") : row->changed ? picker_text("Changed · ") : "") +
                           parent_dir(item.path), ":file"};
             job.snapshot.results.push_back(std::move(row));
         }
         if (job.history_review) {
             auto &review = *job.history_review;
             if (review.originals.empty()) {
-                job.failure = "No unavailable documents in this view.";
+                job.failure = picker_text("No unavailable documents in this view.");
             } else if (!review.move.destination.empty()) {
                 int error = review.scan(data, read_document, [&] { return generation != job.generation; });
                 if (error == ECANCELED) return error;
                 if (error) {
                     review.move = {};
-                    job.failure = "Cannot verify the move. Choose the folders again.";
+                    job.failure = picker_text("Cannot verify the move. Choose the folders again.");
                 } else {
                     for (size_t i = 0; i < review.originals.size(); ++i)
                         job.snapshot.results[i] = review.row(i);
@@ -2705,14 +2733,14 @@ bool merge_recent(RecentProfile &current, const RecentRelocation &review, bool r
 const char *FilePicker::SaveTarget::conflict() const {
     file_version_t current{};
     if (!parent.filesystem || szpont_lversion(parent_dir(path).c_str(), &current) ||
-        !PickerIdentity::same(parent, current)) return "Destination folder changed or unavailable.";
+        !PickerIdentity::same(parent, current)) return picker_text("Destination folder changed or unavailable.");
     if (szpont_lversion(path.c_str(), &current)) {
-        if (errno != ENOENT) return "Cannot verify the destination.";
-        return version ? "The selected file was deleted." : nullptr;
+        if (errno != ENOENT) return picker_text("Cannot verify the destination.");
+        return version ? picker_text("The selected file was deleted.") : nullptr;
     }
-    if (!version) return "A file appeared at the selected name.";
-    if (!version->filesystem || !PickerIdentity::same(*version, current)) return "The selected file was replaced.";
-    return version->changes != current.changes ? "The selected file contents or metadata changed." : nullptr;
+    if (!version) return picker_text("A file appeared at the selected name.");
+    if (!version->filesystem || !PickerIdentity::same(*version, current)) return picker_text("The selected file was replaced.");
+    return version->changes != current.changes ? picker_text("The selected file contents or metadata changed.") : nullptr;
 }
 
 bool FilePicker::Filter::matches_extension(std::string_view folded_name) const {
@@ -2785,7 +2813,7 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<TextBox> search{std::make_shared<NavigationInput<TextBox>>()};
     std::shared_ptr<SegmentedControl> types{std::make_shared<NavigationInput<SegmentedControl>>()};
     std::shared_ptr<SegmentedControl> order{std::make_shared<NavigationInput<SegmentedControl>>()};
-    std::shared_ptr<Button> direction{std::make_shared<Button>("Ascending")};
+    std::shared_ptr<Button> direction{std::make_shared<Button>(picker_text("Ascending"))};
     bool descending{};
     std::vector<std::string> filter_ids;
     std::string filter_key;
@@ -2795,22 +2823,22 @@ struct FilePicker::Content : Widget {
     std::string status;
     std::shared_ptr<TextBox> path{std::make_shared<NavigationInput<TextBox>>()};
     std::shared_ptr<FileList> files{std::make_shared<FileList>()};
-    std::shared_ptr<Button> paste{std::make_shared<Button>("Paste files")};
+    std::shared_ptr<Button> paste{std::make_shared<Button>(picker_text("Paste files"))};
     std::shared_ptr<PickerClipboard> clipboard{std::make_shared<PickerClipboard>()};
-    std::shared_ptr<Button> back{std::make_shared<Button>("Back")};
-    std::shared_ptr<Button> forward{std::make_shared<Button>("Forward")};
-    std::shared_ptr<Button> home{std::make_shared<Button>("Home")};
-    std::shared_ptr<Button> up{std::make_shared<Button>("Up")};
+    std::shared_ptr<Button> back{std::make_shared<Button>(picker_text("Back"))};
+    std::shared_ptr<Button> forward{std::make_shared<Button>(picker_text("Forward"))};
+    std::shared_ptr<Button> home{std::make_shared<Button>(picker_text("Home"))};
+    std::shared_ptr<Button> up{std::make_shared<Button>(picker_text("Up"))};
     std::shared_ptr<ListBox> places{std::make_shared<NavigationInput<ListBox>>()};
-    std::shared_ptr<Button> recent{std::make_shared<Button>("Recent documents")};
-    std::shared_ptr<Button> forget{std::make_shared<Button>("Remove entry")};
-    std::shared_ptr<Button> clear_recent{std::make_shared<Button>("Clear history")};
-    std::shared_ptr<Button> review{std::make_shared<Button>("Use current version")};
-    std::shared_ptr<Button> repair_history{std::make_shared<Button>("Repair…")};
+    std::shared_ptr<Button> recent{std::make_shared<Button>(picker_text("Recent documents"))};
+    std::shared_ptr<Button> forget{std::make_shared<Button>(picker_text("Remove entry"))};
+    std::shared_ptr<Button> clear_recent{std::make_shared<Button>(picker_text("Clear history"))};
+    std::shared_ptr<Button> review{std::make_shared<Button>(picker_text("Use current version"))};
+    std::shared_ptr<Button> repair_history{std::make_shared<Button>(picker_text("Repair…"))};
     std::shared_ptr<TextBox> history_base{std::make_shared<NavigationInput<TextBox>>()};
-    std::shared_ptr<Button> choose_base{std::make_shared<Button>("New folder…")};
-    std::shared_ptr<Button> apply_history{std::make_shared<Button>("Apply")};
-    std::shared_ptr<Button> prune_history{std::make_shared<Button>("Remove stale")};
+    std::shared_ptr<Button> choose_base{std::make_shared<Button>(picker_text("New folder…"))};
+    std::shared_ptr<Button> apply_history{std::make_shared<Button>(picker_text("Apply"))};
+    std::shared_ptr<Button> prune_history{std::make_shared<Button>(picker_text("Remove stale"))};
     std::optional<RecentRelocation> history_review;
     file_version_t history_version{};
     bool confirm_prune{};
@@ -2821,7 +2849,7 @@ struct FilePicker::Content : Widget {
     std::weak_ptr<Content> repair_owner;
     std::shared_ptr<const RecentDocument> repair_source;
     uint64_t repair_epoch{};
-    std::shared_ptr<Switch> remember{std::make_shared<Switch>("Remember opens")};
+    std::shared_ptr<Switch> remember{std::make_shared<Switch>(picker_text("Remember opens"))};
     bool showing_recent{};
     uint64_t displayed_epoch{};
     std::optional<RecentEdit> approved;
@@ -2833,24 +2861,24 @@ struct FilePicker::Content : Widget {
     std::optional<PickerPosition> resume;
     std::optional<PickerPosition> accepted_position;
     std::string active_filter{"all"};
-    std::shared_ptr<Button> add{std::make_shared<Button>("Add bookmark")};
-    std::shared_ptr<Button> remove{std::make_shared<Button>("Remove bookmark")};
+    std::shared_ptr<Button> add{std::make_shared<Button>(picker_text("Add bookmark"))};
+    std::shared_ptr<Button> remove{std::make_shared<Button>(picker_text("Remove bookmark"))};
     std::shared_ptr<TextBox> folder_name{std::make_shared<NavigationInput<TextBox>>()};
-    std::shared_ptr<Button> create{std::make_shared<Button>("Preview path")};
-    std::shared_ptr<Button> rename_button{std::make_shared<Button>("Rename (F2)")};
+    std::shared_ptr<Button> create{std::make_shared<Button>(picker_text("Preview path"))};
+    std::shared_ptr<Button> rename_button{std::make_shared<Button>(picker_text("Rename (F2)"))};
     std::shared_ptr<TextBox> new_name{std::make_shared<NavigationInput<TextBox>>()};
     PickerSnapshot::Choice renaming;
     PickerIdentity rename_parent;
     using Rename = PickerRenameJournal;
     std::optional<Rename::Intent> pending_rename;
     std::shared_ptr<DialogPanel> rename_review{std::make_shared<DialogPanel>()};
-    std::shared_ptr<Switch> hidden{std::make_shared<Switch>("Show hidden")};
-    std::shared_ptr<Switch> recursive{std::make_shared<Switch>("Subfolders")};
-    std::shared_ptr<Switch> content_search{std::make_shared<Switch>("Content")};
-    std::shared_ptr<Switch> match_case{std::make_shared<Switch>("Match case")};
-    std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
-    std::shared_ptr<Button> edit_name{std::make_shared<Button>("Edit name")};
-    std::shared_ptr<Button> keep_both{std::make_shared<Button>("Keep both")};
+    std::shared_ptr<Switch> hidden{std::make_shared<Switch>(picker_text("Show hidden"))};
+    std::shared_ptr<Switch> recursive{std::make_shared<Switch>(picker_text("Subfolders"))};
+    std::shared_ptr<Switch> content_search{std::make_shared<Switch>(picker_text("Content"))};
+    std::shared_ptr<Switch> match_case{std::make_shared<Switch>(picker_text("Match case"))};
+    std::shared_ptr<Button> cancel{std::make_shared<Button>(picker_text("Cancel"))};
+    std::shared_ptr<Button> edit_name{std::make_shared<Button>(picker_text("Edit name"))};
+    std::shared_ptr<Button> keep_both{std::make_shared<Button>(picker_text("Keep both"))};
     std::shared_ptr<Button> apply;
     using Action = PickerIO::Action;
     using SaveChoice = PickerIO::SaveChoice;
@@ -2905,48 +2933,49 @@ struct FilePicker::Content : Widget {
         CollectionIssue issue;
     };
     std::vector<CollectedEntry> collection;
-    std::shared_ptr<Button> recover_draft{std::make_shared<Button>("Review draft…")};
+    std::shared_ptr<Button> recover_draft{std::make_shared<Button>(picker_text("Review draft…"))};
     std::shared_ptr<PickerDraftReview> draft_review{std::make_shared<PickerDraftReview>()};
     std::shared_ptr<PickerDraft::Lease> adopting;
     std::string draft_error, resume_folder;
     bool draft_active{}, retiring_draft{};
     std::optional<CollectionRelocation> relocation;
     std::shared_ptr<TextBox> old_base{std::make_shared<NavigationInput<TextBox>>()};
-    std::shared_ptr<Button> relocate{std::make_shared<Button>("Relocate…")};
+    std::shared_ptr<Button> relocate{std::make_shared<Button>(picker_text("Relocate…"))};
     std::string restored_name;
     PickerCollections::Documents restored_base;
     std::shared_ptr<PickerCollectionMerge> set_review{std::make_shared<PickerCollectionMerge>()};
     std::shared_ptr<PickerSetAppend> append_review{std::make_shared<PickerSetAppend>()};
     std::shared_ptr<PickerCollectionExport> exporter{std::make_shared<PickerCollectionExport>()};
-    std::shared_ptr<Button> export_set{std::make_shared<Button>("Export set…")};
-    std::shared_ptr<Button> export_list{std::make_shared<Button>("Export list…")};
-    std::shared_ptr<Button> import_list{std::make_shared<Button>("Import list…")};
+    std::shared_ptr<Button> export_set{std::make_shared<Button>(picker_text("Export set…"))};
+    std::shared_ptr<Button> export_list{std::make_shared<Button>(picker_text("Export list…"))};
+    std::shared_ptr<Button> import_list{std::make_shared<Button>(picker_text("Import list…"))};
     int reselect_index{-1};
     std::shared_ptr<ListBox> collected{std::make_shared<NavigationInput<ListBox>>()};
-    std::shared_ptr<Button> collect{std::make_shared<Button>("Add to list")};
-    std::shared_ptr<Button> basket{std::make_shared<Button>("List (0)")};
-    std::shared_ptr<Button> earlier{std::make_shared<Button>("Move up")};
-    std::shared_ptr<Button> later{std::make_shared<Button>("Move down")};
-    std::shared_ptr<Button> discard{std::make_shared<Button>("Remove")};
-    std::shared_ptr<Button> use_current{std::make_shared<Button>("Use current version")};
-    std::shared_ptr<Button> recheck{std::make_shared<Button>("Check again")};
+    std::shared_ptr<Button> collect{std::make_shared<Button>(picker_text("Add to list"))};
+    std::shared_ptr<Button> basket{std::make_shared<Button>(picker_text("List (0)"))};
+    std::shared_ptr<Button> earlier{std::make_shared<Button>(picker_text("Move up"))};
+    std::shared_ptr<Button> later{std::make_shared<Button>(picker_text("Move down"))};
+    std::shared_ptr<Button> discard{std::make_shared<Button>(picker_text("Remove"))};
+    std::shared_ptr<Button> use_current{std::make_shared<Button>(picker_text("Use current version"))};
+    std::shared_ptr<Button> recheck{std::make_shared<Button>(picker_text("Check again"))};
     PickerCollections saved_sets;
     bool sets_busy{}, sets_loaded{};
     std::shared_ptr<ListBox> set_list{std::make_shared<NavigationInput<ListBox>>()};
     std::shared_ptr<TextBox> set_name{std::make_shared<NavigationInput<TextBox>>()};
-    std::shared_ptr<Button> reload_sets{std::make_shared<Button>("Reload sets")};
-    std::shared_ptr<Button> organize_sets{std::make_shared<Button>("Merge / move…")};
-    std::shared_ptr<Button> load_set{std::make_shared<Button>("Load")};
-    std::shared_ptr<Button> append_set{std::make_shared<Button>("Append…")};
-    std::shared_ptr<Button> save_set{std::make_shared<Button>("Save new")};
-    std::shared_ptr<Button> update_set{std::make_shared<Button>("Update")};
-    std::shared_ptr<Button> delete_set{std::make_shared<Button>("Delete")};
-    Button *confirm_set{};
+    std::shared_ptr<Button> reload_sets{std::make_shared<Button>(picker_text("Reload sets"))};
+    std::shared_ptr<Button> organize_sets{std::make_shared<Button>(picker_text("Merge / move…"))};
+    std::shared_ptr<Button> load_set{std::make_shared<Button>(picker_text("Load"))};
+    std::shared_ptr<Button> append_set{std::make_shared<Button>(picker_text("Append…"))};
+    std::shared_ptr<Button> save_set{std::make_shared<Button>(picker_text("Save new"))};
+    std::shared_ptr<Button> update_set{std::make_shared<Button>(picker_text("Update"))};
+    std::shared_ptr<Button> delete_set{std::make_shared<Button>(picker_text("Delete"))};
+    enum class SetAction { Load, Update, Delete };
+    std::optional<SetAction> confirm_set;
     bool filter_pending{}, conflict{};
     bool searching{};
     std::string search_info;
     std::optional<Viewport> pending_view;
-    std::shared_ptr<Switch> preview_toggle{std::make_shared<Switch>("Preview", true)};
+    std::shared_ptr<Switch> preview_toggle{std::make_shared<Switch>(picker_text("Preview"), true)};
     std::shared_ptr<Button> preview_encoding{std::make_shared<Button>("")};
     std::optional<CollectedDocument> replacement, preview_target;
     DocumentPreview preview;
@@ -2971,9 +3000,10 @@ struct FilePicker::Content : Widget {
             recent->set_enabled(false);
             apply->set_enabled(true);
         } else {
+            if (edit_name->is_focused() || keep_both->is_focused()) path->set_focus();
             edit_name->set_visible(false);
             keep_both->set_visible(false);
-            apply->set_text("Save");
+            apply->set_text(picker_text("Save"));
         }
         status.clear();
         clear_preview();
@@ -3051,7 +3081,7 @@ struct FilePicker::Content : Widget {
 
     Content(FilePicker &parent, bool save_mode, std::vector<Filter> options)
         : Widget("FilePicker"), picker(parent), save(save_mode), filters(std::move(options)),
-          apply(std::make_shared<Button>(save ? "Save" : "Open")) {
+          apply(std::make_shared<Button>(save ? picker_text("Save") : picker_text("Open"))) {
         closing->stay->on_click.connect([this] { stay_open(); });
         closing->retry->on_click.connect([this] { retry_close(); });
         closing->leave->on_click.connect([this] {
@@ -3070,14 +3100,14 @@ struct FilePicker::Content : Widget {
             paste->on_click.connect([this] { picker.paste_files(); });
         }
         add_child(search);
-        order->set_options({"Name", "Modified", "Size", "Type"});
+        order->set_options({picker_text("Name"), picker_text("Modified"), picker_text("Size"), picker_text("Type")});
         order->on_selected.connect([this](int index) {
             change_view("sort", std::to_string(index));
             reorder();
         });
         direction->on_click.connect([this] {
             descending = !descending;
-            direction->set_text(descending ? "Descending" : "Ascending");
+            direction->set_text(descending ? picker_text("Descending") : picker_text("Ascending"));
             change_view("descending", descending ? "1" : "0");
             reorder();
         });
@@ -3090,7 +3120,7 @@ struct FilePicker::Content : Widget {
             add_child(review);
             add_child(repair_history);
             add_child(history_base);
-            history_base->set_placeholder("Original base folder");
+            history_base->set_placeholder(picker_text("Original base folder"));
             history_base->on_text_changed.connect([this](const std::string &) {
                 if (history_review) history_controls();
             });
@@ -3126,7 +3156,7 @@ struct FilePicker::Content : Widget {
                     auto &proposal = history_review->move.rows[i];
                     proposal.selected = !proposal.selected;
                     files->snapshot.results[i] = history_review->row(i);
-                    review->set_text(proposal.selected ? "Exclude" : "Include");
+                    review->set_text(proposal.selected ? picker_text("Exclude") : picker_text("Include"));
                     history_controls();
                     files->update();
                     return;
@@ -3136,7 +3166,7 @@ struct FilePicker::Content : Widget {
                 if (!row->changed) return;
                 auto confirmed = std::make_shared<PickerSnapshot::Row>(*row);
                 confirmed->changed = false;
-                confirmed->entry.detail = "Reviewed · " + parent_dir(row->location->path);
+                confirmed->entry.detail = picker_text("Reviewed · ") + parent_dir(row->location->path);
                 files->snapshot.results[i] = std::move(confirmed);
                 files->set_selected(i, true);
             });
@@ -3154,7 +3184,7 @@ struct FilePicker::Content : Widget {
                 schedule_filter();
             });
         }
-        search->set_placeholder("Search files (Ctrl+F)");
+        search->set_placeholder(picker_text("Search files (Ctrl+F)"));
         search->on_text_changed.connect([this](const std::string &text) {
             query = picker_key(text);
             schedule_filter();
@@ -3163,7 +3193,7 @@ struct FilePicker::Content : Widget {
         if (!filters.empty()) {
             std::vector<std::string> labels;
             for (auto &filter : filters) {
-                labels.push_back(filter.label);
+                labels.push_back(picker_caption(filter.label));
                 for (auto &ext : filter.extensions) {
                     ext = picker_key(ext);
                     if (!ext.empty() && ext.front() != '.') ext.insert(ext.begin(), '.');
@@ -3174,7 +3204,7 @@ struct FilePicker::Content : Widget {
             for (const auto &id : std::set<std::string>(filter_ids.begin(), filter_ids.end()))
                 filter_key += ":" + id;
             filter_ids.push_back("all");
-            labels.push_back("All files");
+            labels.push_back(picker_text("All files"));
             types->set_options(std::move(labels));
             types->on_selected.connect([this](int index) {
                 remember_position();
@@ -3223,7 +3253,7 @@ struct FilePicker::Content : Widget {
         });
         new_name->on_return_pressed.connect([this](const std::string &) { commit_rename(); });
         add_child(hidden);
-        folder_name->set_placeholder("Relative folder path, e.g. Documents/Projects");
+        folder_name->set_placeholder(picker_text("Relative folder path, e.g. Documents/Projects"));
         create->set_enabled(false);
         create->on_click.connect([this] {
             if (renaming) cancel_rename();
@@ -3244,7 +3274,7 @@ struct FilePicker::Content : Widget {
         add_child(files);
         add_child(old_base);
         old_base->set_visible(false);
-        old_base->set_placeholder("Original base folder");
+        old_base->set_placeholder(picker_text("Original base folder"));
         for (const auto &button : {basket, collect, earlier, later, discard, use_current, recheck, relocate}) {
             add_child(button);
             button->set_visible(false);
@@ -3264,7 +3294,7 @@ struct FilePicker::Content : Widget {
         collected->set_visible(false);
         add_child(set_list);
         add_child(set_name);
-        set_name->set_placeholder("New set name");
+        set_name->set_placeholder(picker_text("New set name"));
         set_name->set_visible(false);
         set_list->set_visible(false);
         for (const auto &button : {reload_sets, organize_sets, load_set, append_set, save_set, update_set, delete_set, export_set, export_list, import_list}) {
@@ -3316,7 +3346,7 @@ struct FilePicker::Content : Widget {
                 files->set_selected(-1);
                 path->set_text({});
                 show_collection(false);
-                status = "Choose one replacement, or return to List to cancel.";
+                status = picker_text("Choose one replacement, or return to List to cancel.");
                 update();
                 return;
             }
@@ -3370,7 +3400,7 @@ struct FilePicker::Content : Widget {
                 return submit();
             }
             if (folder.empty() || !S_ISDIR(identity.type) || !identity.object.filesystem || identity.link.inode) {
-                status = "Select a folder, not a file or link.";
+                status = picker_text("Select a folder, not a file or link.");
                 return update();
             }
             deliver = [this, folder, version = identity.object] { on_directory(folder, version); };
@@ -3406,10 +3436,10 @@ struct FilePicker::Content : Widget {
             if (showing_recent) {
                 auto row = files->choice(index);
                 forget->set_enabled(true);
-                review->set_text(row->location ? "Use current version" : "Locate document…");
+                review->set_text(row->location ? picker_text("Use current version") : picker_text("Locate document…"));
                 review->set_enabled(row->changed || !row->location);
                 if (history_review && row->location) {
-                    review->set_text(history_review->move.rows[index].selected ? "Exclude" : "Include");
+                    review->set_text(history_review->move.rows[index].selected ? picker_text("Exclude") : picker_text("Include"));
                     review->set_enabled(true);
                 }
                 if (!files->can_mark(index)) {
@@ -3418,7 +3448,7 @@ struct FilePicker::Content : Widget {
                     files->marks_.clear();
                     focus = row;
                     path->set_text(row->recent->path);
-                    status = row->changed ? "Changed · " + row->preview : "Unavailable or replaced. Locate the document.";
+                    status = row->changed ? picker_text("Changed · ") + row->preview : picker_text("Unavailable or replaced. Locate the document.");
                     sync_preview();
                     return;
                 }
@@ -3478,7 +3508,7 @@ struct FilePicker::Content : Widget {
         });
         draft_review->discard->on_click.connect([this] {
             if (!std::exchange(draft_review->confirming, true)) {
-                draft_review->discard->set_text("Confirm delete");
+                draft_review->discard->set_text(picker_text("Confirm delete"));
                 return;
             }
             use_draft(false);
@@ -3522,7 +3552,7 @@ struct FilePicker::Content : Widget {
     void sync_search_mode() {
         content_search->set_enabled(!showing_recent);
         match_case->set_enabled(by_content());
-        search->set_placeholder(by_content() ? "Find text (Ctrl+F)" : "Search files (Ctrl+F)");
+        search->set_placeholder(by_content() ? picker_text("Find text (Ctrl+F)") : picker_text("Search files (Ctrl+F)"));
     }
 
     void recent_controls(bool visible) {
@@ -3539,13 +3569,13 @@ struct FilePicker::Content : Widget {
         rename_button->set_visible(!visible);
         recursive->set_enabled(!visible);
         path->set_enabled(!visible);
-        recent->set_text(visible ? "Return to folder" : "Recent documents");
+        recent->set_text(visible ? picker_text("Return to folder") : picker_text("Recent documents"));
     }
 
     void history_controls() {
         bool active = history_review.has_value();
         confirm_prune = false;
-        repair_history->set_text(active ? "Back to history" : "Repair…");
+        repair_history->set_text(active ? picker_text("Back to history") : picker_text("Repair…"));
         search->set_visible(!active);
         for (auto &control : {recursive, match_case, content_search}) control->set_visible(!active);
         history_base->set_visible(active);
@@ -3558,9 +3588,9 @@ struct FilePicker::Content : Widget {
             else if (plan.move.rows[i].selected) ++selected;
         }
         choose_base->set_enabled(!plan.originals.empty());
-        apply_history->set_text("Apply " + std::to_string(selected));
+        apply_history->set_text(picker_text("Apply ") + std::to_string(selected));
         apply_history->set_enabled(selected != 0 && history_base->text() == plan.move.source);
-        prune_history->set_text("Remove stale " + std::to_string(stale));
+        prune_history->set_text(picker_text("Remove stale ") + std::to_string(stale));
         prune_history->set_enabled(stale != 0);
     }
 
@@ -3569,10 +3599,10 @@ struct FilePicker::Content : Widget {
         auto source = history_base->text();
         while (source.size() > 1 && source.back() == '/') source.pop_back();
         if (!CollectionRelocation::safe(source)) {
-            status = "Enter the absolute original folder.";
+            status = picker_text("Enter the absolute original folder.");
             return update();
         }
-        locator = std::make_shared<FilePicker>("New location of " + source, false, directory, &picker);
+        locator = std::make_shared<FilePicker>(picker_text("New location of ") + source, false, directory, &picker);
         std::weak_ptr<Content> owner = std::static_pointer_cast<Content>(shared_from_this());
         locator->choose_directory().connect([owner, source, epoch = displayed_epoch](const std::string &path, file_version_t id) {
             auto self = owner.lock();
@@ -3591,8 +3621,8 @@ struct FilePicker::Content : Widget {
         if (!history_review || busy || !showing_recent) return;
         if (remove && !confirm_prune) {
             confirm_prune = true;
-            prune_history->set_text("Confirm removal");
-            status = "Remove all shown entries without a verified destination?";
+            prune_history->set_text(picker_text("Confirm removal"));
+            status = picker_text("Remove all shown entries without a verified destination?");
             return update();
         }
         RecentEdit edit{remove ? RecentEdit::Remove : RecentEdit::Add, {}};
@@ -3616,20 +3646,20 @@ struct FilePicker::Content : Widget {
 
     void locate_document(const std::shared_ptr<const RecentDocument> &source) {
         if (locator && locator->is_visible()) return;
-        locator = std::make_shared<FilePicker>("Locate document · " + source->path, false, directory, &picker, filters);
+        locator = std::make_shared<FilePicker>(picker_text("Locate document · ") + source->path, false, directory, &picker, filters);
         auto &child = *locator->content_;
         child.repair_owner = std::static_pointer_cast<Content>(shared_from_this());
         child.repair_source = source;
         child.repair_epoch = displayed_epoch;
-        child.apply->set_text("Locate");
-        child.recent->set_text("Replace history entry");
+        child.apply->set_text(picker_text("Locate"));
+        child.recent->set_text(picker_text("Replace history entry"));
         locator->show();
     }
 
     void finish_repair(const CollectedDocument &doc, bool confirmed) {
         auto candidate = RecentDocument::capture(doc.path, doc.approved.file, doc.approved.parent);
         if (!candidate.recordable()) {
-            status = "Choose a versioned file and folder.";
+            status = picker_text("Choose a versioned file and folder.");
             update();
             return;
         }
@@ -3640,7 +3670,7 @@ struct FilePicker::Content : Widget {
             path->set_text(doc.path);
             apply->set_enabled(false);
             recent->set_enabled(true);
-            status = "Different file. Use Replace history entry to confirm.";
+            status = picker_text("Different file. Use Replace history entry to confirm.");
             sync_preview();
             update();
             return;
@@ -3710,19 +3740,21 @@ struct FilePicker::Content : Widget {
 
     void reset_confirmation() {
         if (!confirm_set) return;
-        confirm_set = nullptr;
-        load_set->set_text("Load");
-        update_set->set_text("Update");
-        delete_set->set_text("Delete");
+        confirm_set.reset();
+        load_set->set_text(picker_text("Load"));
+        update_set->set_text(picker_text("Update"));
+        delete_set->set_text(picker_text("Delete"));
         status.clear();
     }
 
-    bool confirmed(Button *button, const std::string &message) {
-        bool ready = confirm_set == button;
+    bool confirmed(SetAction action, const std::string &message) {
+        bool ready = confirm_set == action;
         reset_confirmation();
         if (!ready) {
-            confirm_set = button;
-            button->set_text("Confirm");
+            confirm_set = action;
+            auto &button = action == SetAction::Load ? load_set : action == SetAction::Delete ? delete_set : update_set;
+            button->set_text(picker_text("Confirm"));
+            button->set_focus();
             status = message;
             update();
         }
@@ -3749,20 +3781,20 @@ struct FilePicker::Content : Widget {
         old_base->set_text(base);
         relocation.emplace();
         show_collection(false, true);
-        status = "Old base below. Browse to the new folder.";
+        status = picker_text("Old base below. Browse to the new folder.");
     }
 
     void scan_move() {
         if (!io || (busy && active != Action::Refresh)) return;
         auto &move = *relocation;
         if (!choices.empty() || (selection && !S_ISDIR(selection->identity.type))) {
-            status = "Select a folder, not a document.";
+            status = picker_text("Select a folder, not a document.");
             update();
             return;
         }
         if (!selection && !path->text().empty() && path->text() != directory &&
             path->text() != join_path(directory, "")) {
-            status = "Press Enter to browse to the typed folder first.";
+            status = picker_text("Press Enter to browse to the typed folder first.");
             update();
             return;
         }
@@ -3776,7 +3808,7 @@ struct FilePicker::Content : Widget {
         }
         if (!CollectionRelocation::safe(move.source) || move.source == move.destination ||
             !CollectionRelocation::safe(move.destination) || move.folder.link.inode || showing_recent) {
-            status = "Choose distinct, absolute folders without links.";
+            status = picker_text("Choose distinct, absolute folders without links.");
             update();
             return;
         }
@@ -3846,7 +3878,7 @@ struct FilePicker::Content : Widget {
         for (size_t i = 0; i < offer->documents.size(); ++i) {
             if (!draft_review->included[i]) continue;
             if (i <= offer->focus) focus = int(collection.size());
-            collection.push_back({std::move(offer->documents[i]), {"Not checked", {}}});
+            collection.push_back({std::move(offer->documents[i]), {picker_text("Not checked"), {}}});
         }
         refresh_collection(focus);
         show_collection(true);
@@ -3891,14 +3923,14 @@ struct FilePicker::Content : Widget {
             check_append(false);
             return;
         }
-        if (!collection.empty() && !confirmed(load_set.get(), "Replace current list with " + name + "?")) return;
+        if (!collection.empty() && !confirmed(SetAction::Load, picker_text("Replace current list with ") + name + "?")) return;
         reset_confirmation();
         restored_name = name;
         resume_folder.clear();
         restored_base = saved_sets.sets.at(name);
         collection.clear();
         for (const auto &doc : saved_sets.sets.at(name))
-            collection.push_back({doc, {"Not checked", {}}});
+            collection.push_back({doc, {picker_text("Not checked"), {}}});
         clear_choices();
         selection.reset();
         files->set_selected(-1);
@@ -3947,7 +3979,7 @@ struct FilePicker::Content : Widget {
             collection.size() != panel.prefix || !std::equal(collection.begin(), collection.end(), panel.documents.begin(),
                 [](const auto &entry, const auto &doc) { return CollectionEdit::same(entry.document, doc); })) {
             dismiss_append();
-            status = job.error == EAGAIN ? "Sets changed. Reload sets." : "Cannot append. Check the list and retry.";
+            status = job.error == EAGAIN ? picker_text("Sets changed. Reload sets.") : picker_text("Cannot append. Check the list and retry.");
             update();
             return;
         }
@@ -3958,7 +3990,7 @@ struct FilePicker::Content : Widget {
         for (size_t i = 0; i < panel.prefix; ++i) collection[i].issue = panel.issues[i];
         dismiss_append();
         append_documents(added);
-        status = unresolved() ? "Review marked documents before opening." : "Added " + std::to_string(added.size()) + " documents.";
+        status = unresolved() ? picker_text("Review marked documents before opening.") : picker_text("Added ") + std::to_string(added.size()) + picker_text(" documents.");
         collected->set_focus();
         update();
     }
@@ -3990,13 +4022,13 @@ struct FilePicker::Content : Widget {
             if (op == CollectionEdit::Create) {
                 edit->name = ProfileIO::trim(set_name->text());
                 if (!PickerCollections::valid_text(edit->name, 64)) {
-                    status = "Enter a set name (1–64 UTF-8 bytes).";
+                    status = picker_text("Enter a set name (1–64 UTF-8 bytes).");
                     set_name->set_focus();
                     update();
                     return;
                 }
                 if (saved_sets.sets.count(edit->name)) {
-                    status = "Name already used. Select the set to update it.";
+                    status = picker_text("Name already used. Select the set to update it.");
                     update();
                     return;
                 }
@@ -4006,8 +4038,8 @@ struct FilePicker::Content : Widget {
                 bool deleting = op == CollectionEdit::Delete;
                 edit->base = edit->name == restored_name ? restored_base : saved_sets.sets.at(edit->name);
                 if (!deleting && !can_update(edit->name)) return;
-                if (!confirmed(deleting ? delete_set.get() : update_set.get(),
-                               (deleting ? "Delete set " : "Overwrite set ") + edit->name + "?")) return;
+                if (!confirmed(deleting ? SetAction::Delete : SetAction::Update,
+                               (deleting ? picker_text("Delete set ") : picker_text("Overwrite set ")) + edit->name + "?")) return;
             }
             if (op != CollectionEdit::Delete) {
                 if (collection.empty() || (op == CollectionEdit::Create && unresolved())) return;
@@ -4023,8 +4055,8 @@ struct FilePicker::Content : Widget {
     void submit_set(std::unique_ptr<CollectionEdit> edit) {
         reset_confirmation();
         sets_busy = true;
-        status = edit->preview ? "Checking documents…" : edit->operation == CollectionEdit::Read || edit->accept_disk ?
-                 "Reading document sets…" : "Saving document sets…";
+        status = edit->preview ? picker_text("Checking documents…") : edit->operation == CollectionEdit::Read || edit->accept_disk ?
+                 picker_text("Reading document sets…") : picker_text("Saving document sets…");
         if (set_review->is_visible()) {
             set_review->set_waiting(true);
             set_review->message = status;
@@ -4047,11 +4079,11 @@ struct FilePicker::Content : Widget {
             const auto &name = set_list->item_at(index).title;
             panel.documents = saved_sets.sets.at(name);
             panel.catalogue = saved_sets.version;
-            panel.title = "Export saved set: " + name;
+            panel.title = picker_text("Export saved set: ") + name;
         } else {
             if (collection.empty()) return;
             for (const auto &entry : collection) panel.documents.push_back(entry.document);
-            panel.title = "Export current list";
+            panel.title = picker_text("Export current list");
         }
         panel.base->set_text({});
         panel.target->set_text(join_path(directory, "documents.files0"));
@@ -4080,7 +4112,7 @@ struct FilePicker::Content : Widget {
             plan.base = panel.base->text();
             plan.skip = panel.skip->is_checked();
         }
-        panel.message = write ? "Checking and publishing list…" : "Checking documents and destination…";
+        panel.message = write ? picker_text("Checking and publishing list…") : picker_text("Checking documents and destination…");
         panel.set_waiting(true);
         if (searching || (busy && active == Action::Refresh)) dirty = true;
         searching = false;
@@ -4109,7 +4141,7 @@ struct FilePicker::Content : Widget {
         set_review->edit = {};
         set_review->rows.clear();
         set_review->names.clear();
-        status = "Working list kept.";
+        status = picker_text("Working list kept.");
         if (collected->is_visible()) collected->set_focus();
         else files->set_focus();
         update();
@@ -4136,7 +4168,7 @@ struct FilePicker::Content : Widget {
         } else if (op == CollectionEdit::Create) {
             edit->name = ProfileIO::trim(panel.name->text());
             if (!PickerCollections::valid_text(edit->name, 64) || edit->name == panel.edit.name) {
-                panel.message = "Enter a different name (1–64 UTF-8 bytes).";
+                panel.message = picker_text("Enter a different name (1–64 UTF-8 bytes).");
                 panel.name->set_focus();
                 panel.update();
                 return;
@@ -4194,27 +4226,30 @@ struct FilePicker::Content : Widget {
             int selected = -1;
             for (const auto &[name, docs] : saved_sets.sets) {
                 if (name == focus) selected = int(rows.size());
-                rows.push_back({name, std::to_string(docs.size()) + " documents", ":folder"});
+                rows.push_back({name, std::to_string(docs.size()) + picker_text(" documents"), ":folder"});
             }
             set_list->set_entries(std::move(rows));
             set_list->set_selected(selected);
             if (edit.operation == CollectionEdit::Create && !edit.copy && !edit.accept_disk) set_name->set_text({});
-            if (edit.state == ProfileSave::PublishedUnsynced) status = "Sets saved. Disk sync will retry on close.";
-            else if (edit.transfer()) status = "Saved. Load the selected set to open it.";
-            else if (edit.accept_disk) status = "Disk version accepted. Working list kept.";
-            else if (edit.operation != CollectionEdit::Read) status = "Document sets saved.";
-            else if (!unresolved()) status = saved_sets.sets.empty() ? "No saved sets yet." : "Choose Load or Append.";
-            else status = "Review or remove the marked documents.";
+            if (edit.state == ProfileSave::PublishedUnsynced) status = picker_text("Sets saved. Disk sync will retry on close.");
+            else if (edit.transfer()) status = picker_text("Saved. Load the selected set to open it.");
+            else if (edit.accept_disk) status = picker_text("Disk version accepted. Working list kept.");
+            else if (edit.operation != CollectionEdit::Read) status = picker_text("Document sets saved.");
+            else if (!unresolved()) status = saved_sets.sets.empty() ? picker_text("No saved sets yet.") : picker_text("Choose Load or Append.");
+            else status = picker_text("Review or remove the marked documents.");
         } else {
-            if (edit.state == ProfileSave::Conflict) status = "Sets changed elsewhere. Reload sets.";
-            else if (edit.state == ProfileSave::Indeterminate) status = "Set recovery pending. Reload sets to retry.";
-            else status = edit.error.empty() ? "Cannot read document sets. Reload sets." : edit.error;
+            if (edit.state == ProfileSave::Conflict) status = picker_text("Sets changed elsewhere. Reload sets.");
+            else if (edit.state == ProfileSave::Indeterminate) status = picker_text("Set recovery pending. Reload sets to retry.");
+            else status = edit.error.empty() ? picker_text("Cannot read document sets. Reload sets.") : edit.error;
             if (edit.operation == CollectionEdit::Read || edit.state != ProfileSave::Failed) sets_loaded = false;
             if (set_review->is_visible()) {
                 if (!sets_loaded && set_review->organizing) {
                     set_review->set_waiting(true);
                     set_review->cancel->set_enabled(true);
-                    status = "Catalogue revision changed or pending. Cancel and reload sets.";
+                    set_review->cancel->set_focus();
+                    status = picker_text("Catalogue revision changed or pending. Cancel and reload sets.");
+                } else if (auto *focus = picker.focused_widget(); !focus || !focus->is_visible() || !focus->is_enabled()) {
+                    set_review->list->set_focus();
                 }
                 set_review->message = status;
                 set_review->update();
@@ -4237,8 +4272,8 @@ struct FilePicker::Content : Widget {
         old_base->set_visible(relocation && !visible);
         relocate->set_visible(visible);
         if (visible || !multiple) reselect_index = -1;
-        collect->set_text(relocation ? "Use folder" : reselect_index < 0 ? "Add to list" :
-                          "Replace #" + std::to_string(reselect_index + 1));
+        collect->set_text(relocation ? picker_text("Use folder") : reselect_index < 0 ? picker_text("Add to list") :
+                          picker_text("Replace #") + std::to_string(reselect_index + 1));
         reset_confirmation();
         if (visible) clear_preview();
         places->set_visible(!visible);
@@ -4268,12 +4303,12 @@ struct FilePicker::Content : Widget {
         recover_draft->set_enabled(io && !sets_busy && (!busy || active == Action::Refresh));
         int index = collected->selected();
         bool idle = !checking_collection(), selected = idle && index >= 0;
-        basket->set_text(relocation ? "Cancel" : collected->is_visible() ? "Browse" : collection.empty() ? "Saved sets" :
-                         "List (" + std::to_string(collection.size()) + ")");
+        basket->set_text(relocation ? picker_text("Cancel") : collected->is_visible() ? picker_text("Browse") : collection.empty() ? picker_text("Saved sets") :
+                         picker_text("List (") + std::to_string(collection.size()) + ")");
         basket->set_enabled(io && (idle || relocation));
         size_t count = 0;
         if (relocation) for (const auto &row : relocation->rows) count += row.selected;
-        relocate->set_text(reviewing_move() ? "Apply " + std::to_string(count) : "Relocate…");
+        relocate->set_text(reviewing_move() ? picker_text("Apply ") + std::to_string(count) : picker_text("Relocate…"));
         relocate->set_enabled(io && idle && !sets_busy && (relocation ? count > 0 : unresolved()));
         bool toggle = reviewing_move() && selected && relocation->rows[index].version;
         idle = idle && !relocation;
@@ -4293,15 +4328,15 @@ struct FilePicker::Content : Widget {
         update_set->set_enabled(named && !collection.empty() && can_update(set_list->item_at(set_list->selected()).title));
         save_set->set_enabled(writable);
         if (!save && !repair_source && !locating_bookmark)
-            apply->set_text(!on_directory.is_empty() ? "Use folder" : collection.empty() ? "Open" : "Open list");
+            apply->set_text(!on_directory.is_empty() ? picker_text("Use folder") : collection.empty() ? picker_text("Open") : picker_text("Open list"));
         collect->set_enabled(io && (idle || (relocation && !showing_recent && !checking_collection())));
         earlier->set_enabled(selected && index > 0);
         later->set_enabled(selected && index + 1 < int(collection.size()));
         discard->set_enabled(selected);
         bool issue = selected && collection[index].issue.reason;
         use_current->set_enabled(issue || toggle);
-        use_current->set_text(relocation ? (toggle && relocation->rows[index].selected ? "Exclude" : "Include") :
-                              issue && !collection[index].issue.observed ? "Choose again" : "Use current version");
+        use_current->set_text(relocation ? (toggle && relocation->rows[index].selected ? picker_text("Exclude") : picker_text("Include")) :
+                              issue && !collection[index].issue.observed ? picker_text("Choose again") : picker_text("Use current version"));
         recheck->set_enabled(io && idle && !collection.empty());
         apply->set_enabled(!(save && location_changed) && (repair_source ? !replacement : !files->multiple_ ||
                            (io && idle && !unresolved() && (!collected->is_visible() || !collection.empty()))));
@@ -4363,7 +4398,7 @@ struct FilePicker::Content : Widget {
     bool current_paste() {
         if (!clipboard->owner || X11Backend::instance().selection_current(clipboard->owner)) return true;
         dismiss_paste();
-        status = "Clipboard changed. Paste again.";
+        status = picker_text("Clipboard changed. Paste again.");
         update();
         return false;
     }
@@ -4374,7 +4409,7 @@ struct FilePicker::Content : Widget {
             set_review->is_visible() || append_review->is_visible() || bookmark_review->is_visible()) return;
         if (renaming || relocation || reselect_index >= 0 || history_review || replacement || sets_busy ||
             filter_pending || searching || (busy && active != Action::Refresh)) {
-            if (!busy) { status = "Finish the current operation before pasting."; update(); }
+            if (!busy) { status = picker_text("Finish the current operation before pasting."); update(); }
             return;
         }
         if (busy) dirty = true;
@@ -4385,7 +4420,7 @@ struct FilePicker::Content : Widget {
         clipboard->multiple = files->multiple_;
         clipboard->set_visible(true);
         picker.set_focus_scope(clipboard.get());
-        clipboard->display("Reading clipboard…");
+        clipboard->display(picker_text("Reading clipboard…"));
         X11Backend::instance().paste_data(picker.backend_handle(),
             {FileSelection::search_cut, FileSelection::native, FileSelection::gnome, FileSelection::uris},
             [weak = weak_from_this()](std::optional<X11Backend::SelectionData> data) {
@@ -4393,7 +4428,7 @@ struct FilePicker::Content : Widget {
                 if (!self || !self->io || !self->clipboard->is_visible()) return;
                 if (!data) {
                     self->busy = false;
-                    self->clipboard->display("No file list available. The clipboard may have changed or exceeded its size limit.");
+                    self->clipboard->display(picker_text("No file list available. The clipboard may have changed or exceeded its size limit."));
                     return;
                 }
                 self->clipboard->owner = data->owner;
@@ -4417,20 +4452,20 @@ struct FilePicker::Content : Widget {
                 accept(job);
             } else {
                 clipboard->documents.clear();
-                clipboard->display("File or folder changed or unavailable. Paste again.");
+                clipboard->display(picker_text("File or folder changed or unavailable. Paste again."));
             }
             return;
         }
         if (job.error) {
-            clipboard->display(job.error == E2BIG ? "Selection exceeds the " + std::to_string(collection_limit) +
-                "-document limit." : job.error == EINVAL ? "Invalid file list or non-local URI." : std::strerror(job.error));
+            clipboard->display(job.error == E2BIG ? picker_text("Selection exceeds the ") + std::to_string(collection_limit) +
+                picker_text("-document limit.") : job.error == EINVAL ? picker_text("Invalid file list or non-local URI.") : picker_error(job.error));
             return;
         }
         clipboard->documents = std::move(job.documents);
-        std::string message = job.cut ? "Cut · sources will not be moved" : "Copy";
-        message += " · Ready: " + std::to_string(clipboard->documents.size());
-        if (job.duplicates) message += " · Duplicates: " + std::to_string(job.duplicates);
-        if (!job.skipped_files.empty()) message += " · Skipped: " + std::to_string(job.skipped_files.size());
+        std::string message = job.cut ? picker_text("Cut · sources will not be moved") : picker_text("Copy");
+        message += picker_text(" · Ready: ") + std::to_string(clipboard->documents.size());
+        if (job.duplicates) message += picker_text(" · Duplicates: ") + std::to_string(job.duplicates);
+        if (!job.skipped_files.empty()) message += picker_text(" · Skipped: ") + std::to_string(job.skipped_files.size());
         clipboard->display(std::move(message), std::move(job.skipped_files));
     }
 
@@ -4465,7 +4500,7 @@ struct FilePicker::Content : Widget {
         if (!io || checking_collection() || (busy && active != Action::Refresh)) return;
         if (filter_pending || (searching && !files->item_count()) || conflict) return;
         if (reselect_index >= 0 && choices.size() > 1) {
-            status = "Select one replacement document.";
+            status = picker_text("Select one replacement document.");
             update();
             return;
         }
@@ -4495,7 +4530,7 @@ struct FilePicker::Content : Widget {
             if (append_documents(added) && open_after) verify_collection(false);
         } else if (open_after && !collection.empty()) verify_collection(false);
         else if (!choices.empty()) {
-            status = "Document already collected.";
+            status = picker_text("Document already collected.");
             update();
         }
     }
@@ -4503,13 +4538,13 @@ struct FilePicker::Content : Widget {
     bool append_documents(std::vector<CollectedDocument> &added) {
         bool replacing = reselect_index >= 0;
         if (!replacing && added.size() + collection.size() > collection_limit) {
-            status = "Selection exceeds the " + std::to_string(collection_limit) + "-document limit.";
+            status = picker_text("Selection exceeds the ") + std::to_string(collection_limit) + picker_text("-document limit.");
             update();
             return false;
         }
         int first = replacing ? reselect_index : int(collection.size());
         clear_preview();
-        if (replacing) collection[first] = {std::move(added.front()), {"Not checked", {}}};
+        if (replacing) collection[first] = {std::move(added.front()), {picker_text("Not checked"), {}}};
         else for (auto &doc : added) collection.push_back({std::move(doc), {}});
         clear_choices();
         selection.reset();
@@ -4534,7 +4569,7 @@ struct FilePicker::Content : Widget {
         job->review_only = review_only;
         job->documents.reserve(collection.size());
         for (const auto &entry : collection) job->documents.push_back(entry.document);
-        status = moving ? "Checking relocated documents…" : "Checking collected documents…";
+        status = moving ? picker_text("Checking relocated documents…") : picker_text("Checking collected documents…");
         submit_verification(std::move(job));
     }
 
@@ -4565,7 +4600,7 @@ struct FilePicker::Content : Widget {
         if (ProfileIO::integer(fields["sort"], 0, 3, value)) order->set_selected(value);
         if (ProfileIO::integer(fields["descending"], 0, 1, value)) {
             descending = value;
-            direction->set_text(descending ? "Descending" : "Ascending");
+            direction->set_text(descending ? picker_text("Descending") : picker_text("Ascending"));
         }
         if (ProfileIO::integer(fields["hidden"], 0, 1, value)) hidden->set_checked(value);
         if (!save && ProfileIO::integer(fields["recursive"], 0, 1, value)) recursive->set_checked(value);
@@ -4639,7 +4674,7 @@ struct FilePicker::Content : Widget {
         remember_choices();
         if (lost) {
             conflict = choices.empty();
-            status = "Selection changed. Check remaining files.";
+            status = picker_text("Selection changed. Check remaining files.");
         }
         files->update();
     }
@@ -4653,13 +4688,13 @@ struct FilePicker::Content : Widget {
         if (selection) path->set_text(join_path(directory, draft));
         selection.reset();
         files->set_selected(-1);
-        status = "Selection changed. Choose the item again.";
+        status = picker_text("Selection changed. Choose the item again.");
         refresh_error = false;
     }
 
     void publish_filter(PickerIO::Job &job) {
         filter_pending = false;
-        if (job.error) { status = std::strerror(job.error); return; }
+        if (job.error) { status = picker_error(job.error); return; }
         files->snapshot.visible.swap(job.snapshot.visible);
         if (job.publication != PickerIO::Publication::Unpublished) {
             // Only the exact new directory entry qualifies, never another
@@ -4670,7 +4705,7 @@ struct FilePicker::Content : Widget {
                 if (save && S_ISREG(row->identity.type)) draft = row->entry.title;
                 files->set_selected(job.selected, true);
             } else selection_conflict();
-            if (pending_rename && !conflict) status = "Renamed · F2 to finish recovery.";
+            if (pending_rename && !conflict) status = picker_text("Renamed · F2 to finish recovery.");
             return;
         }
         // A refresh may follow a rename, but must not silently approve
@@ -4729,10 +4764,10 @@ struct FilePicker::Content : Widget {
         results.swap(job.snapshot.results);
         restore_choices();
         if (job.action != Action::SortSearch) {
-            search_info = std::to_string(results.size()) + (job.partial ? " matches · Searching…" : " matches");
-            if (job.limited) search_info += " · Search limit reached";
-            if (job.skipped) search_info += " · Some entries skipped";
-            if (job.error) search_info = std::strerror(job.error);
+            search_info = std::to_string(results.size()) + (job.partial ? picker_text(" matches · Searching…") : picker_text(" matches"));
+            if (job.limited) search_info += picker_text(" · Search limit reached");
+            if (job.skipped) search_info += picker_text(" · Some entries skipped");
+            if (job.error) search_info = picker_error(job.error);
         }
         if (selection && selection->location) {
             int found = files->locate(*selection, job);
@@ -4813,7 +4848,7 @@ struct FilePicker::Content : Widget {
         job->displayed_epoch = displayed_epoch;
         busy = true;
         projection(*job, false);
-        search_info = "Loading recent documents…";
+        search_info = picker_text("Loading recent documents…");
         io->request(std::move(job));
         update();
     }
@@ -4851,7 +4886,7 @@ struct FilePicker::Content : Widget {
             job->parent = files->snapshot.folder;
             filter_pending = false;
             searching = true;
-            search_info = "Searching…";
+            search_info = picker_text("Searching…");
             projection(*job, background || pending_view.has_value() || focus || !choices.empty());
         } else {
             job->action = Action::Filter;
@@ -4862,13 +4897,13 @@ struct FilePicker::Content : Widget {
         update();
     }
 
-    void start(std::string start, const std::string &application) {
+    void start(std::string start, const std::string &application, const std::string &title) {
         initial_path = start;
         const char *value = getenv("HOME");
         home_path = value && *value == '/' ? value : "/";
         if (save) draft = start.substr(start.find_last_of('/') + 1);
         path->set_text(start);
-        const auto &title = picker.title();
+        // The untranslated operation identifies saved positions and drafts across logins.
         io = std::make_shared<PickerIO>(save, application, home_path,
             std::to_string(title.size()) + ":" + title + ":" + filter_key);
         if (filter_ids.empty()) filter_ids.push_back("all");
@@ -4881,7 +4916,7 @@ struct FilePicker::Content : Widget {
         }
         if (int error = PickerIO::start(io)) {
             io.reset();
-            status = std::strerror(error);
+            status = picker_error(error);
             update();
             return;
         }
@@ -4927,7 +4962,7 @@ struct FilePicker::Content : Widget {
         auto mark = std::find(bookmarks.begin(), bookmarks.end(), directory);
         bool rebind = mark != bookmarks.end() &&
                       !DirectoryBookmarks::same(mark->identity, files->snapshot.folder.object);
-        add->set_text(rebind ? "Rebind" : "Add bookmark");
+        add->set_text(rebind ? picker_text("Rebind") : picker_text("Add bookmark"));
         add->set_enabled(!locating_bookmark && !bookmark_busy && !directory.empty() && !showing_recent &&
                          (rebind || mark == bookmarks.end()));
         remove->set_enabled(!locating_bookmark && !bookmark_busy && selected_bookmark());
@@ -5000,7 +5035,7 @@ struct FilePicker::Content : Widget {
         if (!io || closing->phase != Phase::Browsing || close_after_locator) return;
         if (!valid_bookmark(repair.target.path) || !repair.target.identity.filesystem ||
             !repair.target.identity.inode || !repair.target.identity.generation) {
-            status = "Choose a versioned folder with a valid bookmark path.";
+            status = picker_text("Choose a versioned folder with a valid bookmark path.");
             return update();
         }
         bool moved = DirectoryBookmarks::same(repair.source.identity, repair.target.identity);
@@ -5010,13 +5045,13 @@ struct FilePicker::Content : Widget {
             auto end = Utf8::grapheme_ceil(path, path.size() - 28);
             return path.substr(0, start) + "…" + path.substr(end);
         };
-        auto paths = "Old: " + preview_path(repair.source.path) + "\nNew: " + preview_path(repair.target.path);
-        bookmark_review->present(moved ? "Same folder · update bookmark?" : "Different or unverified folder",
-            paths, moved ? "Update bookmark" : "Replace bookmark",
+        auto paths = picker_text("Old: ") + preview_path(repair.source.path) + picker_text("\nNew: ") + preview_path(repair.target.path);
+        bookmark_review->present(moved ? picker_text("Same folder · update bookmark?") : picker_text("Different or unverified folder"),
+            paths, moved ? picker_text("Update bookmark") : picker_text("Replace bookmark"),
             [this, repair = std::move(repair)] {
                 queued_repair = repair;
                 if (!bookmark_busy) change_bookmarks(Operation::Rebind, repair.source.path);
-                status = "Checking bookmark…";
+                status = picker_text("Checking bookmark…");
                 update();
             });
     }
@@ -5026,12 +5061,12 @@ struct FilePicker::Content : Widget {
         auto mark = std::find(bookmarks.begin(), bookmarks.end(), old);
         if (locating_bookmark || mark == bookmarks.end() || !DirectoryBookmarks::same(mark->identity, *job.bookmark) ||
             (locator && locator->is_visible())) return;
-        const char *reason = !mark->identity.filesystem ? "Unverified bookmark" :
-            job.error == ENOENT ? "Folder missing" : job.conflict || job.error == ENOTDIR || job.error == ELOOP ?
-            "Folder replaced" : "Folder inaccessible";
-        status = std::string(reason) + ". Choose a folder to repair the bookmark.";
+        const char *reason = !mark->identity.filesystem ? picker_text("Unverified bookmark") :
+            job.error == ENOENT ? picker_text("Folder missing") : job.conflict || job.error == ENOTDIR || job.error == ELOOP ?
+            picker_text("Folder replaced") : picker_text("Folder inaccessible");
+        status = std::string(reason) + picker_text(". Choose a folder to repair the bookmark.");
         auto start = job.relocation_hint.empty() ? directory : job.relocation_hint;
-        locator = std::make_shared<FilePicker>(std::string(reason) + " · Locate " + old, false, start, &picker);
+        locator = std::make_shared<FilePicker>(std::string(reason) + picker_text(" · Locate ") + old, false, start, &picker);
         auto owner = std::static_pointer_cast<Content>(shared_from_this());
         auto &child = *locator->content_;
         child.repair_owner = owner;
@@ -5045,7 +5080,7 @@ struct FilePicker::Content : Widget {
         locator->choose_directory().connect([weak = child.repair_owner, source = *mark](const std::string &path, file_version_t id) {
             if (auto self = weak.lock()) self->review_bookmark({source, {path, id}});
         });
-        child.apply->set_text("Review");
+        child.apply->set_text(picker_text("Review"));
         child.update_buttons();
         locator->show();
     }
@@ -5100,13 +5135,15 @@ struct FilePicker::Content : Widget {
 
     void rebuild_places(const std::string &selected, bool keep_mark) {
         std::vector<ListEntry> rows;
-        if (!suggested_folder.empty()) rows.push_back({suggested_folder == directory ? "New folder here" : "Moved folder",
+        if (!suggested_folder.empty()) rows.push_back({suggested_folder == directory ? picker_text("New folder here") : picker_text("Moved folder"),
                                                        suggested_folder, ":folder"});
-        for (const auto &[label, target] : locations) rows.push_back({label, target, ":folder"});
-        for (auto entry : bookmarks) {
-            auto path = entry.path;
-            entry.path = PickerBookmarkRepair::label(bookmark_labels, entry);
-            rows.push_back({entry.title(), std::move(path), ":folder"});
+        for (const auto &[label, target] : locations) rows.push_back({picker_caption(label), target, ":folder"});
+        for (const auto &entry : bookmarks) {
+            using State = DirectoryBookmarks::State;
+            auto prefix = entry.state == State::Unverified ? picker_text("Unverified: ") :
+                          entry.state == State::Missing ? picker_text("Unavailable: ") :
+                          entry.state == State::Replaced ? picker_text("Changed: ") : "★ ";
+            rows.push_back({prefix + PickerBookmarkRepair::label(bookmark_labels, entry), entry.path, ":folder"});
         }
         places->set_entries(std::move(rows));
         auto mark = std::find(bookmarks.begin(), bookmarks.end(), selected);
@@ -5133,8 +5170,8 @@ struct FilePicker::Content : Widget {
             suggested_identity = job.suggested_identity;
         }
         if (visit_locations.empty()) visit_locations = job.locations;
-        bookmark_error = job.error;
-        if (job.operation != Operation::Load && !busy) status = job.error;
+        bookmark_error = picker_text(job.error.c_str());
+        if (job.operation != Operation::Load && !busy) status = bookmark_error;
         if (locations != job.locations || (job.loaded && (bookmarks != job.entries || bookmark_labels != job.labels)) ||
             (current && suggested_folder != job.suggestion)) {
             std::string selected = places->selected() < 0 ? directory : places->item_at(places->selected()).detail;
@@ -5412,9 +5449,9 @@ struct FilePicker::Content : Widget {
         if (target != pending_parent) pending_parent.clear();
         if (action != Action::Refresh) {
             refresh_error = false;
-            status = action == Action::Create ? (operation == Tree::Operation::Review ? "Checking folders…" :
-                     operation == Tree::Operation::Undo ? "Undoing folders…" : "Preparing folders…") :
-                     action == Action::Initial || action == Action::Browse ? "Reading folder…" : "Checking path…";
+            status = action == Action::Create ? (operation == Tree::Operation::Review ? picker_text("Checking folders…") :
+                     operation == Tree::Operation::Undo ? picker_text("Undoing folders…") : picker_text("Preparing folders…")) :
+                     action == Action::Initial || action == Action::Browse ? picker_text("Reading folder…") : picker_text("Checking path…");
         }
         auto job = std::make_unique<PickerIO::Job>();
         job->action = action;
@@ -5448,7 +5485,7 @@ struct FilePicker::Content : Widget {
         if (action == Action::Save) {
             if (choice != SaveChoice::Inspect) {
                 job->save_choice = choice;
-                if (choice == SaveChoice::KeepBoth) status = "Finding copy…";
+                if (choice == SaveChoice::KeepBoth) status = picker_text("Finding copy…");
                 job->target = replacement->path;
                 job->checked = replacement->approved.file;
                 job->parent = replacement->approved.parent;
@@ -5468,9 +5505,9 @@ struct FilePicker::Content : Widget {
 
     void update_create_label() {
         if (renaming) return;
-        rename_button->set_text(pending_rename ? "Recover (F2)" : can_undo_folder() ? "Undo folders" : "Rename (F2)");
-        create->set_text(!reviewed_folder() ? "Preview path" : folder_step == FolderStep::Retry ? "Retry" :
-                         folder_plan->complete() ? "Open folder" : "Create path");
+        rename_button->set_text(pending_rename ? picker_text("Recover (F2)") : can_undo_folder() ? picker_text("Undo folders") : picker_text("Rename (F2)"));
+        create->set_text(!reviewed_folder() ? picker_text("Preview path") : folder_step == FolderStep::Retry ? picker_text("Retry") :
+                         folder_plan->complete() ? picker_text("Open folder") : picker_text("Create path"));
     }
 
     void make_folder(bool undo = false) {
@@ -5501,7 +5538,7 @@ struct FilePicker::Content : Widget {
         clear_preview();
         retry.reset();
         busy = true;
-        status = "Checking rename…";
+        status = picker_text("Checking rename…");
         io->request(std::move(job));
         update();
     }
@@ -5511,18 +5548,18 @@ struct FilePicker::Content : Widget {
         bool installed = item.state == Rename::State::Installed;
         bool original = item.state == Rename::State::Original;
         auto action = installed ? Rename::Request::Sync : original ? Rename::Request::Retry : Rename::Request::Inspect;
-        rename_review->present(installed ? "Renamed · folder sync pending" : original ? "Rename not applied" :
-                               "Rename unresolved · folder or entries changed",
+        rename_review->present(installed ? picker_text("Renamed · folder sync pending") : original ? picker_text("Rename not applied") :
+                               picker_text("Rename unresolved · folder or entries changed"),
             item.directory + "\n" + item.from + " → " + item.to,
-            installed ? "Sync only" : original ? "Retry rename" : "Check again",
-            [this, action] { resolve_rename(action); }, "Forget record", [this] { resolve_rename(Rename::Request::Forget); });
+            installed ? picker_text("Sync only") : original ? picker_text("Retry rename") : picker_text("Check again"),
+            [this, action] { resolve_rename(action); }, picker_text("Forget record"), [this] { resolve_rename(Rename::Request::Forget); });
     }
 
     void commit_rename() {
         if (!io || !renaming || busy) return;
         if (files->choice(files->selected()) != renaming) {
             cancel_rename();
-            status = "Selection changed. Choose the item again.";
+            status = picker_text("Selection changed. Choose the item again.");
             return;
         }
         auto job = std::make_unique<PickerIO::Job>();
@@ -5531,7 +5568,7 @@ struct FilePicker::Content : Widget {
         job->expected = *renaming;
         job->folder_name = new_name->text();
         if (int error = PickerIO::validate_name(*job)) {
-            status = error == ENAMETOOLONG ? "Name or path too long." : "Enter a single file or folder name.";
+            status = error == ENAMETOOLONG ? picker_text("Name or path too long.") : picker_text("Enter a single file or folder name.");
             new_name->set_focus();
             update();
             return;
@@ -5552,7 +5589,7 @@ struct FilePicker::Content : Widget {
         conflict = busy = dirty = true;
         refresh_error = false;
         job->revision = ++revision;
-        status = "Renaming…";
+        status = picker_text("Renaming…");
         io->request(std::move(job));
         update();
     }
@@ -5578,7 +5615,7 @@ struct FilePicker::Content : Widget {
                          (selection || !choices.empty()))) return;
         if (selection) {
             if (!on_directory.is_empty() && !S_ISDIR(selection->identity.type)) {
-                status = "Select a folder.";
+                status = picker_text("Select a folder.");
                 return update();
             }
             auto action = selection->entry.icon == ":folder" ? Action::Browse : save ? Action::Save : Action::Open;
@@ -5658,10 +5695,10 @@ struct FilePicker::Content : Widget {
         if (job.error) {
             if (job.relocation) {
                 cancel_move();
-                status = "Cannot verify moved files. Relocate again.";
+                status = picker_text("Cannot verify moved files. Relocate again.");
                 return;
             }
-            status = std::strerror(job.error);
+            status = picker_error(job.error);
             return;
         }
         if (job.accepted) {
@@ -5677,7 +5714,7 @@ struct FilePicker::Content : Widget {
                     collection[i].issue = std::move(job.issues[i]);
                     if (first < 0 && relocation->rows[i].label) first = int(i);
                 }
-                status = first < 0 ? "No affected documents under this base." : "Review matches. Include changed files individually.";
+                status = first < 0 ? picker_text("No affected documents under this base.") : picker_text("Review matches. Include changed files individually.");
                 refresh_collection(first);
                 return;
             }
@@ -5692,8 +5729,8 @@ struct FilePicker::Content : Widget {
             collection[i].issue = std::move(job.issues[i]);
             if (first < 0 && collection[i].issue.reason) first = int(i);
         }
-        status = job.relocation ? "List repaired. Use Update to save changes." :
-                 first >= 0 ? "Review or remove the marked documents." : "Documents checked. Ready to open.";
+        status = job.relocation ? picker_text("List repaired. Use Update to save changes.") :
+                 first >= 0 ? picker_text("Review or remove the marked documents.") : picker_text("Documents checked. Ready to open.");
         refresh_collection(first < 0 ? collected->selected() : first);
         if (first >= 0 && !collected->is_visible()) show_collection(true);
     }
@@ -5719,12 +5756,12 @@ struct FilePicker::Content : Widget {
             auto next = item.destination(doc);
             if (next.empty()) continue;
             if (next.size() >= 256 || contains_document(next)) {
-                entry.issue = {"Review renamed path", {}};
+                entry.issue = {picker_text("Review renamed path"), {}};
             } else {
                 doc.path = std::move(next);
                 // Preserve the approved file and parent revisions. Descendants
                 // still have to pass the normal per-document open checks.
-                entry.issue = S_ISDIR(job.expected->identity.type) ? CollectionIssue{"Recheck moved file", {}} : CollectionIssue{};
+                entry.issue = S_ISDIR(job.expected->identity.type) ? CollectionIssue{picker_text("Recheck moved file"), {}} : CollectionIssue{};
             }
             changed = true;
         }
@@ -5740,26 +5777,26 @@ struct FilePicker::Content : Widget {
         pending_rename = std::move(job.pending_rename);
         update_create_label();
         if (pending_rename && (job.publication == Publication::Uncertain || job.publication == Publication::Unpublished)) {
-            status = pending_rename->state == Rename::State::Original ? "Rename not applied · F2 to retry." :
-                     pending_rename->state == Rename::State::Installed ? "Renamed · F2 to sync." : "Rename unresolved · F2 to review.";
+            status = pending_rename->state == Rename::State::Original ? picker_text("Rename not applied · F2 to retry.") :
+                     pending_rename->state == Rename::State::Installed ? picker_text("Renamed · F2 to sync.") : picker_text("Rename unresolved · F2 to review.");
             if (job.rename_request == Rename::Request::Inspect) review_rename();
         } else if (job.rename_request == Rename::Request::Forget && !job.error) {
-            status = "Rename record removed. Files unchanged.";
+            status = picker_text("Rename record removed. Files unchanged.");
         } else if (job.publication == Publication::Unpublished) {
             switch (job.error) {
-                case EEXIST: status = "Name already in use."; break;
-                case EINVAL: status = "Enter a single file or folder name."; break;
-                case ENAMETOOLONG: status = "Name or path too long."; break;
-                case ENOTSUP: status = "Rename requires versioned, non-link entries."; break;
-                case EACCES: case EPERM: status = "Permission denied."; break;
-                case EROFS: status = "Read-only file system."; break;
+                case EEXIST: status = picker_text("Name already in use."); break;
+                case EINVAL: status = picker_text("Enter a single file or folder name."); break;
+                case ENAMETOOLONG: status = picker_text("Name or path too long."); break;
+                case ENOTSUP: status = picker_text("Rename requires versioned, non-link entries."); break;
+                case EACCES: case EPERM: status = picker_text("Permission denied."); break;
+                case EROFS: status = picker_text("Read-only file system."); break;
                 case ENOENT: case ELOOP: case ENOTDIR: case EAGAIN:
-                    status = "Item or folder changed. Select again."; break;
-                default: status = std::strerror(job.error); break;
+                    status = picker_text("Item or folder changed. Select again."); break;
+                default: status = picker_error(job.error); break;
             }
         } else {
             retarget_collection(job);
-            status = pending_rename ? "Renamed · F2 to finish recovery." : "";
+            status = pending_rename ? picker_text("Renamed · F2 to finish recovery.") : "";
             if (job.revision != revision) {
                 // A newer query or sort takes precedence over revealing the item.
                 filter_pending = false;
@@ -5824,12 +5861,12 @@ struct FilePicker::Content : Widget {
         if (snapshot) {
             draft_error.clear();
             if (snapshot->error) {
-                draft_error = retiring_draft ? "Draft cleanup failed" : snapshot->scan ? "Drafts unavailable" :
-                              snapshot->documents.empty() ? "Draft not removed" : "Draft not saved";
-                draft_error += snapshot->error == ENOSPC ? ": disk full" :
-                               snapshot->error == EACCES ? ": profile unavailable" :
-                               std::string(": ") + std::strerror(snapshot->error);
-                draft_error += " · F5 retry";
+                draft_error = retiring_draft ? picker_text("Draft cleanup failed") : snapshot->scan ? picker_text("Drafts unavailable") :
+                              snapshot->documents.empty() ? picker_text("Draft not removed") : picker_text("Draft not saved");
+                draft_error += snapshot->error == ENOSPC ? picker_text(": disk full") :
+                               snapshot->error == EACCES ? picker_text(": profile unavailable") :
+                               std::string(": ") + picker_error(snapshot->error);
+                draft_error += picker_text(" · F5 retry");
             } else if (snapshot->scan) {
                 if (files->multiple_ && !draft_active && snapshot->lease) {
                     draft_review->offer = std::move(snapshot);
@@ -5846,34 +5883,34 @@ struct FilePicker::Content : Widget {
         if (recent_save) {
             switch (recent_save->state) {
                 case ProfileSave::Saved: recent_error.clear(); break;
-                case ProfileSave::PublishedUnsynced: recent_error = "History applied; disk sync failed"; break;
-                case ProfileSave::Indeterminate: recent_error = "History save uncertain"; break;
-                case ProfileSave::Conflict: recent_error = "History changed elsewhere"; break;
-                case ProfileSave::Failed: recent_error = "History not saved"; break;
+                case ProfileSave::PublishedUnsynced: recent_error = picker_text("History applied; disk sync failed"); break;
+                case ProfileSave::Indeterminate: recent_error = picker_text("History save uncertain"); break;
+                case ProfileSave::Conflict: recent_error = picker_text("History changed elsewhere"); break;
+                case ProfileSave::Failed: recent_error = picker_text("History not saved"); break;
             }
             if (recent_save->recovery && recent_save->state == ProfileSave::Failed)
-                recent_error = "History recovery failed; opens won't be recorded";
+                recent_error = picker_text("History recovery failed; opens won't be recorded");
             if (!recent_error.empty()) {
-                if (recent_save->error == ENOSPC) recent_error += ": disk full";
-                else if (recent_save->error == EACCES) recent_error += ": permission denied";
-                recent_error += " · F5 retry";
+                if (recent_save->error == ENOSPC) recent_error += picker_text(": disk full");
+                else if (recent_save->error == EACCES) recent_error += picker_text(": permission denied");
+                recent_error += picker_text(" · F5 retry");
             }
             update();
         }
         if (result) {
             switch (result->state) {
                 case ProfileSave::Saved: view_error.clear(); break;
-                case ProfileSave::PublishedUnsynced: view_error = "Settings sync failed"; break;
-                case ProfileSave::Indeterminate: view_error = "Settings save uncertain"; break;
-                case ProfileSave::Conflict: view_error = "Settings changed elsewhere"; break;
-                case ProfileSave::Failed: view_error = "Settings not saved"; break;
+                case ProfileSave::PublishedUnsynced: view_error = picker_text("Settings sync failed"); break;
+                case ProfileSave::Indeterminate: view_error = picker_text("Settings save uncertain"); break;
+                case ProfileSave::Conflict: view_error = picker_text("Settings changed elsewhere"); break;
+                case ProfileSave::Failed: view_error = picker_text("Settings not saved"); break;
             }
-            if (result->recovery && result->state == ProfileSave::Failed) view_error = "Settings recovery failed";
+            if (result->recovery && result->state == ProfileSave::Failed) view_error = picker_text("Settings recovery failed");
             if (!view_error.empty()) {
-                if (result->error == ENOSPC) view_error += ": disk full";
-                else if (result->error == EIO) view_error += ": I/O error";
-                else if (result->error) view_error += std::string(": ") + std::strerror(result->error);
-                view_error += " · F5 retry";
+                if (result->error == ENOSPC) view_error += picker_text(": disk full");
+                else if (result->error == EIO) view_error += picker_text(": I/O error");
+                else if (result->error) view_error += std::string(": ") + picker_error(result->error);
+                view_error += picker_text(" · F5 retry");
             }
             update();
         }
@@ -5888,9 +5925,9 @@ struct FilePicker::Content : Widget {
                 if (job->error) {
                     resume_browsing();
                     cancel_replacement();
-                    status = job->error == EEXIST ? "Name taken. Choose another name." :
-                             job->error == EACCES || job->error == EPERM ? "Permission denied." :
-                             "Destination changed. Check the name and folder.";
+                    status = job->error == EEXIST ? picker_text("Name taken. Choose another name.") :
+                             job->error == EACCES || job->error == EPERM ? picker_text("Permission denied.") :
+                             picker_text("Destination changed. Check the name and folder.");
                     update();
                 } else finish_close();
                 return;
@@ -5934,7 +5971,7 @@ struct FilePicker::Content : Widget {
             } else if (!job->review_only) preview = std::move(job->preview);
             else current_match = requested_match;
             bool ambiguous = preview.alternative != DocumentPreview::Encoding::Auto;
-            if (ambiguous) preview_encoding->set_text(std::string("Try ") + DocumentPreview::name(preview.alternative));
+            if (ambiguous) preview_encoding->set_text(std::string(picker_text("Try ")) + DocumentPreview::name(preview.alternative));
             preview_encoding->set_visible(ambiguous);
             update();
             return;
@@ -5946,7 +5983,8 @@ struct FilePicker::Content : Widget {
         if (job->export_plan) {
             busy = false;
             exporter->receive(std::move(*job->export_plan), job->error, job->issues);
-            exporter->target->set_focus();
+            auto *focus = picker.focused_widget();
+            if (!focus || focus->parent() != exporter.get() || !focus->is_enabled()) exporter->target->set_focus();
             update_collection_buttons();
             return;
         }
@@ -5958,7 +5996,7 @@ struct FilePicker::Content : Widget {
         if (job->action == Action::Collect && !job->documents.empty() && !job->error) {
             busy = false;
             if (contains_document(job->documents.front().path)) {
-                status = "Document already collected.";
+                status = picker_text("Document already collected.");
                 update_collection_buttons();
             } else if (append_documents(job->documents) && job->open_after_collect) verify_collection(false);
             update_collection_buttons();
@@ -5981,17 +6019,19 @@ struct FilePicker::Content : Widget {
             remember->set_enabled(!job->error || (!recent_error.empty() && job->remember));
             remember->set_checked(job->remember);
             clear_recent->set_enabled(!job->error && job->remember);
-            status = job->error ? (recent_error.empty() ? "Cannot read recent documents." :
-                                   "History changes pending.") : job->failure;
+            status = job->error ? (recent_error.empty() ? picker_text("Cannot read recent documents.") :
+                                   picker_text("History changes pending.")) : job->failure;
             if (!job->error) files->snapshot.results.swap(job->snapshot.results);
-            search_info = !job->remember ? "History is off." : files->item_count() ?
-                "Select a document to preview it." : "No matching recent documents.";
+            search_info = !job->remember ? picker_text("History is off.") : files->item_count() ?
+                picker_text("Select a document to preview it.") : picker_text("No matching recent documents.");
             if (history_review) search_info = history_review->move.rows.empty() ?
-                "Check the old base above, then choose the new folder." : "Include repairs or open a verified file.";
+                picker_text("Check the old base above, then choose the new folder.") : picker_text("Include repairs or open a verified file.");
             if (!job->error && job->repaired) {
                 if (job->selected >= 0) files->set_selected(job->selected, true);
-                else search_info = "History updated. Document hidden by filters.";
+                else search_info = picker_text("History updated. Document hidden by filters.");
             }
+            if (auto *focus = picker.focused_widget(); focus && (!focus->is_visible() || !focus->is_enabled()))
+                files->set_focus();
             files->update();
             io->retire(std::move(job));
             update();
@@ -6026,7 +6066,7 @@ struct FilePicker::Content : Widget {
                 if (job->tree_operation == Tree::Operation::Undo) {
                     dirty = true;
                     folder_plan.reset();
-                    status = "Created folders removed.";
+                    status = picker_text("Created folders removed.");
                 } else {
                     folder_plan = std::move(job->tree);
                     folder_step = FolderStep::Confirm;
@@ -6110,7 +6150,7 @@ struct FilePicker::Content : Widget {
                     (job->conflict || job->error == ENOENT || job->error == ENOTDIR))
                     selection_conflict();
                 if (job->publication == PickerIO::Publication::Published)
-                    status = "Renamed, but cannot refresh folder.";
+                    status = picker_text("Renamed, but cannot refresh folder.");
             }
             if (refreshing && !status.empty() && !refresh_error) {
                 if (filter_pending) project_current();
@@ -6119,25 +6159,25 @@ struct FilePicker::Content : Widget {
             }
             refresh_error = refreshing;
             switch (job->error) {
-                case EAGAIN: status = "Folder changed. Reopen it."; break;
-                case EINVAL: status = job->action == Action::Create ? "Invalid relative folder path." : "Choose a regular file."; break;
-                case EEXIST: status = "Name already in use."; break;
-                case ENAMETOOLONG: status = "Name or path too long."; break;
-                case ENOSPC: status = "No space left on device."; break;
-                case EACCES: case EPERM: status = "Permission denied."; break;
-                case ENOENT: status = "File or folder not found."; break;
-                case ENOTDIR: status = "Not a folder."; break;
-                case EROFS: status = "Read-only file system."; break;
-                default: status = std::strerror(job->error); break;
+                case EAGAIN: status = picker_text("Folder changed. Reopen it."); break;
+                case EINVAL: status = job->action == Action::Create ? picker_text("Invalid relative folder path.") : picker_text("Choose a regular file."); break;
+                case EEXIST: status = picker_text("Name already in use."); break;
+                case ENAMETOOLONG: status = picker_text("Name or path too long."); break;
+                case ENOSPC: status = picker_text("No space left on device."); break;
+                case EACCES: case EPERM: status = picker_text("Permission denied."); break;
+                case ENOENT: status = picker_text("File or folder not found."); break;
+                case ENOTDIR: status = picker_text("Not a folder."); break;
+                case EROFS: status = picker_text("Read-only file system."); break;
+                default: status = picker_error(job->error); break;
             }
             if (job->action == Action::Create) {
                 auto &tree = job->tree;
-                if (job->error == ELOOP) status = "Symbolic link blocked.";
-                if (job->error == ENOTDIR) status = "File blocks folder path.";
-                if (job->error == EAGAIN) status = "Parent or folder changed. Check path again.";
-                if (job->error == ENOTSUP) status = "Use one versioned filesystem.";
-                if (tree.uncertain) status = "Creation unverified. " + status;
-                else if (tree.sync_pending) status = "Sync failed. " + status;
+                if (job->error == ELOOP) status = picker_text("Symbolic link blocked.");
+                if (job->error == ENOTDIR) status = picker_text("File blocks folder path.");
+                if (job->error == EAGAIN) status = picker_text("Parent or folder changed. Check path again.");
+                if (job->error == ENOTSUP) status = picker_text("Use one versioned filesystem.");
+                if (tree.uncertain) status = picker_text("Creation unverified. ") + status;
+                else if (tree.sync_pending) status = picker_text("Sync failed. ") + status;
                 if (tree.segment) {
                     auto label = std::to_string(tree.segment);
                     if (tree.segment < tree.nodes.size()) label += " · " + tree.nodes[tree.segment].name;
@@ -6172,7 +6212,7 @@ struct FilePicker::Content : Widget {
             if (job->action == Action::Save && !on_save.is_empty() &&
                 (job->parent.link.inode || !job->parent.object.filesystem ||
                  (job->checked && (job->checked->link.inode || !job->checked->object.filesystem)))) {
-                status = "Choose a versioned folder and file without symbolic links.";
+                status = picker_text("Choose a versioned folder and file without symbolic links.");
                 update();
                 return;
             }
@@ -6183,11 +6223,11 @@ struct FilePicker::Content : Widget {
                 selection.reset();
                 files->set_selected(-1);
                 path->set_text(job->target);
-                apply->set_text("Replace");
+                apply->set_text(picker_text("Replace"));
                 edit_name->set_visible(true);
                 keep_both->set_visible(true);
                 keep_both->set_focus();
-                status = "File exists.";
+                status = picker_text("File exists.");
                 sync_preview();
                 update();
                 return;
@@ -6273,7 +6313,7 @@ struct FilePicker::Content : Widget {
         draft_review->arrange({0, 0, width(), height()});
         clipboard->arrange({0, 0, width(), height()});
         int gap = ui_px(12);
-        int button = ui_px(92);
+        int button = std::min(ui_px(136), (width() - 5 * gap - ui_px(128)) / 4);
         int row = ThemeManager::instance().control_height();
         int nav = (width() - gap * 7 - ui_px(300)) / 4;
         int x = gap;
@@ -6288,7 +6328,7 @@ struct FilePicker::Content : Widget {
         path->set_bounds({gap, row + gap * 2, width() - gap * 2 - paste_width, row});
         paste->set_bounds({width() - paste_width, row + gap * 2, ui_px(116), row});
         int toolbar = row * 2 + gap * 3;
-        int toggle = ui_px(154), action = ui_px(124);
+        int toggle = ui_px(162), action = ui_px(148);
         folder_name->set_bounds({gap, toolbar, width() - gap * 5 - toggle - action * 2, row});
         new_name->set_bounds(folder_name->bounds());
         rename_button->set_bounds({folder_name->bounds().right() + gap, toolbar, action, row});
@@ -6298,8 +6338,8 @@ struct FilePicker::Content : Widget {
         int split = save && !filters.empty() ? width() / 2 : width();
         if (!save) {
             for (auto &control : {recursive, match_case, content_search}) {
-                split -= ui_px(144) + gap;
-                control->set_bounds({split, filter_y, ui_px(144), row});
+                split -= toggle + gap;
+                control->set_bounds({split, filter_y, toggle, row});
             }
         }
         search->set_bounds({gap, filter_y, split - gap * 2, row});
@@ -6312,7 +6352,7 @@ struct FilePicker::Content : Widget {
             types->set_bounds({split, filter_y, width() - split - gap, row});
         }
         int sort_y = filter_y + row + gap;
-        int top = sort_y + row + ui_px(28), list_height = height() - top - row - gap * 2;
+        int top = sort_y + row + ui_px(28), list_height = height() - top - row - gap * 2 - ui_px(54);
         if (files->multiple_) {
             list_height -= row + gap;
             int y = top + list_height + gap;
@@ -6321,15 +6361,15 @@ struct FilePicker::Content : Widget {
                 int controls_y = y - row - gap;
                 int right = width() - gap;
                 for (const auto &control : {relocate, delete_set, update_set, append_set, load_set, save_set}) {
-                    int w = control == relocate || control == append_set ? button : ui_px(82);
+                    int w = std::min(ui_px(106), (width() - ui_px(174)) / 6);
                     right -= w;
                     control->set_bounds({right, controls_y, w, row});
                     right -= ui_px(6);
                 }
                 set_name->set_bounds({gap, controls_y, right - gap, row});
-                reload_sets->set_bounds({gap, height() - row - gap, ui_px(128), row});
-                organize_sets->set_bounds({gap * 2 + ui_px(128), height() - row - gap, ui_px(144), row});
-                int export_width = ui_px(110);
+                reload_sets->set_bounds({gap, height() - row - gap, ui_px(152), row});
+                organize_sets->set_bounds({gap * 2 + ui_px(152), height() - row - gap, ui_px(152), row});
+                int export_width = ui_px(140);
                 export_set->set_bounds({gap + width() / 3 - export_width, top - ui_px(27), export_width, ui_px(26)});
                 export_list->set_bounds({width() - gap - export_width, top - ui_px(27), export_width, ui_px(26)});
                 import_list->set_bounds({export_list->bounds().x - gap - export_width, top - ui_px(27), export_width, ui_px(26)});
@@ -6345,7 +6385,7 @@ struct FilePicker::Content : Widget {
                 basket->set_bounds({width() - gap - action, y, action, row});
                 collect->set_bounds({width() - 2 * (gap + action), y, action, row});
                 recover_draft->set_bounds({gap, y, std::min(ui_px(164), collect->bounds().x - 2 * gap), row});
-                int label = ui_px(76);
+                int label = ui_px(88);
                 old_base->set_bounds({gap + label, y, collect->bounds().x - 2 * gap - label, row});
             }
         }
@@ -6376,17 +6416,17 @@ struct FilePicker::Content : Widget {
         auto &theme = current_theme();
         int y = places->bounds().y - ui_px(28);
         painter.draw_text({places->bounds().x, y, places->width(), ui_px(28)},
-                          collected->is_visible() ? "Saved sets" : "Places",
+                          collected->is_visible() ? picker_text("Saved sets") : picker_text("Places"),
                           theme.caption_font(), theme.text_secondary());
         if (old_base->is_visible())
-            painter.draw_text({ui_px(12), old_base->bounds().y, ui_px(76), old_base->height()}, "Old base",
+            painter.draw_text({ui_px(12), old_base->bounds().y, ui_px(88), old_base->height()}, picker_text("Old base"),
                               theme.caption_font(), theme.text_secondary());
         auto heading = reviewing_move() ? relocation->source + " → " + relocation->destination :
-                       history_review ? (history_review->move.destination.empty() ? std::string("Unavailable documents") :
+                       history_review ? (history_review->move.destination.empty() ? std::string(picker_text("Unavailable documents")) :
                            history_review->move.source + " → " + history_review->move.destination) :
-                       collected->is_visible() ? "Opening order · " + std::to_string(collection.size()) :
-                       (files->multiple_ ? std::to_string(files->marks_.size()) + " selected · " : "") +
-                       (showing_recent ? "Recent documents" : directory);
+                       collected->is_visible() ? picker_text("Opening order · ") + std::to_string(collection.size()) :
+                       (files->multiple_ ? std::to_string(files->marks_.size()) + picker_text(" selected · ") : "") +
+                       (showing_recent ? picker_text("Recent documents") : directory);
         int heading_width = collected->is_visible() ? import_list->bounds().x - files->bounds().x - ui_px(6) : files->width();
         painter.draw_text({files->bounds().x, y, heading_width, ui_px(28)}, heading,
                           theme.caption_font(), theme.text_secondary());
@@ -6401,11 +6441,11 @@ struct FilePicker::Content : Widget {
                     painter.draw_text(line, text, theme.caption_font(), secondary ? theme.text_secondary() : theme.text_primary());
                 line.y += line.height;
             };
-            if (!preview_target) draw("Select a file to preview", true);
+            if (!preview_target) draw(picker_text("Select a file to preview"), true);
             else if (!preview.matches.empty()) {
                 const auto &hit = preview.matches[current_match];
                 draw(std::to_string(current_match + 1) + "/" + std::to_string(preview.matches.size()) +
-                     (preview.truncated ? "+" : "") + " · Line " + std::to_string(hit.line) +
+                     (preview.truncated ? "+" : "") + picker_text(" · Line ") + std::to_string(hit.line) +
                      ":" + std::to_string(hit.column));
                 // Shape each span independently so the highlight uses the same
                 // advances as the displayed text, not byte or scalar counts.
@@ -6421,16 +6461,16 @@ struct FilePicker::Content : Widget {
                 painter.draw_text({x + marked, line.y, line.width, line.height}, hit.after, font, theme.text_primary());
                 painter.pop_clip();
                 line.y += line.height;
-                draw("F3 next · Shift+F3 previous", true);
-                draw(preview.format + (preview.truncated ? " · Partial index" : ""), true);
+                draw(picker_text("F3 next · Shift+F3 previous"), true);
+                draw(preview.format + (preview.truncated ? picker_text(" · Partial index") : ""), true);
                 draw(preview_target->path.substr(preview_target->path.rfind('/') + 1), true);
             } else {
                 const auto &id = preview_target->approved.file;
                 draw(preview_target->path.substr(preview_target->path.rfind('/') + 1));
-                draw((preview.format.empty() ? "Reading…" : preview.format) + " · " + std::to_string(id.size) + " B", true);
+                draw((preview.format.empty() ? picker_text("Reading…") : preview.format) + " · " + std::to_string(id.size) + " B", true);
                 if (preview_encoding->is_visible()) line.y = preview_encoding->bounds().bottom();
-                else draw(id.object.filesystem ? "Revision " + std::to_string(id.object.changes) + " · #" +
-                          std::to_string(id.object.inode) : "Modified: " + std::to_string(id.modified.tv_sec), true);
+                else draw(id.object.filesystem ? picker_text("Revision ") + std::to_string(id.object.changes) + " · #" +
+                          std::to_string(id.object.inode) : picker_text("Modified: ") + std::to_string(id.modified.tv_sec), true);
                 for (const auto &text : preview.lines) {
                     if (line.bottom() > panel.bottom()) break;
                     auto fits = [&](const std::string &s) {
@@ -6451,24 +6491,24 @@ struct FilePicker::Content : Widget {
             }
             painter.pop_clip();
         }
-        int right = edit_name->is_visible() ? edit_name->bounds().x : cancel->bounds().x;
-        int left = organize_sets->is_visible() ? organize_sets->bounds().right() + ui_px(8) : ui_px(148);
-        Rect message{left, height() - ui_px(44), std::max(0, right - left), ui_px(36)};
-        painter.push_clip(message);
+        Rect message{ui_px(12), cancel->bounds().y - ui_px(60), width() - ui_px(24), ui_px(54)};
+        int rows = 3;
         if (!recent_error.empty() || !view_error.empty() || !draft_error.empty()) {
-            message.height /= 2;
-            painter.draw_text(message, !draft_error.empty() ? draft_error : recent_error.empty() ? view_error : recent_error,
-                              theme.caption_font(), theme.danger());
-            message.y += message.height;
+            auto error = message;
+            error.height /= rows;
+            draw_message(painter, error, !draft_error.empty() ? draft_error : recent_error.empty() ? view_error : recent_error,
+                         theme.caption_font(), theme.danger(), 1);
+            message.y += error.height;
+            message.height -= error.height;
+            --rows;
         }
         bool warn = location_changed && !showing_recent && !collected->is_visible();
-        painter.draw_text(message,
-                          warn ? (suggested_folder.empty() ? "Folder changed. Choose a folder again." :
-                                  suggested_folder == directory ? "Folder replaced. Choose a folder again." :
-                                  "Choose moved folder: " + suggested_folder) :
+        draw_message(painter, message,
+                          warn ? (suggested_folder.empty() ? picker_text("Folder changed. Choose a folder again.") :
+                                  suggested_folder == directory ? picker_text("Folder replaced. Choose a folder again.") :
+                                  picker_text("Choose moved folder: ") + suggested_folder) :
                           !status.empty() ? status : !showing_recent && !bookmark_error.empty() ? bookmark_error : search_info,
-                          theme.caption_font(), !warn && status.empty() && bookmark_error.empty() ? theme.text_secondary() : theme.danger());
-        painter.pop_clip();
+                          theme.caption_font(), !warn && status.empty() && bookmark_error.empty() ? theme.text_secondary() : theme.danger(), rows);
     }
 };
 
@@ -6477,7 +6517,7 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
 
 FilePicker::FilePicker(std::string title, bool save, const std::string &initial, Window *parent,
                        std::vector<Filter> filters)
-    : Window({ui_px(720), ui_px(!save && !filters.empty() ? 600 : 552)}, std::move(title)),
+    : Window({ui_px(864), ui_px(!save && !filters.empty() ? 648 : 600)}, picker_caption(title)),
       content_(std::make_shared<Content>(*this, save, std::move(filters))) {
     set_root_widget(content_);
     set_close_guard([this] { return content_->request_close(); });
@@ -6505,7 +6545,7 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
             if (hint.res_class) XFree(hint.res_class);
         }
     }
-    content_->start(initial, application);
+    content_->start(initial, application, title);
     content_->path->set_focus();
 }
 
@@ -6518,7 +6558,7 @@ Signal<const std::string &, file_version_t> &FilePicker::choose_directory() {
     content_->paste->set_visible(false);
     content_->arrange(content_->bounds());
     set_multiple(false);
-    content_->apply->set_text("Use folder");
+    content_->apply->set_text(picker_text("Use folder"));
     content_->recent->set_enabled(false);
     return content_->on_directory;
 }
@@ -6581,7 +6621,7 @@ bool FilePicker::begin_rename() {
     auto row = c.files->choice(index);
     if (!row || row->location || c.files->marks_.size() > 1 ||
         (!c.files->marks_.empty() && !c.files->marks_.count(index))) {
-        c.status = "Select one item in the current folder.";
+        c.status = picker_text("Select one item in the current folder.");
         c.update();
         return false;
     }
@@ -6593,9 +6633,9 @@ bool FilePicker::begin_rename() {
         c.folder_name->set_visible(false);
         c.new_name->set_text(row->entry.title);
         c.new_name->set_visible(true);
-        c.rename_button->set_text("Apply name");
-        c.create->set_text("Cancel edit");
-        c.status = "Enter to rename · Esc to cancel";
+        c.rename_button->set_text(picker_text("Apply name"));
+        c.create->set_text(picker_text("Cancel edit"));
+        c.status = picker_text("Enter to rename · Esc to cancel");
         c.update();
     }
     c.new_name->set_focus();
@@ -6684,7 +6724,7 @@ void FilePicker::on_key_down(KeyEvent &event) {
         return;
     }
     if (event.modifiers().ctrl && (event.keysym() == XK_f || event.keysym() == XK_F)) {
-        content_->search->set_focus();
+        (content_->history_review ? content_->history_base : content_->search)->set_focus();
         event.accept();
         return;
     }

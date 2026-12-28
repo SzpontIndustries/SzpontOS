@@ -6,8 +6,8 @@ struct PickerClipboard : Widget {
     std::string message;
     bool multiple{};
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
-    std::shared_ptr<Button> use{std::make_shared<Button>("Open")};
+    std::shared_ptr<Button> cancel{std::make_shared<Button>(picker_text("Cancel"))};
+    std::shared_ptr<Button> use{std::make_shared<Button>(picker_text("Open"))};
 
     PickerClipboard() : Widget("PickerClipboard") {
         add_child(list);
@@ -28,7 +28,7 @@ struct PickerClipboard : Widget {
             rows.push_back({doc.path.substr(doc.path.rfind('/') + 1), parent_dir(doc.path), ":file"});
         for (auto &row : skipped) rows.push_back(std::move(row));
         list->set_entries(std::move(rows));
-        use->set_text(multiple ? "Add " + std::to_string(documents.size()) + " to list" : "Open");
+        use->set_text(multiple ? picker_text("Add ") + std::to_string(documents.size()) + picker_text(" to list") : picker_text("Open"));
         enable_choice();
         list->set_focus();
         update();
@@ -47,7 +47,7 @@ struct PickerClipboard : Widget {
         const auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
         Rect line{ui_px(12), ui_px(8), width() - ui_px(24), ui_px(30)};
-        p.draw_text(line, multiple ? "Clipboard documents" : "Choose one document", theme.title_font(), theme.text_primary());
+        p.draw_text(line, multiple ? picker_text("Clipboard documents") : picker_text("Choose one document"), theme.title_font(), theme.text_primary());
         line.y += line.height;
         p.draw_text(line, message, theme.caption_font(), theme.text_secondary());
     }

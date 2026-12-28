@@ -18,13 +18,13 @@ struct PickerCollectionMerge : Widget {
     std::shared_ptr<TextBox> name{std::make_shared<TextBox>()};
     std::shared_ptr<TextBox> source_file{std::make_shared<TextBox>()}, relative_to{std::make_shared<TextBox>()},
                              old_folder{std::make_shared<TextBox>()}, new_folder{std::make_shared<TextBox>()};
-    std::shared_ptr<Button> toggle{std::make_shared<Button>("Include / exclude")};
-    std::shared_ptr<Button> up{std::make_shared<Button>("Move up")};
-    std::shared_ptr<Button> down{std::make_shared<Button>("Move down")};
-    std::shared_ptr<Button> copy{std::make_shared<Button>("Save local as")};
-    std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
-    std::shared_ptr<Button> accept{std::make_shared<Button>("Accept disk")};
-    std::shared_ptr<Button> remove{std::make_shared<Button>("Delete set")};
+    std::shared_ptr<Button> toggle{std::make_shared<Button>(picker_text("Include / exclude"))};
+    std::shared_ptr<Button> up{std::make_shared<Button>(picker_text("Move up"))};
+    std::shared_ptr<Button> down{std::make_shared<Button>(picker_text("Move down"))};
+    std::shared_ptr<Button> copy{std::make_shared<Button>(picker_text("Save local as"))};
+    std::shared_ptr<Button> cancel{std::make_shared<Button>(picker_text("Cancel"))};
+    std::shared_ptr<Button> accept{std::make_shared<Button>(picker_text("Accept disk"))};
+    std::shared_ptr<Button> remove{std::make_shared<Button>(picker_text("Delete set"))};
     std::shared_ptr<Button> merge{std::make_shared<Button>()};
 
     PickerCollectionMerge() : Widget("PickerCollectionMerge") {
@@ -34,11 +34,11 @@ struct PickerCollectionMerge : Widget {
             add_child(field);
             field->set_visible(false);
         }
-        source_file->set_placeholder("Absolute path to a files0 list");
-        relative_to->set_placeholder("Relative paths: default to the list's folder");
-        old_folder->set_placeholder("Old folder (optional)");
-        new_folder->set_placeholder("New folder (optional)");
-        name->set_placeholder("New name for the local set");
+        source_file->set_placeholder(picker_text("Absolute path to a files0 list"));
+        relative_to->set_placeholder(picker_text("Relative paths: default to the list's folder"));
+        old_folder->set_placeholder(picker_text("Old folder (optional)"));
+        new_folder->set_placeholder(picker_text("New folder (optional)"));
+        name->set_placeholder(picker_text("New name for the local set"));
         for (auto &button : {toggle, up, down, copy, cancel, accept, remove, merge}) add_child(button);
         toggle->on_click.connect([this] { flip(); });
         list->on_activated.connect([this](int) { flip(); });
@@ -70,7 +70,7 @@ struct PickerCollectionMerge : Widget {
         names.clear();
         for (const auto &item : sets.sets) names.push_back(item.first);
         name->set_text({});
-        name->set_placeholder("Destination: type a new name or choose a saved set");
+        name->set_placeholder(picker_text("Destination: type a new name or choose a saved set"));
         set_visible(true);
         arrange(bounds());
         if (auto *win = window()) win->set_focus_scope(this);
@@ -83,7 +83,7 @@ struct PickerCollectionMerge : Widget {
         int i = list->selected();
         if (!previewed || i < 0) return;
         if (!edit.inputs[i].set.empty()) {
-            message = "Select an imported file, not a target entry.";
+            message = picker_text("Select an imported file, not a target entry.");
             update();
             return;
         }
@@ -103,12 +103,12 @@ struct PickerCollectionMerge : Widget {
         }
         list->set_entries(std::move(entries), true);
         list->set_selected(focus);
-        summary = "Mark sources in order. Merge keeps originals. Move takes one source.";
-        message = "Select a destination and click Use as target, or type a new name below.";
-        toggle->set_text("Toggle source");
-        copy->set_text("Use as target");
-        accept->set_text("Preview move");
-        merge->set_text("Preview merge");
+        summary = picker_text("Mark sources in order. Merge keeps originals. Move takes one source.");
+        message = picker_text("Select a destination and click Use as target, or type a new name below.");
+        toggle->set_text(picker_text("Toggle source"));
+        copy->set_text(picker_text("Use as target"));
+        accept->set_text(picker_text("Preview move"));
+        merge->set_text(picker_text("Preview merge"));
         for (auto &button : {up, down, remove}) button->set_visible(false);
         for (auto &button : {copy, accept, merge, toggle}) {
             button->set_visible(true);
@@ -116,11 +116,11 @@ struct PickerCollectionMerge : Widget {
         }
         name->set_enabled(true);
         if (importing()) {
-            summary = "Relative paths use the base folder. Remap an old folder to a new one below.";
-            message = "Type a new set name or select an existing target to preview a merge.";
+            summary = picker_text("Relative paths use the base folder. Remap an old folder to a new one below.");
+            message = picker_text("Type a new set name or select an existing target to preview a merge.");
             toggle->set_visible(false);
             accept->set_visible(false);
-            merge->set_text("Preview import");
+            merge->set_text(picker_text("Preview import"));
         }
         arrange(bounds());
         update();
@@ -148,9 +148,9 @@ struct PickerCollectionMerge : Widget {
         if (!importing()) job->operation = op;
         auto &sources = job->sources;
         sources.erase(std::remove(sources.begin(), sources.end(), job->name), sources.end());
-        if (!PickerCollections::valid_text(job->name, 64)) message = "Enter a destination (1–64 UTF-8 bytes).";
+        if (!PickerCollections::valid_text(job->name, 64)) message = picker_text("Enter a destination (1–64 UTF-8 bytes).");
         else if (!importing() && (sources.empty() || (op == CollectionEdit::Move && sources.size() != 1)))
-            message = "Choose a different destination and mark one source for a move.";
+            message = picker_text("Choose a different destination and mark one source for a move.");
         else return job;
         update();
         return {};
@@ -162,41 +162,41 @@ struct PickerCollectionMerge : Widget {
         bool moving = edit.operation == CollectionEdit::Move;
         std::vector<ListEntry> entries;
         for (const auto &r : edit.inputs) {
-            std::string label = r.included ? (r.set == edit.name ? "Target" : moving ? "Move" : "Copy") :
-                                moving ? "Keep" : "Skip";
+            std::string label = r.included ? (r.set == edit.name ? picker_text("Target") : moving ? picker_text("Move") : picker_text("Copy")) :
+                                moving ? picker_text("Keep") : picker_text("Skip");
             if (r.position) label += " #" + std::to_string(r.position);
             std::string detail;
-            if (r.conflict) detail = "Revision conflict · ";
-            if (r.duplicate) detail = "Duplicate · ";
-            if (r.issue) detail += r.issue == EAGAIN ? "Changed · " : "Missing or unreadable · ";
+            if (r.conflict) detail = picker_text("Revision conflict · ");
+            if (r.duplicate) detail = picker_text("Duplicate · ");
+            if (r.issue) detail += r.issue == EAGAIN ? picker_text("Changed · ") : picker_text("Missing or unreadable · ");
             if (!r.original.empty() && r.original != r.doc.path)
-                detail += "From " + PickerCollectionExport::display(r.original);
+                detail += picker_text("From ") + PickerCollectionExport::display(r.original);
             else detail += r.set.empty() ? "files0" : r.set;
             entries.push_back({"[" + label + "] " + PickerCollectionExport::display(r.doc.path), detail, ":file"});
         }
         list->set_entries(std::move(entries), true);
         list->set_selected(focus);
-        summary = std::to_string(edit.documents.size()) + " in target · " + std::to_string(edit.duplicates) +
-            " duplicates · " + std::to_string(edit.unavailable) + " unavailable · " +
-            std::to_string(edit.conflicts) + " conflicts";
-        message = !edit.error.empty() ? edit.error : !moving ? "Source sets stay unchanged. Original approvals are preserved." :
-            edit.base.empty() ? "All entries moved: the empty source set will be deleted." :
-            std::to_string(edit.base.size()) + " remain in the source. Original approvals are preserved.";
+        summary = std::to_string(edit.documents.size()) + picker_text(" in target · ") + std::to_string(edit.duplicates) +
+            picker_text(" duplicates · ") + std::to_string(edit.unavailable) + picker_text(" unavailable · ") +
+            std::to_string(edit.conflicts) + picker_text(" conflicts");
+        message = !edit.error.empty() ? edit.error : !moving ? picker_text("Source sets stay unchanged. Original approvals are preserved.") :
+            edit.base.empty() ? picker_text("All entries moved: the empty source set will be deleted.") :
+            std::to_string(edit.base.size()) + picker_text(" remain in the source. Original approvals are preserved.");
         name->set_enabled(false);
         toggle->set_visible(true);
-        toggle->set_text(moving ? "Move / keep" : "Include / skip");
+        toggle->set_text(moving ? picker_text("Move / keep") : picker_text("Include / skip"));
         copy->set_visible(false);
         accept->set_visible(false);
         remove->set_visible(true);
         remove->set_enabled(true);
-        remove->set_text("Back");
-        merge->set_text(moving ? "Apply move" : "Apply merge");
+        remove->set_text(picker_text("Back"));
+        merge->set_text(moving ? picker_text("Apply move") : picker_text("Apply merge"));
         if (importing()) {
             accept->set_visible(true);
             accept->set_enabled(true);
-            accept->set_text("Repair folder…");
-            merge->set_text(edit.result.sets.count(edit.name) ? "Apply merge" : "Create set");
-            if (edit.error.empty()) message = "Unavailable imports are skipped. Select a file to remap its folder.";
+            accept->set_text(picker_text("Repair folder…"));
+            merge->set_text(edit.result.sets.count(edit.name) ? picker_text("Apply merge") : picker_text("Create set"));
+            if (edit.error.empty()) message = picker_text("Unavailable imports are skipped. Select a file to remap its folder.");
         }
         merge->set_enabled(edit.error.empty());
         arrange(bounds());
@@ -209,11 +209,11 @@ struct PickerCollectionMerge : Widget {
         for (auto &button : {up, down, toggle, accept}) button->set_enabled(true);
         for (auto &button : {up, down, remove, copy, accept, toggle}) button->set_visible(true);
         name->set_enabled(true);
-        name->set_placeholder("New name for the local set");
-        toggle->set_text("Include / exclude");
-        copy->set_text("Save local as");
-        accept->set_text("Accept disk");
-        remove->set_text("Delete set");
+        name->set_placeholder(picker_text("New name for the local set"));
+        toggle->set_text(picker_text("Include / exclude"));
+        copy->set_text(picker_text("Save local as"));
+        accept->set_text(picker_text("Accept disk"));
+        remove->set_text(picker_text("Delete set"));
         edit = std::move(conflict);
         rows.clear();
         std::map<std::string, size_t> index;
@@ -231,9 +231,9 @@ struct PickerCollectionMerge : Widget {
         // side stays excluded by default, but can be explicitly reversed.
         for (auto &row : rows)
             row.included = candidate(row) && (row.base < 0 || (row.local >= 0 && row.disk >= 0));
-        summary = "Base: " + std::to_string(edit.base.size()) + "   ·   Local: " +
-            (edit.documents.empty() ? "delete" : std::to_string(edit.documents.size())) + "   ·   Disk: " +
-            (edit.disk.empty() ? "deleted" : std::to_string(edit.disk.size()));
+        summary = picker_text("Base: ") + std::to_string(edit.base.size()) + picker_text("   ·   Local: ") +
+            (edit.documents.empty() ? picker_text("delete") : std::to_string(edit.documents.size())) + picker_text("   ·   Disk: ") +
+            (edit.disk.empty() ? picker_text("deleted") : std::to_string(edit.disk.size()));
         name->set_text({});
         set_visible(true);
         arrange(bounds());
@@ -249,27 +249,27 @@ struct PickerCollectionMerge : Widget {
             auto describe = [&](int i, const Documents &source, const std::vector<bool> &valid) {
                 if (i < 0) return std::string("—");
                 std::string info = "#" + std::to_string(i + 1);
-                if (r.base < 0) info += " new";
-                else if (!CollectionEdit::same(edit.base[r.base], source[i])) info += " changed";
-                if (!valid[i]) info += " stale";
+                if (r.base < 0) info += picker_text(" new");
+                else if (!CollectionEdit::same(edit.base[r.base], source[i])) info += picker_text(" changed");
+                if (!valid[i]) info += picker_text(" stale");
                 return info;
             };
-            std::string detail = "Base " + (r.base < 0 ? std::string("—") : "#" + std::to_string(r.base + 1)) +
-                "   ·   Local " + describe(r.local, edit.documents, edit.local_valid) +
-                "   ·   Disk " + describe(r.disk, edit.disk, edit.disk_valid);
+            std::string detail = picker_text("Base ") + (r.base < 0 ? std::string("—") : "#" + std::to_string(r.base + 1)) +
+                picker_text("   ·   Local ") + describe(r.local, edit.documents, edit.local_valid) +
+                picker_text("   ·   Disk ") + describe(r.disk, edit.disk, edit.disk_valid);
             auto prefix = r.included ? "[" + std::to_string(++count) + "] " :
-                          candidate(r) ? "[ ] " : "[unavailable] ";
+                          candidate(r) ? "[ ] " : picker_text("[unavailable] ");
             entries.push_back({prefix + PickerCollectionExport::display(r.path), std::move(detail), ":file"});
         }
         list->set_entries(std::move(entries), true);
         list->set_selected(selected);
-        merge->set_text("Merge " + std::to_string(count));
+        merge->set_text(picker_text("Merge ") + std::to_string(count));
         merge->set_enabled(count && count <= FilePicker::collection_limit);
         remove->set_enabled(edit.operation == CollectionEdit::Delete && !edit.disk.empty());
         copy->set_enabled(!edit.documents.empty() &&
             std::find(edit.local_valid.begin(), edit.local_valid.end(), false) == edit.local_valid.end());
-        message = count > FilePicker::collection_limit ? "Too many documents. Exclude entries before merging." :
-                  "Only current versions can be included. The working list stays unchanged.";
+        message = count > FilePicker::collection_limit ? picker_text("Too many documents. Exclude entries before merging.") :
+                  picker_text("Only current versions can be included. The working list stays unchanged.");
         update();
     }
 
@@ -331,7 +331,7 @@ struct PickerCollectionMerge : Widget {
         toggle->set_bounds({gap, y, 2 * w + gap, h});
         up->set_bounds({3 * gap + 2 * w, y, w, h});
         down->set_bounds({4 * gap + 3 * w, y, w, h});
-        int top = ui_px(100);
+        int top = ui_px(124);
         for (auto &field : {source_file, relative_to, old_folder, new_folder}) field->set_visible(importing() && !previewed);
         if (importing() && !previewed) {
             y += h + gap;
@@ -350,13 +350,13 @@ struct PickerCollectionMerge : Widget {
     void on_paint(Painter &p) override {
         const auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
-        auto title = !organizing ? "Set conflict: " + edit.name : !previewed ? (importing() ? "Import files0 list" : "Merge or move saved documents") :
-            (edit.result.sets.count(edit.name) ? "Append to: " : "New set: ") + edit.name;
+        auto title = !organizing ? picker_text("Set conflict: ") + edit.name : !previewed ? (importing() ? picker_text("Import files0 list") : picker_text("Merge or move saved documents")) :
+            (edit.result.sets.count(edit.name) ? picker_text("Append to: ") : picker_text("New set: ")) + edit.name;
         p.draw_text({ui_px(12), ui_px(6), width() - ui_px(24), ui_px(36)}, title,
                     theme.title_font(), theme.text_primary());
         p.draw_text({ui_px(12), ui_px(42), width() - ui_px(24), ui_px(26)}, summary,
                     theme.default_font(), theme.text_primary());
-        p.draw_text({ui_px(12), ui_px(68), width() - ui_px(24), ui_px(26)}, message,
-                    theme.default_font(), theme.text_secondary());
+        draw_message(p, {ui_px(12), ui_px(68), width() - ui_px(24), ui_px(48)}, message,
+                     theme.default_font(), theme.text_secondary(), 2);
     }
 };

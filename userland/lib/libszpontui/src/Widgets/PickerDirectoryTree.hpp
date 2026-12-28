@@ -151,11 +151,11 @@ struct PickerDirectoryTree {
     }
 
     std::string summary() const {
-        if (complete()) return "Already exists · Open folder";
+        if (complete()) return picker_text("Already exists · Open folder");
         std::string result;
         for (size_t i = 1; i < nodes.size(); ++i) {
-            if (i == existing) result += i == 1 ? "New: " : " · New: ";
-            else result += i == 1 ? "Existing: " : "/";
+            if (i == existing) result += i == 1 ? picker_text("New: ") : picker_text(" · New: ");
+            else result += i == 1 ? picker_text("Existing: ") : "/";
             result += nodes[i].name;
         }
         return result;

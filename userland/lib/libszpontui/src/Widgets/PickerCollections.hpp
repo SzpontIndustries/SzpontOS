@@ -193,12 +193,12 @@ struct CollectionEdit {
             }
         }
         error.clear();
-        if (conflicts) error = "Revision conflict: exclude conflicting entries or repair the sets first.";
-        else if (operation == Import && selected == duplicates) error = "No new readable documents selected. Go back to repair paths.";
-        else if (!selected) error = "Select documents to transfer.";
-        else if (documents.size() > FilePicker::collection_limit) error = "Too many documents. Exclude some entries.";
+        if (conflicts) error = picker_text("Revision conflict: exclude conflicting entries or repair the sets first.");
+        else if (operation == Import && selected == duplicates) error = picker_text("No new readable documents selected. Go back to repair paths.");
+        else if (!selected) error = picker_text("Select documents to transfer.");
+        else if (documents.size() > FilePicker::collection_limit) error = picker_text("Too many documents. Exclude some entries.");
         else if (result.sets.size() >= PickerCollections::max_sets && !result.sets.count(name) &&
-                 !(operation == Move && base.empty())) error = "Limit: 16 document sets.";
+                 !(operation == Move && base.empty())) error = picker_text("Limit: 16 document sets.");
     }
 
     bool prepare_transfer(Reader read_version) {
@@ -268,7 +268,7 @@ struct CollectionEdit {
         // journal locks across user interaction, even on a second conflict.
         if (!equal(base, disk)) {
             if (copy) {
-                error = "Name already used. Choose another name.";
+                error = picker_text("Name already used. Choose another name.");
                 return false;
             }
             for (const auto &doc : documents) local_valid.push_back(current(doc));
@@ -282,7 +282,7 @@ struct CollectionEdit {
             return false;
         }
         if (result.revision == UINT64_MAX || (operation == Create) != disk.empty()) {
-            error = "Cannot apply this edit. Reload sets.";
+            error = picker_text("Cannot apply this edit. Reload sets.");
             return false;
         }
         if (operation == Delete) sets.erase(name);
@@ -295,7 +295,7 @@ struct CollectionEdit {
         PickerCollectionJournal journal(profile);
         state = journal.resolve(result);
         if (state != ProfileSave::Saved) {
-            error = "Cannot recover document sets. Working list kept.";
+            error = picker_text("Cannot recover document sets. Working list kept.");
             return;
         }
         if (operation == Read && !accept_disk) return;
@@ -312,7 +312,7 @@ struct CollectionEdit {
         ++result.revision; // Keep the revision even after deleting the last set.
         PickerCollections::Codec codec;
         if (!codec.process(result)) {
-            error = sets.size() > PickerCollections::max_sets ? "Limit: 16 document sets." : "Invalid set name or document path.";
+            error = sets.size() > PickerCollections::max_sets ? picker_text("Limit: 16 document sets.") : picker_text("Invalid set name or document path.");
             state = ProfileSave::Failed;
             return;
         }
@@ -327,18 +327,18 @@ struct CollectionEdit {
                         DocumentVersion now;
                         if (import.inspect(row.doc.path, now, read_version) || !row.doc.approved.same_parent(now) ||
                             !row.doc.approved.file.same_revision(now.file)) {
-                            error = "Imported document changed. Go back and preview again.";
+                            error = picker_text("Imported document changed. Go back and preview again.");
                             return false;
                         }
                         continue;
                     }
                     if (row.included && row.check(read_version) != row.issue) {
-                        error = "Document status changed. Preview again: " + row.doc.path;
+                        error = picker_text("Document status changed. Preview again: ") + row.doc.path;
                         return false;
                     }
                 }
                 if (operation == Import && !import.current()) {
-                    error = "List changed. Go back and preview again.";
+                    error = picker_text("List changed. Go back and preview again.");
                     return false;
                 }
                 return true;
@@ -350,12 +350,12 @@ struct CollectionEdit {
                 // forward unchanged. Merge and Save As require fresh tokens.
                 if (unresolved.count(next[i].path) && i < disk.size() && same(next[i], disk[i])) continue;
                 if (!current(next[i])) {
-                    error = "Document changed or missing. Check the list again: " + next[i].path;
+                    error = picker_text("Document changed or missing. Check the list again: ") + next[i].path;
                     return false;
                 }
             }
             return true;
         });
-        if (state == ProfileSave::Failed && error.empty()) error = "Cannot save document sets. Working list kept.";
+        if (state == ProfileSave::Failed && error.empty()) error = picker_text("Cannot save document sets. Working list kept.");
     }
 };

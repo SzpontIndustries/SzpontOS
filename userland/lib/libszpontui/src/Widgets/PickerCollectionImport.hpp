@@ -15,11 +15,11 @@ struct PickerCollectionImport {
 
     bool load(std::vector<Record> &paths, std::string &error) {
         using Move = CollectionRelocation;
-        error = "Enter an absolute list filename and valid absolute folders.";
+        error = picker_text("Enter an absolute list filename and valid absolute folders.");
         if (!Move::safe(source) || source == "/" || (!base.empty() && !Move::safe(base)) ||
             ((!from.empty() || !to.empty()) && (!Move::safe(from) || !Move::safe(to) || from == to))) return false;
 
-        error = "Cannot read list. Choose a regular file without symbolic links.";
+        error = picker_text("Cannot read list. Choose a regular file without symbolic links.");
         PickerIdentity named;
         if (Move::directories(parent_dir(source)) || named.read(source, -1, false) || !S_ISREG(named.type)) return false;
         PickerCollectionJournal::Stage file{open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
@@ -27,12 +27,12 @@ struct PickerCollectionImport {
         struct stat st{};
         file_version_t held{};
         if (fstat(file.fd, &st) || !S_ISREG(st.st_mode) || fversion(file.fd, &held) || !held.filesystem) return false;
-        error = "List changed. Go back and preview again.";
+        error = picker_text("List changed. Go back and preview again.");
         if (!picker_revision(named.object, held) || (version.filesystem && !picker_revision(version, held))) return false;
         version = held;
 
         constexpr size_t limit = FilePicker::collection_limit * 256;
-        error = "Empty or oversized list. Limit: " + std::to_string(FilePicker::collection_limit) + " paths.";
+        error = picker_text("Empty or oversized list. Limit: ") + std::to_string(FilePicker::collection_limit) + picker_text(" paths.");
         if (st.st_size <= 0 || uint64_t(st.st_size) > limit) return false;
         std::string record;
         size_t total = 0;
@@ -40,24 +40,24 @@ struct PickerCollectionImport {
         for (;;) {
             auto n = read(file.fd, buffer, sizeof(buffer));
             if (n < 0 && errno == EINTR) continue;
-            error = "Incomplete list or read error. Every path must end with NUL.";
+            error = picker_text("Incomplete list or read error. Every path must end with NUL.");
             if (n < 0 || total + size_t(n) > size_t(st.st_size)) return false;
             if (!n) break;
             total += n;
             for (ssize_t i = 0; i < n; ++i) {
                 if (buffer[i]) {
                     if (record.size() == 255) {
-                        error = "List record exceeds 255 bytes.";
+                        error = picker_text("List record exceeds 255 bytes.");
                         return false;
                     }
                     record += buffer[i];
                     continue;
                 }
                 if (paths.size() == FilePicker::collection_limit) {
-                    error = "Too many records in the list.";
+                    error = picker_text("Too many records in the list.");
                     return false;
                 }
-                error = "Invalid or oversized path at record " + std::to_string(paths.size() + 1);
+                error = picker_text("Invalid or oversized path at record ") + std::to_string(paths.size() + 1);
                 if (record.empty()) return false;
                 auto path = record.front() == '/' ? record : join_path(base.empty() ? parent_dir(source) : base, record);
                 record.clear();
@@ -71,7 +71,7 @@ struct PickerCollectionImport {
             }
         }
         if (total != size_t(st.st_size) || !record.empty() || paths.empty()) return false;
-        error = "List changed. Preview again.";
+        error = picker_text("List changed. Preview again.");
         if (fversion(file.fd, &held) || !picker_revision(version, held) || !file.finish() || !current()) return false;
         error.clear();
         return true;

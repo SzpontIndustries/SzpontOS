@@ -5,9 +5,9 @@
 struct PickerCloseState : Widget {
     enum class Phase { Browsing, Writing, Review, Leaving, Closing, Closed };
     Phase phase{Phase::Browsing};
-    std::shared_ptr<Button> stay{std::make_shared<Button>("Stay here")};
-    std::shared_ptr<Button> leave{std::make_shared<Button>("Leave without confirmation")};
-    std::shared_ptr<Button> retry{std::make_shared<Button>("Retry (F5)")};
+    std::shared_ptr<Button> stay{std::make_shared<Button>(picker_text("Stay here"))};
+    std::shared_ptr<Button> leave{std::make_shared<Button>(picker_text("Leave without confirmation"))};
+    std::shared_ptr<Button> retry{std::make_shared<Button>(picker_text("Retry (F5)"))};
     std::string settings, history;
     bool accepting{};
 
@@ -39,7 +39,7 @@ struct PickerCloseState : Widget {
         int x = std::max(ui_px(10), (width() - ui_px(600)) / 2);
         Rect line{x, height() / 2 - ui_px(102), width() - 2 * x, ui_px(36)};
         bool review = phase == Phase::Review;
-        painter.draw_text(line, review ? "Changes not confirmed" : "Finishing file picker…",
+        painter.draw_text(line, review ? picker_text("Changes not confirmed") : picker_text("Finishing file picker…"),
                           theme.title_font(), theme.text_primary());
         if (!review) return;
         auto draw = [&](const std::string &message, Color color) {
@@ -48,8 +48,8 @@ struct PickerCloseState : Widget {
         };
         draw(settings, theme.danger());
         draw(history, theme.danger());
-        draw("Retry uses your settings but keeps newer folder visits.", theme.text_secondary());
-        draw(accepting ? "Leaving continues the selection. Changes may be lost." :
-                         "Leaving closes this window. Changes may be lost.", theme.text_secondary());
+        draw(picker_text("Retry uses your settings but keeps newer folder visits."), theme.text_secondary());
+        draw(accepting ? picker_text("Leaving continues the selection. Changes may be lost.") :
+                         picker_text("Leaving closes this window. Changes may be lost."), theme.text_secondary());
     }
 };

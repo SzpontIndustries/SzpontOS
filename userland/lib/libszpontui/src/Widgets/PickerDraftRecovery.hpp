@@ -177,10 +177,10 @@ struct PickerDraftReview : Widget {
     std::vector<bool> included;
     bool confirming{};
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> toggle{std::make_shared<Button>("Include / skip")};
-    std::shared_ptr<Button> later{std::make_shared<Button>("Later")};
-    std::shared_ptr<Button> next{std::make_shared<Button>("Next draft")};
-    std::shared_ptr<Button> discard{std::make_shared<Button>("Discard")};
+    std::shared_ptr<Button> toggle{std::make_shared<Button>(picker_text("Include / skip"))};
+    std::shared_ptr<Button> later{std::make_shared<Button>(picker_text("Later"))};
+    std::shared_ptr<Button> next{std::make_shared<Button>(picker_text("Next draft"))};
+    std::shared_ptr<Button> discard{std::make_shared<Button>(picker_text("Discard"))};
     std::shared_ptr<Button> recover{std::make_shared<Button>()};
 
     PickerDraftReview() : Widget("PickerDraftReview") {
@@ -199,7 +199,7 @@ struct PickerDraftReview : Widget {
 
     void refresh(int index) {
         confirming = false;
-        discard->set_text("Discard");
+        discard->set_text(picker_text("Discard"));
         std::vector<ListEntry> rows;
         size_t count = 0;
         for (size_t i = 0; i < included.size(); ++i) {
@@ -209,7 +209,7 @@ struct PickerDraftReview : Widget {
         }
         list->set_entries(std::move(rows), true);
         list->set_selected(index);
-        recover->set_text("Recover " + std::to_string(count));
+        recover->set_text(picker_text("Recover ") + std::to_string(count));
         recover->set_enabled(count != 0);
     }
 
@@ -221,7 +221,7 @@ struct PickerDraftReview : Widget {
             button->set_bounds({x, y, w, h});
             x += gap + w;
         }
-        list->set_bounds({gap, ui_px(96), width() - gap * 2, y - gap - ui_px(96)});
+        list->set_bounds({gap, ui_px(108), width() - gap * 2, y - gap - ui_px(108)});
     }
 
     void on_paint(Painter &p) override {
@@ -229,11 +229,12 @@ struct PickerDraftReview : Widget {
         const auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
         Rect line{ui_px(12), ui_px(6), width() - ui_px(24), ui_px(28)};
-        p.draw_text(line, "Interrupted selection", theme.title_font(), theme.text_primary());
+        p.draw_text(line, picker_text("Interrupted selection"), theme.title_font(), theme.text_primary());
         line.y += line.height;
         p.draw_text(line, offer->folder, theme.default_font(), theme.text_secondary());
         line.y += line.height;
-        p.draw_text(line, "Recover replaces this draft with the included files. Repair moved files with Relocate.",
-                    theme.caption_font(), theme.text_primary());
+        line.height = ui_px(40);
+        draw_message(p, line, picker_text("Recover replaces this draft with the included files. Repair moved files with Relocate."),
+                     theme.caption_font(), theme.text_primary(), 2);
     }
 };

@@ -11,10 +11,10 @@ struct PickerSetAppend : Widget {
     bool waiting{}, applying{};
     std::string name, summary, message;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> toggle{std::make_shared<Button>("Include / skip")};
-    std::shared_ptr<Button> clear{std::make_shared<Button>("Clear selection")};
-    std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
-    std::shared_ptr<Button> append{std::make_shared<Button>("Append")};
+    std::shared_ptr<Button> toggle{std::make_shared<Button>(picker_text("Include / skip"))};
+    std::shared_ptr<Button> clear{std::make_shared<Button>(picker_text("Clear selection"))};
+    std::shared_ptr<Button> cancel{std::make_shared<Button>(picker_text("Cancel"))};
+    std::shared_ptr<Button> append{std::make_shared<Button>(picker_text("Append"))};
 
     PickerSetAppend() : Widget("PickerSetAppend") {
         add_child(list);
@@ -57,8 +57,8 @@ struct PickerSetAppend : Widget {
         size_t i = list->selected();
         bool enabled = !waiting && selectable(i);
         toggle->set_enabled(enabled);
-        toggle->set_text(!enabled ? "Include / skip" : included[i] ? "Skip" :
-                         issues[i].observed ? "Use current version" : "Include");
+        toggle->set_text(!enabled ? picker_text("Include / skip") : included[i] ? picker_text("Skip") :
+                         issues[i].observed ? picker_text("Use current version") : picker_text("Include"));
     }
 
     void flip() {
@@ -83,7 +83,7 @@ struct PickerSetAppend : Widget {
             list->set_entries({});
             summary.clear();
         }
-        message = commit ? "Rechecking selected versions…" : "Checking documents…";
+        message = commit ? picker_text("Rechecking selected versions…") : picker_text("Checking documents…");
         for (auto &button : {toggle, clear, append}) button->set_enabled(false);
         list->set_enabled(false);
         cancel->set_focus();
@@ -112,7 +112,7 @@ struct PickerSetAppend : Widget {
         if (valid) return true;
         list->set_enabled(true);
         refresh(applying ? list->selected() : int(prefix));
-        if (applying) message = "Selection changed on disk. Nothing added. Review the list again.";
+        if (applying) message = picker_text("Selection changed on disk. Nothing added. Review the list again.");
         list->set_focus();
         return false;
     }
@@ -125,27 +125,27 @@ struct PickerSetAppend : Widget {
             const auto &doc = documents[i];
             std::string label, detail;
             if (i < prefix) {
-                label = "Keep #" + std::to_string(i + 1);
-                detail = "Current list";
+                label = picker_text("Keep #") + std::to_string(i + 1);
+                detail = picker_text("Current list");
             } else {
                 auto other = duplicate(i);
                 if (other < documents.size()) {
                     ++duplicates;
-                    detail = documents[other].path == doc.path ? "Duplicate path" : "Same object";
-                    detail += other < prefix ? " · list #" + std::to_string(other + 1) :
-                                               " · set #" + std::to_string(other - prefix + 1);
+                    detail = documents[other].path == doc.path ? picker_text("Duplicate path") : picker_text("Same object");
+                    detail += other < prefix ? picker_text(" · list #") + std::to_string(other + 1) :
+                                               picker_text(" · set #") + std::to_string(other - prefix + 1);
                 } else if (!issues[i].reason) {
                     ++fresh;
-                    detail = "New";
+                    detail = picker_text("New");
                 }
                 if (issues[i].observed) ++changed;
                 else if (issues[i].reason) ++unavailable;
-                label = included[i] ? "+ #" + std::to_string(prefix + ++count) : selectable(i) ? " " : "Skip";
+                label = included[i] ? "+ #" + std::to_string(prefix + ++count) : selectable(i) ? " " : picker_text("Skip");
             }
             if (issues[i].reason) {
                 if (!detail.empty()) detail += " · ";
                 detail += issues[i].reason;
-                if (included[i]) detail += " · use current version";
+                if (included[i]) detail += picker_text(" · use current version");
             }
             rows.push_back({"[" + label + "] " + PickerCollectionExport::display(doc.path), detail, ":file"});
         }
@@ -154,13 +154,13 @@ struct PickerSetAppend : Widget {
         update_toggle();
         size_t total = prefix + count;
         bool over = total > FilePicker::collection_limit;
-        summary = std::to_string(total) + "/" + std::to_string(FilePicker::collection_limit) + " in list · " +
-                  std::to_string(fresh) + " new · " + std::to_string(duplicates) + " duplicates · " +
-                  std::to_string(changed) + " changed · " + std::to_string(unavailable) + " unavailable";
-        message = over ? "Limit exceeded. Exclude " + std::to_string(total - FilePicker::collection_limit) + " or more files." :
-                  "Choose changed versions individually. Only the working list will change.";
+        summary = std::to_string(total) + "/" + std::to_string(FilePicker::collection_limit) + picker_text(" in list · ") +
+                  std::to_string(fresh) + picker_text(" new · ") + std::to_string(duplicates) + picker_text(" duplicates · ") +
+                  std::to_string(changed) + picker_text(" changed · ") + std::to_string(unavailable) + picker_text(" unavailable");
+        message = over ? picker_text("Limit exceeded. Exclude ") + std::to_string(total - FilePicker::collection_limit) + picker_text(" or more files.") :
+                  picker_text("Choose changed versions individually. Only the working list will change.");
         clear->set_enabled(count > 0);
-        append->set_text("Append " + std::to_string(count));
+        append->set_text(picker_text("Append ") + std::to_string(count));
         append->set_enabled(count && !over);
         update();
     }
@@ -173,15 +173,15 @@ struct PickerSetAppend : Widget {
             button->set_bounds({x, y, w, h});
             x += w + gap;
         }
-        list->set_bounds({gap, ui_px(100), width() - 2 * gap, std::max(0, y - gap - ui_px(100))});
+        list->set_bounds({gap, ui_px(124), width() - 2 * gap, std::max(0, y - gap - ui_px(124))});
     }
 
     void on_paint(Painter &p) override {
         const auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
         int x = ui_px(12), w = width() - 2 * x;
-        p.draw_text({x, ui_px(6), w, ui_px(36)}, "Append from: " + name, theme.title_font(), theme.text_primary());
+        p.draw_text({x, ui_px(6), w, ui_px(36)}, picker_text("Append from: ") + name, theme.title_font(), theme.text_primary());
         p.draw_text({x, ui_px(42), w, ui_px(26)}, summary, theme.default_font(), theme.text_primary());
-        p.draw_text({x, ui_px(68), w, ui_px(26)}, message, theme.default_font(), theme.text_secondary());
+        draw_message(p, {x, ui_px(68), w, ui_px(48)}, message, theme.default_font(), theme.text_secondary(), 2);
     }
 };

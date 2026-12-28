@@ -22,7 +22,7 @@ struct RecentRelocation {
         for (const auto &item : originals) {
             docs.push_back({item.path, {{item.file, item.link, S_IFREG}, {item.parent, item.parent_link, S_IFDIR}}});
         }
-        std::vector<CollectionIssue> issues(docs.size(), {"Unavailable", {}});
+        std::vector<CollectionIssue> issues(docs.size(), {picker_text("Unavailable"), {}});
         if (int error = move.scan(docs, issues, {}, read, cancelled)) return error;
         for (auto &proposal : move.rows) {
             if (!proposal.version) continue;
@@ -31,7 +31,7 @@ struct RecentRelocation {
                 std::any_of(profile.entries.begin(), profile.entries.end(), [&](const auto &entry) {
                     return entry.path == proposal.path;
                 })) {
-                proposal = {proposal.path, "Unavailable or already listed", {}, false};
+                proposal = {proposal.path, picker_text("Unavailable or already listed"), {}, false};
             }
         }
         return 0;
@@ -42,7 +42,7 @@ struct RecentRelocation {
         const auto &proposal = move.rows[i];
         auto result = std::make_shared<PickerSnapshot::Row>();
         result->recent = std::make_shared<RecentDocument>(item);
-        std::string label = proposal.label ? proposal.label : "Outside base";
+        std::string label = proposal.label ? proposal.label : picker_text("Outside base");
         if (proposal.version) {
             const auto &v = *proposal.version;
             result->identity = v.file;
@@ -79,9 +79,9 @@ struct RecentRelocation {
                 });
             }
             if (done) ++applied;
-            else if (skipped.empty()) skipped = " · Check again: " + originals[i].path;
+            else if (skipped.empty()) skipped = picker_text(" · Check again: ") + originals[i].path;
         }
-        return std::string(remove ? "Removed " : "Repaired ") + std::to_string(applied) + "/" +
+        return std::string(remove ? picker_text("Removed ") : picker_text("Repaired ")) + std::to_string(applied) + "/" +
                std::to_string(requested_count) + skipped;
     }
 

@@ -86,15 +86,15 @@ struct Repair {
             DirectoryBookmarks::load, [&](Bookmarks &current) {
                 auto it = std::find(current.begin(), current.end(), source.path);
                 if (it == current.end() || !same(it->identity, source.identity)) {
-                    error = "Bookmark changed elsewhere. Review it again.";
+                    error = picker_text("Bookmark changed elsewhere. Review it again.");
                     return ProfileSave::Conflict;
                 }
                 if (target.path != source.path && std::find(current.begin(), current.end(), target.path) != current.end()) {
-                    error = "Destination already bookmarked.";
+                    error = picker_text("Destination already bookmarked.");
                     return ProfileSave::Conflict;
                 }
                 if (!valid()) {
-                    error = "Folder changed or unavailable. Choose again.";
+                    error = picker_text("Folder changed or unavailable. Choose again.");
                     return ProfileSave::Failed;
                 }
                 if (!stage_label(job.account, current, error)) return ProfileSave::Failed;
@@ -104,8 +104,8 @@ struct Repair {
             }, [&](FILE *out) { return DirectoryBookmarks::write_profile(out, job.entries); }, error,
             [&](const std::string &, int) { return valid(); });
         job.loaded = result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced;
-        if (!job.loaded && error.empty()) error = "Cannot verify bookmark update. Refresh and retry.";
-        if (result == ProfileSave::PublishedUnsynced) error = "Bookmark updated; disk sync failed.";
+        if (!job.loaded && error.empty()) error = picker_text("Cannot verify bookmark update. Refresh and retry.");
+        if (result == ProfileSave::PublishedUnsynced) error = picker_text("Bookmark updated; disk sync failed.");
         if (job.loaded) for (auto &entry : job.entries)
             entry.state = DirectoryBookmarks::inspect(entry.path, entry.identity);
     }

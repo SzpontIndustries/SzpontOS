@@ -145,9 +145,9 @@ struct PickerCollectionExport : Widget {
     bool waiting{};
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> target{std::make_shared<TextBox>()}, base{std::make_shared<TextBox>()};
-    std::shared_ptr<Switch> skip{std::make_shared<Switch>("Skip unavailable")};
-    std::shared_ptr<Button> cancel{std::make_shared<Button>("Back")}, check{std::make_shared<Button>("Preview")},
-                            save{std::make_shared<Button>("Export")};
+    std::shared_ptr<Switch> skip{std::make_shared<Switch>(picker_text("Skip unavailable"))};
+    std::shared_ptr<Button> cancel{std::make_shared<Button>(picker_text("Back"))}, check{std::make_shared<Button>(picker_text("Preview"))},
+                            save{std::make_shared<Button>(picker_text("Export"))};
 
     PickerCollectionExport() : Widget("PickerCollectionExport") {
         add_child(list);
@@ -155,8 +155,8 @@ struct PickerCollectionExport : Widget {
         add_child(base);
         add_child(skip);
         for (auto &button : {cancel, check, save}) add_child(button);
-        target->set_placeholder("Absolute list filename");
-        base->set_placeholder("Leave blank for absolute paths, or enter a common folder");
+        target->set_placeholder(picker_text("Absolute list filename"));
+        base->set_placeholder(picker_text("Leave blank for absolute paths, or enter a common folder"));
         target->on_text_changed.connect([this](const std::string &) { reset(); });
         base->on_text_changed.connect([this](const std::string &) { reset(); });
         skip->on_toggled.connect([this](bool) { reset(); });
@@ -167,8 +167,8 @@ struct PickerCollectionExport : Widget {
         preview.reset();
         list->set_entries({}, true);
         save->set_enabled(false);
-        save->set_text("Export");
-        message = "Preview to check document versions and the destination.";
+        save->set_text(picker_text("Export"));
+        message = picker_text("Preview to check document versions and the destination.");
         update();
     }
 
@@ -198,14 +198,14 @@ struct PickerCollectionExport : Widget {
         set_waiting(false);
         preview.reset();
         if (plan.published) {
-            message = error ? "Published, but directory sync or verification failed. Check the destination." :
-                "Exported " + std::to_string(plan.count) + " paths. Use --files0-from with this list.";
+            message = error ? picker_text("Published, but directory sync or verification failed. Check the destination.") :
+                picker_text("Exported ") + std::to_string(plan.count) + picker_text(" paths. Use --files0-from with this list.");
         } else if (error) {
             list->set_entries({});
-            message = error == EAGAIN || error == EEXIST ? "Source or destination changed. Preview again or reload sets." :
-                      error == EXDEV ? "Choose a common folder without links or use absolute paths." :
-                      error == EINVAL ? "Choose a different absolute output file and check the base folder." :
-                      std::string("Cannot export: ") + std::strerror(error);
+            message = error == EAGAIN || error == EEXIST ? picker_text("Source or destination changed. Preview again or reload sets.") :
+                      error == EXDEV ? picker_text("Choose a common folder without links or use absolute paths.") :
+                      error == EINVAL ? picker_text("Choose a different absolute output file and check the base folder.") :
+                      std::string(picker_text("Cannot export: ")) + picker_error(error);
         } else {
             std::vector<ListEntry> rows;
             size_t position = 0;
@@ -215,10 +215,10 @@ struct PickerCollectionExport : Widget {
             }
             list->set_entries(std::move(rows), true);
             bool ready = plan.count && (plan.skip || plan.count == documents.size());
-            message = std::to_string(plan.count) + " ready · " + std::to_string(documents.size() - plan.count) +
-                      (plan.skip ? " skipped" : " unavailable");
-            if (ready && plan.destination.filesystem) message += " · Replace existing file?";
-            save->set_text(plan.destination.filesystem ? "Replace" : "Export");
+            message = std::to_string(plan.count) + picker_text(" ready · ") + std::to_string(documents.size() - plan.count) +
+                      (plan.skip ? picker_text(" skipped") : picker_text(" unavailable"));
+            if (ready && plan.destination.filesystem) message += picker_text(" · Replace existing file?");
+            save->set_text(plan.destination.filesystem ? picker_text("Replace") : picker_text("Export"));
             save->set_enabled(ready);
             if (ready) preview = std::move(plan);
         }
@@ -238,7 +238,7 @@ struct PickerCollectionExport : Widget {
         target->set_bounds({label, ui_px(46), width() - label - gap, h});
         base->set_bounds({label, target->bounds().bottom() + gap, target->width(), h});
         int top = base->bounds().bottom() + ui_px(36);
-        list->set_bounds({gap, top, width() - gap * 2, y - top - ui_px(40)});
+        list->set_bounds({gap, top, width() - gap * 2, y - top - ui_px(48)});
     }
 
     void on_paint(Painter &p) override {
@@ -246,11 +246,11 @@ struct PickerCollectionExport : Widget {
         int x = ui_px(12), w = width() - 2 * x;
         p.fill_rect({0, 0, width(), height()}, theme.surface());
         p.draw_text({x, 0, w, ui_px(46)}, title, theme.title_font(), theme.text_primary());
-        p.draw_text({x, target->bounds().y, ui_px(80), target->height()}, "List file", theme.default_font(), theme.text_primary());
-        p.draw_text({x, base->bounds().y, ui_px(80), base->height()}, "Relative to", theme.default_font(), theme.text_primary());
-        p.draw_text({x, base->bounds().bottom(), w, ui_px(36)},
-                    "Relative paths: run grep from this folder; pass it to xdg-open as --base-directory.",
-                    theme.caption_font(), theme.text_secondary());
-        p.draw_text({x, list->bounds().bottom(), w, ui_px(40)}, message, theme.default_font(), theme.text_primary());
+        p.draw_text({x, target->bounds().y, ui_px(80), target->height()}, picker_text("List file"), theme.default_font(), theme.text_primary());
+        p.draw_text({x, base->bounds().y, ui_px(80), base->height()}, picker_text("Relative to"), theme.default_font(), theme.text_primary());
+        draw_message(p, {x, base->bounds().bottom(), w, ui_px(36)},
+                    picker_text("Relative paths: run grep from this folder; pass it to xdg-open as --base-directory."),
+                    theme.caption_font(), theme.text_secondary(), 2);
+        draw_message(p, {x, list->bounds().bottom(), w, ui_px(48)}, message, theme.default_font(), theme.text_primary(), 2);
     }
 };

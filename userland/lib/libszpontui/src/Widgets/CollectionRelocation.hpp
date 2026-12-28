@@ -62,7 +62,7 @@ struct CollectionRelocation {
                 continue;
             }
             if (!applying) {
-                row.label = "Ambiguous";
+                row.label = picker_text("Ambiguous");
                 if (!safe(doc.path)) continue;
                 auto relative = doc.path.substr(source == "/" ? 1 : source.size() + 1);
                 row.path = join_path(destination, relative);
@@ -77,8 +77,8 @@ struct CollectionRelocation {
             if (epoch != szpont_tree_epoch()) return EAGAIN;
             if (error || current.file.link.inode || current.parent.link.inode || current.file.multiple) {
                 if (applying) return EAGAIN;
-                if (error == ENOENT || error == ENOTDIR) row.label = "Missing";
-                else if (error == EACCES || error == EPERM) row.label = "Unreadable";
+                if (error == ENOENT || error == ENOTDIR) row.label = picker_text("Missing");
+                else if (error == EACCES || error == EPERM) row.label = picker_text("Unreadable");
                 continue;
             }
             if (applying) {
@@ -88,8 +88,8 @@ struct CollectionRelocation {
             } else {
                 row.version = current;
                 row.selected = doc.approved.same_parent(current) && doc.approved.file.same_revision(current.file);
-                row.label = row.selected ? "Match" : !(doc.approved.file == current.file) ? "Replaced" :
-                            !doc.approved.same_parent(current) ? "Folder changed" : "Changed";
+                row.label = row.selected ? picker_text("Match") : !(doc.approved.file == current.file) ? picker_text("Replaced") :
+                            !doc.approved.same_parent(current) ? picker_text("Folder changed") : picker_text("Changed");
             }
         }
         return 0;
