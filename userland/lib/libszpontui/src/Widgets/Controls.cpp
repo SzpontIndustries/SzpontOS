@@ -40,6 +40,7 @@
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+#include "PickerSavePreview.hpp"
 
 namespace SzpontUI {
 
@@ -1003,6 +1004,7 @@ struct DocumentPreview {
     Encoding alternative{Encoding::Auto};
     std::vector<Match> matches{};
     bool truncated{};
+    std::shared_ptr<BitmapSurface> thumbnail{};
 
     static const char *name(Encoding encoding) {
         return encoding == Encoding::Windows ? "Windows-1250" : "ISO-8859-2";
@@ -1135,8 +1137,11 @@ struct DocumentPreview {
             if (result.alternative != Encoding::Auto) result.format += " ?";
         } else choice = Encoding::Auto;
         bool cr = false, clipped = partial;
+        bool lf = false, crlf = false, lone_cr = false;
         size_t line = 0;
         auto used = scalars(bytes, partial, wide, le, choice, [&](unsigned cp) {
+            if (cr && cp != '\n') lone_cr = true;
+            if (cp == '\n') (cr ? crlf : lf) = true;
             if (cp == '\r' || cp == '\n') {
                 if (!(cr && cp == '\n') && ++line < 12) result.lines.emplace_back();
                 cr = cp == '\r';
@@ -1149,6 +1154,10 @@ struct DocumentPreview {
             else result.lines.back() += Utf8::encode(cp);
         });
         if (used == bytes.npos) return binary();
+        if (cr && !partial) lone_cr = true;
+        if (lf) result.format += " · LF";
+        if (crlf) result.format += " · CRLF";
+        if (lone_cr) result.format += " · CR";
         for (auto &text : result.lines) {
             if (text.size() > 256) {
                 size_t end = 256;
@@ -1247,6 +1256,9 @@ struct PickerIO {
         bool review_only{};
         bool open_after_collect{};
         SaveChoice save_choice{SaveChoice::Inspect};
+        bool save_preview{};
+        Size thumbnail_box{};
+        std::string save_input;
         DocumentPreview preview;
         DocumentPreview::Encoding encoding{DocumentPreview::Encoding::Auto};
 
@@ -2369,10 +2381,15 @@ struct PickerIO {
     }
 
     static int validate(Job &job) {
-        if (job.action == Action::Save) {
+        if (job.action == Action::Save || job.save_preview) {
             auto folder = parent_dir(job.target);
-            if (int rc = check_folder(folder, job.parent, true)) return rc;
-            if (access(folder.c_str(), W_OK | X_OK)) return errno;
+            PickerIdentity current;
+            int rc = current.read(folder);
+            if (rc || !current.same_revision(job.parent)) {
+                job.conflict = true;
+                return rc ? rc : EAGAIN;
+            }
+            if (!job.save_preview && access(folder.c_str(), W_OK | X_OK)) return errno;
         }
         int error = check_selection(job.target, job.parent, job.checked, job.action == Action::Save ||
                                     (job.checked && S_ISREG(job.checked->type)));
@@ -2533,7 +2550,7 @@ struct PickerIO {
             budget.literal.index = &job.preview;
         }
         int input;
-        do { input = open(job.target.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
+        do { input = open(job.target.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | (job.save_preview ? O_NOFOLLOW : 0)); }
         while (input < 0 && errno == EINTR && generation == job.generation);
         if (input < 0) return errno;
         struct CloseInput {
@@ -2555,6 +2572,11 @@ struct PickerIO {
         if (generation != job.generation) return ECANCELED;
         if (!error && !job.by_content)
             job.preview = DocumentPreview::decode({sample, used}, id.size > static_cast<off_t>(used), job.encoding);
+        if (!error && job.save_preview && (job.preview.format == "PNG" || job.preview.format == "JPEG")) {
+            job.preview.thumbnail = picker_thumbnail(input, id.size, sample, used, job.thumbnail_box,
+                                                    [&] { return generation != job.generation; });
+            error = check_file_fd(input, id);
+        }
         if (generation != job.generation) return ECANCELED;
         if (int changed = validate(job)) return changed;
         return error;
@@ -2778,6 +2800,10 @@ struct PickerIO {
         }
         if (job.action == Action::InspectDestination) {
             auto &result = job.destination;
+            if (job.checked) {
+                result.error = validate(job);
+                if (result.error) return 0;
+            }
             result.error = result.inspect(target, job.save_extension, job.parent);
             if (result.error) result.find_ancestor();
             return 0;
@@ -3158,6 +3184,9 @@ struct FilePicker::Content : Widget {
     std::optional<Viewport> pending_view;
     std::shared_ptr<Switch> preview_toggle{std::make_shared<Switch>(picker_text("Preview"), true)};
     std::shared_ptr<Button> preview_encoding{std::make_shared<Button>("")};
+    std::shared_ptr<Button> preview_existing{std::make_shared<Button>("")};
+    bool save_preview_open{};
+    std::string replacement_input;
     std::optional<CollectedDocument> replacement, preview_target;
     DocumentPreview preview;
     uint64_t preview_generation{};
@@ -3174,6 +3203,19 @@ struct FilePicker::Content : Widget {
         update();
     }
 
+    void show_save_preview(bool open) {
+        clear_preview();
+        save_preview_open = open;
+        preview_toggle->set_visible(!replacement);
+        preview_existing->set_visible(replacement.has_value());
+        preview_existing->set_text(picker_text(open ? "Close preview" : "Preview existing file"));
+        files->set_visible(!open);
+        arrange(bounds());
+        if (open) sync_preview();
+        update_buttons();
+        update();
+    }
+
     void cancel_replacement() {
         if (!replacement) return;
         replacement.reset();
@@ -3181,19 +3223,31 @@ struct FilePicker::Content : Widget {
             recent->set_enabled(false);
             apply->set_enabled(true);
         } else {
-            if (edit_name->is_focused() || keep_both->is_focused()) path->set_focus();
+            if (edit_name->is_focused() || keep_both->is_focused() || preview_existing->is_focused()) path->set_focus();
             edit_name->set_visible(false);
             keep_both->set_visible(false);
             apply->set_text(picker_text("Save"));
+            replacement_input.clear();
+            show_save_preview(false);
         }
         status.clear();
         clear_preview();
     }
 
+    void save_target_changed() {
+        cancel_replacement();
+        reset_destination();
+        dirty = true;
+        status = picker_text("Destination changed. Review the file again.");
+        path->set_focus();
+        update();
+    }
+
     // Previews borrow the scan mailbox only when idle. A real operation
     // always supersedes them and never waits for a preview to complete.
     void sync_preview(bool recheck = false, bool switch_encoding = false) {
-        if (!io || busy || searching || filter_pending || collected->is_visible() || !preview_toggle->is_checked()) return;
+        if (!io || busy || searching || filter_pending || collected->is_visible() ||
+            !(save && replacement ? save_preview_open : preview_toggle->is_checked())) return;
         const auto *row = selection ? &*selection : focus && focus->changed ? focus.get() :
             choices.empty() ? nullptr : files->marks_.count(files->selected_) ? focus.get() : choices.front().get();
         if (!replacement && (!row || !S_ISREG(row->identity.type))) {
@@ -3212,6 +3266,12 @@ struct FilePicker::Content : Widget {
         if (!same || switch_encoding) clear_preview();
         auto job = std::make_unique<PickerIO::Job>();
         job->action = Action::Preview;
+        if (save_preview_open) {
+            job->save_preview = true;
+            job->save_input = replacement_input;
+            job->save_extension = save_extension;
+            job->thumbnail_box = {files->width() - ui_px(12), files->height() - ui_px(64)};
+        }
         job->encoding = encoding;
         job->target = doc.path;
         job->parent = doc.approved.parent;
@@ -3565,6 +3625,11 @@ struct FilePicker::Content : Widget {
         show_files->on_click.connect([this] { begin_reveal(); });
         add_child(cancel);
         add_child(preview_toggle);
+        add_child(preview_existing);
+        preview_existing->set_visible(false);
+        preview_existing->on_click.connect([this] {
+            if (save && replacement && (!busy || active == Action::Refresh)) show_save_preview(!save_preview_open);
+        });
         add_child(preview_encoding);
         preview_encoding->set_visible(false);
         preview_encoding->on_click.connect([this] {
@@ -5877,7 +5942,8 @@ struct FilePicker::Content : Widget {
     }
 
     bool blocked_replace() const {
-        return replacement && current_destination() && inspected->cannot_replace;
+        return replacement && ((current_destination() && inspected->cannot_replace) ||
+                               (save_preview_open && preview.format.empty()));
     }
 
     void reset_destination() {
@@ -5914,7 +5980,11 @@ struct FilePicker::Content : Widget {
         job->save_extension = save_extension;
         job->destination.requirements = save_requirements;
         auto folder = parent_dir(target);
-        if (folder == directory) job->parent = files->snapshot.folder;
+        if (replacement) {
+            job->save_preview = true;
+            job->checked = replacement->approved.file;
+            job->parent = replacement->approved.parent;
+        } else if (folder == directory) job->parent = files->snapshot.folder;
         else if (inspected && inspected->folder == folder) job->parent = inspected->identity;
         if (!current_destination()) reset_destination();
         inspected_path = target;
@@ -5931,6 +6001,7 @@ struct FilePicker::Content : Widget {
         inspection_ticks = 0;
         auto &result = job.destination;
         if (job.error) result.error = job.error;
+        if (replacement && job.checked && (job.conflict || result.error == EAGAIN)) return save_target_changed();
         if (result.folder == directory && !job.parent.same_revision(files->snapshot.folder)) return;
         if (!result.error && PickerIO::check_folder(result.folder, result.identity, true)) {
             result.error = EAGAIN;
@@ -6223,6 +6294,7 @@ struct FilePicker::Content : Widget {
             else job->tree = *folder_plan;
         }
         if (action == Action::Save) {
+            job->save_input = path->text();
             job->destination.requirements = save_requirements;
             if (!job->parent.type && current_destination() && inspected->folder == parent_dir(job->target))
                 job->parent = inspected->identity;
@@ -6340,7 +6412,8 @@ struct FilePicker::Content : Widget {
     void confirm_save(SaveChoice choice) {
         if (!save || !replacement || conflict || (busy && active != Action::Refresh)) return;
         if (blocked_destination()) return;
-        if (choice == SaveChoice::Replace && (blocked_replace() || (preview_toggle->is_checked() && preview.format.empty()))) return;
+        if (path->text() != replacement_input) return cancel_replacement();
+        if (choice == SaveChoice::Replace && blocked_replace()) return;
         request(Action::Save, replacement->path, -1, false, false, {}, Tree::Operation::Review, choice);
     }
 
@@ -6782,20 +6855,28 @@ struct FilePicker::Content : Widget {
         if (job->action == Action::Preview) {
             if (preview_generation != job->generation || !preview_target) return;
             preview_generation = 0;
+            if (job->save_preview && (!save_preview_open || !replacement || job->save_input != path->text() ||
+                job->save_extension != save_extension || job->target != replacement->path ||
+                !job->parent.same_revision(replacement->approved.parent) ||
+                !job->checked->same_revision(replacement->approved.file))) return cancel_replacement();
             // The path may have been replaced while the decoded sample waited in the mailbox.
-            if (!job->error) job->error = PickerIO::validate(*job);
+            if (int changed = PickerIO::validate(*job)) job->error = changed;
             if (job->conflict || job->error == EAGAIN || job->error == ENOENT) {
+                if (job->save_preview) return save_target_changed();
                 selection_conflict();
                 dirty = true;
                 if (showing_recent) project_current();
             } else if (job->error) {
                 current_match = requested_match = 0;
-                preview = {PickerIO::document_error(job->error), {}};
+                bool denied = job->error == EACCES || job->error == EPERM;
+                preview = {job->save_preview && denied ? picker_text("No permission to read this file.") :
+                           PickerIO::document_error(job->error), {}};
             } else if (!job->review_only) preview = std::move(job->preview);
             else current_match = requested_match;
             bool ambiguous = preview.alternative != DocumentPreview::Encoding::Auto;
             if (ambiguous) preview_encoding->set_text(std::string(picker_text("Try ")) + DocumentPreview::name(preview.alternative));
             preview_encoding->set_visible(ambiguous);
+            if (job->save_preview) update_buttons();
             update();
             return;
         }
@@ -6921,9 +7002,13 @@ struct FilePicker::Content : Widget {
             update();
             return;
         }
-        // Token consumers revalidate on their worker and at publication.
-        bool token_only = job->accepted && job->action == Action::Save && picker.on_path.is_empty();
-        if (!token_only && !job->error && (job->accepted || job->expected))
+        if (job->action == Action::Save && job->save_input != path->text()) {
+            busy = false;
+            cancel_replacement();
+            update_buttons();
+            return;
+        }
+        if (!job->error && (job->accepted || job->expected))
             job->error = PickerIO::validate(*job);
         if (!job->error && !job->accepted) {
             job->error = PickerIO::check_folder(job->target, job->snapshot.folder, true);
@@ -7027,6 +7112,8 @@ struct FilePicker::Content : Widget {
             }
             if (job->bookmark) {
                 locate_bookmark(*job);
+            } else if (job->action == Action::Save && replacement && (job->conflict || job->error == EAGAIN)) {
+                save_target_changed();
             } else if (job->conflict && !refreshing) {
                 selection_conflict();
                 dirty = true;
@@ -7053,7 +7140,7 @@ struct FilePicker::Content : Widget {
                 replacement = CollectedDocument{job->target, {*job->checked, job->parent}};
                 selection.reset();
                 files->set_selected(-1);
-                path->set_text(job->target);
+                replacement_input = job->save_input;
                 apply->set_text(picker_text("Replace"));
                 edit_name->set_visible(true);
                 keep_both->set_visible(true);
@@ -7064,8 +7151,7 @@ struct FilePicker::Content : Widget {
                 inspected = std::move(job->destination);
                 inspection_ticks = 0;
                 accessible_parent->set_visible(false);
-                update_buttons();
-                sync_preview();
+                show_save_preview(preview_toggle->is_checked());
                 update();
                 return;
             }
@@ -7119,8 +7205,8 @@ struct FilePicker::Content : Widget {
                 pending_view = viewport();
             }
             if (save && refreshing && !files->snapshot.folder.same_revision(job->snapshot.folder)) {
-                if (replacement && parent_dir(replacement->path) == directory) cancel_replacement();
-                reset_destination();
+                if (replacement && parent_dir(replacement->path) == directory) save_target_changed();
+                else reset_destination();
             }
             files->snapshot.folder = job->snapshot.folder;
             update_buttons();
@@ -7254,13 +7340,16 @@ struct FilePicker::Content : Widget {
         int dir_width = ui_px(120);
         order->set_bounds({sidebar + gap * 2, sort_y, width() - sidebar - gap * 4 - dir_width, row});
         direction->set_bounds({width() - gap - dir_width, sort_y, dir_width, row});
-        places->set_bounds({gap, top, sidebar, preview_toggle->is_checked() ? list_height * 2 / 5 : list_height});
+        places->set_bounds({gap, top, sidebar, preview_toggle->is_checked() && !(save && replacement) ? list_height * 2 / 5 : list_height});
         preview_toggle->set_bounds({gap, height() - row - gap, ui_px(128), row});
         preview_encoding->set_bounds({gap + ui_px(6), places->bounds().bottom() + ui_px(6) + ui_px(3) + 2 * ui_px(18),
                                       sidebar - ui_px(12), ui_px(26)});
         files->set_bounds({sidebar + gap * 2, top, width() - sidebar - gap * 3, list_height});
         collected->set_bounds(files->bounds());
         edit_name->set_bounds({width() - (button + gap) * 4, height() - row - gap, button, row});
+        preview_existing->set_bounds({gap, height() - row - gap, edit_name->bounds().x - 2 * gap, row});
+        if (save_preview_open)
+            preview_encoding->set_bounds({files->bounds().right() - ui_px(190), top, ui_px(184), ui_px(26)});
         keep_both->set_bounds({width() - (button + gap) * 3, height() - row - gap, button, row});
         cancel->set_bounds({width() - button * 2 - gap * 2, height() - row - gap, button, row});
         apply->set_bounds({width() - button - gap, height() - row - gap, button, row});
@@ -7284,9 +7373,13 @@ struct FilePicker::Content : Widget {
         int heading_width = collected->is_visible() ? import_list->bounds().x - files->bounds().x - ui_px(6) : files->width();
         painter.draw_text({files->bounds().x, y, heading_width, ui_px(28)}, heading,
                           theme.caption_font(), theme.text_secondary());
-        if (!collected->is_visible() && preview_toggle->is_checked()) {
+        if (!collected->is_visible() && (save && replacement ? save_preview_open : preview_toggle->is_checked())) {
             int top = places->bounds().bottom() + ui_px(6);
             Rect panel{places->bounds().x, top, places->width(), files->bounds().bottom() - top};
+            if (save_preview_open) {
+                panel = files->bounds();
+                top = panel.y;
+            }
             painter.fill_rounded_rect(panel, theme.corner_radius_input(), theme.control_bg());
             painter.push_clip(panel);
             Rect line{panel.x + ui_px(6), top + ui_px(3), panel.width - ui_px(12), ui_px(18)};
@@ -7295,7 +7388,7 @@ struct FilePicker::Content : Widget {
                     painter.draw_text(line, text, theme.caption_font(), secondary ? theme.text_secondary() : theme.text_primary());
                 line.y += line.height;
             };
-            if (!preview_target) draw(picker_text("Select a file to preview"), true);
+            if (!preview_target) draw(picker_text(save_preview_open ? "Reading…" : "Select a file to preview"), true);
             else if (!preview.matches.empty()) {
                 const auto &hit = preview.matches[current_match];
                 draw(std::to_string(current_match + 1) + "/" + std::to_string(preview.matches.size()) +
@@ -7323,9 +7416,9 @@ struct FilePicker::Content : Widget {
                 const auto &id = preview_target->approved.file;
                 draw(preview_target->path.substr(preview_target->path.rfind('/') + 1));
                 draw((preview.format.empty() ? picker_text("Reading…") : preview.format) + " · " + std::to_string(id.size) + " B", true);
-                if (preview_encoding->is_visible()) line.y = preview_encoding->bounds().bottom();
-                draw(picker_text("Modified: ") + files->date(id.modified.tv_sec), true);
-                if (!preview_encoding->is_visible() && id.object.filesystem)
+                if (!save_preview_open && preview_encoding->is_visible()) line.y = preview_encoding->bounds().bottom();
+                if (!save_preview_open) draw(picker_text("Modified: ") + files->date(id.modified.tv_sec), true);
+                if (!save_preview_open && !preview_encoding->is_visible() && id.object.filesystem)
                     draw(picker_text("Revision ") + std::to_string(id.object.changes) + " · #" + std::to_string(id.object.inode), true);
                 for (const auto &text : preview.lines) {
                     if (line.bottom() > panel.bottom()) break;
@@ -7344,6 +7437,10 @@ struct FilePicker::Content : Widget {
                         draw(text.substr(0, lo) + "…");
                     }
                 }
+                if (auto &image = preview.thumbnail)
+                    painter.draw_bitmap({panel.x + (panel.width - image->width()) / 2, line.y}, *image);
+                else if (save_preview_open && (preview.format == "PNG" || preview.format == "JPEG"))
+                    draw(picker_text("Thumbnail unavailable"), true);
             }
             painter.pop_clip();
         }
@@ -7370,6 +7467,7 @@ struct FilePicker::Content : Widget {
         auto confirmation = status;
         if (replacement) {
             if (!confirmation.empty()) confirmation += " · ";
+            if (save) confirmation += replacement->path + " · " + PickerDestination::size_label(replacement->approved.file.size) + " · ";
             confirmation += picker_text("Modified: ") + files->date(replacement->approved.file.modified.tv_sec);
         }
         draw_message(painter, message,
@@ -7616,6 +7714,12 @@ void FilePicker::on_key_down(KeyEvent &event) {
     }
     if (event.keysym() == XK_F2) {
         begin_rename();
+        event.accept();
+        return;
+    }
+    if (event.keysym() == XK_Escape && content_->save_preview_open) {
+        content_->show_save_preview(false);
+        content_->preview_existing->set_focus();
         event.accept();
         return;
     }
