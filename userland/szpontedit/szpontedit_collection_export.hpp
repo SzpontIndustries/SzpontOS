@@ -4,6 +4,7 @@
 #include <SzpontUI/SzpontUI.hpp>
 #include <algorithm>
 #include <map>
+#include <set>
 
 namespace SzpontEdit {
 
@@ -15,13 +16,21 @@ class CollectionPanel final : public SzpontUI::Widget {
     std::vector<std::vector<bool>> marks;
     std::vector<std::pair<size_t, size_t>> indices;
     bool complete{};
+    std::set<std::string> reviewed;
+    unsigned reviewed_depth{1};
 
     void refresh_import(std::string note) {
         const bool busy = bool(plan.progress);
         auto rows = preview.problems;
         indices.clear();
         size_t count = 0;
-        complete = !marks.empty();
+        complete = !marks.empty() || !preview.folders.empty();
+        for (const auto &folder : preview.folders) {
+            bool selected = expanded.count(folder.path);
+            if (marks.empty()) complete &= selected;
+            rows.push_back({std::string(selected ? "[x] " : "[ ] ") + std::string(tr("Folder")) + " · " +
+                display_path(folder.path.substr(folder.path.rfind('/') + 1)), display_path(folder.path), ":folder"});
+        }
         for (size_t i = 0; i < marks.size(); ++i) {
             const auto &path = preview.files[i].path;
             auto n = size_t(std::count(marks[i].begin(), marks[i].end(), true));
@@ -41,12 +50,25 @@ class CollectionPanel final : public SzpontUI::Widget {
         int index = list->selected();
         bool has_rows = !rows.empty();
         list->set_entries(std::move(rows), true);
-        if (has_rows) list->restore_selection(index >= 0 && size_t(index) < indices.size() + preview.problems.size() ? index : 0);
-        toggle->set_enabled(!busy && !marks.empty());
-        all->set_enabled(!busy && !marks.empty());
+        if (has_rows) list->restore_selection(index >= 0 && size_t(index) < indices.size() + preview.problems.size() + preview.folders.size() ? index : 0);
+        toggle->set_enabled(!busy && (!marks.empty() || !preview.folders.empty()));
+        all->set_enabled(!busy && (!marks.empty() || !preview.folders.empty()));
         all->set_text(complete ? "Clear all" : "Select all");
-        write->set_enabled(!busy && count != 0);
+        write->set_enabled(!busy && count != 0 && !needs_scan());
         write->set_text("Open (" + std::to_string(count) + ")");
+        scan->set_visible(!preview.folders.empty());
+        scan->set_enabled(!busy && (!expanded.empty() || needs_scan()));
+        scan->set_text(std::string(tr("Scan folders")) + " (" + std::to_string(expanded.size()) + ")");
+        recurse->set_visible(!preview.folders.empty());
+        recurse->set_enabled(!busy);
+        recurse->set_text(std::string(tr(depth == 1 ? "Top level" : "Recursive · 8")));
+        if (note.empty() && needs_scan()) note = tr("Scan selected folders to update the document list.");
+        if (note.empty() && !preview.manifest.empty()) {
+            note = std::string(tr("Available")) + ": " + std::to_string(marks.size()) + " · " +
+                std::string(tr("Skipped")) + ": " + std::to_string(preview.skipped) + " · " +
+                std::string(tr("Changed")) + ": " + std::to_string(preview.changed) + " · " +
+                std::string(tr("Unavailable")) + ": " + std::to_string(preview.unavailable);
+        }
         message = note.empty() ? "Skipped: " + std::to_string(preview.problems.size()) +
             " · Enter toggles document or position · F4 / Shift+F4 navigates" : std::move(note);
         update();
@@ -56,6 +78,12 @@ class CollectionPanel final : public SzpontUI::Widget {
         if (plan.progress || index < 0) return;
         if (source) {
             size_t row = size_t(index) - preview.problems.size();
+            if (row < preview.folders.size()) {
+                auto &path = preview.folders[row].path;
+                if (!expanded.erase(path)) expanded.insert(path);
+                return refresh();
+            }
+            row -= preview.folders.size();
             if (row >= indices.size()) return;
             auto [i, child] = indices[row];
             auto &group = marks[i];
@@ -75,6 +103,22 @@ public:
     CollectionExport plan;
     std::optional<SzpontUI::FilePicker::OpenFile> source;
     FileList preview;
+    std::set<std::string> expanded;
+    unsigned depth{1};
+    std::shared_ptr<Button> scan{std::make_shared<Button>()};
+    std::shared_ptr<Button> recurse{std::make_shared<Button>()};
+    std::shared_ptr<Button> retry{std::make_shared<Button>(std::string(tr("Retry import")))};
+    bool can_retry{};
+    bool needs_scan() const {
+        return expanded != reviewed || (!expanded.empty() && reviewed_depth != depth);
+    }
+    void scanned(bool expanded_folders) {
+        reviewed = expanded_folders ? expanded : std::set<std::string>{};
+        reviewed_depth = depth;
+    }
+    void skip_live(size_t index) {
+        if (preview.positions.empty()) marks[index][0] = false;
+    }
     std::vector<std::string> notes;
     std::shared_ptr<Button> load{std::make_shared<Button>("Import list…")};
     std::shared_ptr<Button> reveal{std::make_shared<Button>("Show selected in folder")};
@@ -93,13 +137,18 @@ public:
 
     CollectionPanel() : Widget("CollectionPanel") {
         add_child(list);
-        for (auto button : {toggle, all, base, absolute, save, check, write, back, load, reveal}) add_child(button);
+        for (auto button : {toggle, all, base, absolute, save, check, write, back, load, reveal, scan, recurse, retry}) add_child(button);
+        recurse->on_click.connect([this]() { depth = depth == 1 ? 8 : 1; refresh(); });
         add_child(confirm);
         confirm->on_dismissed.connect([this]() { focus_list(); });
         list->on_activated.connect([this](int index) { mark(index); });
         toggle->on_click.connect([this]() { mark(list->selected()); });
         all->on_click.connect([this]() {
             if (source) {
+                if (marks.empty()) {
+                    expanded.clear();
+                    if (!complete) for (auto &folder : preview.folders) expanded.insert(folder.path);
+                }
                 for (auto &group : marks) std::fill(group.begin(), group.end(), !complete);
                 return refresh();
             }
@@ -114,13 +163,28 @@ public:
         set_visible(false);
     }
 
-    void set_preview(FileList selection) {
+    void set_preview(FileList selection, bool preserve = false) {
+        std::set<std::string> excluded;
+        if (preserve && !preview.manifest.empty()) {
+            for (size_t i = 0; i < marks.size(); ++i)
+                if (!marks[i][0]) excluded.insert(preview.files[i].path);
+        }
+        if (!preserve) { expanded.clear(); reviewed.clear(); depth = 1; }
+        else for (auto it = expanded.begin(); it != expanded.end();) {
+            if (std::none_of(selection.folders.begin(), selection.folders.end(),
+                [&](auto &folder) { return folder.path == *it; })) it = expanded.erase(it);
+            else ++it;
+        }
+        for (auto it = reviewed.begin(); it != reviewed.end();) {
+            if (!expanded.count(*it)) it = reviewed.erase(it);
+            else ++it;
+        }
         preview = std::move(selection);
         notes.assign(preview.files.size(), {});
         indices.clear();
         marks.clear();
         for (size_t i = 0; i < preview.files.size(); ++i)
-            marks.emplace_back(preview.positions.empty() ? 1 : preview.positions[i].size(), true);
+            marks.emplace_back(preview.positions.empty() ? 1 : preview.positions[i].size(), !excluded.count(preview.files[i].path));
         list->set_entries({});
     }
 
@@ -147,6 +211,10 @@ public:
         const bool busy = bool(plan.progress);
         const bool positions = !plan.positions.empty();
         load->set_visible(!positions);
+        retry->set_visible(!source && !positions && can_retry);
+        retry->set_enabled(!busy);
+        scan->set_visible(false);
+        recurse->set_visible(false);
         save->set_text(positions ? "Save & recalculate" : "Save selected");
         load->set_enabled(!busy);
         save->set_visible(!source);
@@ -205,8 +273,11 @@ public:
         int gap = ui_px(6), row = ThemeManager::instance().control_height();
         int w = (width() - 5 * gap) / 4, y = height() - 2 * (row + gap);
         load->set_bounds({width() - gap - w, 0, w, row});
+        retry->set_bounds({width() - gap - w, row, w, row});
         int list_y = 3 * row;
         reveal->set_bounds({width() - gap - w, 2 * row, w, row});
+        scan->set_bounds({gap, y + row + gap, w, row});
+        recurse->set_bounds({width() - gap - w, row, w, row});
         list->set_bounds({gap, list_y, width() - 2 * gap, std::max(1, y - gap - list_y)});
         int i = 0;
         for (auto button : {toggle, all, base, absolute, save, check, write, back}) {
@@ -222,7 +293,7 @@ public:
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         int row = ThemeManager::instance().control_height(), gap = ui_px(6);
         painter.draw_text({gap, 0, width() - 3 * gap - load->width(), row}, message, theme.default_font(), theme.text_primary());
-        painter.draw_text({gap, row, width() - 2 * gap, row}, source ? display_path(source->path) : plan.folder.empty() ? "Absolute paths" :
+        painter.draw_text({gap, row, width() - 3 * gap - load->width(), row}, source ? display_path(source->path) : plan.folder.empty() ? "Absolute paths" :
             "Relative paths · Open the list from: " + display_path(plan.folder), theme.default_font(), theme.text_primary());
         if (!source) painter.draw_text({gap, 2 * row, width() - 3 * gap - reveal->width(), row},
             reveal_message, theme.default_font(), theme.text_primary());

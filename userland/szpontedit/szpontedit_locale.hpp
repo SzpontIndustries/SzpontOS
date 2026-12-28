@@ -18,6 +18,23 @@ inline std::string_view tr(std::string_view text) {
     if (!polish()) return text;
     // One shared catalog is used by both the editor widgets and document I/O.
     static constexpr LocaleEntry catalog[] = {
+        {"Available", "Dostępne"}, {"Folder", "Katalog"}, {"Duplicate folder", "Powtórzony katalog"},
+        {"Scan folders", "Skanuj katalogi"}, {"Recursive · 8", "Rekurencja · 8"},
+        {"Top level", "Jeden poziom"}, {"Retry import", "Ponów import"},
+        {"Scan selected folders to update the document list.", "Zeskanuj zaznaczone katalogi, aby odświeżyć listę dokumentów."},
+        {"Import cancelled", "Anulowano import"}, {"Reading collection…", "Odczytywanie kolekcji…"},
+        {"Open at previous location · ", "Otwarty w poprzednim położeniu · "},
+        {"Verifying selection…", "Weryfikowanie wyboru…"},
+        {"Scanning folders… · Esc to cancel", "Skanowanie katalogów… · Esc anuluje"},
+        {"Cannot open file", "Nie można otworzyć pliku"}, {"Cannot read file", "Nie można odczytać pliku"},
+        {"Cannot verify file", "Nie można zweryfikować pliku"}, {"Folder unavailable", "Katalog niedostępny"},
+        {"Missing or inaccessible document", "Brak dokumentu lub dostępu do niego"},
+        {"Depth limit", "Limit głębokości"}, {"Scan byte limit", "Limit odczytu skanowania"},
+        {"Scan entry or path limit", "Limit wpisów lub pamięci ścieżek"},
+        {"Cannot read folder", "Nie można odczytać katalogu"}, {"Binary file", "Plik binarny"},
+        {"Duplicate document", "Powtórzony dokument"}, {"Not a regular file", "To nie jest zwykły plik"},
+        {"File list exceeds the tab limit", "Lista przekracza limit kart"},
+        {"File or folder changed since preview", "Plik lub katalog zmienił się od podglądu"},
         {"After nano · ", "Po edycji w nano · "},
         {"No unfinished rescue found in this folder.", "W tym katalogu nie znaleziono przerwanego ratowania dokumentów."},
         {"File changed during comparison. Select it again.", "Plik zmienił się podczas porównania. Wybierz go ponownie."},

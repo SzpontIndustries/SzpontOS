@@ -14,6 +14,7 @@
 #include "szpontedit_collection_export.hpp"
 #include "szpontedit_positions_export.hpp"
 #include "szpontedit_clipboard.hpp"
+#include "szpontedit_project_scan.hpp"
 #include "szpontedit_session_relocation.hpp"
 #include "szpontedit_workspaces.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
@@ -52,21 +53,27 @@ struct CollectionScan final : SearchTask {
     file_version_t directory{};
     std::shared_ptr<ExportProgress> progress;
     FileList selection;
+    std::vector<std::string> replay;
+    std::vector<FileList::File> folders;
+    std::set<std::string> stale;
+    unsigned depth{1};
     bool accepting{};
     std::string error;
 
     void run() override {
         constexpr auto changed = "List changed or unavailable. Import it again.";
-        if (!ClipboardScan::current(source)) {
+        if (replay.empty() && !ClipboardScan::current(source)) {
             error = changed;
             return;
         }
         if (!accepting) {
             constexpr std::string_view suffix = ".positions0";
-            bool positioned = source.path.size() >= suffix.size() &&
+            bool positioned = replay.empty() && source.path.size() >= suffix.size() &&
                 source.path.compare(source.path.size() - suffix.size(), suffix.size(), suffix) == 0;
-            if (auto issue = selection.read_from(source.path, positioned, &source.version, progress.get(), base, &directory))
+            if (auto issue = selection.read_from(source.path, positioned, &source.version, progress.get(), base, &directory,
+                                                 replay.empty() ? nullptr : &replay))
                 error = issue;
+            else if (!positioned) ProjectScan(selection, *progress).run(folders, depth);
         } else {
             // A position can route straight to a live buffer without an Open job.
             FileList valid;
@@ -75,6 +82,11 @@ struct CollectionScan final : SearchTask {
                 if (progress->state == ExportProgress::Cancelled) return;
                 auto &file = selection.files[i];
                 if (!FileList::current(valid.project, file) || !ClipboardScan::current(file)) {
+                    if (selection.positions.empty()) {
+                        stale.insert(file.path);
+                        valid.issue("File or folder changed since preview", file.path, EAGAIN);
+                        continue;
+                    }
                     if (valid.project) {
                         error = "Project changed. Refresh or choose another folder.";
                         return;
@@ -87,7 +99,7 @@ struct CollectionScan final : SearchTask {
             }
             selection = std::move(valid);
         }
-        if (!ClipboardScan::current(source)) error = changed;
+        if (replay.empty() && !ClipboardScan::current(source)) error = changed;
     }
 };
 
@@ -1583,7 +1595,7 @@ public:
     void reopen_last(unsigned long id = 0);
     const SessionTab *recent_view(const RecentEntry &item) const;
     void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {},
-                       std::vector<std::vector<Position>> positions = {}, FileList::Project project = {});
+                       std::vector<std::vector<Position>> positions = {}, FileList::Project project = {}, bool reuse = false);
     void open_comparison(const FilePicker::OpenFile &target, const FilePicker::OpenFile &source);
     void review_collection(FileList selection);
     bool collecting() const { return collection_->is_visible(); }
@@ -1655,7 +1667,16 @@ private:
     TimerId reveal_timer_{};
     void pick_collection(bool save);
     void pick_import();
-    void scan_import(bool accepting);
+    void scan_import(bool accepting, bool expand = false);
+    std::vector<std::string> import_stream_;
+    struct RetryImport {
+        FileList::File source;
+        std::vector<std::string> stream;
+        std::string base;
+        file_version_t parent;
+        std::map<std::string, std::string> attempted;
+    } retry_import_;
+    bool retrying_import_{};
     void finish_import(CollectionScan &scan);
     void save_collection();
     void start_saves();
@@ -1763,7 +1784,7 @@ private:
     struct QueuedOpen {
         std::unique_ptr<FileJob> job;
         std::vector<Position> positions;
-        bool clipboard{};
+        bool reuse{};
         FileList::Project project{};
     };
     std::deque<QueuedOpen> queued_opens_;
@@ -5870,6 +5891,16 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
     });
     collection_->save->on_click.connect([this]() { save_collection(); });
     collection_->load->on_click.connect([this]() { pick_import(); });
+    collection_->scan->on_click.connect([this]() { scan_import(false, true); });
+    collection_->retry->on_click.connect([this]() {
+        if (!collection_->can_retry || collection_->plan.progress) return;
+        collection_->source = retry_import_.source;
+        collection_->plan.folder = retry_import_.base;
+        collection_->plan.parent = retry_import_.parent;
+        import_stream_ = retry_import_.stream;
+        retrying_import_ = true;
+        scan_import(false);
+    });
     collection_->write->on_click.connect([this]() {
         if (collection_->source) scan_import(true);
         else pick_collection(true);
@@ -7222,6 +7253,8 @@ void EditorTabs::hide_collection() {
     remove_child(collection_);
     collection_->plan.tabs.clear();
     collection_->source.reset();
+    import_stream_.clear();
+    retrying_import_ = false;
     collection_->reveal_message.clear();
     collection_->reveal_problems.clear();
     collection_->set_preview({});
@@ -7354,28 +7387,37 @@ void EditorTabs::pick_import() {
         if (!collecting() || collection_->plan.progress) return;
         if (files.size() != 1) return collection_->refresh("Choose exactly one collection.");
         if (!collection_->source) collection_->plan.folder.clear();
+        collection_->set_preview({});
+        import_stream_.clear();
+        retrying_import_ = false;
         collection_->source = files.front();
         scan_import(false);
     });
     panel.picker->show();
 }
 
-void EditorTabs::scan_import(bool accepting) {
+void EditorTabs::scan_import(bool accepting, bool expand) {
     auto &panel = *collection_;
     if (!collecting() || panel.plan.progress || !panel.source) return;
     auto scan = std::make_shared<CollectionScan>();
     scan->source = *panel.source;
+    scan->replay = import_stream_;
     scan->accepting = accepting;
     if (accepting) {
+        if (panel.needs_scan()) return;
         scan->selection = panel.selected();
         if (scan->selection.files.empty()) return;
     } else {
-        panel.set_preview({});
+        if (expand) {
+            for (auto &folder : panel.preview.folders)
+                if (panel.expanded.count(folder.path)) scan->folders.push_back(folder);
+            scan->depth = panel.depth;
+        }
         scan->base = panel.plan.folder;
         scan->directory = panel.plan.parent;
     }
     panel.plan.progress = scan->progress = std::make_shared<ExportProgress>();
-    panel.refresh(accepting ? "Verifying selection…" : "Reading collection…");
+    panel.refresh(std::string(tr(accepting ? "Verifying selection…" : expand ? "Scanning folders… · Esc to cancel" : "Reading collection…")));
     auto job = std::make_unique<FileJob>(Operation::SearchTabs, 0, 0);
     job->search = std::move(scan);
     io_.submit(std::move(job));
@@ -7385,16 +7427,43 @@ void EditorTabs::finish_import(CollectionScan &scan) {
     auto &panel = *collection_;
     if (!collecting() || panel.plan.progress != scan.progress) return;
     panel.plan.progress.reset();
-    if (scan.progress->state == ExportProgress::Cancelled) return cancel_collection();
+    if (scan.progress->state == ExportProgress::Cancelled) {
+        if (!scan.folders.empty() || scan.accepting) return panel.refresh(std::string(tr("Import cancelled")));
+        return cancel_collection();
+    }
     if (!scan.error.empty()) {
         panel.set_preview({});
         return panel.refresh(std::string(tr(scan.error)));
     }
-    if (!scan.accepting) return review_collection(std::move(scan.selection));
+    if (!scan.accepting) {
+        panel.scanned(!scan.folders.empty());
+        return review_collection(std::move(scan.selection));
+    }
+    if (scan.selection.changed) {
+        panel.preview.changed += scan.selection.changed;
+        for (auto &issue : scan.selection.problems) panel.preview.problems.push_back(std::move(issue));
+        auto revised = panel.preview;
+        revised.files.erase(std::remove_if(revised.files.begin(), revised.files.end(),
+            [&](const auto &file) { return scan.stale.count(file.path); }), revised.files.end());
+        return review_collection(std::move(revised));
+    }
+    if (!panel.preview.manifest.empty()) {
+        auto attempted = retrying_import_ ? std::move(retry_import_.attempted) : std::map<std::string, std::string>{};
+        for (auto it = attempted.begin(); it != attempted.end();) {
+            if (std::none_of(tabs_.begin(), tabs_.end(), [&](auto &tab) { return tab->document_->path == it->second; }))
+                it = attempted.erase(it);
+            else ++it;
+        }
+        for (auto &file : scan.selection.files)
+            attempted[panel.preview.record_name(file.path)] = file.path;
+        retry_import_ = {*panel.source, import_stream_, panel.plan.folder, panel.plan.parent, std::move(attempted)};
+        panel.can_retry = true;
+    }
     hide_collection();
     panel.plan = {};
     for (auto &problem : scan.selection.problems) failed_opens_.push_back(std::move(problem));
-    open_selected(scan.selection.files, {}, std::move(scan.selection.positions), scan.selection.project);
+    bool reuse = scan.selection.positions.empty();
+    open_selected(scan.selection.files, {}, std::move(scan.selection.positions), scan.selection.project, reuse);
 }
 
 void EditorTabs::review_collection(FileList selection) {
@@ -7403,13 +7472,33 @@ void EditorTabs::review_collection(FileList selection) {
         pending_collection_ = std::move(selection);
         return;
     }
+    if (!collecting() && !selection.manifest.empty()) {
+        add_child(collection_);
+        collection_->set_visible(true);
+        collection_->source = FileList::File{selection.origin, {}, {}};
+        import_stream_ = std::move(selection.manifest);
+        if (selection.project) {
+            collection_->plan.folder = selection.project->path();
+            collection_->plan.parent = selection.project->version();
+        }
+        arrange(bounds());
+        collection_->focus_list();
+        return scan_import(false);
+    }
     if (collecting() && collection_->source) {
-        collection_->set_preview(std::move(selection));
+        collection_->set_preview(std::move(selection), true);
         const auto &files = collection_->preview.files;
         for (size_t i = 0; i < files.size(); ++i) {
+            auto prior = retry_import_.attempted.find(collection_->preview.record_name(files[i].path));
             for (const auto &tab : tabs_) {
-                if (!SzpontDesktop::DocumentLaunch::same_object(files[i].version, tab->document_->version)) continue;
+                if (!SzpontDesktop::DocumentLaunch::same_object(files[i].version, tab->document_->version)) {
+                    if (!retrying_import_ || prior == retry_import_.attempted.end() || prior->second != tab->document_->path) continue;
+                    collection_->notes[i] = std::string(tr("Open at previous location · "));
+                    collection_->skip_live(i);
+                    break;
+                }
                 collection_->notes[i] = tab->dirty() ? "Local edits · " : "Already open · ";
+                collection_->skip_live(i);
                 break;
             }
         }
@@ -7433,7 +7522,7 @@ void EditorTabs::open_comparison(const FilePicker::OpenFile &target, const FileP
 }
 
 void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, Position position,
-                               std::vector<std::vector<Position>> positions, FileList::Project project) {
+                               std::vector<std::vector<Position>> positions, FileList::Project project, bool reuse) {
     for (size_t i = 0; i < files.size(); ++i) {
         auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
         job->picked = files[i];
@@ -7442,7 +7531,7 @@ void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, P
         job->verified_position = position.encoding.has_value();
         job->start_line = position.line;
         job->start_column = position.column;
-        queued_opens_.push_back({std::move(job), {}, false, project});
+        queued_opens_.push_back({std::move(job), {}, reuse, project});
         if (!positions.empty()) queued_opens_.back().positions = std::move(positions[i]);
     }
     dispatch();
@@ -8498,14 +8587,14 @@ void EditorTabs::dispatch() {
                 failed_opens_.clear();
                 return;
             }
-            auto [job, positions, clipboard, project] = std::move(queued_opens_.front());
+            auto [job, positions, reuse, project] = std::move(queued_opens_.front());
             queued_opens_.pop_front();
             if (project && !FileList::current(project, *job->picked)) {
                 failed_opens_.push_back({std::string(tr("Project changed since preview")), display_path(job->picked->path), ":file"});
                 continue;
             }
             reading_positions_ = std::move(positions);
-            if (clipboard && activate_clipboard(*job->picked)) continue;
+            if (reuse && activate_clipboard(*job->picked)) continue;
             if (route_positions(*job)) continue;
             reading_project_ = std::move(project);
             job->store = std::make_shared<RecoveryStore>();
@@ -8859,7 +8948,7 @@ public:
     bool start(const std::vector<std::string> &paths, Position position,
                FileList selection = {}, bool compare = false) {
         if (compare) return create(nullptr, {}, &selection, true);
-        if (!selection.files.empty() || !selection.problems.empty()) return create(nullptr, position, &selection);
+        if (!selection.files.empty() || !selection.problems.empty() || !selection.folders.empty()) return create(nullptr, position, &selection);
         if (paths.empty()) return create(nullptr, {});
         bool opened = false;
         for (const auto &path : paths) {
@@ -8900,7 +8989,7 @@ private:
         });
         if (selection || path) tabs->restore(false, true);
         if (compare) tabs->open_comparison(selection->files[0], selection->files[1]);
-        else if (selection && !selection->problems.empty()) tabs->review_collection(std::move(*selection));
+        else if (selection && (!selection->problems.empty() || !selection->folders.empty())) tabs->review_collection(std::move(*selection));
         else if (selection) tabs->open_selected(selection->files, position, std::move(selection->positions), selection->project);
         else if (path) tabs->open(*path, position);
         else tabs->restore(true);

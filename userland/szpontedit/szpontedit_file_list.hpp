@@ -37,11 +37,48 @@ struct Position {
 };
 
 struct FileList {
-    using Project = std::shared_ptr<const SzpontDesktop::OpenCollectionRoot>;
+    struct Tree : SzpontDesktop::OpenCollectionRoot {
+        std::map<std::string, file_version_t> scanned;
+    };
+    using Project = std::shared_ptr<Tree>;
     Project project;
+    using File = SzpontUI::FilePicker::OpenFile;
+    std::vector<File> folders;
+    std::vector<std::string> manifest;
+    std::string origin;
+    size_t skipped{}, changed{}, unavailable{};
+
+    std::string record_name(const std::string &path) const {
+        if (!project || project->path().empty() || !project->contains(path)) return path;
+        return path.substr(project->path().size() + (project->path() != "/"));
+    }
+
+    void issue(const char *reason, const std::string &path, int code) {
+        bool stale = code == EAGAIN;
+        bool skip = code == ELOOP || code == EINVAL || code == E2BIG;
+        ++(stale ? changed : skip ? skipped : unavailable);
+        problems.push_back({std::string(tr(stale ? "Changed" : skip ? "Skipped" : "Unavailable")) +
+            " · " + std::string(tr(reason)), display_path(path), ":file"});
+    }
 
     static bool current(const Project &root, const SzpontUI::FilePicker::OpenFile &file) {
         if (!root) return true;
+        if (!root->scanned.empty()) {
+            auto path = file.path;
+            while (path.size() > 1) {
+                auto slash = path.rfind('/');
+                if (slash == path.npos) return false;
+                path.resize(slash ? slash : 1);
+                auto it = root->scanned.find(path);
+                if (it == root->scanned.end()) continue;
+                file_version_t now{};
+                char resolved[PATH_MAX];
+                if (!realpath(path.c_str(), resolved) || path != resolved || szpont_lversion(path.c_str(), &now) ||
+                    !SzpontDesktop::DocumentLaunch::same_object(it->second, now) || now.changes != it->second.changes)
+                    return false;
+            }
+        }
+        if (root->path().empty()) return true;
         if (!root->contains(file.path)) return false;
         auto offset = root->path().size() + (root->path() != "/");
         return root->matches(file.path.substr(offset), file.path, file.parent, file.version);
@@ -59,25 +96,31 @@ struct FileList {
 
     const char *read_from(const std::string &source, bool positioned = false,
                           const file_version_t *picked = nullptr, const ExportProgress *progress = nullptr,
-                          const std::string &base = {}, const file_version_t *directory = nullptr) {
+                          const std::string &base = {}, const file_version_t *directory = nullptr,
+                          const std::vector<std::string> *replay = nullptr) {
         *this = {};
         // Pin before reading even a blocking stdin stream. Never fall back to cwd
         // when the directory selected in the picker has disappeared.
         if (!base.empty()) {
-            auto root = std::make_shared<SzpontDesktop::OpenCollectionRoot>();
+            auto root = std::make_shared<Tree>();
             if (!root->prepare(base.c_str(), true) || (directory &&
                 (!SzpontDesktop::DocumentLaunch::same_object(*directory, root->version()) ||
                  directory->changes != root->version().changes)))
                 return "Choose an accessible, unchanged project folder without symlinks.";
             project = std::move(root);
         }
-        const bool input = source == "-";
-        int fd = input ? STDIN_FILENO : open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
-        if (fd < 0) return "Cannot open file list";
         std::vector<Record> records;
-        auto error = read_records(fd, input, positioned, records, picked);
-        if (!input && close(fd) && !error) error = "Cannot close file list";
-        if (error) return error;
+        if (replay) {
+            for (auto &path : *replay) records.push_back({path, {}, {}});
+        } else {
+            const bool input = source == "-";
+            int fd = input ? STDIN_FILENO : open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+            if (fd < 0) return "Cannot open file list";
+            auto error = read_records(fd, input, positioned, records, picked, progress);
+            if (!input && close(fd) && !error) error = "Cannot close file list";
+            if (error) return error;
+        }
+        if (!positioned) origin = source;
 
         // Finish framing the entire stream before inspecting any document.
         char cwd[PATH_MAX];
@@ -95,10 +138,14 @@ struct FileList {
         for (size_t i = 0; i < records.size(); ++i) {
             if (progress && progress->state == ExportProgress::Cancelled) return "Import cancelled";
             const auto &[name, location, expected] = records[i];
+            if (!positioned) manifest.push_back(name);
+            errno = 0;
             if (auto reason = location.encoding && !interpretations.at(key(expected)) ?
-                    "Conflicting encodings. Select one interpretation." : verify(name, prefix, location, expected))
-                problems.push_back({"#" + std::to_string(i + 1) + " — " + std::string(tr(reason)),
+                    "Conflicting encodings. Select one interpretation." : verify(name, prefix, location, expected)) {
+                if (!positioned) issue(reason, project && project->valid_record(name) ? project->join(name) : name, errno);
+                else problems.push_back({"#" + std::to_string(i + 1) + " — " + std::string(tr(reason)),
                     display_path(project && project->valid_record(name) ? project->join(name) : name), ":file"});
+            }
             if (files.size() > session_limit) return "File list exceeds the tab limit";
         }
         if (project && !project->current()) return "Project folder changed. Choose it again.";
@@ -132,7 +179,7 @@ private:
     }
 
     static const char *read_records(int fd, bool input, bool positioned, std::vector<Record> &records,
-                                    const file_version_t *picked) {
+                                    const file_version_t *picked, const ExportProgress *progress) {
         struct stat st{};
         file_version_t before{}, after{};
         if (!input && (fstat(fd, &st) || !S_ISREG(st.st_mode) || fversion(fd, &before)))
@@ -147,6 +194,7 @@ private:
         bool metadata_due = false;
         constexpr auto magic = SzpontDesktop::DocumentLaunch::position_header;
         for (;;) {
+            if (progress && progress->state == ExportProgress::Cancelled) return "Import cancelled";
             ssize_t n = read(fd, block, sizeof(block));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) return "Cannot read file list";
@@ -201,7 +249,7 @@ private:
                        const file_version_t &expected) {
         Document doc;
         if (project) {
-            if (!project->valid_record(name)) return "Expected a relative path inside the project";
+            if (!project->valid_record(name)) { errno = EINVAL; return "Expected a relative path inside the project"; }
             if (!project->snapshot(name, doc.path, doc.parent, doc.version))
                 return errno == ELOOP ? "Symlinks are not allowed in project paths" : "Cannot verify file or folder";
         } else {
@@ -210,11 +258,40 @@ private:
             if (doc.path.size() >= PATH_MAX) return "Absolute path too long";
             auto slash = doc.path.rfind('/');
             auto parent = doc.path.substr(0, slash ? slash : 1);
+            if (!location.line) {
+                // lstat of the final component alone would follow directory
+                // links earlier in an absolute (non-portable) manifest path.
+                for (size_t at = 1; at <= slash; ++at) {
+                    if (doc.path[at] != '/' || doc.path[at - 1] == '/') continue;
+                    struct stat part{};
+                    if (lstat(doc.path.substr(0, at).c_str(), &part)) return "Missing or inaccessible document";
+                    if (S_ISLNK(part.st_mode)) { errno = ELOOP; return "Symlinks are not allowed in project paths"; }
+                    if (!S_ISDIR(part.st_mode)) { errno = ENOTDIR; return "Cannot verify file or folder"; }
+                }
+            }
             if (szpont_lversion(parent.c_str(), &doc.parent) || szpont_lversion(doc.path.c_str(), &doc.version))
                 return "Missing or inaccessible document";
         }
         if (lstat(doc.path.c_str(), &doc.identity)) return "Missing or inaccessible document";
-        if (!S_ISREG(doc.identity.st_mode)) return "Not a regular file";
+        if (!location.line && S_ISDIR(doc.identity.st_mode)) {
+            if (!project) {
+                SzpontDesktop::OpenCollectionRoot root;
+                if (!root.prepare(doc.path.c_str(), true)) return "Cannot verify file or folder";
+                doc.path = root.path();
+                doc.version = root.version();
+                auto slash = doc.path.rfind('/');
+                if (szpont_lversion(doc.path.substr(0, slash ? slash : 1).c_str(), &doc.parent))
+                    return "Cannot verify file or folder";
+            }
+            for (const auto &other : folders)
+                if (SzpontDesktop::DocumentLaunch::same_object(other.version, doc.version)) {
+                    errno = EINVAL;
+                    return "Duplicate folder";
+                }
+            folders.push_back({std::move(doc.path), doc.version, doc.parent});
+            return nullptr;
+        }
+        if (!S_ISREG(doc.identity.st_mode)) { errno = EINVAL; return "Not a regular file"; }
         if (doc.inspect().change != DiskChange::Unchanged) return "Cannot verify file or folder";
         if (location.encoding && (!SzpontDesktop::DocumentLaunch::same_object(expected, doc.version) ||
                                   expected.changes != doc.version.changes))
@@ -223,7 +300,7 @@ private:
             const auto &file = files[i];
             const bool same = SzpontDesktop::DocumentLaunch::same_object(file.version, doc.version);
             if (!same && file.path != doc.path) continue;
-            if (!location.line) return "Duplicate document";
+            if (!location.line) { errno = EINVAL; return "Duplicate document"; }
             if (!same || file.version.changes != doc.version.changes) return "Document changed while reading list";
             positions[i].push_back(location);
             return nullptr;
