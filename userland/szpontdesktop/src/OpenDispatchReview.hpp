@@ -3,11 +3,16 @@
 // Private to xdg-open: the saved plan contains no executable command. Rebuild
 // handlers from the registry, then compare the launch context and file tokens.
 struct Dispatch {
+    // A project plan stores only flattened documents. Source prefixes are
+    // presentation metadata; resuming must never enumerate a folder again.
+    static constexpr size_t project_plan = 0x46494c455330UL;
     using Writer = OpenDispatchJournal::Writer;
     using Reader = OpenDispatchJournal::Reader;
     enum Result : unsigned long { Pending, Unknown, Confirmed, Failed };
     struct Item {
         size_t group{}, attempt{};
+        size_t source_number{};
+        std::string origin;
         Position position;
         Result result{Pending};
         int error{};
@@ -98,7 +103,9 @@ struct Dispatch {
     bool create(const Options &options, const std::vector<Batch> &batches, const std::string &terminal) {
         Writer plan;
         items.resize(options.operands.size());
-        if (options.reveal_positions()) {
+        if (options.expansion) {
+            plan.word(project_plan);
+        } else if (options.reveal_positions()) {
             // Unselected hits keep their original number but have no group,
             // so they can never acquire an intent or be resumed.
             if (options.positions.size() != items.size()) return false;
@@ -134,6 +141,11 @@ struct Dispatch {
         else plan.word(options.operands.size());
         for (size_t i = 0; !snapshot && i < options.operands.size(); ++i) {
             plan.text(options.operands[i]);
+            if (options.expansion) {
+                const auto source = options.expansion->documents[i].source;
+                plan.word(source + 1);
+                plan.word(options.expansion->sources[source].size());
+            }
             if (options.positioned_list) {
                 const auto &location = items[i].position;
                 if (!Position::valid(location.line) || !Position::valid(location.column)) return false;
@@ -169,6 +181,8 @@ struct Dispatch {
         size_t defaults, folder = 0, rooted, count, total;
         auto &pos = options.position;
         if (!in.word(defaults)) return false;
+        const bool project = defaults == project_plan;
+        if (project && (!in.word(defaults) || defaults > 1)) return false;
         const bool snapshot = defaults == OpenDispatchJournal::reveal_matches_v2;
         const bool literal = defaults == OpenDispatchJournal::reveal_positions_v2;
         const bool reveal = literal || snapshot || defaults == OpenDispatchJournal::reveal_positions ||
@@ -183,7 +197,7 @@ struct Dispatch {
             folder = reveal;
         } else if (!in.word(folder) || folder > 1 || !in.word(pos.line) || !in.word(pos.column) ||
                    pos.line > LONG_MAX || pos.column > LONG_MAX || !!pos.line != !!pos.column) return false;
-        if (defaults > 1 || !in.word(rooted) || rooted > 1) return false;
+        if ((project && (folder || pos.line)) || defaults > 1 || !in.word(rooted) || rooted > 1) return false;
         options.mode = defaults ? Mode::Open : Mode::App;
         options.folder = folder;
         options.positioned_list = positioned;
@@ -208,6 +222,14 @@ struct Dispatch {
             auto &record = options.operands.emplace_back();
             if (!in.text(record, Options::max_bytes) || record.size() >= available) return false;
             available -= record.size() + 1;
+            if (project) {
+                auto &item = items[i];
+                size_t length;
+                if (!in.word(item.source_number) || !item.source_number || item.source_number > Options::max_paths ||
+                    !in.word(length) || !length || length > record.size() || record.size() >= PATH_MAX ||
+                    (length < record.size() && record[length] != '/')) return false;
+                item.origin = record.substr(0, length);
+            }
             if (literal) {
                 if (record.size() >= PATH_MAX || !location.read_fields(in, available)) return false;
             } else if (positioned) {
@@ -246,6 +268,11 @@ struct Dispatch {
                 } else if (positioned && index != next++) return false;
                 auto &doc = batch.documents.emplace_back(items[index].position);
                 doc.input_index = index;
+                if (project) {
+                    doc.source_number = items[index].source_number;
+                    doc.origin = &items[index].origin;
+                    doc.check_access = true;
+                }
                 if (!in.text(doc.operand) || doc.operand.front() != '/' || !in.text(doc.path) || doc.path.front() != '/' ||
                     !in.text(doc.mime) || !doc.valid_position_type() || !in.version(doc.version) ||
                     !in.version(doc.directory)) return false;
@@ -511,6 +538,8 @@ struct Dispatch {
                 printf("%zu\tgroup=%zu\tattempt=%zu\t%s\t%s\t%s\t%s", i + 1, item.group, item.attempt,
                        status[i].c_str(), id, printable(options.operands[i]).c_str(), item.error ? strerror(item.error) : "-");
                 item.position.print_fields();
+                if (item.source_number) printf("\tfiles0=%zu\torigin=%s", item.source_number,
+                                               OpenCollectionReport::escaped(item.origin).c_str());
                 if (options.reveal_positions()) {
                     printf("\taction=show-in-folder");
                     OpenCollectionReport::show_version("document", item.file);

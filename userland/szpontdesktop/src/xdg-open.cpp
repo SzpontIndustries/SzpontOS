@@ -1,6 +1,7 @@
 #include "Config.hpp"
 #include "MimeHistoryUpdate.hpp"
 #include "OpenCollectionRoot.hpp"
+#include "OpenDirectoryExpansion.hpp"
 #include "OpenRemainder.hpp"
 #include "XdgApp.hpp"
 #include "NanoCompletion.hpp"
@@ -50,6 +51,9 @@ constexpr const char *usage =
     "                         Cut never moves files. Same review, filters, reports and journal options.\n"
     "                         5 seconds per transfer, 8 MiB encoded, 4096 paths / 512 KiB decoded.\n"
     "  --files0-from=FILE     Read NUL-terminated literal paths from FILE (- for stdin)\n"
+    "  --expand-directories   With --review --files0-from, scan folders in byte order, without links\n"
+    "                         (32 levels, 8192 children, 4096 records, 512 KiB). Retry unavailable\n"
+    "                         branches during review or save them to a new --remaining0 file.\n"
     "  --positions0-from=FILE Read literal PATH NUL LINE NUL COLUMN NUL records (- for stdin)\n"
     "                         SzpontEdit groups up to 512 tabs; repeated files keep all positions.\n"
     "                         System nano opens each match separately (UTF-8).\n"
@@ -137,6 +141,7 @@ struct Options {
     bool remember{};
     std::string id;
     const char *files0_from{};
+    std::optional<OpenDirectoryExpansion> expansion;
     std::optional<OpenClipboardInput> clipboard;
     bool positioned_list{};
     std::unique_ptr<GrepMatchReview> grep;
@@ -258,6 +263,7 @@ struct Options {
             else if (arg == "--show-in-folder" && !folder) folder = true;
             else if (arg == "--preview" && !preview) preview = true;
             else if (arg == "--review" && !review) review = true;
+            else if (arg == "--expand-directories" && !expansion) expansion.emplace();
             else if (arg == "--non-interactive" && !non_interactive) non_interactive = true;
             else if (arg == "--retry-unknown" && !retry_unknown) retry_unknown = true;
             else if (arg == "--accept-changed" && !failures.accept) failures.accept = true;
@@ -343,6 +349,7 @@ struct Options {
             if (base_directory || remember) return false;
             if (!folder && !filtering() && !failures.name && !non_interactive) review = true;
         }
+        if (expansion && (!review || !files0_from || clipboard || positioned_list || folder)) return false;
         if (preview && (!reveal_positions() || review || remaining0 || state || failures.name)) return false;
         if (positioned_list && (position.line || position.column ||
                                 mode == Mode::List || mode == Mode::Query || mode == Mode::Reset)) return false;
@@ -417,7 +424,7 @@ struct Options {
     }
 
     bool read_paths(int fd) {
-        if (export_selected) {
+        if (export_selected || expansion) {
             struct stat st{};
             if (fstat(fd, &st) || (S_ISREG(st.st_mode) && fversion(fd, &manifest_version.emplace()))) {
                 perror("xdg-open: cannot check input manifest");
@@ -485,7 +492,7 @@ struct Options {
                 if (path.empty()) {
                     if (field.empty()) return fail("empty path");
                     path.swap(field);
-                    if (base_directory && !failures.name && !root.valid_record(path)) return fail("invalid relative collection path");
+                    if (base_directory && (!failures.name || expansion) && !root.valid_record(path)) return fail("invalid relative collection path");
                     if (positioned_list) continue;
                 } else if (!location.line) {
                     if (!Position::number(field, location.line)) return fail("invalid or out-of-range line");
@@ -510,6 +517,34 @@ struct Options {
 
     bool load_paths() {
         if (clipboard) return clipboard->load(operands, max_paths, max_bytes);
+        if (expansion && !pin_project()) return false;
+        if (!load_manifest()) return false;
+        if (!expansion) return true;
+        expansion->sources.swap(operands);
+        return expand_paths();
+    }
+
+    bool expand_paths() {
+        return manifest_current() && expansion->base_guard->current() &&
+               expansion->scan(root, base_directory, operands, max_paths, max_bytes);
+    }
+
+    bool pin_project() {
+        auto &guard = expansion->base_guard.emplace();
+        if (root.current() && guard.prepare(base_directory ? base_directory : ".", true) &&
+            DocumentLaunch::same_object(guard.version(), root.version())) return true;
+        fputs("xdg-open: expansion requires a direct, stable base directory\n", stderr);
+        return false;
+    }
+
+    bool project_current() const {
+        if (!expansion) return true;
+        if (manifest_current() && root.current() && expansion->current()) return true;
+        fputs("xdg-open: project changed; repeat the review\n", stderr);
+        return false;
+    }
+
+    bool load_manifest() {
         if (!strcmp(files0_from, "-")) return read_paths(STDIN_FILENO);
         int fd;
         do fd = open(files0_from, O_RDONLY | O_CLOEXEC | O_NOCTTY);
@@ -533,6 +568,9 @@ struct Options {
 };
 
 struct OpenDocument : Document {
+    const OpenDirectoryExpansion::Entry *expanded{};
+    const std::string *origin{};
+    size_t source_number{};
     GrepMatchReview *grep{};
     size_t grep_index{}; // Journal selection compacts input_index, never the source hits.
     std::string source_mime;
@@ -581,6 +619,7 @@ struct OpenDocument : Document {
     }
 
     bool current() const {
+        if (expanded && !expanded->current(false)) return fail("expanded document changed");
         if (mapped_record && !root->matches(*mapped_record, path, directory, version))
             return fail("relocated document changed");
         return base_current() && Document::current() &&
@@ -608,7 +647,7 @@ struct OpenDocument : Document {
             source.folder = false;
             return current() && source.probe(type) && (type == source_mime || fail("document type changed"));
         }
-        return (mapped_record ? current() : base_current()) && probe(type) && (type == mime || fail("document type changed"));
+        return (mapped_record || expanded ? current() : base_current()) && probe(type) && (type == mime || fail("document type changed"));
     }
 
     bool prepare_collection(const OpenCollectionRoot &base, const std::string &record) {
@@ -630,6 +669,21 @@ struct OpenDocument : Document {
     }
 
     bool prepare_path(const std::string &arg, const Options &options, const OpenCollectionRoot *collection) {
+        if (options.expansion) {
+            expanded = &options.expansion->documents[input_index];
+            origin = &options.expansion->sources[expanded->source];
+            source_number = expanded->source + 1;
+            root = expanded->root;
+            path = expanded->path;
+            operand = root->join(expanded->relative);
+            parent = path.substr(0, std::max<size_t>(1, path.rfind('/')));
+            directory = expanded->parent;
+            version = expanded->file;
+            check_access = true;
+            if (!expanded->current() || !probe(mime) || !current()) return false;
+            source_mime = mime;
+            return (!mime.empty() && mime != "inode/directory") || fail("unsupported or unreadable document");
+        }
         const bool mapped = options.failures.relocate ||
             (options.failures.created && !options.failures.items[input_index].mapped.empty());
         if (options.grep && !mapped) {
@@ -783,15 +837,42 @@ struct Review {
         return false;
     }
 
+    int review_branches(Options &options) {
+        const auto &project = *options.expansion;
+        while (!project.issues.empty()) {
+            for (const auto &issue : project.issues)
+                if (dprintf(tty, "files0 #%zu (%s): skipped %s: %s\n", issue.source + 1,
+                            printable(project.sources[issue.source]).c_str(), printable(issue.record).c_str(),
+                            strerror(issue.error)) < 0) return AssociationError;
+            char line[32];
+            do {
+                if (dprintf(tty, "Incomplete project: [r]escan, [c]ontinue with verified files, [q] cancel: ") < 0)
+                    return AssociationError;
+                if (int error = answer(tty, line)) return error;
+            } while (strcmp(line, "r") && strcmp(line, "c"));
+            if (*line == 'c') {
+                errors = project.issues.size();
+                failure = DocumentError;
+                break;
+            }
+            if (!options.pin_project() || !options.expand_paths()) return DocumentError;
+        }
+        duplicates = project.duplicates;
+        return options.project_current() ? 0 : int(Conflict);
+    }
+
     int inspect(const std::string &mime, std::vector<OpenDocument> &documents, bool print0,
                 bool individual, std::string_view filter, bool &matched) const {
         for (auto &doc : documents) {
             if (doc.mime != mime) continue;
             auto label = printable(doc.path);
+            if (doc.origin)
+                label = "#" + std::to_string(doc.input_index + 1) + "  " + label + "  [files0 #" +
+                        std::to_string(doc.source_number) + ": " + printable(*doc.origin) + "]";
             if (doc.position.line)
                 label = "#" + std::to_string(doc.input_index + 1) + " +" + std::to_string(doc.position.line) +
                         ":" + std::to_string(doc.position.column) + "  " + label;
-            else if (resuming) label = "#" + std::to_string(doc.input_index + 1) + "  " + label;
+            else if (resuming && !doc.origin) label = "#" + std::to_string(doc.input_index + 1) + "  " + label;
             if (resuming && !doc.grep && !doc.position.encoding.empty()) label += " [" + doc.position.encoding + "]";
             if (doc.grep ? !doc.grep->inspect(doc.grep_index, filter, label) : label.find(filter) == std::string::npos)
                 continue;
@@ -825,6 +906,13 @@ struct Review {
         // will later share the same multi-document Exec invocation.
         for (const auto &mime : types) {
             const auto &group = handlers.at(mime);
+            if (!documents.empty() && documents.front().origin) {
+                if (dprintf(tty, "%s -> %s\n", mime.c_str(), print0 ? "files0" :
+                            group.count ? printable(group.app.id).c_str() : "no handler") < 0) return AssociationError;
+                bool matched = false;
+                if (int error = inspect(mime, documents, print0, false, {}, matched)) return error;
+                continue;
+            }
             if (!group.count) continue;
             if (print0) {
                 if (dprintf(tty, "  %zu  %s\n", group.count, mime.c_str()) < 0) return AssociationError;
@@ -1011,7 +1099,19 @@ int finish(Options &options, const std::vector<Batch> &batches, size_t launched,
         }
     std::string bytes;
     size_t count = 0;
-    for (const auto *doc : pending) {
+    size_t next_issue = 0;
+    for (size_t i = 0; i <= pending.size(); ++i) {
+        if (options.expansion) {
+            const auto &issues = options.expansion->issues;
+            while (next_issue < issues.size() && issues[next_issue].before == i) {
+                const auto &issue = issues[next_issue++];
+                if (!issue.retryable()) continue;
+                bytes.append(issue.record).push_back('\0');
+                ++count;
+            }
+        }
+        if (i == pending.size()) break;
+        const auto *doc = pending[i];
         if (!doc) continue;
         // A path-only retry must not silently approve a replacement document.
         if (!doc->current()) {
@@ -1029,7 +1129,7 @@ int finish(Options &options, const std::vector<Batch> &batches, size_t launched,
                 printable(options.remaining0).c_str(), stage, strerror(error), launched);
         return status ? status : DocumentError;
     }
-    if (status) fprintf(stderr, "xdg-open: --remaining0=%s: saved %zu pending documents; %zu groups already launched\n",
+    if (status) fprintf(stderr, "xdg-open: --remaining0=%s: saved %zu pending records; %zu groups already launched\n",
                         printable(options.remaining0).c_str(), count, launched);
     return status;
 }
@@ -1147,7 +1247,8 @@ int main(int argc, char **argv) {
         int result = report.start(options);
         if (!result && options.export_pending) return PendingExport(options).from_report();
         if (result || report.inspect) return result;
-    } else if (options.base_directory && !options.root.prepare(options.base_directory)) {
+    } else if ((options.base_directory || options.expansion) &&
+               !options.root.prepare(options.base_directory ? options.base_directory : ".")) {
         perror("xdg-open: --base-directory");
         return DocumentError;
     }
@@ -1155,6 +1256,12 @@ int main(int argc, char **argv) {
         if (int error = options.report.prepare(options.remaining0)) {
             fprintf(stderr, "xdg-open: --remaining0=%s: unsafe or inaccessible report destination: %s; no groups launched\n",
                     printable(options.remaining0).c_str(), strerror(error));
+            return DocumentError;
+        }
+        // An unreadable branch may conceal the destination itself.
+        file_version_t existing{};
+        if (options.expansion && (!szpont_lversion(options.remaining0, &existing) || errno != ENOENT)) {
+            fputs("xdg-open: project --remaining0 requires a new destination\n", stderr);
             return DocumentError;
         }
     }
@@ -1167,6 +1274,10 @@ int main(int argc, char **argv) {
         }
         if (options.operands.empty() && !options.review && !options.state) return finish(options, {}, 0, 0);
     }
+    if (options.expansion) {
+        if (!review.connect()) return AssociationError;
+        if (int error = review.review_branches(options)) return error;
+    }
     if (report.name) report.items.resize(options.operands.size());
     auto prompt_error = [&] {
         if (!report.name) return int(AssociationError);
@@ -1174,7 +1285,7 @@ int main(int argc, char **argv) {
             if (report.items[i].reason == report.Unsent) report.mark(i, report.Cancel);
         return finish(options, {}, 0, AssociationError);
     };
-    if (options.review && !review.connect()) return report.retry ? int(AssociationError) : prompt_error();
+    if (options.review && review.tty < 0 && !review.connect()) return report.retry ? int(AssociationError) : prompt_error();
     const auto mode = options.mode;
     const bool persist = options.remember || mode == Mode::Reset;
     std::vector<OpenDocument> documents;
@@ -1256,6 +1367,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "xdg-open: cannot reveal record %zu: %s\n", i + 1, printable(record).c_str());
         if ((options.review || report.name) && !ready) {
             if (!report.name && !options.root.current()) return DocumentError;
+            if (doc.expanded && dprintf(review.tty, "files0 #%zu (%s): ", doc.expanded->source + 1,
+                                        printable(*doc.origin).c_str()) < 0) return prompt_error();
             ++review.errors;
             review.failure = DocumentError;
             if (options.review && dprintf(review.tty, "Cannot recognize: %s\n", printable(options.operands[i]).c_str()) < 0)
@@ -1307,6 +1420,7 @@ int main(int argc, char **argv) {
         int error = review.confirm(types, handlers, documents, true);
         if (error == Cancelled) dprintf(review.tty, "xdg-open: cancelled\n");
         if (error) return error;
+        if (!options.project_current()) return Conflict;
         close(review.tty);
         review.tty = -1;
         if (reviewed_export) {
@@ -1409,6 +1523,7 @@ int main(int argc, char **argv) {
         close(tty);
         review.tty = -1;
         if (!error && options.clipboard && !options.clipboard->confirm()) error = Conflict;
+        if (!error && !options.project_current()) error = Conflict;
         if (error == Cancelled) fputs("xdg-open: cancelled\n", stderr);
         if (error) {
             if (!report.name || report.retry) return error;
@@ -1485,6 +1600,10 @@ int main(int argc, char **argv) {
         return fflush(stdout) ? int(DocumentError) : review.failure;
     }
     const auto terminal = DesktopConfig::load().terminal;
+    if (options.expansion) {
+        if (int error = validate_selection(batches, mode)) return finish(options, batches, 0, error);
+        if (!options.project_current()) return finish(options, batches, 0, Conflict);
+    }
     if (options.state && options.review && options.positioned_list && !options.folder) {
         // Compact only after review, so skipped records cannot be resumed.
         std::vector<std::string> selected;
@@ -1577,7 +1696,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
             // A replaced base invalidates the whole collection, not just one
             // review item. Check again after handler resolution and probing.
             if (!batch.documents[start].base_current()) error = DocumentError;
-            else if ((options.review || report.name) && rejected < batch.documents.size()) {
+            else if (!options.expansion && (options.review || report.name) && rejected < batch.documents.size()) {
                 skip_invalid();
                 continue;
             }
@@ -1585,6 +1704,10 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
             // Recheck the whole approval before committing to the first exec.
             if (!error && !launched && !options.review && !report.name && (options.folder || options.files0_from || !options.approved.empty()))
                 error = current_selection(batches);
+            if (!error && options.expansion && !launched) {
+                error = current_selection(batches);
+                if (!error && !options.manifest_current()) error = Conflict;
+            }
             if (!error && !dispatch.matches(batch, terminal)) {
                 fprintf(stderr, "xdg-open: application changed: %s\n", app.id.c_str());
                 error = Conflict;
