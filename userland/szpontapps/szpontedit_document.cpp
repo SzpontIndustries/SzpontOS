@@ -4892,13 +4892,10 @@ std::string patch_identity(const Buffer &buffer, const std::string &expanded) {
     return std::string(patch_stamp) + encoding_name(buffer.encoding) + ":" + std::to_string(fingerprint(expanded));
 }
 
-bool patch_row(ChangeFragment &fragment, char op, std::string_view data, size_t &rows) {
-    const bool newline = data.back() == '\n';
-    if (newline) data.remove_suffix(1);
-    const bool crlf = newline && !data.empty() && data.back() == '\r';
-    if (crlf) data.remove_suffix(1);
+bool patch_line(ChangeFragment &fragment, char op, Line line, size_t &rows, size_t limit = 32768) {
+    auto data = line.text;
     do {
-        if (++rows > 32768) return false;
+        if (++rows > limit) return false;
         std::string row{op, ' '};
         for (int col = 0; col < 40 && !data.empty(); ++col) {
             unsigned char c = data.front();
@@ -4907,11 +4904,24 @@ bool patch_row(ChangeFragment &fragment, char op, std::string_view data, size_t 
             else row.append(data.substr(0, next));
             data.remove_prefix(next);
         }
-        if (data.empty()) row += !newline ? "  [EOF]" : crlf ? "  [CRLF]" : "  [LF]";
+        if (data.empty()) row += line.ending ? std::string("  [") + ending_name(line.ending) + "]" : "  [EOF]";
         else row += " ↪";
         fragment.rows.push_back(std::move(row));
     } while (!data.empty());
     return true;
+}
+
+bool patch_row(ChangeFragment &fragment, char op, std::string_view data, size_t &rows) {
+    char ending = 0;
+    if (data.back() == '\n') {
+        data.remove_suffix(1);
+        ending = Buffer::lf;
+        if (!data.empty() && data.back() == '\r') {
+            data.remove_suffix(1);
+            ending = Buffer::crlf;
+        }
+    }
+    return patch_line(fragment, op, {data, ending}, rows);
 }
 } // namespace
 
@@ -5174,6 +5184,76 @@ bool build_patch(const std::string &before, const std::string &after, std::strin
     return !edits.empty();
 }
 
+// Select logical edits before adding diff context. In particular, a skipped
+// insertion must not shift later base ranges or leak into their context.
+bool select_patch(FileJob &job, const std::string &before, const std::string &after) {
+    const auto &doc = *job.base;
+    Lines old, local;
+    std::vector<Edit> edits;
+    if (!split_lines(doc.baseline, old) || !split_lines(job.buffer, local) ||
+        !changes(old, local, 1, edits) || edits.empty()) return false;
+    PatchSelection plan{job.revision, fingerprint(before), fingerprint(after), doc.version, {}};
+    size_t a = 0, b = 0;
+    for (const auto &edit : edits) {
+        b += edit.start - a;
+        // Keep an EOF separator change together with an adjacent append or
+        // deletion: separating them could put an unterminated line mid-file.
+        if (!plan.parts.empty() && edit.start == a &&
+            ((a && !old[a - 1].ending) || (b && !local[b - 1].ending))) {
+            plan.parts.back().end = edit.end;
+            plan.parts.back().inserted += edit.inserted;
+        } else plan.parts.push_back({edit.start, edit.end, b, edit.inserted, true});
+        a = edit.end;
+        b += edit.inserted;
+    }
+    size_t rows = 0;
+    if (!job.patch_selection) {
+        for (const auto &part : plan.parts) {
+            auto &f = job.fragments.emplace_back();
+            f.selected = true;
+            f.title = "−" + std::to_string(part.start + (part.end != part.start)) + "," + std::to_string(part.end - part.start) +
+                      "  +" + std::to_string(part.local + (part.inserted != 0)) + "," + std::to_string(part.inserted);
+            for (size_t i = part.start; i < part.end; ++i)
+                if (!patch_line(f, '-', old[i], rows)) return false;
+            for (size_t i = part.local; i < part.local + part.inserted; ++i)
+                if (!patch_line(f, '+', local[i], rows)) return false;
+        }
+        job.patch_selection = std::move(plan);
+        return true;
+    }
+    const auto &chosen = *job.patch_selection;
+    if (chosen.revision != plan.revision || !same_version(chosen.version, plan.version) ||
+        chosen.original != plan.original || chosen.modified != plan.modified || chosen.parts.size() != plan.parts.size())
+        return false;
+    Buffer out;
+    out.encoding = doc.baseline.encoding;
+    out.preferred = doc.baseline.preferred;
+    auto &result = job.fragments.emplace_back();
+    auto append = [&](const Lines &lines, size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            const auto &line = lines[i];
+            if (!patch_line(result, ' ', line, rows, 131072)) return false;
+            out.text.append(line.text);
+            if (line.ending) { out.text += '\n'; out.endings += line.ending; }
+        }
+        return true;
+    };
+    size_t cursor = 0, count = 0;
+    for (size_t i = 0; i < plan.parts.size(); ++i) {
+        const auto &p = plan.parts[i], &pick = chosen.parts[i];
+        if (p.start != pick.start || p.end != pick.end || p.local != pick.local || p.inserted != pick.inserted) return false;
+        if (!pick.selected) continue;
+        if (!append(old, cursor, p.start) || !append(local, p.local, p.local + p.inserted)) return false;
+        cursor = p.end;
+        ++count;
+    }
+    if (!count || !append(old, cursor, old.size()) || !out.valid_edit(job.error)) return false;
+    result.title = std::to_string(count) + " / " + std::to_string(plan.parts.size()) + " · " + out.format();
+    if (result.rows.empty()) result.rows.emplace_back("  [EOF]");
+    job.buffer = std::move(out);
+    return true;
+}
+
 void preview_patch(FileJob &job) {
     const auto &doc = *job.base;
     const auto &base = doc.baseline;
@@ -5192,6 +5272,12 @@ void preview_patch(FileJob &job) {
         return;
     }
     if (before == after) { job.error = "No local file changes to export."; return; }
+    bool choosing = !job.patch_selection;
+    if (!select_patch(job, before, after)) {
+        if (job.error.empty()) job.error = "Selection expired or preview limit exceeded. Compare again.";
+        return;
+    }
+    if (choosing || !patch_text(job.buffer, after, job.error)) return;
     std::string bytes = "--- a/document" + patch_identity(base, before) + "\n+++ b/document" +
                         patch_identity(job.buffer, after) + "\n";
     if (!build_patch(before, after, bytes)) { job.error = "Patch exceeds comparison or size limits."; return; }
@@ -5207,7 +5293,10 @@ void preview_patch(FileJob &job) {
             job.error = "Patch cannot reproduce both versions exactly. Check encoding, separators and preview limits.";
             return;
         }
-        if (!reverse) job.fragments = std::move(check.fragments);
+    }
+    if (!(doc.inspect() == job.inspection)) {
+        job.error = "Document changed during preview. Compare again (F7).";
+        return;
     }
     job.patch_bytes = std::make_shared<const std::string>(std::move(bytes));
 }

@@ -349,6 +349,17 @@ struct ChangeFragment {
     std::optional<char> ending; // independent separator edit; zero means EOF
 };
 
+// Ranges are identities only within this exact pair of immutable snapshots.
+struct PatchSelection {
+    struct Part {
+        size_t start, end, local, inserted;
+        bool selected;
+    };
+    unsigned long revision, original, modified;
+    file_version_t version;
+    std::vector<Part> parts;
+};
+
 // Raw patches address expanded LF records. Decoded patches address logical
 // UTF-8 lines and splice the target's separator map alongside the text.
 struct UnifiedPatch {
@@ -564,6 +575,7 @@ struct FileJob {
     std::shared_ptr<const ConflictReview> review;
     bool closing_review{};
     std::optional<UnifiedPatch> patch;
+    std::optional<PatchSelection> patch_selection;
     std::shared_ptr<const std::string> patch_bytes;
     std::string overwrite_blocked;
     bool offer_split{}, split_link{};

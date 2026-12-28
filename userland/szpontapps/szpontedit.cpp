@@ -446,9 +446,13 @@ class ReviewPanel final : public Widget {
 public:
     std::function<void(std::shared_ptr<const ConflictReview>)> checkpoint;
     ReviewPanel() : Widget("ReviewPanel") {
-        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group, patch}) add_child(button);
+        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group, all_, none_, patch}) add_child(button);
+        all_->set_visible(false);
+        none_->set_visible(false);
+        all_->on_click.connect([this]() { mark_patch(true); });
+        none_->on_click.connect([this]() { mark_patch(false); });
         mark_->on_click.connect([this]() {
-            auto &item = job_->fragments[index_];
+            auto &item = (preview_ ? preview_ : job_)->fragments[index_];
             item.selected = !item.selected;
             refresh();
         });
@@ -499,19 +503,36 @@ public:
         patch_status_ = std::move(message);
         patch->set_enabled(!busy && reload->is_enabled());
         keep->set_enabled(!busy || !preview_);
+        if (preview_ && !choices_) refresh();
         update();
     }
+    void back_patch() {
+        if (!choices_) return show_patch(nullptr);
+        preview_ = std::move(choices_);
+        index_ = choice_index_;
+        patch_controls();
+    }
     void show_patch(std::unique_ptr<FileJob> preview) {
-        if (preview) saved_index_ = index_;
+        if (preview && preview->patch_bytes) {
+            choices_ = std::move(preview_);
+            choice_index_ = index_;
+        } else if (preview) saved_index_ = index_;
+        else choices_.reset();
         preview_ = std::move(preview);
         index_ = preview_ ? 0 : saved_index_;
+        patch_controls();
+    }
+    void patch_controls() {
         first_ = offset_ = 0;
         for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!preview_);
+        for (auto &button : {mark_, all_, none_}) button->set_visible(preview_ && !choices_);
         keep->set_text(preview_ ? (polish() ? "Wróć" : "Back") : std::string(tr("Keep local")));
-        patch->set_text(preview_ ? (polish() ? "Zapisz łatę…" : "Save patch…") : (polish() ? "Eksportuj łatę…" : "Export patch…"));
+        patch->set_text(choices_ ? (polish() ? "Zapisz łatę…" : "Save patch…") : preview_ ?
+                        (polish() ? "Podgląd wyniku" : "Preview result") : (polish() ? "Eksportuj łatę…" : "Export patch…"));
         previous_->set_enabled(parts().size() > 1);
         next_->set_enabled(parts().size() > 1);
-        patch_status(preview_ ? (polish() ? "Baza → lokalne · wszystkie fragmenty" : "Base → local · all hunks") : "");
+        patch_status(choices_ ? (polish() ? "Sprawdzono zastosowanie i cofnięcie łaty." : "Verified forward and reverse application.") :
+                     preview_ ? (polish() ? "Baza → lokalne · F3: następna zmiana" : "Base → local · F3: next change") : "");
         arrange(bounds());
         refresh();
         keep->set_focus();
@@ -550,7 +571,7 @@ public:
         Widget::arrange(bounds);
         int gap = ui_px(8), row = ThemeManager::instance().control_height();
         int x = gap, y = gap;
-        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group, patch}) {
+        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group, all_, none_, patch}) {
             if (!button->is_visible()) continue;
             int w = ui_px(button == group || button == patch ? 146 : 100);
             if (x > gap && x + w + gap > width()) { x = gap; y += row + gap; }
@@ -596,6 +617,9 @@ protected:
         std::string heading = "No text differences — check file identity and permissions.";
         if (!items.empty()) heading = "Change " + std::to_string(index_ + 1) + " / " +
             std::to_string(items.size()) + " — " + items[index_].title;
+        if (choices_) heading = (polish() ? "Dokument wynikowy · wybrano " : "Result document · selected ") + items.front().title;
+        else if (preview_) heading = (items[index_].selected ? "[x] " : "[ ] ") + heading +
+            (polish() ? " · wybrano: " : " · selected: ") + std::to_string(selected_);
         if (pending_ && !preview_) heading += " — unresolved: " + std::to_string(pending_);
         if (!draft_status_.empty() && job_->overwrite_blocked.empty()) heading += " — " + draft_status_;
         if (job_->op == Operation::CompareDocument) {
@@ -623,12 +647,35 @@ protected:
     }
 
 private:
-    std::unique_ptr<FileJob> preview_;
+    std::unique_ptr<FileJob> preview_, choices_;
+    int choice_index_{};
+    size_t selected_{};
+    std::shared_ptr<Button> all_{std::make_shared<Button>(polish() ? "Wszystkie" : "Select all")};
+    std::shared_ptr<Button> none_{std::make_shared<Button>(polish() ? "Żadne" : "Clear all")};
+    void mark_patch(bool selected) {
+        for (auto &f : preview_->fragments) f.selected = selected;
+        refresh();
+    }
     std::string patch_status_;
     int saved_index_{};
     const std::vector<ChangeFragment> &parts() const { return (preview_ ? preview_ : job_)->fragments; }
     void refresh() {
-        if (preview_) { update(); return; }
+        if (preview_) {
+            if (!choices_) {
+                const auto &items = preview_->fragments;
+                selected_ = std::count_if(items.begin(), items.end(), [](const auto &f) { return f.selected; });
+                bool enabled = keep->is_enabled() && reload->is_enabled();
+                bool marked = items[index_].selected;
+                mark_->set_text(std::string(tr(marked ? "Unmark" : "Mark")));
+                mark_->set_accent(marked);
+                mark_->set_enabled(enabled);
+                all_->set_enabled(enabled && selected_ < items.size());
+                none_->set_enabled(enabled && selected_);
+                patch->set_enabled(enabled && selected_);
+            }
+            update();
+            return;
+        }
         const auto &items = job_->fragments;
         if (job_->op == Operation::CompareDocument) {
             pending_ = 0;
@@ -1771,7 +1818,7 @@ public:
         review_->group->on_click.connect([this]() { apply_changes(false); });
         review_->keep->on_click.connect([this]() {
             if (review_->publishing()) return;
-            if (review_->preview()) return review_->show_patch(nullptr);
+            if (review_->preview()) return review_->back_patch();
             end_review();
         });
         review_->patch->on_click.connect([this]() { export_patch(); });
@@ -3067,10 +3114,12 @@ private:
                 review_->show_patch(nullptr);
                 review_->patch_status((polish() ? "Wyeksportowano łatę. Dokument nadal niezapisany: " :
                     "Patch exported. Document still unsaved: ") + display_path(job->selection->path));
+            } else if (job->op == Operation::ExportPatch) {
+                review_->back_patch();
+                review_->patch_status(job->error.empty() ? "Export not confirmed. Check the destination." : job->error);
             } else if (!job->error.empty()) review_->patch_status(job->error);
             else if (!current(*job) || !review_->reload->is_enabled()) review_->patch_status("Review expired. Compare again (F7).");
-            else if (job->op == Operation::PreviewPatch) review_->show_patch(std::move(job));
-            else review_->patch_status("Export not confirmed. Check the destination.");
+            else review_->show_patch(std::move(job));
             break;
         }
         case Operation::CompareDocument:
@@ -3925,11 +3974,20 @@ private:
         const auto *review = review_->review();
         if (!review || review->op != Operation::Compare || !current(*review) || saving_ || closing_ ||
             !review_->reload->is_enabled()) return review_->patch_status("Review expired. Compare again (F7).");
-        if (!review_->preview()) {
+        const auto *selection = review_->preview();
+        if (!selection || !selection->patch_bytes) {
             auto job = request(Operation::PreviewPatch);
             job->inspection = review->inspection;
             job->buffer = buffer_;
-            review_->patch_status(polish() ? "Sprawdzanie łaty…" : "Checking both patch directions…", true);
+            if (selection) {
+                if (!current(*selection) || !selection->patch_selection || !(selection->inspection == review->inspection))
+                    return review_->patch_status("Selection expired. Compare again (F7).");
+                job->patch_selection = selection->patch_selection;
+                auto &parts = job->patch_selection->parts;
+                for (size_t i = 0; i < parts.size(); ++i) parts[i].selected = selection->fragments[i].selected;
+            }
+            review_->patch_status(selection ? (polish() ? "Sprawdzanie łaty…" : "Checking both patch directions…") :
+                                  (polish() ? "Porównywanie z bazą…" : "Comparing with baseline…"), true);
             return io_.submit(std::move(job));
         }
         picker_ = std::make_shared<FilePicker>(polish() ? "Zapisz łatę" : "Save unified diff", true,
