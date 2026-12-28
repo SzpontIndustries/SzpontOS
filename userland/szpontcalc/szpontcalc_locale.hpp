@@ -68,15 +68,17 @@ inline constexpr Count invalid{{" invalid", " błędny"}, {" invalid", " błędn
 inline constexpr Count valid{{" valid", " poprawny"}, {" valid", " poprawnych"}, " poprawne"};
 inline constexpr Message record{"Record ", "Rekord "};
 inline constexpr Message saved_sheet{"Last save…", "Zapis…"};
-inline constexpr Message saved_csv{"Last CSV…", "Ostatni CSV…"};
-inline constexpr Message reveal_sheet{"Show in Szponter", "Pokaż w Szponterze"};
-inline constexpr Message edit_csv{"Open in SzpontEdit", "Otwórz w SzpontEdit"};
+inline constexpr Message exports_prompt{"Exports…", "Eksporty…"};
+inline constexpr Message last_exports{"Last confirmed exports", "Ostatnie potwierdzone eksporty"};
+inline constexpr Message reveal_file{"Show in Szponter", "Pokaż w Szponterze"};
+inline constexpr Message edit_file{"Open in SzpontEdit", "Otwórz w SzpontEdit"};
+inline constexpr Message export_details{"Details…", "Szczegóły…"};
 inline constexpr Message no_saved_sheet{"Save a worksheet first.", "Najpierw zapisz arkusz."};
-inline constexpr Message no_saved_csv{"Export a CSV first.", "Najpierw wyeksportuj CSV."};
+inline constexpr Message no_exports{"Export a CSV, TSV or TXT file first.", "Najpierw wyeksportuj plik CSV, TSV lub TXT."};
 inline constexpr Message saved_only{"Last saved worksheet. Unsaved edits are excluded.",
     "Ostatnio zapisany arkusz. Nie zawiera niezapisanych zmian."};
-inline constexpr Message csv_only{"Independent CSV export. Later worksheet edits are excluded.",
-    "Niezależny eksport CSV. Nie zawiera późniejszych zmian arkusza."};
+inline constexpr Message export_only{"The saved file excludes later worksheet edits.",
+    "Zapisany plik nie zawiera późniejszych zmian arkusza."};
 inline constexpr Message handoff_changed{"File or folder changed or unavailable. Only identical content can be used.",
     "Plik lub katalog zmienił się lub jest niedostępny. Wymagana jest identyczna treść."};
 inline constexpr Message verify_again{"Verify again", "Sprawdź ponownie"};
@@ -741,7 +743,6 @@ inline constexpr Message local_calculation_rows_exported_unfinished{
     "Local calculation rows exported.\nUnfinished input stays in the worksheet.",
     "Wyeksportowano lokalne wiersze obliczeń.\nNiedokończony wpis pozostanie w arkuszu."};
 inline constexpr Message export_complete{"Export complete", "Eksport zakończony"};
-inline constexpr Message exported_count{"Exported: ", "Wyeksportowano: "};
 inline constexpr Message worksheet_saved{"Worksheet saved", "Zapisano arkusz"};
 inline constexpr Message open_new_window{". Open in a new window?\n", ". Otworzyć w nowym oknie?\n"};
 inline constexpr Message stay_here{"Stay here", "Zostań tutaj"};

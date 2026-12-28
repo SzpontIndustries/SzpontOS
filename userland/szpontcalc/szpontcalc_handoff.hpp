@@ -8,9 +8,22 @@
 namespace CalcDocument {
 
 struct Handoff {
+    enum class Kind { Sheet, Csv, Tsv, Text };
+    enum class Action { Edit, Reveal };
+
     Target target;
     std::string bytes;
-    bool csv;
+    Kind kind;
+
+    const char *format() const {
+        switch (kind) {
+            case Kind::Csv: return "CSV";
+            case Kind::Tsv: return "TSV";
+            case Kind::Text: return "TXT";
+            case Kind::Sheet: return Msg::szpontcalc_worksheet();
+        }
+        return "";
+    }
 
     // Only explicit reinspection may supply a path without a version. A
     // relocated copy must match the published bytes, not today's worksheet.
@@ -20,13 +33,14 @@ struct Handoff {
                read_sheet(candidate, disk, bytes.size()).empty() && disk == bytes;
     }
 
-    pid_t launch() const {
+    pid_t launch(Action action) const {
         namespace Launch = SzpontDesktop::DocumentLaunch;
         if (!target.version) return -1;
         std::vector<Launch::File> files{{target.path, *target.version, target.parent}};
         std::vector<std::string> args;
-        if (csv) {
-            // Explicit editor choice, even when the default CSV handler is Calc.
+        if (action == Action::Edit) {
+            if (kind == Kind::Sheet) return -1;
+            // Use the editor even when the default file handler is Calc.
             args = {"/usr/bin/szpontedit", Launch::document_separator, target.path};
             if (!Launch::attach(args, files)) return -1;
         } else if (!Launch::opener_arguments(files, true, args)) return -1;

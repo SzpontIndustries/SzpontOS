@@ -427,7 +427,7 @@ class Calculator final : public Widget {
     bool recent_failed_{};
     static constexpr Msg::Message tool_labels_[]{Msg::new_label, Msg::open_prompt, Msg::save, Msg::save_as_prompt,
         Msg::drafts, Msg::import_label_prompt, Msg::export_label_prompt, Msg::sheets_prompt, Msg::recent, Msg::versions,
-        Msg::saved_sheet, Msg::saved_csv};
+        Msg::saved_sheet, Msg::exports_prompt};
     static constexpr Msg::Message row_labels_[]{Msg::edit, Msg::insert, Msg::delete_label, Msg::up, Msg::down,
         Msg::undo, Msg::redo, Msg::templates_prompt};
     ConnectionId region_connection_{};
@@ -499,8 +499,8 @@ public:
         tools_[7]->on_click.connect([this] { import_sheets(); });
         tools_[8]->on_click.connect([this] { recent(); });
         tools_[9]->on_click.connect([this] { versions(); });
-        tools_[10]->on_click.connect([this] { show_publication(false); });
-        tools_[11]->on_click.connect([this] { show_publication(true); });
+        tools_[10]->on_click.connect([this] { show_publication(published_sheet_); });
+        tools_[11]->on_click.connect([this] { show_exports(); });
         review_->on_selected.connect([this](int row) {
             if (batch_ && !batch_->preview && !batch_->choosing_encoding) source_button(row);
             if (locating_) location_button(row);
@@ -803,7 +803,7 @@ private:
     void check_disk() {
         if (closed_ || !sheet_.target.version) return;
         watch_.tick();
-        if (checking_ || busy() || recent_ || review_->transfer || batch_ || !candidates_.empty() || !watch_.take()) return;
+        if (checking_ || busy() || reviewing_exports_ || recent_ || review_->transfer || batch_ || !candidates_.empty() || !watch_.take()) return;
         checking_ = true;
         io_.submit([this, path = sheet_.target.path, operation = operation_](CalcDocument::Draft &) {
             auto state = CalcDocument::observe(path);
@@ -812,7 +812,7 @@ private:
                 if (closed_) return;
                 // A publication or switch may have run behind the probe. Only
                 // compare against the binding installed by its completion.
-                if (operation != operation_ || busy() || review_->transfer || batch_ || !candidates_.empty())
+                if (operation != operation_ || busy() || reviewing_exports_ || review_->transfer || batch_ || !candidates_.empty())
                     return watch_.request();
                 if (observed_ && state.equivalent(*observed_)) return;
                 if (observed_ && state.parent.filesystem && !CalcDocument::same(state.parent, observed_->parent))
@@ -1163,6 +1163,7 @@ private:
 
     void end_review() {
         review_view_ = {};
+        reviewing_exports_ = false;
         tools_[6]->set_enabled(!working_);
         versions_.clear();
         restore_.reset();
@@ -2994,62 +2995,90 @@ private:
     }
 
     using Published = std::shared_ptr<CalcDocument::Handoff>;
+    using Kind = CalcDocument::Handoff::Kind;
+    using Destination = CalcDocument::Handoff::Action;
     struct LaunchJob {
         pid_t pid;
         std::weak_ptr<CalcDocument::Handoff> publication;
         CalcDocument::Target target;
+        Destination action;
     };
 
-    void remember_publication(const CalcDocument::Target &target, const Image &image) {
-        bool csv = image->mode == Output::Csv;
-        auto &slot = csv ? published_csv_ : published_sheet_;
-        slot = std::make_shared<CalcDocument::Handoff>(CalcDocument::Handoff{target, image->bytes, csv});
+    Published remember_publication(const CalcDocument::Target &target, const Image &image) {
+        Kind kind = Kind::Sheet;
+        if (image->mode == Output::Csv) kind = Kind::Csv;
+        else if (image->mode == Output::Tsv) kind = Kind::Tsv;
+        else if (image->mode == Output::Text) kind = Kind::Text;
+        auto file = std::make_shared<CalcDocument::Handoff>(CalcDocument::Handoff{target, image->bytes, kind});
+        if (kind == Kind::Sheet) published_sheet_ = file;
+        else {
+            // Most recent first, with only one confirmed snapshot per format.
+            for (auto it = exports_.begin(); it != exports_.end(); ++it) {
+                if ((*it)->kind != kind) continue;
+                exports_.erase(it);
+                break;
+            }
+            exports_.insert(exports_.begin(), file);
+        }
+        return file;
     }
 
-    void show_publication(bool csv) {
+    void show_exports() {
         if (busy()) return;
-        auto file = csv ? published_csv_ : published_sheet_;
-        auto title = csv ? Msg::saved_csv : Msg::saved_sheet;
-        if (!file) return dialog_->present(title, csv ? Msg::no_saved_csv : Msg::no_saved_sheet, "OK", {});
-        auto detail = [csv, path = file->target.path] {
-            return std::string(csv ? Msg::csv_only() : Msg::saved_only()) + "\n" + path;
-        };
-        dialog_->present(title, detail, csv ? Msg::edit_csv : Msg::reveal_sheet,
-            [this, file] { handoff(file, file->target); }, Msg::cancel, {});
+        if (exports_.empty()) return dialog_->present(Msg::last_exports, Msg::no_exports, "OK", {});
+        reviewing_exports_ = true;
+        present_review([this](bool relabel) {
+            std::vector<ListEntry> entries;
+            for (const auto &file : exports_) entries.push_back({file->format(), file->target.path, {}});
+            show_review(std::move(entries), Msg::last_exports(), "SzpontEdit", "Szponter", Msg::export_details(), relabel);
+        });
     }
 
-    void changed_publication(Published file, std::string path) {
-        dialog_->present(file->csv ? Msg::edit_csv : Msg::reveal_sheet,
+    void show_publication(Published file, Image completed = {}) {
+        if (busy()) return;
+        if (!file) return dialog_->present(Msg::saved_sheet, Msg::no_saved_sheet, "OK", {});
+        auto reveal = [this, file] { handoff(file, file->target, Destination::Reveal); };
+        if (file->kind == Kind::Sheet)
+            return dialog_->present(Msg::saved_sheet, [file] { return std::string(Msg::saved_only()) + "\n" + file->target.path; },
+                                    Msg::reveal_file, reveal);
+        dialog_->present(completed ? Msg::export_complete : Msg::last_exports, [file, completed] {
+            auto label = completed ? completed->description() : std::string(file->format());
+            return label + "\n" + Msg::export_only() + "\n" + file->target.path;
+        }, Msg::edit_file, [this, file] { handoff(file, file->target, Destination::Edit); }, Msg::reveal_file, reveal);
+    }
+
+    void changed_publication(Published file, std::string path, Destination action) {
+        dialog_->present(action == Destination::Edit ? Msg::edit_file : Msg::reveal_file,
             [path] { return std::string(Msg::handoff_changed()) + "\n" + path; },
-            Msg::verify_again, [this, file, path] { handoff(file, {path, {}, std::nullopt}); },
-            Msg::locate_prompt, [this, file, path] {
+            Msg::verify_again, [this, file, path, action] { handoff(file, {path, {}, std::nullopt}, action); },
+            Msg::locate_prompt, [this, file, path, action] {
                 picker_ = std::make_shared<FilePicker>(Msg::locate_publication(), false, path, window());
                 picker_->set_multiple(true);
-                picker_->on_paths.connect([this, file](const auto &files) {
-                    if (files.size() != 1) return changed_publication(file, file->target.path);
+                picker_->on_paths.connect([this, file, action](const auto &files) {
+                    if (files.size() != 1) return changed_publication(file, file->target.path, action);
                     const auto &picked = files.front();
-                    handoff(file, {picked.path, picked.parent, picked.version});
+                    handoff(file, {picked.path, picked.parent, picked.version}, action);
                 });
                 picker_->show();
             });
     }
 
-    void retry_handoff(Published file) {
-        dialog_->present(file->csv ? Msg::edit_csv : Msg::reveal_sheet,
+    void retry_handoff(Published file, Destination action) {
+        dialog_->present(action == Destination::Edit ? Msg::edit_file : Msg::reveal_file,
             [file] { return std::string(Msg::handoff_failed()) + "\n" + file->target.path; },
-            Msg::retry_launch, [this, file] { handoff(file, file->target); }, Msg::cancel, {});
+            Msg::retry_launch, [this, file, action] { handoff(file, file->target, action); }, Msg::cancel, {});
     }
 
-    void handoff(Published file, CalcDocument::Target candidate) {
-        command([this, file, candidate = std::move(candidate)](CalcDocument::Draft &) mutable -> Action {
+    void handoff(Published file, CalcDocument::Target candidate, Destination action) {
+        command([this, file, action, candidate = std::move(candidate)](CalcDocument::Draft &) mutable -> Action {
             bool verified = file->verify(candidate);
-            return [this, file, candidate = std::move(candidate), verified] {
-                if (!verified) return changed_publication(file, candidate.path);
+            return [this, file, action, candidate = std::move(candidate), verified] {
+                if (!verified) return changed_publication(file, candidate.path, action);
                 // Rebinding a handoff never redirects a subsequent worksheet save.
                 file->target = candidate;
-                auto pid = file->launch();
-                if (pid < 0) return retry_handoff(file);
-                launches_.push_back({pid, file, candidate});
+                auto pid = file->launch(action);
+                if (pid < 0) return retry_handoff(file, action);
+                launches_.push_back({pid, file, candidate, action});
             };
         });
     }
@@ -3060,12 +3089,13 @@ private:
             auto result = waitpid(it->pid, &status, WNOHANG);
             if (!result || (result < 0 && errno == EINTR)) { ++it; continue; }
             auto file = it->publication.lock();
+            auto action = it->action;
             bool active = file && CalcDocument::same_binding(file->target, it->target);
             it = launches_.erase(it);
             if (!active || result < 0 || (WIFEXITED(status) && !WEXITSTATUS(status))) continue;
             if (WIFEXITED(status) && WEXITSTATUS(status) == SzpontDesktop::DocumentLaunch::stale_result)
-                return changed_publication(file, file->target.path);
-            return retry_handoff(file);
+                return changed_publication(file, file->target.path, action);
+            return retry_handoff(file, action);
         }
     }
 
@@ -3093,17 +3123,12 @@ private:
             return dialog_->present(Msg::export_not_confirmed, [error, dest] { return error + "\n" + Msg::file_published_but_durability_or() + dest.path; },
                 Msg::retry_sync, [this, dest, image] { write_export(dest, image, true); });
         }
-        if (image->mode == Output::Csv) {
-            remember_publication(dest, image);
-            return dialog_->present(Msg::export_complete, [image, dest] { return image->description() + "\n" + Msg::csv_only() + "\n" + dest.path; },
-                Msg::edit_csv, [this, file = published_csv_] { handoff(file, file->target); }, Msg::stay_here, {});
-        }
-        if (image->mode == Output::Rows || image->mode == Output::Review || image->mode == Output::Version)
-            remember_publication(dest, image);
         if (image->mode == Output::Template)
             return dialog_->present(Msg::template_saved, [dest] { return Msg::use_templates_to_create_a() + dest.path; }, "OK", {});
         if (image->mode == Output::Work)
             return dialog_->present(Msg::working_copy_exported, Msg::open_the_copy_as_an, "OK", {});
+        auto file = remember_publication(dest, image);
+        if (file->kind != Kind::Sheet) return show_publication(file, image);
         if (image->mode == Output::Review || image->mode == Output::Version) {
             recent_failed_ = !recorded;
             refresh_title();
@@ -3111,8 +3136,6 @@ private:
                 Msg::saved_version_copied_current_worksheet :
                 Msg::local_calculation_rows_exported_unfinished, "OK", {});
         }
-        if (image->mode != Output::Rows)
-            return dialog_->present(Msg::export_complete, [image] { return Msg::exported_count() + Msg::calculations(image->marks.size()); }, "OK", {});
         dialog_->present(Msg::worksheet_saved, [image, dest] { return Msg::calculations(image->marks.size()) + Msg::open_new_window() + dest.path; },
                          Msg::open, [this, dest] { open_export(dest); }, Msg::stay_here, {});
     }
@@ -3269,6 +3292,14 @@ private:
                 return choose_encoding(data.source, data.encoding, data.utf8_bom, data.csv, data.tsv_point);
             }
             return end_review();
+        }
+        if (reviewing_exports_) {
+            auto row = static_cast<size_t>(review_->selected());
+            if (row >= exports_.size()) return;
+            auto file = exports_[row];
+            end_review();
+            if (index == 2) return show_publication(file);
+            return handoff(file, file->target, index == 0 ? Destination::Edit : Destination::Reveal);
         }
         if (!project_roots_.empty()) return project_action(index);
         if (!versions_.empty()) return version_action(index);
@@ -3684,7 +3715,9 @@ private:
     bool draft_failed_{}, checkpoint_pending_{}, changed_{}, stale_{}, startup_drafts_{};
     Worksheet sheet_;
     std::vector<pid_t> copies_;
-    Published published_sheet_, published_csv_;
+    Published published_sheet_;
+    std::vector<Published> exports_;
+    bool reviewing_exports_{};
     std::vector<LaunchJob> launches_;
     std::string result_, error_;
     Msg::Message expression_error_;
