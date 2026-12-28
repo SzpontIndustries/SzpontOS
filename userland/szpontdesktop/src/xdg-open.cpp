@@ -8,6 +8,7 @@
 #include "OpenPositionBatch.hpp"
 #include "../../szponter/DocumentSearch.hpp"
 #include "../../szponter/RevealSelection.hpp"
+#include "OpenClipboardInput.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
@@ -32,7 +33,7 @@ using namespace SzpontDesktop::XdgCli;
 namespace {
 constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
-    "       xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] --files0-from=FILE\n"
+    "       xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] (--files0-from=FILE | --clipboard-files)\n"
     "       xdg-open --review [--print0 | --choose | --app ID] ([--] PATH... | --files0-from=FILE | --positions0-from=FILE)\n"
     "       xdg-open (--filter-mime TYPE | --filter-app ID) ([--] PATH... | --files0-from=FILE | --positions0-from=FILE)\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
@@ -41,6 +42,9 @@ constexpr const char *usage =
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
     "       xdg-open --show-in-folder --files0-from=FILE\n"
     "  --show-in-folder       Open each containing folder once; select matching documents in Szponter\n"
+    "  --clipboard-files      Use local X11 clipboard files instead of --files0-from (no --base-directory).\n"
+    "                         Cut never moves files. Same review, filters, reports and journal options.\n"
+    "                         5 seconds per transfer, 8 MiB encoded, 4096 paths / 512 KiB decoded.\n"
     "  --files0-from=FILE     Read NUL-terminated literal paths from FILE (- for stdin)\n"
     "  --positions0-from=FILE Read literal PATH NUL LINE NUL COLUMN NUL records (- for stdin)\n"
     "                         SzpontEdit groups up to 512 tabs; repeated files keep all positions.\n"
@@ -145,6 +149,7 @@ struct Options {
     bool remember{};
     std::string id;
     const char *files0_from{};
+    std::optional<OpenClipboardInput> clipboard;
     bool positioned_list{};
     std::unique_ptr<GrepMatchReview> grep;
     std::vector<Position> positions;
@@ -214,6 +219,11 @@ struct Options {
                     remaining0 = argv[i];
                 } else remaining0 = argv[i] + remaining_prefix.size();
                 if (!*remaining0 || !strcmp(remaining0, "-")) return false;
+            }
+            else if (arg == "--clipboard-files") {
+                if (files0_from) return false;
+                clipboard.emplace();
+                files0_from = argv[i]; // Literal collection source; load_paths bypasses file I/O.
             }
             else if (auto key = arg.substr(0, arg.find('=')); key == "--files0-from" || key == "--positions0-from" ||
                      key == "--match-report-from") {
@@ -325,7 +335,7 @@ struct Options {
             return operands.empty() && !files0_from && !base_directory && !remaining0 && !review && !folder &&
                    !remember && !position.line && !position.column && mode == Mode::Open;
         if (state && (remaining0 || (mode != Mode::Open && mode != Mode::Choose && mode != Mode::App))) return false;
-        if (base_directory && !files0_from) return false;
+        if (base_directory && (!files0_from || clipboard)) return false;
         if (mode == Mode::Print0 && !review) return false;
         if (remaining0 && mode != Mode::Open && mode != Mode::Choose && mode != Mode::App) return false;
         if (review || filtering()) {
@@ -440,6 +450,7 @@ struct Options {
     }
 
     bool load_paths() {
+        if (clipboard) return clipboard->load(operands, max_paths, max_bytes);
         if (!strcmp(files0_from, "-")) return read_paths(STDIN_FILENO);
         int fd;
         do fd = open(files0_from, O_RDONLY | O_CLOEXEC | O_NOCTTY);
@@ -1076,6 +1087,15 @@ int main(int argc, char **argv) {
         const auto &record = repaired ? report.items[i].replacement : options.operands[i];
         bool ready = options.approved.empty() ? doc.prepare_path(record, options, collection) :
                            doc.prepare_approved(options.approved[i], options.folder);
+        if (options.clipboard) {
+            // Keep the native identity even for a missing source, so report
+            // retries cannot silently substitute a new object at the same path.
+            auto expected = options.clipboard->version(i);
+            if (report.name) report.items[i].file = expected;
+            else if (ready && expected.filesystem && (!DocumentLaunch::same_object(expected, doc.version) ||
+                                                      expected.changes != doc.version.changes))
+                ready = doc.fail("clipboard source changed");
+        }
         if (options.remaining0 && options.report.aliases(doc.version)) {
             doc.fail("--remaining0 would overwrite an input document; no groups launched");
             return DocumentError;
@@ -1151,6 +1171,7 @@ int main(int argc, char **argv) {
         if (error) return error;
         close(review.tty);
         review.tty = -1;
+        if (options.clipboard && !options.clipboard->confirm()) return Conflict;
         if (int result = emit_paths(options, documents, handlers, {})) return result;
         return review.failure;
     }
@@ -1237,6 +1258,7 @@ int main(int argc, char **argv) {
         if (!error && options.review) error = review.confirm(types, handlers, documents, false);
         close(tty);
         review.tty = -1;
+        if (!error && options.clipboard && !options.clipboard->confirm()) error = Conflict;
         if (error == Cancelled) fputs("xdg-open: cancelled\n", stderr);
         if (error) {
             if (!report.name) return error;
