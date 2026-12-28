@@ -3,6 +3,7 @@
 #include "OpenCollectionRoot.hpp"
 #include "OpenRemainder.hpp"
 #include "XdgApp.hpp"
+#include "NanoCompletion.hpp"
 #include "OpenDispatchJournal.hpp"
 #include "OpenPositionBatch.hpp"
 #include "../../szponter/DocumentSearch.hpp"
@@ -137,6 +138,7 @@ struct Position {
 #include "GrepMatchReview.hpp"
 
 struct Options {
+    int nano_completion{-1};
     static constexpr size_t max_paths = 4096, max_bytes = 512 * 1024;
     Mode mode{Mode::Open};
     Position position;
@@ -221,6 +223,10 @@ struct Options {
                 files0_from = key == arg ? argv[i] : argv[i] + key.size() + 1;
                 if (!*files0_from) return false;
             }
+            else if (arg == "--nano-completion-fd") {
+                if (nano_completion >= 0 || ++i == argc || (nano_completion = NanoCompletion::receive_fd(argv[i])) < 0)
+                    return false;
+            }
             else if (arg == "--line" || arg == "--column") {
                 auto &value = arg == "--line" ? position.line : position.column;
                 if (++i == argc || !Position::number(argv[i], value)) return invalid_position();
@@ -292,6 +298,8 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
+        if (nano_completion >= 0 && (mode != Mode::App || id != "nano" || operands.size() != 1 || files0_from ||
+            folder || review || remember || state || resume || review_state || discard || failures.name || remaining0)) return false;
         if (grep) {
             if (base_directory || failures.name || remember) return false;
             if (!filtering()) review = true;
@@ -748,11 +756,11 @@ struct Batch {
     bool rejected{};
 
     pid_t hand_off(size_t start, size_t count, const std::vector<DocumentLaunch::File> &files,
-                   const std::string &terminal) const {
+                   const std::string &terminal, int completion) const {
         const auto &app = handler->app;
         if (!documents[start].folder || app.terminal || app.id != "szponter" ||
             app.exec != "/usr/bin/szponter %F")
-            return app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached);
+            return app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached, completion);
 
         std::vector<DocumentLaunch::File> selection;
         selection.reserve(count);
@@ -1448,7 +1456,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                 break;
             }
             if (!error) {
-                if (batch.hand_off(start, count, files, terminal) >= 0) {
+                if (batch.hand_off(start, count, files, terminal, options.nano_completion) >= 0) {
                     mark(report.Delivered);
                     batch.handed_off += count;
                     ++launched;

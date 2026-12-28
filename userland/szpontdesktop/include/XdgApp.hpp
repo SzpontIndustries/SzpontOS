@@ -96,7 +96,8 @@ struct XdgApp {
     PositionFormat position_format() const;
     pid_t launch_documents(const std::vector<DocumentLaunch::File> &documents,
                            const std::string &terminal_bin = default_terminal,
-                           const std::string &directory = {}, LaunchMode mode = LaunchMode::Inherit) const;
+                           const std::string &directory = {}, LaunchMode mode = LaunchMode::Inherit,
+                           int nano_completion = -1) const;
     static pid_t launch_command(std::vector<std::string> args, const std::string &directory = {},
                                 LaunchMode mode = LaunchMode::Inherit, SzpontUI::X11Startup *startup = nullptr);
 };

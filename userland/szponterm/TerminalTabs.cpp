@@ -1,4 +1,6 @@
 #include "TerminalTabs.hpp"
+#include "../szpontdesktop/include/NanoCompletion.hpp"
+#include <sys/wait.h>
 #include "SessionRestoreJournal.hpp"
 #include <SzpontTerminal/TerminalControls.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
@@ -3327,11 +3329,17 @@ bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generati
     return true;
 }
 
-void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title) {
-    if (closing_window_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty() || !reopening_.empty()) return;
+void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title, int completion) {
+    if (closing_window_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty() || !reopening_.empty()) {
+        if (completion >= 0) {
+            NanoCompletion::send(completion, NanoCompletion::Failed);
+            close(completion);
+        }
+        return;
+    }
     std::string directory;
     if (command.empty() && !tabs_.empty()) directory = current()->working_directory();
-    start_tab(command, title, {directory});
+    start_tab(command, title, {directory}, {}, completion);
 }
 
 void TerminalTabs::queue_history(std::shared_ptr<HistoryOperation> operation) {
@@ -3737,7 +3745,19 @@ void TerminalTabs::finish_reopen(HistoryEntry entry, std::string failure) {
 }
 
 void TerminalTabs::start_tab(const std::vector<std::string> &command, const std::string &title,
-                             SessionDirectory directory, HistoryEntry reopening) {
+                             SessionDirectory directory, HistoryEntry reopening, int completion) {
+    struct Receipt {
+        int fd;
+        explicit Receipt(int value) : fd(value) {}
+        ~Receipt() { if (fd >= 0) close(fd); }
+        void finish(NanoCompletion::Event event, int code = 0) {
+            if (fd < 0) return;
+            NanoCompletion::send(fd, event, code);
+            close(fd);
+            fd = -1;
+        }
+    };
+    auto receipt = completion >= 0 ? std::make_shared<Receipt>(completion) : nullptr;
     auto tab = std::make_shared<TerminalWidget>();
     TerminalProfiles::instance().refresh();
     directory.launch_shell = TerminalProfiles::instance().current().shell;
@@ -3747,10 +3767,20 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
     std::optional<file_version_t> approved;
     if (reopening || merging_) approved = directory.identity;
     tab->start_async(command, title, directory.path, [weak = weak_from_this(), shell = command.empty(),
-                                                      reopening, directory](bool ok) mutable {
+                                                      reopening, directory, receipt](bool ok) mutable {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || !self->pending_) return;
         auto tab = std::move(self->pending_);
+        // The widget (and its PTY) can move between panes and windows.
+        if (receipt && !ok) receipt->finish(NanoCompletion::Failed);
+        if (receipt && ok) {
+            NanoCompletion::send(receipt->fd, NanoCompletion::Started);
+            tab->process_exited.connect([receipt](int status) {
+                if (status >= 0 && WIFEXITED(status)) receipt->finish(NanoCompletion::Exited, WEXITSTATUS(status));
+                else if (status >= 0 && WIFSIGNALED(status)) receipt->finish(NanoCompletion::Signaled, WTERMSIG(status));
+                else receipt->finish(NanoCompletion::Lost);
+            });
+        }
         if (self->merging_) {
             auto &plan = self->merging_->restore;
             auto &row = plan.repairs[plan.launch_rows[self->restore_index_ - 1]];

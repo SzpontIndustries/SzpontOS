@@ -65,7 +65,7 @@ class TerminalTabs final : public SzpontUI::Widget {
 public:
     TerminalTabs(SzpontUI::Window &window, Workspace &workspace);
     ~TerminalTabs() override;
-    void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
+    void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {}, int completion = -1);
     void open_directories(const std::vector<std::string> &paths,
                           const std::vector<std::string> &command = {}, const std::string &title = {});
     void restore_session(const std::string &title = {}, const std::string &set = {}, bool startup = false,
@@ -105,7 +105,7 @@ private:
     void reopen_tab();
     void forget_closed(const HistoryEntry &entry);
     void start_tab(const std::vector<std::string> &command, const std::string &title,
-                   SessionDirectory directory, HistoryEntry reopening = {});
+                   SessionDirectory directory, HistoryEntry reopening = {}, int completion = -1);
     void restore_next();
     void retry_tab(Tab tab);
     void choose_directory(Tab retry = {});

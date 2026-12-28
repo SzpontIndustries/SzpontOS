@@ -14,6 +14,7 @@
 #include "szpontedit_clipboard.hpp"
 #include "szpontedit_session_relocation.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
+#include "../szpontdesktop/include/NanoCompletion.hpp"
 #ifdef __szpontos__
 // The C++ toolchain also exposes bits/regex.h on its include path.
 #include "../../libc/include/regex.h"
@@ -1907,6 +1908,7 @@ public:
     }
 
     void shutdown() {
+        nano_watch_.reset();
         history_.clear();
         cancel_page();
         cancel_export();
@@ -1995,7 +1997,10 @@ public:
 
     void check_disk() {
         if (document_->path.empty() || closing_ || saving_) return;
-        io_.submit(request(Operation::Inspect));
+        auto job = request(Operation::Inspect);
+        job->nano = nano_watch_ && nano_watch_->finished;
+        job->watch_serial = watch_serial_;
+        io_.submit(std::move(job));
     }
 
     void inspected(const Inspection &current) {
@@ -2893,6 +2898,14 @@ private:
             }
             if (job->generation != generation_ || modal()) break;
             if (!current(*job)) return status("Buffer changed. Compare again (F7).", true);
+            if (job->nano && nano_watch_->finished) {
+                if (!(document_->inspect() == nano_watch_->handled)) {
+                    nano_watch_->handled = {};
+                    check_disk();
+                    break;
+                }
+                stop_nano_watch(); // Disk conflict keeps autosave paused.
+            }
             if (!job->error.empty()) {
                 notice("Comparison unavailable. Keep local edits or save a copy.");
                 return status(job->error, true);
@@ -2909,12 +2922,16 @@ private:
         case Operation::Reload:
             if (job->nano) {
                 if (!nano_watch_ || job->base != document_ || closing_ || saving_) break;
-                if (!current(*job) || modal() || dirty() || !is_visible() || job->watch_serial != watch_serial_) {
+                if (!current(*job) || modal() || dirty() || (!is_visible() && !nano_watch_->finished) ||
+                    job->watch_serial != watch_serial_) {
                     nano_watch_->handled = {};
                     check_disk();
                     break;
                 }
-                if (!job->error.empty()) return status(job->error + " Buffer kept.", true);
+                if (!job->error.empty()) {
+                    if (nano_watch_->finished) stop_nano_watch();
+                    return status(job->error + " Buffer kept.", true);
+                }
                 if (!(document_->inspect() == job->inspection) || job->document.inspect().change != DiskChange::Unchanged) {
                     nano_watch_->handled = {};
                     check_disk();
@@ -2922,6 +2939,7 @@ private:
                 }
                 auto next = job->document.baseline;
                 adopt_disk(std::move(job->document), std::move(next));
+                if (nano_watch_ && nano_watch_->finished) stop_nano_watch();
                 status("Reloaded after nano — Ctrl+Z to undo");
                 break;
             }
@@ -2958,9 +2976,14 @@ private:
             break;
         case Operation::Inspect:
             if (job->base == document_ && !saving_ && !closing_) {
+                // A poll queued before the PTY result cannot settle the handoff.
+                if (nano_watch_ && nano_watch_->finished && (!job->nano || job->watch_serial != watch_serial_)) {
+                    check_disk();
+                    break;
+                }
                 bool stable = observed_ == job->inspection;
                 inspected(job->inspection);
-                if (nano_watch_) reconcile_nano(stable);
+                if (nano_watch_) reconcile_nano(stable || job->nano);
             }
             break;
         case Operation::FollowRename: {
@@ -3331,19 +3354,29 @@ private:
     }
 
     void reconcile_nano(bool stable) {
-        // A rename-over is a save at the watched name. A different parent
-        // is never a continuation of the handoff.
+        auto &watch = *nano_watch_;
+        if (watch.launcher || watch.fd >= 0 || watch.lost) return;
+        if (watch.finished && !(document_->inspect() == observed_)) return check_disk();
         if (observed_.change == DiskChange::Folder) {
             stop_nano_watch();
             return status("Folder changed. nano watch stopped. Buffer kept.", true);
         }
+        if (watch.finished && (watch.failed || (observed_.change != DiskChange::Contents &&
+                                                observed_.change != DiskChange::Replaced))) {
+            const bool unchanged = observed_.change == DiskChange::Unchanged;
+            const auto result = watch.result;
+            stop_nano_watch();
+            return status(result.empty() ? (unchanged ? "nano closed without changes." : "nano closed. Review disk changes.")
+                                         : result, !unchanged || !result.empty());
+        }
         if (observed_.change == DiskChange::Unchanged) nano_watch_->handled = {};
-        if (!stable || nano_watch_->launcher || nano_watch_->handled == observed_ ||
+        const bool review = dirty() || observed_.change == DiskChange::Replaced;
+        if (!stable || watch.handled == observed_ ||
             (observed_.change != DiskChange::Contents && observed_.change != DiskChange::Replaced) ||
-            !is_visible() || modal() || interactive_ || deferred_ || batch_timer_ || !tabs_.autosave_ready() ||
+            (!is_visible() && (review || !watch.finished)) || modal() || interactive_ || deferred_ || batch_timer_ || !tabs_.autosave_ready() ||
             document_->unresolved || document_->sync_pending) return;
         nano_watch_->handled = observed_;
-        if (dirty() || observed_.change == DiskChange::Replaced) return compare({}, true);
+        if (review) return compare({}, true);
         ++generation_;
         auto job = request(Operation::Reload);
         job->nano = true;
@@ -3359,13 +3392,61 @@ private:
         nano_->set_accent(false);
         nano_->set_text("Edit in nano");
         schedule_autosave();
+        update(status_rect_);
+    }
+
+    void finish_nano(std::string error = {}) {
+        auto &watch = *nano_watch_;
+        watch.disconnect();
+        watch.finished = true;
+        watch.failed = !error.empty();
+        watch.result = std::move(error);
+        watch.handled = {};
+        nano_->set_text("Checking…");
+        check_disk();
+    }
+
+    void poll_nano() {
+        using namespace NanoCompletion;
+        auto &watch = *nano_watch_;
+        Message message{};
+        auto count = read(watch.fd, &message, sizeof(message));
+        if (count < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        if (count == sizeof(message)) {
+            if (!watch.started && message.event == Manual) {
+                watch.disconnect();
+                nano_->set_text("Stop watch");
+                return status("Watching nano saves · Stop watching after closing nano");
+            }
+            if (!watch.started && message.event == Failed) return finish_nano("Could not start nano in Szponterm.");
+            if (!watch.started && message.event == Started) {
+                watch.started = true;
+                return status("Editing in nano · Autosave paused");
+            }
+            if (watch.started && message.event == Exited) {
+                if (!message.code) return finish_nano();
+                return finish_nano("nano exited with code " + std::to_string(message.code) + ". Buffer kept.");
+            }
+            if (watch.started && message.event == Signaled)
+                return finish_nano("nano terminated by signal " + std::to_string(message.code) + ". Buffer kept.");
+        }
+        watch.disconnect();
+        watch.lost = true;
+        nano_->set_text("Stop watch");
+        status("Lost contact with Szponterm. Verify nano has closed before resuming autosave.", true);
+        check_disk();
     }
 
     void edit_in_nano() {
         if (saving_ || closing_ || modal()) return;
         if (nano_watch_) {
+            if (nano_watch_->fd >= 0 || nano_watch_->finished) return;
             return dialog_->present("Watching for nano saves", "Automatic saving is paused. Close nano before resuming it.",
-                "Stop watching", [this]() { stop_nano_watch(); status("Normal disk checks resumed."); });
+                "Stop watching", [this]() {
+                    if (!nano_watch_) return;
+                    bool lost = std::exchange(nano_watch_->lost, false);
+                    finish_nano(lost ? "Terminal disconnected. Buffer kept; review any disk changes." : "");
+                });
         }
         if (document_->preview) return status("Export a range or edit a copy before starting nano.", true);
         auto copy = [this]() { choose_file(PickerMode::Copy, Transition::Nano); };
@@ -3402,17 +3483,30 @@ private:
             if (cp == '\t') column += 8 - column % 8;
             else column += cp < 32 || cp == 127 ? 2 : std::max(0, wcwidth(cp));
         }
-        std::vector<std::string> args{Launch::opener, "--app", "nano",
-            "+" + std::to_string(text_->line() + 1) + ":" + std::to_string(column + 1), "--", doc.path};
-        std::vector<char *> argv;
-        for (auto &arg : args) argv.push_back(arg.data());
-        argv.push_back(nullptr);
         if (doc.inspect().change != DiskChange::Unchanged) {
             check_disk();
             return status("File or folder changed. Review before launching nano.", true);
         }
+        int channel[2];
+        if (pipe2(channel, O_CLOEXEC | O_NONBLOCK) < 0) return status("Cannot monitor nano.", true);
+        if (channel[1] <= STDERR_FILENO) {
+            int writer = fcntl(channel[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            close(channel[1]);
+            if (writer < 0) {
+                close(channel[0]);
+                return status("Cannot reserve nano notification channel.", true);
+            }
+            channel[1] = writer;
+        }
+        std::vector<std::string> args{Launch::opener, "--app", "nano", "--nano-completion-fd", std::to_string(channel[1]),
+            "+" + std::to_string(text_->line() + 1) + ":" + std::to_string(column + 1), "--", doc.path};
+        std::vector<char *> argv;
+        for (auto &arg : args) argv.push_back(arg.data());
+        argv.push_back(nullptr);
         pid_t pid = fork();
         if (!pid) {
+            close(channel[0]);
+            if (fcntl(channel[1], F_SETFD, 0) < 0) _exit(127);
             setsid();
             file_version_t parent{}, file{};
             if (szpont_lversion(parent_.c_str(), &parent) || !Launch::same_object(parent, doc.parent) ||
@@ -3421,12 +3515,16 @@ private:
             execv(Launch::opener, argv.data());
             _exit(127);
         }
-        if (pid < 0) return status("Cannot start xdg-open for nano.", true);
+        close(channel[1]);
+        if (pid < 0) {
+            close(channel[0]);
+            return status("Cannot start xdg-open for nano.", true);
+        }
         reset_move();
         cancel_autosave();
-        nano_watch_ = NanoWatch{doc.path, doc.parent, pid};
+        nano_watch_.emplace(doc.path, doc.parent, pid, channel[0]);
         nano_->set_accent(true);
-        nano_->set_text("Stop watch");
+        nano_->set_text("In nano");
         tabs_.track_nano(pid, id_);
         status("Starting nano…");
     }
@@ -4311,7 +4409,15 @@ private:
         std::string path;
         file_version_t parent;
         pid_t launcher;
+        int fd;
+        bool started{}, finished{}, failed{}, lost{};
+        std::string result;
         Inspection handled{};
+        NanoWatch(const std::string &name, file_version_t dir, pid_t pid, int reader)
+            : path(name), parent(dir), launcher(pid), fd(reader) {}
+        NanoWatch(const NanoWatch &) = delete;
+        void disconnect() { if (fd >= 0) close(std::exchange(fd, -1)); }
+        ~NanoWatch() { disconnect(); }
     };
     std::optional<NanoWatch> nano_watch_;
     std::shared_ptr<Button> undo_{std::make_shared<Button>("Undo")};
@@ -5442,8 +5548,18 @@ bool EditorTabs::drain_events() {
     return false;
 }
 
+// Other editor windows may outlive this one. Keep reaping dispatchers without
+// retaining the closed window or blocking the UI on terminal startup.
+static void reap_dispatcher(pid_t pid) {
+    auto result = waitpid(pid, nullptr, WNOHANG);
+    if (!result || (result < 0 && errno == EINTR))
+        Application::instance()->set_timeout(100, [pid] { reap_dispatcher(pid); });
+}
+
 void EditorTabs::shutdown() {
     if (nano_timer_) Application::instance()->cancel_timer(std::exchange(nano_timer_, 0));
+    for (auto &launcher : launchers_) reap_dispatcher(launcher.first);
+    launchers_.clear();
     if (clipboard_scan_) clipboard_scan_->cancelled = true;
     X11Backend::instance().cancel_pastes(clipboard_.get());
     if (!tabs_.empty()) checkpoint();
@@ -5471,8 +5587,7 @@ bool EditorTabs::blocked() const {
 }
 
 void EditorTabs::track_nano(pid_t pid, unsigned long owner) {
-    // xdg-open exits after dispatch, not when the terminal closes. Reap it
-    // independently of the originating tab and keep watching successful opens.
+    // Reap the short-lived dispatcher even when the originating tab is gone.
     launchers_.emplace_back(pid, owner);
     if (nano_timer_) return;
     nano_timer_ = Application::instance()->set_interval(100, [this]() {
@@ -5480,20 +5595,23 @@ void EditorTabs::track_nano(pid_t pid, unsigned long owner) {
             int code{};
             pid_t result = waitpid(it->first, &code, WNOHANG);
             if (!result || (result < 0 && errno == EINTR)) { ++it; continue; }
-            auto *tab = source(it->second);
-            if (tab && tab->nano_watch_ && tab->nano_watch_->launcher == it->first) {
-                if (result < 0 || !WIFEXITED(code) || WEXITSTATUS(code)) {
-                    tab->stop_nano_watch();
-                    tab->status("Cannot launch nano. Check the file and terminal.", true);
-                } else {
-                    tab->nano_watch_->launcher = 0;
-                    tab->status("Watching nano saves · Autosave paused");
-                }
-                tab->check_disk();
+            for (auto &tab : tabs_) {
+                if (tab->id_ != it->second || !tab->nano_watch_ || tab->nano_watch_->launcher != it->first) continue;
+                tab->nano_watch_->launcher = 0;
+                if (result > 0 && WIFEXITED(code) && WEXITSTATUS(code))
+                    tab->finish_nano("Cannot launch nano. Check the file and terminal.");
+                break;
             }
             it = launchers_.erase(it);
         }
-        if (launchers_.empty()) Application::instance()->cancel_timer(std::exchange(nano_timer_, 0));
+        bool pending = !launchers_.empty();
+        for (auto &tab : tabs_) {
+            auto &watch = tab->nano_watch_;
+            if (!watch || watch->launcher || watch->fd < 0) continue;
+            tab->poll_nano();
+            pending = pending || watch->fd >= 0;
+        }
+        if (!pending) Application::instance()->cancel_timer(std::exchange(nano_timer_, 0));
     });
 }
 

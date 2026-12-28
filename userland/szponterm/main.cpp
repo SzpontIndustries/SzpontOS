@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include "TerminalTabs.hpp"
+#include "../szpontdesktop/include/NanoCompletion.hpp"
 #include <SzpontUI/SzpontUI.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -75,9 +76,12 @@ int main(int argc, char *argv[]) {
     const char *setting = getenv("SZPONTERM_RESTORE");
     bool restore = !setting || strcmp(setting, "0") != 0;
     bool explicit_restore = false;
+    int completion = -1;
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-display") == 0 && i + 1 < argc) {
+        if (!strcmp(argv[i], "--nano-completion-fd")) {
+            if (completion >= 0 || ++i == argc || (completion = NanoCompletion::receive_fd(argv[i])) < 0) return 1;
+        } else if (strcmp(argv[i], "-display") == 0 && i + 1 < argc) {
             disp_name = argv[++i];
         } else if (strcmp(argv[i], "-title") == 0 && i + 1 < argc) {
             custom_title = argv[++i];
@@ -124,6 +128,7 @@ int main(int argc, char *argv[]) {
     }
 
     const bool isolated = !directories.empty() || !exec_cmd.empty();
+    if (completion >= 0 && (!directories.empty() || exec_cmd.empty() || exec_cmd.front() != "/bin/nano")) return 1;
     if (isolated && explicit_restore && restore) {
         std::fprintf(stderr, "szponterm: --working-directory and -e cannot be used with --restore or --session\n");
         return 1;
@@ -157,7 +162,7 @@ int main(int argc, char *argv[]) {
     if (!terminal) return 1;
     if (!directories.empty()) terminal->open_directories(directories, exec_cmd, custom_title);
     else if (workspace.isolated || !restore || (!custom_title.empty() && !explicit_restore))
-        terminal->add_tab(exec_cmd, custom_title);
+        terminal->add_tab(exec_cmd, custom_title, completion);
     else terminal->restore_session(custom_title, session_set, true);
 
     int status = app.exec();

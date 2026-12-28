@@ -1,4 +1,5 @@
 #include "XdgApp.hpp"
+#include "NanoCompletion.hpp"
 #include "AutostartSchedule.hpp"
 #include "OpenPositionBatch.hpp"
 #include "AssociationJournal.hpp"
@@ -2267,7 +2268,7 @@ const XdgAction *XdgApp::find_action(const std::string &action_id) const {
 
 static pid_t launch_checked(std::vector<std::string> args, const std::string &directory, XdgApp::LaunchMode mode,
                             SzpontUI::X11Startup *startup, const DocumentLaunch::File *guard,
-                            size_t guard_count = 1, int input = -1);
+                            size_t guard_count = 1, int input = -1, int completion = -1);
 
 static bool nano_entry(const XdgApp &app) {
     return app.id == "nano" && app.desktop_file == "/usr/share/applications/nano.desktop" &&
@@ -2296,10 +2297,14 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
                           const std::string &directory, const XdgAction *action,
                           XdgApp::LaunchMode mode = XdgApp::LaunchMode::Inherit,
                           SzpontUI::X11Startup *startup = nullptr,
-                          const std::vector<DocumentLaunch::File> *approved = nullptr) {
+                          const std::vector<DocumentLaunch::File> *approved = nullptr, int completion = -1) {
     auto args = arguments(app, documents, false, action);
     if (args.empty()) { errno = EINVAL; return -1; }
     const auto receiver = app.document_receiver();
+    if (completion >= 0 && (receiver != XdgApp::Receiver::Nano || documents.size() != 1)) {
+        errno = EINVAL;
+        return -1;
+    }
     DocumentLaunch::File snapshot;
     const DocumentLaunch::File *guard = nullptr;
     if (!documents.empty() && nano_entry(app)) {
@@ -2363,6 +2368,8 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
         // The exec status pipe covers the emulator, not its eventual PTY child.
         if (terminal_bin.empty() || !valid_command(args, cwd)) { errno = ENOENT; return -1; }
         args.insert(args.begin(), {terminal_bin, "-e"});
+        if (completion >= 0 && terminal_bin == XdgApp::default_terminal)
+            args.insert(args.begin() + 1, {"--nano-completion-fd", std::to_string(completion)});
     }
     SzpontUI::X11Startup local;
     if (!startup) startup = &local;
@@ -2376,7 +2383,9 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
         errno = error;
         return pid;
     }
-    auto pid = launch_checked(std::move(args), cwd, mode, startup, guard);
+    const bool native = terminal_bin == XdgApp::default_terminal;
+    auto pid = launch_checked(std::move(args), cwd, mode, startup, guard, 1, -1, native ? completion : -1);
+    if (pid > 0 && completion >= 0 && !native) NanoCompletion::send(completion, NanoCompletion::Manual);
     if (pid < 0 && guard && errno == ECANCELED) {
         fprintf(stderr, "nano: %s: %s\n", guard->path.c_str(), nano_error(ECANCELED));
         errno = ECANCELED;
@@ -2434,11 +2443,11 @@ size_t XdgApp::document_batch_size() const {
 }
 
 pid_t XdgApp::launch_documents(const std::vector<DocumentLaunch::File> &documents, const std::string &terminal_bin,
-                               const std::string &directory, LaunchMode mode) const {
+                               const std::string &directory, LaunchMode mode, int nano_completion) const {
     if (documents.empty()) { errno = EINVAL; return -1; }
     std::vector<std::string> paths;
     for (const auto &document : documents) paths.push_back(document.path);
-    return launch_entry(*this, terminal_bin, paths, directory, nullptr, mode, nullptr, &documents);
+    return launch_entry(*this, terminal_bin, paths, directory, nullptr, mode, nullptr, &documents, nano_completion);
 }
 
 static int detach_terminal() {
@@ -2515,7 +2524,7 @@ static bool replaced_launch_variable(std::string_view entry) {
 
 static pid_t launch_checked(std::vector<std::string> args, const std::string &directory, XdgApp::LaunchMode mode,
                             SzpontUI::X11Startup *startup, const DocumentLaunch::File *guard,
-                            size_t guard_count, int input) {
+                            size_t guard_count, int input, int completion) {
     using LaunchMode = XdgApp::LaunchMode;
     if (args.empty() || args.front().empty()) { errno = EINVAL; return -1; }
     if (args.size() > 128) { errno = E2BIG; return -1; }
@@ -2593,6 +2602,7 @@ static pid_t launch_checked(std::vector<std::string> args, const std::string &di
         signal(SIGQUIT, SIG_DFL);
         signal(SIGTSTP, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
+        if (!error && completion >= 0 && fcntl(completion, F_SETFD, 0) < 0) error = errno;
         if (!error && !directory.empty() && chdir(directory.c_str()) < 0) error = errno;
         // Check every snapshot just before exec, including legacy streams
         // and nano launches which cannot repeat the check in the receiver.
