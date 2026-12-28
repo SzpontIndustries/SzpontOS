@@ -262,11 +262,16 @@ struct TerminalWidget::ExportJob {
         return kind == Kind::Legacy ? "Export" : format.label();
     }
     enum class Action { Save, Discover, Review, Resume, Forget, Recent };
-    enum class Operation { List, Check, Remove, Clear, Toggle, Locate };
+    enum class Operation { List, Check, Remove, Clear, Toggle, Locate, Repair, Verify };
     Operation operation{};
     ExportHistory history;
     size_t index{};
     int history_error{};
+    static constexpr size_t page_size = 10;
+    size_t page{}, repaired{};
+    int profile_error{}, scan_error{};
+    std::vector<ExportHistory::Entry> verified;
+    std::vector<int> checks;
     std::vector<std::string> rows;
     Action action{Action::Save};
     Outcome outcome{Outcome::Unpublished};
@@ -351,13 +356,51 @@ struct TerminalWidget::ExportJob {
     int update_history() {
         ExportJournal journal;
         if (int rc = journal.acquire(true)) return rc;
-        // Reload against the revision displayed in the menu under the lock.
-        if (int rc = history.load(journal)) return rc;
-        if (operation == Operation::List) return 0;
+        // Pending manifests remain inspectable even when history itself cannot be read.
+        if (operation == Operation::List) {
+            profile_error = history.load(journal);
+        } else if (!profile_error) {
+            if (int rc = history.load(journal)) return rc;
+        }
+        if (operation == Operation::Repair) {
+            repaired = 0;
+            history_error = 0;
+            if (profile_error) {
+                history = {};
+                if (int rc = history.load(journal)) return rc;
+                profile_error = 0;
+                if (int rc = history.collect(journal)) return rc;
+            }
+            if (!history.enabled()) return EACCES;
+            for (size_t i = 0; i < history.waiting() && !cancelled; ++i) {
+                if (int rc = history.retry(journal, i)) history_error = rc;
+                else ++repaired;
+            }
+            // A failed save may have installed the file but failed its fsync.
+            history = {};
+            profile_error = history.load(journal);
+            page = 0;
+        }
+        if (operation == Operation::List || operation == Operation::Verify || operation == Operation::Repair) {
+            scan_error = history.collect(journal);
+            if (!history.total() && (profile_error || scan_error)) return profile_error ? profile_error : scan_error;
+            verified.clear();
+            checks.clear();
+            for (size_t i = 0; i < history.total(); ++i) {
+                if (cancelled) return ECANCELED;
+                ExportHistory::Entry e{};
+                checks.push_back(history.check(i, e));
+                if (!checks.back()) verified.push_back(e);
+            }
+            return 0;
+        }
         if (operation == Operation::Clear || operation == Operation::Toggle) {
+            if (profile_error || scan_error) return profile_error ? profile_error : scan_error;
+            for (size_t i = history.size(); i < history.total(); ++i)
+                if (int rc = history.discard(journal, i)) return rc;
             history.reset(operation == Operation::Clear ? history.enabled() : !history.enabled());
         } else {
-            if (index >= history.size()) return EAGAIN;
+            if (index >= history.total()) return EAGAIN;
             const auto &entry = history[index];
             if (operation == Operation::Check) {
                 target = {};
@@ -376,6 +419,7 @@ struct TerminalWidget::ExportJob {
                 if (!target.version || !matches(*target.version, entry.document)) return EINVAL;
                 return history.relocate(journal, index, target.path, target.parent);
             }
+            if (index >= history.size()) return history.discard(journal, index);
             history.remove(index);
         }
         return history.save(journal);
@@ -465,7 +509,14 @@ struct TerminalWidget::ExportJob {
         if (outcome != Outcome::SyncPending) return EAGAIN;
         outcome = Outcome::Published;
         synced = true; // Journal cleanup is separate from durable publication.
-        history_error = history.remember(journal, record());
+        auto pending = record();
+        pending.outcome = Outcome::HistoryPending;
+        pending.owner = time(nullptr);
+        // Never retire the sync checkpoint until the registration intent is durable.
+        history_error = journal.store(id, pending, manifest);
+        if (history_error) return history_error;
+        history_error = history.remember(journal, id, pending);
+        if (history_error) return 0;
         return journal.erase(id, manifest);
     }
 
@@ -499,14 +550,15 @@ struct TerminalWidget::ExportJob {
         ExportJournal::Record r{};
         bool scan = action == Action::Discover || (action == Action::Review && !manifest.filesystem);
         if (scan) {
-            if (int rc = journal.next(id, r, manifest)) return rc;
-            if (action == Action::Discover) return 0;
+            if (int rc = journal.next(id, r, manifest, action == Action::Discover)) return rc;
+            if (action == Action::Discover) { outcome = r.outcome; return 0; }
         } else {
             // Never act on a stale dialog after another instance resolved it.
             if (int rc = journal.load(id, r, manifest)) {
                 if (rc == ENOENT || rc == EAGAIN) manifest = {};
                 return rc;
             }
+            if (r.outcome == Outcome::HistoryPending) { manifest = {}; return EAGAIN; }
             if (action == Action::Forget) return journal.erase(id, manifest);
         }
         // Keep a previously observed publication and its exact directory
@@ -2319,7 +2371,7 @@ void TerminalWidget::confirm_export() {
         link.parent = job->target.parent;
         link.line = link.column = 1;
         replace_dialog_->present("Transcript saved", job->target.path +
-            (job->error ? "\nJournal cleanup failed" : job->history_error ? "\nRecent exports update failed" : ""),
+            (job->error ? "\nCheck export journal" : job->history_error ? "\nRetry registration via Recent exports" : ""),
             "Open in editor", [this, link] { open_link(link, false, true); });
         return;
     }
@@ -2425,7 +2477,8 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         using Action = ExportJob::Action;
         if (job->action == Action::Recent) return self->present_recent(std::move(job));
         if (job->action == Action::Discover) {
-            if (!job->error) self->show_notice("Unfinished export: right-click → Review unfinished exports…");
+            if (!job->error) self->show_notice(job->outcome == ExportJob::Outcome::HistoryPending ?
+                "History update pending: right-click → Recent exports…" : "Unfinished export: right-click → Review unfinished exports…");
             return;
         }
         if (job->action == Action::Forget) {
@@ -2443,8 +2496,8 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
                 self->exporting_ = std::move(job);
                 return self->confirm_export();
             }
-            return self->show_notice((job->error ? "Export synced; journal cleanup failed: " :
-                job->history_error ? "Export saved; recent exports update failed: " :
+            return self->show_notice((job->error ? "Export saved; check export journal: " :
+                job->history_error ? "Export saved; retry via Recent exports: " :
                 (job->append ? "Appended " : "Exported ") + job->label() + ": ") + job->target.path);
         }
         if (job->manifest.filesystem) {
@@ -2505,6 +2558,9 @@ void TerminalWidget::present_recent(std::shared_ptr<ExportJob> job) try {
                            std::string("Recent exports: ") + std::strerror(job->error));
     }
     auto &history = job->history;
+    if (job->operation == Op::Verify) return review_exports(*job);
+    if (job->operation == Op::Remove || job->operation == Op::Clear || job->operation == Op::Toggle)
+        return recent_exports();
     auto &rows = job->rows;
     rows.clear();
     if (job->operation == Op::Check || job->operation == Op::Locate) {
@@ -2523,13 +2579,30 @@ void TerminalWidget::present_recent(std::shared_ptr<ExportJob> job) try {
                 });
             return;
         }
-        if (job->operation == Op::Locate) return open_link(export_link(entry), false, true);
+        if (job->operation == Op::Locate) {
+            if (job->index >= history.size()) return recent_exports();
+            return open_link(export_link(entry), false, true);
+        }
         rows = {std::string("Open · ") + entry.path, "Show in folder", "Copy export path", "Remove entry"};
     } else {
+        std::string result;
+        if (job->operation == Op::Repair) {
+            result = "Registered " + std::to_string(job->repaired) + " · ";
+            if (job->history_error) result += std::string(std::strerror(job->history_error)) + " · ";
+        }
+        if (job->profile_error) result += "Profile unavailable · ";
+        if (job->scan_error) result += "Incomplete journal scan · ";
         job->operation = Op::List;
-        for (size_t i = 0; i < history.size(); ++i)
-            rows.push_back(history[i].label() + " · " + history[i].path);
-        rows.push_back(history.size() ? "Clear recent exports…" : "No recent exports");
+        rows.push_back(result + (history.waiting() ? "Retry pending registrations: " + std::to_string(history.waiting()) : "Refresh recent exports"));
+        rows.push_back("Review & open verified exports…  " + std::to_string(job->verified.size()) + "/" + std::to_string(history.total()));
+        for (size_t i = job->page; i < std::min(history.total(), job->page + ExportJob::page_size); ++i) {
+            std::string status = i >= history.size() ? "Pending · " : "";
+            if (job->checks[i]) status += job->checks[i] == ENOENT ? "Missing · " : "Check file · ";
+            rows.push_back(status + history[i].label() + " · " + history[i].path);
+        }
+        if (history.total() > ExportJob::page_size)
+            rows.push_back(job->page + ExportJob::page_size < history.total() ? "Next page…" : "First page…");
+        rows.push_back(history.total() ? "Clear recent and pending exports…" : "No recent exports");
         rows.push_back(history.enabled() ? "Stop remembering exports…" : "Remember exports");
     }
     recent_menu_ = std::move(job);
@@ -2552,16 +2625,25 @@ void TerminalWidget::select_recent(size_t row) {
         }
         if (row == 3) job->operation = Op::Remove;
         else return open_link(export_link(entry), row == 1, true);
-    } else if (row < history.size()) {
-        job->index = row;
+    } else if (row == 0) {
+        if (!history.waiting()) return recent_exports();
+        job->operation = Op::Repair;
+    } else if (row == 1) {
+        job->operation = Op::Verify;
+    } else if (row - 2 < std::min(ExportJob::page_size, history.total() - job->page)) {
+        job->index = job->page + row - 2;
         job->operation = Op::Check;
+    } else if (row + 3 == job->rows.size()) {
+        job->page += ExportJob::page_size;
+        if (job->page >= history.total()) job->page = 0;
+        return present_recent(job);
     } else {
-        bool clear = row == history.size();
-        if (clear && !history.size()) return;
+        bool clear = row + 2 == job->rows.size();
+        if (clear && !history.total()) return;
         job->operation = clear ? Op::Clear : Op::Toggle;
-        if (history.enabled()) {
+        if (history.enabled() || history.waiting()) {
             replace_dialog_->present(clear ? "Clear recent exports?" : "Stop remembering exports?",
-                "All recent entries will be cleared for this account.\nExported files will be kept.",
+                "Recent entries and pending registrations will be cleared.\nExported files will be kept.",
                 clear ? "Clear" : "Stop & clear", [this, job] { start_export(job); });
             return;
         }
@@ -3645,7 +3727,7 @@ struct TerminalWidget::DocumentReview {
     std::string base, message;
     file_version_t base_version{};
     size_t current{}, top{}, page{1}, next{}, path_offset{};
-    bool scanning{true}, opening{}, source{}, limited{};
+    bool scanning{true}, opening{}, source{}, limited{}, exports{};
 
     static const std::string &name(const Hyperlink &link) {
         return link.path.empty() ? link.address : link.path;
@@ -3728,6 +3810,31 @@ struct TerminalWidget::DocumentReview {
     }
 };
 
+void TerminalWidget::review_exports(const ExportJob &job) {
+    if (links_ || state_.review || state_.mouse_buttons) return show_notice("Finish document review first");
+    if (job.verified.empty()) return show_notice("No verified exports; locate originals in Recent exports");
+    auto review = std::make_shared<DocumentReview>();
+    review->exports = true;
+    review->scanning = false;
+    for (const auto &file : job.verified) {
+        auto &item = review->index[{file.path, 0, 0}];
+        if (item.hits++) continue;
+        item.link = export_link(file);
+        item.selected = true;
+        review->rows.push_back(&item);
+    }
+    if (job.verified.size() < job.history.total())
+        review->message = "Skipped unavailable exports: " + std::to_string(job.history.total() - job.verified.size());
+    if (search_open_) toggle_search();
+    cancel_paste();
+    stop_drag();
+    state_.browse.reset();
+    menu_open_ = dragging_scrollbar_ = false;
+    set_focus();
+    links_ = std::move(review);
+    update();
+}
+
 void TerminalWidget::review_documents() try {
     auto &sess = *state_.session;
     if (links_ || closing() || starting_ || export_pending() || state_.review || state_.mouse_buttons) return;
@@ -3801,7 +3908,7 @@ void TerminalWidget::open_next_document() {
         entry->opened = false;
         r.current = r.next - 1;
         update();
-        return open_link(target, false, false, [this, review = std::weak_ptr(links_), entry](const char *error) {
+        return open_link(target, false, r.exports, [this, review = std::weak_ptr(links_), entry](const char *error) {
             if (!links_ || links_ != review.lock()) return;
             entry->error = error;
             entry->opened = !error;
@@ -3896,6 +4003,7 @@ void TerminalWidget::document_key(uint32_t key) try {
     r.message.clear();
     if (key != XK_Right && key != XK_Left) r.path_offset = 0;
     if (r.navigate(key)) return update();
+    if (r.exports && (key == XK_b || key == XK_g || key == XK_e || key == XK_E || key == XK_o || key == XK_O)) return;
     if (r.preview()) {
         if (key == XK_o || key == XK_O) {
             if (r.diagnostics && r.diagnostics->eligible) return diagnostic_job(false);
@@ -4032,7 +4140,7 @@ void TerminalWidget::paint_documents(Painter &p) {
         label(0, (r.diagnostics ? "Edit " + std::to_string(ready) : "Preview · Opened " + std::to_string(opened)) +
               " · Skip " + std::to_string(skipped) + " · Save " + std::to_string(r.rows.size() - r.skipped) +
               " · " + std::to_string(r.records.size()) + " bytes" + (r.limited ? " (scan limit)" : ""));
-    } else label(0, std::string(r.scan.range.active ? "Selection " : "History ") + std::to_string(r.current + 1) +
+    } else label(0, std::string(r.exports ? "Exports " : r.scan.range.active ? "Selection " : "History ") + std::to_string(r.current + 1) +
           "/" + std::to_string(r.rows.size()) + (r.limited ? " (limit)" : "") + " · Selected " +
           std::to_string(selected) + " · Opened " + std::to_string(opened) + " · Failed " + std::to_string(failed));
     r.page = height()/h - 5;
@@ -4081,9 +4189,11 @@ void TerminalWidget::paint_documents(Painter &p) {
     button(2, 2, XK_f, "F File");
     button(2, 3, XK_a, "A All");
     button(2, 4, XK_n, "N None");
-    button(2, 5, XK_e, "E Edit/save…");
-    button(1, 0, XK_b, "B Base…");
-    button(1, 1, XK_g, "G Source");
+    if (!r.exports) {
+        button(2, 5, XK_e, "E Edit/save…");
+        button(1, 0, XK_b, "B Base…");
+        button(1, 1, XK_g, "G Source");
+    }
     button(1, 2, XK_Return, "Open");
     button(1, 3, XK_r, "R Retry");
 }

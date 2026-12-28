@@ -63,7 +63,7 @@ class ExportJournal {
 
 public:
     enum class Kind : unsigned long { Legacy, Selection, History, Matches, Command };
-    enum class Outcome : unsigned long { Unpublished, Published, SyncPending, Ambiguous };
+    enum class Outcome : unsigned long { Unpublished, Published, SyncPending, Ambiguous, HistoryPending };
     struct Record {
         // Keep the original eight-byte header and checksum coverage. Version 1
         // had a zero reserved byte and always staged UTF-8 with LF.
@@ -85,6 +85,7 @@ public:
         }
         Outcome outcome{};
         file_version_t parent{}, staged{}, previous{};
+        // HistoryPending reuses the obsolete replacement owner as the save time.
         unsigned long owner{}, group{}, mode{};
         char path[256]{};
         unsigned long checksum{};
@@ -160,7 +161,7 @@ public:
         file_version_t before = version;
         if (int rc = read_private(id, record, before)) return rc;
         if (!record.valid_header() ||
-            record.outcome > Outcome::Ambiguous || !record.staged.filesystem || !record.parent.filesystem ||
+            record.outcome > Outcome::HistoryPending || !record.staged.filesystem || !record.parent.filesystem ||
             record.path[0] != '/' || record.path[255]) return EINVAL;
         std::string path(record.path);
         if (path.back() == '/' || path.find("//") != std::string::npos ||
@@ -170,32 +171,41 @@ public:
         return 0;
     }
 
-    int next(std::string &cursor, Record &record, file_version_t &version) {
+    template<class Visit>
+    int scan(Visit visit) {
         int fd = openat(directory_.fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) return errno;
         std::unique_ptr<DIR, decltype(&closedir)> entries(fdopendir(fd), closedir);
         if (!entries) { close(fd); return ENOMEM; }
-        std::string best;
-        int error = ENOENT;
+        int error = 0;
         for (;;) {
             errno = 0;
             auto *entry = readdir(entries.get());
             if (!entry) { if (errno) return errno; break; }
             std::string id(entry->d_name);
             if (!valid_id(id)) continue;
-            // Cycle through records even if an earlier conflict is deferred.
-            if (!best.empty()) {
-                bool wraps = id <= cursor, best_wraps = best <= cursor;
-                if (wraps != best_wraps ? wraps : id >= best) continue;
-            }
             Record candidate{};
             file_version_t token{};
             if (int rc = load(id, candidate, token)) { error = rc; continue; }
+            visit(id, candidate, token);
+        }
+        return error;
+    }
+
+    int next(std::string &cursor, Record &record, file_version_t &version, bool discover) {
+        std::string best;
+        int error = scan([&](const std::string &id, const Record &candidate, const file_version_t &token) {
+            if (!discover && candidate.outcome == Outcome::HistoryPending) return;
+            // Cycle through records even if an earlier conflict is deferred.
+            if (!best.empty()) {
+                bool wraps = id <= cursor, best_wraps = best <= cursor;
+                if (wraps != best_wraps ? wraps : id >= best) return;
+            }
             best = id;
             record = candidate;
             version = token;
-        }
-        if (best.empty()) return error;
+        });
+        if (best.empty()) return error ? error : ENOENT;
         cursor = best;
         return 0;
     }

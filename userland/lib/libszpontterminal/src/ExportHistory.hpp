@@ -2,6 +2,8 @@
 
 #include "ExportJournal.hpp"
 #include "TerminalDocumentOpen.hpp"
+#include <algorithm>
+#include <vector>
 #include <time.h>
 
 namespace SzpontTerminal {
@@ -28,12 +30,23 @@ public:
 private:
     static constexpr size_t limit = 10;
     static constexpr unsigned long magic = 0x535A544849530001UL;
-    struct Data {
+    struct LegacyData {
         unsigned long header{magic}, disabled{}, count{};
         Entry entries[limit]{};
         unsigned long checksum{};
-
+    };
+    struct Data {
+        unsigned long header{magic + 1}, disabled{}, count{};
+        Entry entries[limit]{};
+        char operations[limit][13]{};
+        unsigned long checksum{};
     } data_;
+    struct Pending {
+        std::string id;
+        file_version_t manifest;
+        Entry entry;
+    };
+    std::vector<Pending> pending_;
     file_version_t revision_{};
     bool observed_absent_{};
 
@@ -46,10 +59,39 @@ private:
 public:
     size_t size() const { return data_.count; }
     bool enabled() const { return !data_.disabled; }
-    const Entry &operator[](size_t index) const { return data_.entries[index]; }
+    size_t total() const { return size() + pending_.size(); }
+    size_t waiting() const { return pending_.size(); }
+    const Entry &operator[](size_t index) const {
+        return index < size() ? data_.entries[index] : pending_[index - size()].entry;
+    }
+
+    int collect(ExportJournal &journal) {
+        pending_.clear();
+        int error = journal.scan([&](const std::string &id, const ExportJournal::Record &r, const file_version_t &token) {
+            if (r.outcome != ExportJournal::Outcome::HistoryPending || !valid_path(r.path)) return;
+            Entry e{r.kind(), time_t(r.owner), r.staged, r.parent};
+            std::strcpy(e.path, r.path);
+            pending_.push_back({id, token, e});
+        });
+        std::sort(pending_.begin(), pending_.end(), [](const Pending &a, const Pending &b) {
+            return a.entry.saved != b.entry.saved ? a.entry.saved < b.entry.saved : a.id < b.id;
+        });
+        return error;
+    }
 
     int load(ExportJournal &journal) {
-        int rc = journal.read_private("history", data_, revision_);
+        Data next{};
+        int rc = journal.read_private("history", next, revision_);
+        if (rc == EINVAL) {
+            LegacyData old{};
+            rc = journal.read_private("history", old, revision_);
+            if (!rc) {
+                if (old.header != magic) return EINVAL;
+                next.count = old.count;
+                next.disabled = old.disabled;
+                std::copy_n(old.entries, limit, next.entries);
+            }
+        }
         if (rc == ENOENT && !revision_.filesystem) {
             observed_absent_ = true;
             data_ = {};
@@ -57,12 +99,14 @@ public:
         }
         if (rc) return rc;
         if (observed_absent_) return EAGAIN;
-        if (data_.header != magic || size() > limit || data_.disabled > 1 || (!enabled() && size())) return EINVAL;
-        for (size_t i = 0; i < size(); ++i) {
-            const auto &e = data_.entries[i];
+        if (next.header != magic + 1 || next.count > limit || next.disabled > 1 || (next.disabled && next.count)) return EINVAL;
+        for (size_t i = 0; i < next.count; ++i) {
+            const auto &e = next.entries[i];
+            if (next.operations[i][12] || (next.operations[i][0] && !ExportJournal::valid_id(next.operations[i]))) return EINVAL;
             if (e.kind > Kind::Command || !e.document.filesystem || !e.parent.filesystem ||
                 e.path[255] || !valid_path(e.path)) return EINVAL;
         }
+        data_ = next;
         return 0;
     }
 
@@ -73,8 +117,12 @@ public:
     }
 
     void remove(size_t index) {
-        for (size_t i = index + 1; i < size(); ++i) data_.entries[i - 1] = data_.entries[i];
+        for (size_t i = index + 1; i < size(); ++i) {
+            data_.entries[i - 1] = data_.entries[i];
+            std::strcpy(data_.operations[i - 1], data_.operations[i]);
+        }
         data_.entries[--data_.count] = {};
+        std::memset(data_.operations[size()], 0, 13);
     }
 
     void reset(bool remember) {
@@ -82,21 +130,31 @@ public:
         data_.disabled = !remember;
     }
 
-    int remember(ExportJournal &journal, const ExportJournal::Record &record) {
-        if (record.outcome != ExportJournal::Outcome::Published) return EINVAL;
+    int remember(ExportJournal &journal, const std::string &id, const ExportJournal::Record &record) {
+        if (record.outcome != ExportJournal::Outcome::HistoryPending || !ExportJournal::valid_id(id)) return EINVAL;
         if (int rc = load(journal)) return rc;
         if (!enabled()) return 0;
         if (!valid_path(record.path)) return EINVAL;
         for (size_t i = 0; i < size(); ++i) {
             const auto &e = data_.entries[i];
-            if (ExportJournal::version_equal(e.document, record.staged)) return 0;
-            if (!std::strcmp(e.path, record.path)) { remove(i); break; }
+            if (id == data_.operations[i]) {
+                if (!ExportJournal::version_equal(e.document, record.staged)) return EAGAIN;
+                if (!std::strcmp(e.path, record.path)) return journal.sync();
+            }
+        }
+        for (size_t i = size(); i--;) {
+            const auto &e = data_.entries[i];
+            if (ExportJournal::version_equal(e.document, record.staged) || !std::strcmp(e.path, record.path)) remove(i);
         }
         if (size() == limit) remove(limit - 1);
-        for (size_t i = size(); i; --i) data_.entries[i] = data_.entries[i - 1];
+        for (size_t i = size(); i; --i) {
+            data_.entries[i] = data_.entries[i - 1];
+            std::strcpy(data_.operations[i], data_.operations[i - 1]);
+        }
+        std::strcpy(data_.operations[0], id.c_str());
         ++data_.count;
         auto &e = data_.entries[0];
-        e = {record.kind(), time(nullptr), record.staged, record.parent};
+        e = {record.kind(), time_t(record.owner), record.staged, record.parent};
         std::strcpy(e.path, record.path);
         return save(journal);
     }
@@ -111,13 +169,54 @@ public:
         struct stat st{};
         if (szpont_lversion(folder.c_str(), &directory) || szpont_lversion(path.c_str(), &current) ||
             lstat(path.c_str(), &st) || access(path.c_str(), R_OK)) return errno;
-        if (!S_ISREG(st.st_mode) || !ExportJournal::version_equal(data_.entries[index].document, current) ||
+        if (!S_ISREG(st.st_mode) || !ExportJournal::version_equal((*this)[index].document, current) ||
             !ExportJournal::version_equal(parent, directory) || epoch != szpont_tree_epoch()) return EAGAIN;
         return 0;
     }
 
+    // Other exports may have advanced the directory counter. Require the
+    // same directory object and pin its current revision for the next action.
+    int check(size_t index, Entry &verified) const {
+        verified = (*this)[index];
+        std::string path = verified.path;
+        auto folder = path.substr(0, std::max<size_t>(1, path.rfind('/')));
+        file_version_t now{};
+        if (szpont_lversion(folder.c_str(), &now)) return errno;
+        verified.parent.changes = now.changes;
+        return verify(index, path, verified.parent);
+    }
+
+    int retry(ExportJournal &journal, size_t pending) {
+        const auto &p = pending_[pending];
+        auto token = p.manifest;
+        ExportJournal::Record r{};
+        if (int rc = journal.load(p.id, r, token)) return rc;
+        Entry verified{};
+        if (int rc = check(size() + pending, verified)) return rc;
+        r.parent = verified.parent;
+        if (int rc = remember(journal, p.id, r)) return rc;
+        return journal.erase(p.id, token);
+    }
+
+    int discard(ExportJournal &journal, size_t index) {
+        const auto &p = pending_[index - size()];
+        return journal.erase(p.id, p.manifest);
+    }
+
     int relocate(ExportJournal &journal, size_t index, const std::string &path, const file_version_t &parent) {
         if (int rc = verify(index, path, parent)) return rc;
+        if (index >= size()) {
+            auto &p = pending_[index - size()];
+            ExportJournal::Record r{};
+            if (int rc = journal.load(p.id, r, p.manifest)) return rc;
+            r.parent = parent;
+            std::memset(r.path, 0, sizeof(r.path));
+            std::strcpy(r.path, path.c_str());
+            if (int rc = journal.store(p.id, r, p.manifest)) return rc;
+            p.entry.parent = parent;
+            std::strcpy(p.entry.path, r.path);
+            return 0;
+        }
         auto &e = data_.entries[index];
         std::memset(e.path, 0, sizeof(e.path));
         std::strcpy(e.path, path.c_str());

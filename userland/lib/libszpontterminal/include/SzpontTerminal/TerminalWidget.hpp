@@ -131,6 +131,7 @@ private:
     std::shared_ptr<ExportJob> recent_menu_;
     void recent_exports();
     void present_recent(std::shared_ptr<ExportJob> job);
+    void review_exports(const ExportJob &job);
     void select_recent(size_t row);
     void locate_export(std::shared_ptr<ExportJob> job);
     void show_menu(SzpontUI::Point anchor, int preferred_width);
