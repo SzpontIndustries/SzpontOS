@@ -34,7 +34,7 @@ struct Export {
         Local local;
         {
             Store store;
-            if (!store.open_history()) return unavailable;
+            if (!store.open_history(point.named())) return unavailable;
             if (!store.read_point(point, file, local)) return SettingsHistory::invalid;
         }
         // Import substitutes the recipient's wallpaper and shell. Unpack the

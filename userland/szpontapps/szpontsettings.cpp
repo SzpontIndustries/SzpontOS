@@ -5907,6 +5907,9 @@ private:
     TerminalChoice history_emulator_;
     std::shared_ptr<Switch> include_emulator_{std::make_shared<Switch>("", false)};
     std::shared_ptr<ListBox> history_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Switch> named_history_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<TextBox> configuration_name_{std::make_shared<TextBox>()};
+    std::shared_ptr<Button> rename_configuration_, save_configuration_;
     std::vector<SettingsHistory::Entry> history_entries_;
     using PointExport = SettingsHistory::Export;
     std::optional<PointExport> point_export_;
@@ -6651,7 +6654,8 @@ private:
         point_export_.reset();
         show_point_parts(-1);
         SettingsHistory::Store store;
-        bool ok = store.open_history();
+        bool named = named_history_->is_checked();
+        bool ok = store.open_history(named);
         FileSnapshot log;
         bool readable = ok && store.read_import(log);
         if (readable && !shortcut_timer_) {
@@ -6669,9 +6673,11 @@ private:
         std::vector<ListEntry> rows;
         for (const auto &entry : history_entries_)
             rows.push_back({entry.sequence ? entry.label() : tr(SettingsHistory::invalid), {}, {}});
-        if (rows.empty()) rows.push_back({tr(ok ? "No restore points yet." : SettingsHistory::unavailable), {}, {}});
+        if (rows.empty()) rows.push_back({tr(!ok ? SettingsHistory::unavailable : named ?
+            "No named configurations yet." : "No restore points yet."), {}, {}});
         history_list_->set_entries(std::move(rows));
         history_list_->set_selected(history_entries_.empty() ? -1 : 0, false);
+        rename_configuration_->set_enabled(named && !history_entries_.empty() && !backup_busy_);
     }
 
     void history_action(bool remove) {
@@ -6683,7 +6689,7 @@ private:
                 bool deleted;
                 {
                     SettingsHistory::Store store;
-                    deleted = store.open_history() && store.erase(entry);
+                    deleted = store.open_history(entry.named()) && store.erase(entry);
                 }
                 if (deleted && history_local_ && session_same_version(&entry.version, &preset_file_.base)) reload_presets({});
                 refresh_history();
@@ -6695,7 +6701,7 @@ private:
         SettingsHistory::Local local;
         {
             SettingsHistory::Store store;
-            if (!store.open_history() || !store.read_point(entry, file, local))
+            if (!store.open_history(entry.named()) || !store.read_point(entry, file, local))
                 return set_status(tr(SettingsHistory::invalid), true);
         }
         preview_backup(std::move(file), std::move(local));
@@ -6945,7 +6951,8 @@ private:
         Named::Snapshot named_export_;
         DocPins::Snapshot document_export_;
 
-        const char *run(SettingsBackup::Snapshot &out, const std::set<std::string> &themes) const {
+        const char *run(SettingsBackup::Snapshot &out, const std::set<std::string> &themes,
+                        const std::string &configuration = {}) const {
             const auto &s = out.selected;
             SettingsPresets::Draft core;
             ProfileRead status;
@@ -6970,6 +6977,17 @@ private:
             const auto &selector_path_ = lock.path(SETTINGS_XDG);
             core.session = session_settings(1);
             if (session_read_profile(getenv("HOME"), &core.session) && errno != ENOENT) return capture_changed;
+            SettingsHistory::Local local;
+            if (!configuration.empty()) {
+                local.shell = core.term.shell;
+                FileSnapshot file;
+                TerminalChoice emulator;
+                if (!file.capture(lock.path(SETTINGS_DESKTOP), TerminalChoice::limit) ||
+                    (file.base.filesystem && (file.original.st_uid != geteuid() || (file.original.st_mode & 0022))) ||
+                    !emulator.parse(file.data)) return capture_changed;
+                if (!emulator.records.empty()) local.emulator = emulator.records.back();
+                if (!local.valid()) return capture_changed;
+            }
             if (!s.wallpaper) core.look.wallpaper = "/-";
             SzpontDesktop::DisplayProfile profile;
             WallpaperSource source;
@@ -6993,7 +7011,8 @@ private:
                         break;
                     }
                 }
-                if (!screen || screen->encode().empty() || !profile.unchanged()) {
+                if (!configuration.empty() && screen && screen->encode().empty()) screen.reset();
+                if (configuration.empty() && (!screen || screen->encode().empty() || !profile.unchanged())) {
                     return "No confirmed display mode. Save a mode or exclude it from export.";
                 }
             }
@@ -7095,7 +7114,7 @@ private:
                 }
                 return true;
             };
-            if ((s.screen && !profile.unchanged()) || (s.editor && !saved_editor.matches()) ||
+            if ((screen && !profile.unchanged()) || (s.editor && !saved_editor.matches()) ||
                 (s.viewer && !ViewerTransfer::matches(saved_viewer)) || (s.snippets && !export_clips_.matches()) ||
                 (s.queries && !export_queries_.matches()) || (s.files && !file_export_.reviewed.matches()) ||
                 (s.sets && !set_export_.matches()) || (s.documents && !document_export_.matches()) ||
@@ -7104,6 +7123,10 @@ private:
             if (s.sets) out.versions[set_export_.owner.path()] = set_export_.profile.version;
             if (s.documents) out.versions[document_export_.path] = document_export_.version;
             if (!out.stable()) return capture_changed;
+            if (!configuration.empty()) {
+                SettingsHistory::Store store;
+                return store.save_named(configuration, local, out.bytes);
+            }
             // The staged sibling becomes the destination by rename. The
             // account journal is on a potentially different filesystem.
             out.requirements = {out.bytes.size(), 0};
@@ -7119,6 +7142,8 @@ private:
         SettingsBackup::Selection selection;
         Prepared image;
         std::optional<PointExport> point;
+        std::string configuration;
+        std::optional<SettingsHistory::Entry> rename;
         std::optional<FilePicker::SaveTarget> target;
         file_version_t expected{};
         bool resolve{}, discard{};
@@ -7131,6 +7156,8 @@ private:
             std::string path;
             size_t relocatable_bytes{};
             bool resolved{}, handed_off{};
+            std::string configuration;
+            std::optional<SettingsHistory::Entry> renamed;
         };
 
         BackupState publish(Result &r) {
@@ -7158,11 +7185,16 @@ private:
 
         Result run() {
             Result r;
-            if (capture) {
+            r.configuration = configuration;
+            if (rename) {
+                SettingsHistory::Store store;
+                r.error = store.save_named(configuration, {}, {}, &*rename);
+                if (!r.error) r.renamed = *rename;
+            } else if (capture) {
                 auto prepared = std::make_shared<SettingsBackup::Snapshot>();
                 prepared->selected = std::move(selection);
-                r.error = capture->run(*prepared, themes);
-                if (!r.error) r.image = std::move(prepared);
+                r.error = capture->run(*prepared, themes, configuration);
+                if (!r.error && configuration.empty()) r.image = std::move(prepared);
             } else if (resolve) {
                 r.resolved = true;
                 r.outcome = publish(r);
@@ -7183,14 +7215,35 @@ private:
     static constexpr auto retry_backup = "Backup ready. Choose a destination or discard the prepared copy.";
     static constexpr auto relocate_backup = "Backup not published. Finish, choose another destination or discard.";
 
+    void save_configuration(bool rename) {
+        if (backup_busy_ || saving_) return;
+        BackupJob job;
+        job.configuration = configuration_name_->text();
+        if (!SettingsPresets::valid_name(job.configuration)) return set_status(tr(SettingsHistory::bad_name), true);
+        if (rename) {
+            int i = history_list_->selected();
+            if (i < 0 || size_t(i) >= history_entries_.size() || !history_entries_[i].named()) return;
+            job.rename = history_entries_[i];
+        } else {
+            job.capture = std::make_shared<Capture>();
+            job.capture->modes = X11Backend::instance().display_modes();
+            auto &s = job.selection;
+            s.mime = s.screen = s.dirs = s.wallpaper = s.startup = true;
+            s.editor = s.viewer = s.workspaces = s.bookmarks = s.rules = s.keys = s.scope = true;
+        }
+        submit_backup(std::move(job));
+    }
+
     void submit_backup(BackupJob job) {
         if (backup_busy_ || saving_) return;
         if (backup_worker_.fd() < 0) return set_status(tr("Cannot start settings worker. Retry Apply."), true);
         backup_busy_ = true;
-        for (auto &button : {export_backup_, save_point_, finish_backup_, discard_backup_}) button->set_enabled(false);
+        for (auto &button : {export_backup_, save_point_, finish_backup_, discard_backup_, save_configuration_, rename_configuration_})
+            button->set_enabled(false);
         job.id = 1;
         for (const auto &theme : themes_list_) job.themes.insert(theme.id);
-        if (job.capture) set_status(tr(preparing));
+        if (!job.configuration.empty()) set_status(tr("Saving account configuration…"));
+        else if (job.capture) set_status(tr(preparing));
         backup_worker_.submit(std::move(job));
     }
 
@@ -7224,6 +7277,19 @@ private:
         save_point_->set_enabled(point_export_ && empty && !prepared_);
         finish_backup_->set_enabled(result.state == BackupState::Pending || result.state == BackupState::Unsynced);
         discard_backup_->set_enabled(backup_log_.filesystem || prepared_);
+        save_configuration_->set_enabled(true);
+        rename_configuration_->set_enabled(named_history_->is_checked() && !history_entries_.empty());
+        if (!result.configuration.empty()) {
+            if (!result.error) {
+                if (result.renamed && history_local_ && session_same_version(&result.renamed->version, &preset_file_.base))
+                    reload_presets({});
+                named_history_->set_checked(true, false);
+                if (configuration_name_->text() == result.configuration) configuration_name_->set_text({});
+            }
+            refresh_history();
+            return set_status(tr(result.error ? result.error : result.renamed ? "Configuration renamed." :
+                                 "Saved account configuration.") + " " + result.configuration, result.error != nullptr);
+        }
         if (result.error) return set_status(tr(result.error), true);
         if (result.resolved) {
             set_status(tr(backup_message(result.outcome)), result.outcome != BackupState::Complete && result.outcome != BackupState::Discarded);
@@ -9023,7 +9089,15 @@ private:
     void build_presets_tab() {
         presets_tab_ = int(pages_.size());
         auto page = std::make_shared<TabPage>("SessionPresets");
-        auto history = std::make_shared<SectionCard>("Restore points", "Last five account configurations before Apply. Preview and choose sections below.");
+        auto history = std::make_shared<SectionCard>("Restore points", "Five automatic points and eight named configurations. Preview to choose sections.");
+        history->add_row("Configuration name", "1–64 bytes", configuration_name_);
+        save_configuration_ = button("Save configuration");
+        rename_configuration_ = button("Rename");
+        save_configuration_->on_click.connect([this] { save_configuration(false); });
+        rename_configuration_->on_click.connect([this] { save_configuration(true); });
+        history->add_full_widget(dir_actions({save_configuration_, rename_configuration_}), 38);
+        history->add_row("Show named configurations", "Only saved settings are captured. Drafts are excluded.", named_history_);
+        named_history_->on_toggled.connect([this](bool) { refresh_history(); });
         history->add_full_widget(history_list_, 144);
         auto preview = button("Preview point"), remove = button("Delete"), reload = button("Refresh");
         preview->on_click.connect([this] { history_action(false); });

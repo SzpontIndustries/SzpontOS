@@ -71,7 +71,7 @@ class Journal {
         if (point) {
             slot = get();
             source = {get(), get(), get(), get()};
-            if (!source.filesystem || slot >= SettingsHistory::capacity) return false;
+            if (!source.filesystem || slot >= SettingsHistory::slot_count) return false;
         }
         path = data.substr(header, end - header);
         bytes = data.substr(end + 1, data.size() - end - 9);
@@ -180,7 +180,7 @@ public:
         auto state = inspect();
         if (state == State::Pending && source.filesystem) {
             SettingsHistory::Store history;
-            if (!history.open_history()) return State::Unavailable;
+            if (!history.open_history(slot >= SettingsHistory::capacity)) return State::Unavailable;
             if (!history.current(slot, source)) return State::PointChanged;
         }
         return state;
@@ -221,7 +221,7 @@ public:
     State begin(const std::string &name, const std::string &data, file_version_t base, file_version_t folder,
                 const SettingsHistory::Entry *point = nullptr) {
         if (point) {
-            if (!point->version.filesystem || point->slot >= SettingsHistory::capacity) return State::PointChanged;
+            if (!point->version.filesystem || point->slot >= SettingsHistory::slot_count) return State::PointChanged;
             source = point->version;
             slot = point->slot;
         }
@@ -262,7 +262,7 @@ public:
             // Pin the history directory through publication, including retries.
             // Already published files only need sync, even after point rotation.
             SettingsHistory::Store history;
-            if (source.filesystem && !history.open_history()) return State::Unavailable;
+            if (source.filesystem && !history.open_history(slot >= SettingsHistory::capacity)) return State::Unavailable;
             if (!move_stage(true, &history) && source.filesystem && !history.current(slot, source))
                 return State::PointChanged;
             state = inspect();

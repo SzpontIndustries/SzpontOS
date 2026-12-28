@@ -6,6 +6,10 @@
 namespace SettingsHistory {
 using SzpontSession::FileSnapshot;
 constexpr size_t capacity = 5;
+constexpr size_t named_capacity = 8;
+constexpr size_t slot_count = capacity + named_capacity;
+constexpr auto bad_name = "Enter a configuration name (1–64 bytes, no slash or leading dot).";
+constexpr auto write_failed = "Cannot confirm configuration save. Check free space and refresh.";
 constexpr size_t limit = SettingsTransfer::limit + 4096;
 constexpr auto unavailable = "Cannot verify restore history. Refresh and retry.";
 constexpr auto invalid = "Restore point damaged or changed. Refresh and retry.";
@@ -35,13 +39,16 @@ struct Entry {
     uint64_t sequence{};
     time_t when{};
     size_t slot{};
+    std::string name{};
+
+    bool named() const { return slot >= capacity; }
 
     std::string label() const {
         if (!sequence) return {};
         struct tm date{};
         char text[48]{};
         if (localtime_r(&when, &date)) strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &date);
-        return "#" + std::to_string(sequence) + "   " + text;
+        return (named() ? name : "#" + std::to_string(sequence)) + "   " + text;
     }
 };
 
@@ -52,6 +59,7 @@ class Store {
     Entry pending_, target_;
     FileSnapshot shortcut_log_;
     static constexpr size_t prefix = 32;
+    static constexpr size_t named_prefix = prefix + 65;
 
     static bool owned(const struct stat &st) {
         return S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0077) && st.st_nlink == 1;
@@ -64,8 +72,15 @@ class Store {
     }
 
     static bool header(const char *p, Entry &entry) {
-        if (memcmp(p, "SZPOINT1", 8) || number(p + 8) != geteuid() || !number(p + 16) ||
+        if (memcmp(p, entry.named() ? "SZNAMED1" : "SZPOINT1", 8) || number(p + 8) != geteuid() || !number(p + 16) ||
             number(p + 16) >= INT64_MAX || number(p + 24) > 253402300799ULL) return false;
+        if (entry.named()) {
+            size_t length = static_cast<unsigned char>(p[prefix]);
+            if (length > 64) return false;
+            std::string name(p + prefix + 1, length);
+            if (!SettingsPresets::valid_name(name)) return false;
+            entry.name = std::move(name);
+        }
         entry.sequence = number(p + 16);
         entry.when = number(p + 24);
         return true;
@@ -95,7 +110,8 @@ public:
 
     // Fixed names bound both the number of committed points and abandoned
     // stages. Only read headers while listing; images can be up to 32 MiB.
-    bool open_history() {
+    bool open_history(bool named = false) {
+        if (fd_ >= 0) return false;
         auto home = getenv("HOME");
         struct stat st{};
         if (!home || *home != '/' || getuid() != geteuid() || getgid() != getegid() || lstat(home, &st) ||
@@ -104,26 +120,27 @@ public:
         if (!settings_config_root(home, root_.c_str(), SETTINGS_CREATE)) return false;
         fd_ = open(root_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (fd_ < 0 || flock(fd_, LOCK_EX | LOCK_NB) || fversion(fd_, &directory_) || !attached()) return false;
-        for (size_t i = 0; i < capacity; ++i) {
-            Entry item{root_ + "/point-" + std::to_string(i)};
-            item.slot = i;
+        const auto size = named ? named_prefix : prefix;
+        for (size_t i = 0; i < (named ? named_capacity : capacity); ++i) {
+            Entry item{root_ + (named ? "/named-" : "/point-") + std::to_string(i)};
+            item.slot = named ? capacity + i : i;
             int file = open(item.path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
             if (file < 0) {
                 if (errno != ENOENT) return false;
                 target_ = item;
                 continue;
             }
-            char bytes[prefix];
+            char bytes[named_prefix];
             bool ok = !fstat(file, &st) && owned(st) && !fversion(file, &item.version);
-            if (ok && st.st_size >= off_t(prefix) && st.st_size <= off_t(limit)) {
-                ok = read(file, bytes, prefix) == ssize_t(prefix);
+            if (ok && st.st_size >= off_t(size) && st.st_size <= off_t(limit)) {
+                ok = read(file, bytes, size) == ssize_t(size);
                 if (ok) header(bytes, item);
             }
             if (close(file) || !ok || !settings_matches(item.path.c_str(), &item.version)) return false;
             entries.push_back(item);
         }
         std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) { return a.sequence > b.sequence; });
-        if (entries.size() == capacity) target_ = entries.back();
+        if (!named && entries.size() == capacity) target_ = entries.back();
         return attached();
     }
 
@@ -172,10 +189,12 @@ public:
             !session_same_version(&file.base, &entry.version)) return false;
         auto &data = file.data;
         Entry parsed;
-        if (data.size() < prefix + 8 || !header(data.data(), parsed) || parsed.sequence != entry.sequence ||
+        parsed.slot = entry.slot;
+        size_t pos = entry.named() ? named_prefix : prefix;
+        if (data.size() < pos + 8 || !header(data.data(), parsed) || parsed.sequence != entry.sequence ||
+            parsed.name != entry.name || parsed.when != entry.when ||
             number(data.data() + data.size() - 8) != settings_hash(data.data(), data.size() - 8)) return false;
         data.resize(data.size() - 8);
-        size_t pos = prefix;
         for (auto value : {&local.wallpaper, &local.shell, &local.emulator}) {
             auto end = data.find('\n', pos);
             if (end == data.npos || end - pos > 1024) return false;
@@ -208,16 +227,51 @@ public:
             if (entries.size() < 2) return false;
             target_ = entries[entries.size() - 2];
         }
-        std::string bytes = "SZPOINT1";
+        return stage_bytes(local, transfer, {}, time(nullptr));
+    }
+
+    // A name is checksummed metadata, never a path. Creation only targets a
+    // vacant slot; rename republishes the exact reviewed image in its slot.
+    const char *save_named(const std::string &name, const Local &local, const std::string &transfer,
+                           const Entry *rename = nullptr) {
+        if (!SettingsPresets::valid_name(name)) return bad_name;
+        if (!open_history(true)) return unavailable;
+        for (const auto &entry : entries)
+            if (entry.name == name) return "A configuration with this name already exists.";
+        FileSnapshot original;
+        Local saved;
+        if (rename) {
+            if (!rename->named() || !read_point(*rename, original, saved)) return invalid;
+            target_ = *rename;
+        } else if (target_.path.empty()) return "All eight configurations are in use. Delete one first.";
+        bool staged = rename ? stage_bytes(saved, original.data, name, rename->when)
+                             : stage_bytes(local, transfer, name, time(nullptr));
+        if (!staged || !ready()) {
+            finish(false);
+            return write_failed;
+        }
+        return finish(true) ? nullptr : write_failed;
+    }
+
+private:
+    bool stage_bytes(const Local &local, const std::string &transfer, const std::string &name, time_t when) {
+        if (!local.valid() || transfer.empty()) return false;
+        std::string bytes = name.empty() ? "SZPOINT1" : "SZNAMED1";
         auto put = [&](uint64_t n) { bytes.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         put(geteuid());
         put(entries.empty() ? 1 : entries.front().sequence + 1);
-        put(time(nullptr));
+        put(when);
+        pending_.slot = target_.slot;
+        if (!name.empty()) {
+            bytes += static_cast<char>(name.size());
+            bytes += name;
+            bytes.resize(named_prefix, '\0');
+        }
         if (!header(bytes.data(), pending_)) return false;
         bytes += local.wallpaper + '\n' + local.shell + '\n' + local.emulator + '\n';
         bytes += transfer;
         put(settings_hash(bytes.data(), bytes.size()));
-        pending_.path = root_ + "/.pending";
+        pending_.path = root_ + (name.empty() ? "/.pending" : "/.named-pending");
         file_version_t previous{};
         FileSnapshot check;
         return bytes.size() <= limit && !session_probe_name(pending_.path.c_str(), &previous) && attached() &&
@@ -227,6 +281,7 @@ public:
             session_same_version(&check.base, &pending_.version) && attached();
     }
 
+public:
     bool ready() const {
         return !pending_.version.filesystem || (attached() && settings_matches(pending_.path.c_str(), &pending_.version) &&
                                                settings_matches(target_.path.c_str(), &target_.version));

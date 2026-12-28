@@ -14,7 +14,7 @@ inline bool read_source(const std::string &path, bool history, FileSnapshot &fil
     if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX) return false;
     if (!history) return file.capture(path, SettingsTransfer::limit) && file.base.filesystem;
     SettingsHistory::Store store;
-    if (!store.open_history()) return false;
+    if (!store.open_history(path.compare(path.rfind('/') + 1, 6, "named-") == 0)) return false;
     for (const auto &entry : store.entries)
         if (entry.path == path && entry.sequence) return store.read_point(entry, file, local);
     return false;
