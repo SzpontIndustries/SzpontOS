@@ -4729,7 +4729,12 @@ bool SaveBatch::acquire(bool loading, std::string &error) {
     // Keep a nonblocking account lease through review and the last save.
     // A second window must neither claim the drafts nor replace the plan.
     std::string path;
-    if (!private_path(path)) return recovery_error(error, "batch folder");
+    if (portable) {
+        if (!attached(rescue_folder, rescue_parent)) return recovery_error(error, "rescue folder", EAGAIN);
+        path = (rescue_folder == "/" ? "" : rescue_folder) + "/.szpontedit-rescue";
+        if (!loading && !mkdir(path.c_str(), 0700) && !SzpontUI::sync_parent_directory(path))
+            return recovery_error(error, "rescue folder sync");
+    } else if (!private_path(path)) return recovery_error(error, "batch folder");
     directory = std::make_shared<Directory>(path);
     auto &dir = *directory;
     if (!dir.valid() || !dir.private_folder()) return recovery_error(error, "batch folder", EACCES);
@@ -4754,7 +4759,8 @@ bool SaveBatch::acquire(bool loading, std::string &error) {
         return recovery_error(error, "batch manifest", EIO);
     if (!loading) {
         if (bytes.size() == 8) return true;
-        error = "An interrupted save is awaiting review. Reopen SzpontEdit first.";
+        error = portable ? "Interrupted rescue here. Open it with Ctrl+Alt+R or choose another folder." :
+                           "An interrupted save is awaiting review. Reopen SzpontEdit first.";
         return false;
     }
     std::string_view rest(bytes.data() + 8, bytes.size() - 8);
@@ -4766,13 +4772,14 @@ bool SaveBatch::acquire(bool loading, std::string &error) {
         std::memcpy(&r, rest.data(), sizeof(r));
         rest.remove_prefix(sizeof(r));
         std::string_view name(r.session, sizeof(r.session));
-        if (r.length > rest.size() || r.length > 4096 || !r.inode || name.substr(0, 8) != "session-" ||
+        if (r.length > rest.size() || r.length > 4096 ||
             r.encoding > unsigned(Encoding::Utf16RawBE) || r.ending > 255 ||
             std::string_view("LWC").find(char(r.ending)) == name.npos || r.saved > 1 || r.skipped > 1 || r.copy > 1 ||
+            (!portable && (!r.inode || name.substr(0, 8) != "session-" ||
             name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 8) != name.npos ||
             std::any_of(parsed.begin(), parsed.end(), [&](const Entry &old) {
                 return !std::memcmp(old.record.session, r.session, sizeof(r.session));
-            }))
+            }))))
             return recovery_error(error, "batch entry", EINVAL);
         e.path = rest.substr(0, r.length);
         if (!e.path.empty() && !valid_name(e.path)) return recovery_error(error, "batch path", EINVAL);
@@ -4840,21 +4847,11 @@ bool SaveBatch::write(std::string &error, bool clear) {
 }
 
 void SaveBatch::prepare(std::string &error) {
-    if (!acquire(false, error)) return;
+    // Freeze before touching HOME: even the first checkpoint may fail on
+    // the same exhausted volume as the originals.
     for (auto &e : entries) {
         const auto &buffer = e.draft->buffer;
         auto &r = e.record;
-        if (!e.store->checkpoint(*e.base, buffer, error)) {
-            error = (e.base->path.empty() ? "Untitled" : e.base->path) + ": " + error;
-            return;
-        }
-        auto name = e.store->session_name();
-        if (name.size() != sizeof(r.session)) {
-            recovery_error(error, "batch session", EINVAL);
-            return;
-        }
-        std::memcpy(r.session, name.data(), sizeof(r.session));
-        r.inode = e.store->session_inode();
         r.target = SessionBase::capture(*e.base);
         e.path = e.base->path;
         r.text = fingerprint(buffer.text);
@@ -4863,9 +4860,31 @@ void SaveBatch::prepare(std::string &error) {
         r.ending = buffer.preferred;
         e.image = BatchJournal::freeze(*e.base, buffer);
         e.choice = Choice::Resume;
+    }
+    auto emergency = [&]() {
+        rescue_only = needs_review = true;
+        for (auto &e : entries) e.problem = error + " · Rescue to another folder";
+        error.clear();
+    };
+    if (!acquire(false, error)) return emergency();
+    for (auto &e : entries) {
+        const auto &buffer = e.draft->buffer;
+        auto &r = e.record;
+        if (!e.store->checkpoint(*e.base, buffer, error)) {
+            error = (e.base->path.empty() ? "Untitled" : e.base->path) + ": " + error;
+            return emergency();
+        }
+        auto name = e.store->session_name();
+        if (name.size() != sizeof(r.session)) {
+            recovery_error(error, "batch session", EINVAL);
+            return;
+        }
+        std::memcpy(r.session, name.data(), sizeof(r.session));
+        r.inode = e.store->session_inode();
         e.store.reset();
     }
     select(error);
+    if (!error.empty() && !pending.journal.filesystem && !committed) emergency();
 }
 
 void SaveBatch::preflight() {
@@ -4988,9 +5007,181 @@ void SaveBatch::preflight() {
         }
     }
     needs_review = std::any_of(entries.begin(), entries.end(), [](const Entry &e) { return !e.problem.empty(); });
-    if (!needs_review) for (auto &e : entries) {
-        e.draft.reset();
-        e.base.reset();
+}
+
+bool SaveBatch::confirm_copy(Entry &e, const Buffer &buffer, std::string &error) {
+    if (!e.record.copy || !e.staged.filesystem || e.destination.empty()) return false;
+    Directory parent(folder(e.destination));
+    std::string contents, reason;
+    if (!parent.valid() || !same_generation(parent.id, e.parent) || !e.record.target.boot ||
+        (e.record.target.boot != boot_token() && !(e.parent.filesystem & (1UL << 63))) ||
+        fsync(parent.fd) || !buffer.serialize(contents, reason)) return false;
+    Destination copy(e.destination);
+    if (copy.state != FileResult::Ok || !same_generation(copy.parent, e.parent) ||
+        !same_version(copy.version, e.staged) || copy.before != contents) return false;
+    e.record.saved = 1;
+    e.state = State::Saved;
+    e.image.clear();
+    e.uncertain = false;
+    write(error);
+    return true;
+}
+
+// Reserve the suffix before clipping the stem, never inside a UTF-8 sequence.
+static std::string rescue_name(std::string_view leaf, size_t limit, unsigned number) {
+    std::string suffix = number == 1 ? "" : " (" + std::to_string(number) + ")";
+    size_t dot = leaf.rfind('.');
+    if (dot && dot != leaf.npos && leaf.size() - dot + suffix.size() + 4 <= limit) {
+        suffix += leaf.substr(dot);
+        leaf = leaf.substr(0, dot);
+    }
+    size_t n = std::min(leaf.size(), limit - suffix.size());
+    while (n && n < leaf.size() && SzpontUI::Utf8::continuation(leaf[n])) --n;
+    return std::string(leaf.substr(0, n)) + suffix;
+}
+
+void SaveBatch::rescue(FileJob &job) {
+    const bool publish = job.op == Operation::PublishRescue;
+    ready_to_copy = false;
+    capacity.clear();
+    Directory dir(rescue_folder);
+    struct statfs fs{};
+    const auto prefix = rescue_folder == "/" ? rescue_folder : rescue_folder + "/";
+    if (!dir.valid() || !same_generation(dir.id, rescue_parent) || access(dir.path.c_str(), W_OK | X_OK) ||
+        fstatfs(dir.fd, &fs) || (fs.f_flags & ST_RDONLY) || (!fs.f_frsize && !fs.f_bsize)) {
+        job.error = "Folder changed, inaccessible or read-only. Choose another folder.";
+        return;
+    }
+    size_t overhead = rescue_only ? sizeof("/.szpontedit-rescue/.save-batch-XXXXXX") : sizeof("/.szpontedit-XXXXXX");
+    if (dir.path.size() + overhead > PATH_MAX || (fs.f_namelen && fs.f_namelen < 18)) {
+        job.error = "Folder path too long for staging. Choose a shorter path.";
+        return;
+    }
+    const size_t limit = std::min<size_t>({PATH_MAX - 1 - prefix.size(), fs.f_namelen ? fs.f_namelen : NAME_MAX, NAME_MAX});
+    const auto unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
+    uint64_t blocks = 0, nodes = 0;
+    bool valid = true;
+    std::vector<std::string> names;
+    auto reserved = [&](const std::string &path) {
+        return std::any_of(entries.begin(), entries.end(), [&](const Entry &other) {
+            const auto *doc = other.base ? other.base.get() : other.draft ? &other.draft->document : nullptr;
+            return other.path == path || (doc && doc->unresolved && doc->unresolved->target.path == path);
+        });
+    };
+    for (size_t i = 0; i < entries.size(); ++i) {
+        auto &e = entries[i];
+        e.copy_problem.clear();
+        if (e.record.saved || e.record.skipped || !e.included) continue;
+        Recovery pin;
+        std::string bytes;
+        if (e.image.empty() && e.draft && !e.base) e.image = BatchJournal::freeze(e.draft->document, e.draft->buffer);
+        if (!BatchJournal::thaw(e, pin) || fingerprint(pin.buffer.text) != e.record.text ||
+            unsigned(pin.buffer.encoding) != e.record.encoding || unsigned(pin.buffer.preferred) != e.record.ending ||
+            fingerprint(pin.buffer.metadata()) != e.record.metadata || !pin.buffer.serialize(bytes, e.copy_problem)) {
+            if (e.copy_problem.empty()) e.copy_problem = "Pinned revision unavailable";
+            valid = false;
+            continue;
+        }
+        if (e.uncertain && e.record.copy) {
+            if (confirm_copy(e, pin.buffer, job.error)) {
+                if (!job.error.empty()) return;
+                continue;
+            }
+            Directory old(folder(e.destination));
+            if (!old.valid() || !same_generation(old.id, e.parent) || Destination(e.destination).state != FileResult::Missing) {
+                e.copy_problem = "Previous copy unconfirmed. Check its destination first.";
+                valid = false;
+                continue;
+            }
+        }
+        if (job.automatic && !publish) {
+            std::string leaf = e.path.empty() ? "Untitled-" + std::to_string(i + 1) + ".txt" : e.path.substr(e.path.rfind('/') + 1);
+            if (e.record.copy && !e.destination.empty() && same_generation(e.parent, dir.id))
+                leaf = e.destination.substr(e.destination.rfind('/') + 1);
+            for (unsigned n = 1; n <= 10000; ++n) {
+                e.copy_name = rescue_name(leaf, limit, n);
+                if (reserved(prefix + e.copy_name) || std::find(names.begin(), names.end(), e.copy_name) != names.end()) continue;
+                file_version_t existing{};
+                if (szpont_lversion((prefix + e.copy_name).c_str(), &existing)) break;
+            }
+        }
+        const auto &name = e.copy_name;
+        const auto path = prefix + name;
+        if (name.empty() || name == "." || name == ".." || name.size() > limit || name.find('/') != name.npos || !valid_name(path))
+            e.copy_problem = "Invalid or too long filename";
+        else if ((rescue_only && name == ".szpontedit-rescue") || reserved(path) || std::find(names.begin(), names.end(), name) != names.end())
+            e.copy_problem = "Duplicate or original name";
+        else if (auto reason = SzpontUI::FilePicker::SaveTarget{path, dir.id, std::nullopt}.conflict()) e.copy_problem = reason;
+        names.push_back(name);
+        valid &= e.copy_problem.empty();
+        blocks += bytes.size() / unit + (bytes.size() % unit != 0);
+        ++nodes;
+    }
+    // A portable queue needs its private directory, lease, current and
+    // next manifest and the publication intent on this same volume.
+    if (rescue_only && nodes) {
+        size_t manifest = 16;
+        for (const auto &e : entries) {
+            manifest += sizeof(Record) + sizeof(BatchJournal::Extension) + e.path.size();
+            if (e.included && !e.record.saved) manifest += prefix.size() + e.copy_name.size() + e.image.size();
+            else manifest += e.destination.size();
+        }
+        blocks += (committed ? 1 : 2) * ((manifest + unit - 1) / unit) + (portable ? 1 : 2);
+        nodes += (committed ? 2 : 3) + (portable ? 0 : 2);
+    }
+    const bool unlimited = !fs.f_blocks && !fs.f_files && fs.f_type == 0x858458f6;
+    capacity = std::to_string(blocks) + "/" + (unlimited ? "∞" : std::to_string(fs.f_bavail)) + " blocks · " +
+               std::to_string(nodes) + "/" + (unlimited ? "∞" : std::to_string(fs.f_ffree)) + " inodes (needed/free)";
+    if (!unlimited && (blocks > fs.f_bavail || nodes > fs.f_ffree)) job.error = "Insufficient space. Exclude items or change folder.";
+    if (!valid || !nodes || !job.error.empty()) return;
+    if (!publish) { ready_to_copy = true; return; }
+
+    if (rescue_only && !portable) {
+        if (lock >= 0) close(std::exchange(lock, -1));
+        pending = {};
+        expected = {};
+        portable = true;
+        if (!acquire(false, job.error)) {
+            portable = false;
+            return;
+        }
+    }
+
+    // Commit all approved names before staging the first sibling. Never bind
+    // to the current editor buffer: it may already contain a later revision.
+    for (auto &e : entries) {
+        if (!committed && !e.included) {
+            e.record.skipped = 1;
+            e.image.clear();
+        }
+        if (e.record.saved || e.record.skipped || !e.included) continue;
+        e.destination = prefix + e.copy_name;
+        e.parent = dir.id;
+        e.record.copy = 1;
+        e.staged = {};
+        e.uncertain = false;
+    }
+    if (!write(job.error)) {
+        if (!committed && !portable && !pending.journal.filesystem) {
+            rescue_only = true;
+            job.error += ". Recheck to use a journal in the rescue folder (Ctrl+Alt+R).";
+        }
+        return;
+    }
+    RecoveryStore store;
+    job.rescue = true;
+    for (job.batch_index = 0; job.batch_index < entries.size(); ++job.batch_index) {
+        auto &e = entries[job.batch_index];
+        if (e.record.saved || e.record.skipped || !e.included) continue;
+        Recovery pin;
+        Destination target(e.destination);
+        if (!BatchJournal::thaw(e, pin) || target.state != FileResult::Missing || !same_generation(dir.id, target.parent)) {
+            e.copy_problem = "Destination changed. Recheck before retrying.";
+            break;
+        }
+        if (pin.document.save(target, pin.buffer, e.copy_problem, store, true, false, &job) != StoreResult::Saved) break;
+        complete(job);
+        if (!job.batch_error.empty()) { job.error = job.batch_error; break; }
     }
 }
 
@@ -5000,6 +5191,21 @@ void SaveBatch::inspect() {
         auto &r = e.record;
         e.state = r.saved ? State::Saved : r.skipped ? State::Skipped : State::Unavailable;
         if (r.skipped || (r.saved && r.copy)) continue;
+        if (portable) {
+            // A removable journal never grants access to account sessions
+            // or authority to replace an original path.
+            auto pin = std::make_unique<Recovery>();
+            std::string error;
+            if (!BatchJournal::thaw(e, *pin) || r.text != fingerprint(pin->buffer.text) ||
+                r.metadata != fingerprint(pin->buffer.metadata()) || !r.copy ||
+                folder(e.destination) != rescue_folder || confirm_copy(e, pin->buffer, error)) continue;
+            pin->detach();
+            e.draft = std::move(pin);
+            e.store = std::make_shared<RecoveryStore>();
+            e.state = State::Pending;
+            e.choice = Choice::Keep;
+            continue;
+        }
         auto store = std::make_shared<RecoveryStore>();
         auto draft = std::make_unique<Recovery>();
         std::string diagnostic;
@@ -5026,25 +5232,7 @@ void SaveBatch::inspect() {
             auto frozen = std::make_unique<Recovery>();
             if (!BatchJournal::thaw(e, *frozen) || !matches(frozen->buffer) ||
                 fingerprint(frozen->document.saved) != r.target.hash) continue;
-            if (r.copy && e.staged.filesystem && !e.destination.empty()) {
-                Directory parent(folder(e.destination));
-                std::string contents, reason;
-                if (parent.valid() && same_generation(parent.id, e.parent) && r.target.boot &&
-                    (!reboot || (e.parent.filesystem & (1UL << 63))) && !fsync(parent.fd) &&
-                    frozen->buffer.serialize(contents, reason)) {
-                    Destination copy(e.destination);
-                    if (copy.state == FileResult::Ok && same_generation(copy.parent, e.parent) &&
-                        same_version(copy.version, e.staged) && copy.before == contents) {
-                        r.saved = 1;
-                        e.state = State::Saved;
-                        e.path = e.destination;
-                        e.image.clear();
-                        e.uncertain = false;
-                        write(reason);
-                        continue;
-                    }
-                }
-            }
+            if (confirm_copy(e, frozen->buffer, diagnostic)) continue;
             const auto &intent = draft->document.unresolved;
             const bool submitted = intent && matches(intent->submitted) && intent->target.path ==
                 (e.destination.empty() ? e.path : e.destination);
@@ -5113,7 +5301,7 @@ void SaveBatch::inspect() {
         const bool unchanged = e.path.empty() ? doc.path.empty() && draft->detached_path.empty() :
             readable && doc.path == e.path && r.target.compare(disk) == DiskChange::Unchanged &&
             doc.saved == disk.saved && !draft->disk;
-        if (intent) e.destination = intent->target.path;
+        if (intent && !r.copy) e.destination = intent->target.path;
         if (exact && unchanged && !e.uncertain && !e.fork_draft && diagnostic.empty() && (!intent ||
             (draft->publication == StoreResult::NotPublished && intent->submitted.text == buffer.text &&
              intent->submitted.metadata() == buffer.metadata()))) {
@@ -5131,7 +5319,7 @@ void SaveBatch::inspect() {
 
 void SaveBatch::select(std::string &error) {
     for (auto &e : entries) {
-        if (!e.base || !e.draft || e.choice == Choice::Skip ||
+        if (e.record.saved || !e.base || !e.draft || e.choice == Choice::Skip ||
             (!e.fork_draft && e.choice != Choice::Review && e.choice != Choice::Keep)) continue;
         if (!e.store->checkpoint(*e.base, e.draft->buffer, error)) return;
         auto name = e.store->session_name();
@@ -5160,7 +5348,10 @@ void SaveBatch::select(std::string &error) {
         entry.record.copy = entry.choice == Choice::Copy;
         if (entry.record.skipped) entry.image.clear();
     }
-    write(error);
+    if (write(error)) for (auto &e : entries) {
+        e.draft.reset();
+        e.base.reset();
+    }
 }
 
 // Explicit Resume can adopt a merged buffer or a new document baseline.
@@ -5211,7 +5402,8 @@ void SaveBatch::complete(FileJob &job) {
     } else {
         entry.record.saved = 1;
         entry.uncertain = false;
-        entry.path = job.rescue ? job.path : job.document.path;
+        if (!job.rescue) entry.path = job.document.path;
+        entry.state = State::Saved;
     }
     entry.image.clear();
     write(job.batch_error);
@@ -5471,6 +5663,11 @@ void FileJob::run() {
             batch->inspect();
             if (batch->write(error, true) && !batch->committed) batch->entries.clear();
         }
+        if (batch->portable && batch->entries.empty() && error.empty()) error = "No unfinished rescue found in this folder.";
+        break;
+    case Operation::CheckRescue:
+    case Operation::PublishRescue:
+        batch->rescue(*this);
         break;
     case Operation::PrepareBatch:
         batch->prepare(error);

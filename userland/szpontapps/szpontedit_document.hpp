@@ -462,7 +462,7 @@ struct MoveRequest {
     bool keep{};
     std::shared_ptr<Document> rebound;
 };
-enum class Operation { CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch,
+enum class Operation { CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, CheckRescue, PublishRescue,
                        Page, EditRange, Export, Collection, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument,

@@ -919,9 +919,43 @@ class BatchReview final : public Widget {
     std::shared_ptr<Button> toggle{std::make_shared<Button>("Resume / review")};
     std::shared_ptr<Button> copy{std::make_shared<Button>("Save as copy…")};
     std::shared_ptr<Button> skip{std::make_shared<Button>("Skip")};
+    std::shared_ptr<Button> folder{std::make_shared<Button>("Rescue to folder…")};
+    std::shared_ptr<TextBox> name{std::make_shared<TextBox>()};
     std::shared_ptr<FilePicker> picker;
+    bool editing{};
+
+    SaveBatch::Entry *current() {
+        if (busy || !rescuing || !plan || size_t(selected()) >= plan->entries.size()) return nullptr;
+        auto &e = plan->entries[selected()];
+        return e.record.saved || e.record.skipped || (!e.draft && (!live || e.image.empty())) ? nullptr : &e;
+    }
+    void load_name() {
+        if (!rescuing || busy) return;
+        auto *e = current();
+        editing = true;
+        name->set_enabled(e != nullptr);
+        name->set_text(e ? e->copy_name : "");
+        editing = false;
+    }
+    void dirty() {
+        plan->ready_to_copy = false;
+        message = "Recheck names and space before publishing";
+        apply->set_text("Check plan");
+        update();
+    }
 
     void choose(Choice choice) {
+        if (picking()) return;
+        if (rescuing) {
+            if (choice == Choice::Copy) return pick_folder();
+            if (auto *e = current()) {
+                e->included = !e->included;
+                dirty();
+                refresh();
+            }
+            return;
+        }
+        if (plan->rescue_only) return pick_folder();
         int i = list->selected();
         if (i < 0 || size_t(i) >= plan->entries.size()) return;
         auto &e = plan->entries[i];
@@ -950,9 +984,26 @@ class BatchReview final : public Widget {
         refresh();
     }
 public:
-    bool live{};
+    bool live{}, rescuing{}, busy{}, attempted{};
+    std::string message;
+    Signal<bool, bool> check;
+    void pick_folder() {
+        if (picking()) return;
+        picker = std::make_shared<FilePicker>("Rescue independent copies to a folder", false, plan->rescue_folder, window);
+        picker->choose_directory().connect([this](const std::string &path, file_version_t parent) {
+            if (!plan || busy) return;
+            if (!rescuing) for (auto &e : plan->entries)
+                e.included = !e.record.saved && !e.record.skipped && ((live && !e.image.empty()) || e.draft) &&
+                             (!live || !e.base || e.choice != Choice::Skip);
+            rescuing = true;
+            plan->rescue_folder = path;
+            plan->rescue_parent = parent;
+            check.emit(false, true);
+        });
+        picker->show();
+    }
     EditorWindow *window{};
-    bool picking() const { return picker && picker->is_visible(); }
+    bool picking() const { return busy || (picker && picker->is_visible()); }
     int selected() const { return list->selected(); }
     std::shared_ptr<Button> compare{std::make_shared<Button>("Compare")};
     std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
@@ -960,6 +1011,20 @@ public:
     std::shared_ptr<Button> apply{std::make_shared<Button>("Apply choices")};
     BatchReview() : Widget("BatchReview") {
         add_child(list);
+        add_child(folder);
+        add_child(name);
+        folder->on_click.connect([this]() { pick_folder(); });
+        list->on_selected.connect([this](int) { load_name(); });
+        name->on_text_changed.connect([this](const std::string &text) {
+            if (editing) return;
+            if (auto *e = current()) {
+                e->copy_name = text;
+                e->copy_problem.clear();
+                e->included = true;
+                dirty();
+            }
+        });
+        name->on_return_pressed.connect([this](const std::string &) { if (!picking()) check.emit(false, false); });
         for (auto b : {toggle, copy, skip, apply, compare, cancel}) add_child(b);
         toggle->on_click.connect([this]() { choose(Choice::Resume); });
         copy->on_click.connect([this]() { choose(Choice::Copy); });
@@ -968,13 +1033,36 @@ public:
         set_visible(false);
     }
     void refresh(bool first_problem = false) {
+        const bool only = plan->rescue_only && !rescuing;
+        toggle->set_visible(!only);
+        copy->set_visible(!only && !(rescuing && plan->portable));
+        apply->set_visible(!only);
+        folder->set_visible(!rescuing);
+        name->set_visible(rescuing);
+        skip->set_visible(!rescuing && !only);
+        compare->set_visible(!rescuing && !only);
+        copy->set_text(rescuing ? "Change folder…" : "Save as copy…");
+        cancel->set_text(rescuing && attempted ? "Done" : "Cancel");
         compare->set_text(live ? "Compare" : "Decide later");
         skip->set_text(live ? "Skip" : "Keep in tab");
         cancel->set_visible(true);
         toggle->set_text(live ? "Original / Name…" : "Resume / review");
         apply->set_text(live ? "Recheck & save" : "Apply choices");
+        if (rescuing) {
+            toggle->set_text("Include / exclude");
+            apply->set_text(plan->ready_to_copy ? "Publish copies" : "Check plan");
+        }
         std::vector<ListEntry> rows;
         for (auto &e : plan->entries) {
+            if (rescuing) {
+                std::string title = e.record.saved ? "Saved" : e.record.skipped ? "Skipped" : !e.included ? "Excluded" :
+                                    e.copy_problem.empty() ? "Copy" : e.copy_problem;
+                std::string source = e.path.empty() ? "Untitled #" + std::to_string(rows.size() + 1) : display_path(e.path);
+                std::string target = e.record.saved ? e.destination : e.copy_name;
+                rows.push_back({title + " · " + display_path(target), "r" + std::to_string(e.record.revision) + " · " +
+                                encoding_name(Encoding(e.record.encoding)) + " · " + source, ":file"});
+                continue;
+            }
             if (live && e.base && e.choice != Choice::Keep && e.choice != Choice::Review) {
                 std::string name = e.base->path.empty() ? "Untitled #" + std::to_string(rows.size() + 1) : display_path(e.base->path);
                 if (e.base->path.empty() && !e.selection) {
@@ -1006,13 +1094,20 @@ public:
             list->set_selected(first - plan->entries.begin());
         } else list->restore_selection(i < 0 || size_t(i) >= plan->entries.size() ? 0 : i);
         list->set_focus();
+        load_name();
+        arrange(bounds());
+        update();
     }
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
         int row = ThemeManager::instance().control_height(), gap = ui_px(6), cols = 3;
         int w = (width() - (cols + 1) * gap) / cols;
-        int y = height() - 2 * (gap + row);
-        list->set_bounds({gap, row, width() - 2 * gap, std::max(1, y - row - gap)});
+        int y = height() - 3 * (gap + row);
+        int top = rescuing ? 3 * row : row;
+        list->set_bounds({gap, top, width() - 2 * gap, std::max(1, y - top - gap)});
+        folder->set_bounds({gap, y, width() - 2 * gap, row});
+        name->set_bounds({gap, y, width() - 2 * gap, row});
+        y += gap + row;
         int x = gap;
         for (auto b : {toggle, copy, skip, apply, compare, cancel}) {
             if (b == apply) { x = gap; y += gap + row; }
@@ -1024,7 +1119,17 @@ public:
     void on_paint(Painter &p) override {
         auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
+        if (busy || rescuing) {
+            int h = ThemeManager::instance().control_height();
+            p.draw_text({ui_px(6), 0, width(), h}, message, theme.default_font(), theme.text_primary());
+            if (!busy) {
+                p.draw_text({ui_px(6), h, width(), h}, display_path(plan->rescue_folder), theme.default_font(), theme.text_primary());
+                p.draw_text({ui_px(6), 2*h, width(), h}, plan->capacity, theme.default_font(), theme.text_primary());
+            }
+            return;
+        }
         p.draw_text({ui_px(6), 0, width(), ThemeManager::instance().control_height()},
+                    plan->rescue_only ? "Recovery unavailable · Rescue journal in destination · Ctrl+Alt+R to reopen" :
                     live ? "Save check · No files written · Compare leaves the queue · Esc cancels" :
                            "Interrupted save · Choose an action per document · Changed files require review (F7) or a copy",
                     theme.default_font(), theme.text_primary());
@@ -1289,6 +1394,7 @@ private:
     };
     enum class Batch { Idle, Preparing, Ready, Running, Attention, Paused };
     std::shared_ptr<BatchReview> batch_review_{std::make_shared<BatchReview>()};
+    std::shared_ptr<FilePicker> rescue_picker_;
     std::shared_ptr<SaveBatch> plan_;
     std::vector<std::string> batch_paths_;
     std::deque<unsigned long> batch_conflicts_;
@@ -1313,6 +1419,7 @@ private:
     bool stopping_{};
     std::shared_ptr<Button> save_all_{std::make_shared<Button>("Save All (Ctrl+Alt+S)")};
     std::shared_ptr<Button> skip_{std::make_shared<Button>("Skip")};
+    std::shared_ptr<Button> rescue_{std::make_shared<Button>("Rescue…")};
     std::shared_ptr<Button> stop_{std::make_shared<Button>("Stop")};
     void activate(size_t index, bool resume = true);
     void cycle(bool backwards);
@@ -2608,6 +2715,8 @@ private:
             break;
         }
         case Operation::PrepareBatch:
+        case Operation::CheckRescue:
+        case Operation::PublishRescue:
         case Operation::SelectBatch:
         case Operation::LoadBatch:
         case Operation::SkipBatch:
@@ -4557,7 +4666,13 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
         job->relocations = repair_->items;
         io_.submit(std::move(job));
     });
-    for (auto button : {previous_, next_, close_, save_all_, export_tabs_, clipboard_button_, disk_button_, skip_, stop_}) add_child(button);
+    for (auto button : {previous_, next_, close_, save_all_, export_tabs_, clipboard_button_, disk_button_, rescue_, skip_, stop_}) add_child(button);
+    rescue_->set_visible(false);
+    rescue_->on_click.connect([this]() {
+        if (batch_ != Batch::Paused || blocked()) return;
+        show_batch(plan_, true);
+        batch_review_->pick_folder();
+    });
     window_.review_disk = [this]() { show_disk(); };
     disk_button_->on_click.connect(window_.review_disk);
     disk_->cancel->on_click.connect([this]() { finish_disk(false); });
@@ -4598,8 +4713,22 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
     stop_->set_visible(false);
     save_all_->on_click.connect([this]() { save_all(); });
     batch_review_->window = &window_;
+    batch_review_->check.connect([this](bool publish, bool generate) {
+        auto &panel = *batch_review_;
+        if (panel.busy || !panel.rescuing) return;
+        panel.busy = true;
+        panel.attempted |= publish;
+        panel.message = publish ? "Publishing independent copies…" : "Checking names and free space…";
+        panel.set_enabled(false);
+        panel.update();
+        auto job = std::make_unique<FileJob>(publish ? Operation::PublishRescue : Operation::CheckRescue, 0, 0);
+        job->batch = panel.plan;
+        job->automatic = generate;
+        io_.submit(std::move(job));
+    });
     batch_review_->cancel->on_click.connect([this]() { cancel_batch(false); });
     batch_review_->compare->on_click.connect([this]() {
+        if (batch_review_->picking() || batch_review_->rescuing) return;
         if (batch_review_->live) return cancel_batch(true);
         auto index = batch_review_->selected();
         auto &entries = batch_review_->plan->entries;
@@ -4641,6 +4770,24 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
     Application::instance()->watch_fd(io_.fd(), [this]() {
         for (auto &job : io_.take()) {
             if (window_.closed) return;
+            if (job->op == Operation::CheckRescue || job->op == Operation::PublishRescue) {
+                auto &panel = *batch_review_;
+                if (job->batch != panel.plan) continue;
+                panel.busy = false;
+                panel.set_enabled(true);
+                size_t remaining = 0, copies = 0;
+                for (auto &e : panel.plan->entries) {
+                    if (e.record.saved && e.record.copy) ++copies;
+                    else if (e.included && !e.record.saved && !e.record.skipped) ++remaining;
+                }
+                panel.message = !job->error.empty() ? job->error : panel.plan->ready_to_copy ?
+                    (panel.plan->rescue_only ? "Review names · Rescue journal in destination · Ctrl+Alt+R to reopen" :
+                     "Review targets · Edit selected name below · Originals stay open") :
+                    std::to_string(copies) + " copies saved · " + std::to_string(remaining) + " pending" +
+                    (remaining ? " · Check plan to retry" : " · Originals unchanged");
+                panel.refresh();
+                continue;
+            }
             if (job->op == Operation::PrepareBatch || job->op == Operation::SelectBatch) {
                 if (job->batch != plan_) continue;
                 if (!job->error.empty()) {
@@ -4995,6 +5142,19 @@ bool EditorTabs::shortcut(XKeyEvent key) {
     }
     if (editor->document_->preview && sym == XK_e && !(key.state & (Mod1Mask | ShiftMask))) editor->edit_fragment();
     else if (sym == XK_s && (key.state & Mod1Mask) && !(key.state & ShiftMask)) save_all();
+    else if (sym == XK_r && (key.state & Mod1Mask) && !(key.state & ShiftMask)) {
+        if (batch_ != Batch::Idle || blocked() || restoring_ || (rescue_picker_ && rescue_picker_->is_visible())) return true;
+        rescue_picker_ = std::make_shared<FilePicker>("Open interrupted rescue folder", false, "", &window_);
+        rescue_picker_->choose_directory().connect([this](const std::string &path, file_version_t parent) {
+            auto job = std::make_unique<FileJob>(Operation::LoadBatch, 0, 0);
+            job->batch = std::make_shared<SaveBatch>();
+            job->batch->portable = job->batch->rescue_only = true;
+            job->batch->rescue_folder = path;
+            job->batch->rescue_parent = parent;
+            io_.submit(std::move(job));
+        });
+        rescue_picker_->show();
+    }
     else if (sym == XK_Tab || sym == XK_ISO_Left_Tab) cycle(key.state & ShiftMask);
     else if (sym == XK_t && (key.state & ShiftMask)) reopen_last();
     else if (sym == XK_t) add();
@@ -5344,7 +5504,7 @@ void EditorTabs::arrange(Rect bounds) {
     disk_button_->set_visible(batch_ == Batch::Idle);
     const int extra = ui_px(58) + gap;
     const int list_action = export_tabs_->is_visible() ? ui_px(110 + 144) + disk_width + 3 * gap : 0;
-    const int controls = action + gap + list_action + (skip_->is_visible() ? extra : 0) + (stop_->is_visible() ? extra : 0);
+    const int controls = action + gap + list_action + (skip_->is_visible() ? extra + ui_px(86) + gap : 0) + (stop_->is_visible() ? extra : 0);
     const int space = std::max(1, width() - 2 * row - ui_px(68) - 4 * gap - controls);
     const size_t count = std::min(tabs_.size(), size_t(std::max(1, space / ui_px(128))));
     const size_t first = std::min(active_ > count / 2 ? active_ - count / 2 : 0, tabs_.size() - count);
@@ -5359,6 +5519,10 @@ void EditorTabs::arrange(Rect bounds) {
         disk_button_->set_bounds({x + ui_px(254) + 2 * gap, gap, disk_width, row});
     }
     x += list_action;
+    if (rescue_->is_visible()) {
+        rescue_->set_bounds({x, gap, ui_px(86), row});
+        x += ui_px(86) + gap;
+    }
     for (auto button : {skip_, stop_}) {
         if (!button->is_visible()) continue;
         button->set_bounds({x, gap, extra - gap, row});
@@ -6120,6 +6284,7 @@ void EditorTabs::save_controls() {
     export_tabs_->set_visible(batch_ == Batch::Idle);
     clipboard_button_->set_visible(batch_ == Batch::Idle);
     skip_->set_visible(batch_ == Batch::Paused);
+    rescue_->set_visible(batch_ == Batch::Paused);
     stop_->set_visible(batch_ != Batch::Idle && !stopping_);
     save_all_->set_text(batch_ == Batch::Idle ? "Save All (Ctrl+Alt+S)" : stopping_ ? "Stopping…" :
                         batch_ == Batch::Preparing ? "Preparing…" : batch_ == Batch::Paused ? "Resume" : "Saving…");
@@ -6187,16 +6352,32 @@ void EditorTabs::show_batch(std::shared_ptr<SaveBatch> plan, bool live) {
         tab->autosave_paused_ = true;
     }
     batch_review_->live = live;
+    batch_review_->rescuing = batch_review_->attempted = false;
     batch_review_->plan = std::move(plan);
     add_child(batch_review_);
     batch_review_->set_visible(true);
     arrange(bounds());
     window_.set_focus_scope(batch_review_.get());
-    batch_review_->refresh(live);
+    batch_review_->refresh(live && batch_ != Batch::Paused);
+    if (!live && batch_review_->plan->portable) {
+        batch_review_->rescuing = true;
+        for (auto &e : batch_review_->plan->entries) e.included = bool(e.draft);
+        batch_review_->check.emit(false, true);
+    }
 }
 
 void EditorTabs::cancel_batch(bool compare) {
     if (!reviewing_batch() || batch_review_->picking()) return;
+    if (batch_review_->rescuing && !batch_review_->attempted && batch_ != Batch::Paused && !batch_review_->plan->portable) {
+        batch_review_->rescuing = false;
+        return batch_review_->refresh();
+    }
+    if (batch_review_->attempted && !batch_review_->live) {
+        for (auto &e : batch_review_->plan->entries)
+            e.choice = e.record.saved && e.draft ? SaveBatch::Choice::Keep : SaveBatch::Choice::Skip;
+        batch_review_->rescuing = false;
+        return apply_batch();
+    }
     int selected = batch_review_->selected();
     unsigned long owner = 0;
     if (compare) {
@@ -6206,15 +6387,31 @@ void EditorTabs::cancel_batch(bool compare) {
     window_.set_focus_scope(nullptr);
     batch_review_->set_visible(false);
     remove_child(batch_review_);
+    if (batch_ == Batch::Paused && !batch_review_->attempted) {
+        batch_review_->plan.reset();
+        window_.editor->focus_editor();
+        return;
+    }
     if (!batch_review_->live) {
         for (auto &entry : batch_review_->plan->entries) if (entry.store) offered_.push_back(entry.store);
         batch_review_->plan.reset();
         window_.editor->focus_editor();
-        window_.editor->status("Interrupted save kept for the next launch.");
+        window_.editor->status(rescue_picker_ && batch_review_->rescuing ? "Rescue kept. Ctrl+Alt+R to reopen." :
+                               "Interrupted save kept for the next launch.");
         return retry_dispatch();
     }
+    if (batch_review_->attempted) {
+        for (auto it = saves_.begin(); it != saves_.end();) {
+            auto &record = plan_->entries[it->index].record;
+            if (record.saved || record.skipped) {
+                if (record.saved) ++saved_;
+                else ++skipped_;
+                it = saves_.erase(it);
+            } else ++it;
+        }
+    }
     batch_review_->plan.reset();
-    stopping_ = true;
+    stopping_ = !saves_.empty();
     finish_saves();
     window_.editor->focus_editor();
     if (compare) for (size_t i = 0; i < tabs_.size(); ++i) {
@@ -6227,6 +6424,8 @@ void EditorTabs::cancel_batch(bool compare) {
 
 void EditorTabs::apply_batch() {
     if (batch_review_->picking()) return;
+    if (batch_review_->rescuing) return batch_review_->check.emit(batch_review_->plan->ready_to_copy, false);
+    if (batch_ == Batch::Paused) return cancel_batch(false);
     window_.set_focus_scope(nullptr);
     batch_review_->set_visible(false);
     remove_child(batch_review_);
@@ -6272,6 +6471,11 @@ void EditorTabs::apply_batch() {
     }
     window_.editor->focus_editor();
     save_controls();
+    if (batch_review_->attempted) {
+        for (auto &entry : plan_->entries) if (entry.record.saved && entry.record.copy) ++saved_;
+        batch_ = Batch::Ready;
+        return finish_saves();
+    }
     batch_job(Operation::SelectBatch);
     retry_dispatch();
 }

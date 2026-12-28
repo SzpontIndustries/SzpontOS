@@ -33,6 +33,8 @@ struct SaveBatch {
         std::shared_ptr<RecoveryStore> store;
         std::shared_ptr<const Document> base;
         std::unique_ptr<Recovery> draft;
+        std::string copy_name, copy_problem;
+        bool included{};
     };
     std::vector<Entry> entries;
     bool needs_review{};
@@ -41,6 +43,11 @@ struct SaveBatch {
     std::shared_ptr<Directory> directory;
     file_version_t lease{}, expected{};
     ProfileWrite pending;
+    std::string rescue_folder, capacity;
+    file_version_t rescue_parent{};
+    bool ready_to_copy{}, rescue_only{}, portable{};
+    void rescue(FileJob &job);
+    bool confirm_copy(Entry &entry, const Buffer &buffer, std::string &error);
 
     SaveBatch() = default;
     SaveBatch(const SaveBatch &) = delete;
