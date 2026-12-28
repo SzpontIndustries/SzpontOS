@@ -5,6 +5,7 @@
 struct PendingExport {
     Options &options;
     OpenCollectionReport &report;
+    OpenCollectionRoot project;
     std::string temp;
     int dir{-1}, fd{-1};
     std::vector<OpenDocument> documents;
@@ -36,8 +37,18 @@ struct PendingExport {
         temp = parent;
         if (temp != "/") temp += '/';
         temp += leaf.front() == '.' ? "_xdg-export.XXXXXX" : ".xdg-export.XXXXXX";
+        if (options.export_base && !options.export_root.current()) { errno = EAGAIN; return false; }
         fd = mkstemp(temp.data());
-        return fd >= 0;
+        if (fd < 0 || !options.export_base) return fd >= 0;
+        // Staging inside the project can change its directory revision. Pin
+        // that revision only if the directory held before loading still agrees.
+        if (!project.prepare(options.export_base, true)) return false;
+        if (project.path() != options.export_root.path() ||
+            !DocumentLaunch::same_object(project.version(), options.export_root.version())) {
+            errno = EAGAIN;
+            return false;
+        }
+        return true;
     }
 
     static bool sync(int file) {
@@ -57,17 +68,46 @@ struct PendingExport {
         return Conflict;
     }
 
+    bool verify_relative(const OpenDocument &doc, const std::string &record) const {
+        std::string resolved;
+        file_version_t parent{}, file{};
+        // A saved journal parent may predate the staging file. Compare its
+        // identity, while requiring the exact saved document revision.
+        return project.snapshot(record, resolved, parent, file) && resolved == doc.path &&
+               DocumentLaunch::same_object(parent, doc.directory) &&
+               DocumentLaunch::same_object(file, doc.version) && file.changes == doc.version.changes;
+    }
+
+    static std::string quoted(std::string_view value) {
+        std::string word = "'";
+        for (char c : value) {
+            if (c == '\'') word += "'\\''";
+            else word += c;
+        }
+        return word + "'";
+    }
+
     int publish(const char *name, const file_version_t &source) {
         if (documents.empty()) {
             fputs("xdg-open: no pending records selected; no list published\n", stderr);
             return Conflict;
         }
         std::string bytes;
+        std::vector<std::string> relative;
         for (const auto &doc : documents) {
             if (!doc.valid_position_type() || doc.operand.empty() || doc.operand.front() != '/' ||
                 doc.operand.size() >= PATH_MAX || DocumentLaunch::same_object(source, doc.version) ||
                 !doc.current()) return stale(doc.input_index);
-            bytes.append(doc.operand).push_back('\0');
+            if (options.export_base) {
+                if (!project.contains(doc.operand) || !project.contains(doc.path)) {
+                    fprintf(stderr, "xdg-open: record %zu outside --export-base; no list published\n", doc.input_index + 1);
+                    return Conflict;
+                }
+                auto &record = relative.emplace_back(doc.operand, project.path().size() + (project.path() != "/"));
+                if (!project.valid_record(record)) return stale(doc.input_index);
+                bytes.append(record);
+            } else bytes.append(doc.operand);
+            bytes.push_back('\0');
             if (doc.position.line) {
                 bytes.append(std::to_string(doc.position.line)).push_back('\0');
                 bytes.append(std::to_string(doc.position.column)).push_back('\0');
@@ -86,8 +126,11 @@ struct PendingExport {
         file_version_t staged{}, parent{}, named{};
         if (!sync(fd) || fversion(fd, &staged)) { perror("xdg-open: staging export"); return DocumentError; }
         auto epoch = szpont_tree_epoch();
-        for (const auto &doc : documents)
-            if (!doc.recheck_type() || !doc.current()) return stale(doc.input_index);
+        for (size_t i = 0; i < documents.size(); ++i) {
+            const auto &doc = documents[i];
+            if (!doc.recheck_type() || !doc.current() ||
+                (options.export_base && !verify_relative(doc, relative[i]))) return stale(doc.input_index);
+        }
         if (szpont_lversion(name, &named) || !DocumentLaunch::same_object(source, named) ||
             source.changes != named.changes) {
             fputs("xdg-open: source changed; no list published\n", stderr);
@@ -105,8 +148,12 @@ struct PendingExport {
             fputs("xdg-open: export published but synchronization or verification failed\n", stderr);
             return DocumentError;
         }
-        fprintf(stderr, "xdg-open: exported %zu records; retry with %s--%s0-from\n", documents.size(),
-                options.folder ? "--show-in-folder " : "", documents.front().position.line ? "positions" : "files");
+        std::string command = "xdg-open";
+        if (options.folder) command += " --show-in-folder";
+        if (options.export_base) command += " --base-directory=" + quoted(project.path());
+        command += documents.front().position.line ? " --positions0-from=" : " --files0-from=";
+        command += quoted(options.export_pending);
+        fprintf(stderr, "xdg-open: exported %zu records; retry with:\n%s\n", documents.size(), command.c_str());
         return 0;
     }
 

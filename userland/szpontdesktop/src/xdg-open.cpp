@@ -112,9 +112,12 @@ constexpr const char *usage =
     "                         No symlinks. Unknown deliveries still require --retry-unknown on resume.\n"
     "  --discard=FILE Remove a dispatch journal without launching anything\n"
     "  --export-pending0=FILE With --review-report or --review-state, create a new NUL list without\n"
-    "                         launching or updating the source. Uses absolute paths, saved positions\n"
+    "                         launching or updating the source. Defaults to absolute paths, saved positions\n"
     "                         and corrections; supports --index and --relocate-base. Stale entries\n"
     "                         block export. Retry with --files0-from or --positions0-from as indicated.\n"
+    "  --export-base=DIR      Write --export-pending0 paths relative to DIR after any relocation.\n"
+    "                         All selected paths must be beneath DIR without symlinks. After moving\n"
+    "                         the project, retry with --base-directory pointing to its new location.\n"
     "  --retry-unknown Include unknown deliveries in retries or exports (may open duplicates)\n";
 
 #include "GrepMatchReport.hpp"
@@ -138,6 +141,8 @@ struct Options {
     OpenCollectionRoot root;
     const char *remaining0{};
     const char *export_pending{};
+    const char *export_base{};
+    OpenCollectionRoot export_root;
     OpenRemainder report;
     std::vector<std::string> operands;
     std::vector<DocumentLaunch::File> approved;
@@ -200,6 +205,11 @@ struct Options {
                 if (export_pending || (arg == "--export-pending0" && ++i == argc)) return false;
                 export_pending = arg == "--export-pending0" ? argv[i] : argv[i] + sizeof("--export-pending0=") - 1;
                 if (!*export_pending || !strcmp(export_pending, "-")) return false;
+            }
+            else if (arg == "--export-base" || arg.find("--export-base=") == 0) {
+                if (export_base || (arg == "--export-base" && ++i == argc)) return false;
+                export_base = arg == "--export-base" ? argv[i] : argv[i] + sizeof("--export-base=") - 1;
+                if (!*export_base) return false;
             }
             else if (arg == "--remaining0" || arg.substr(0, remaining_prefix.size()) == remaining_prefix) {
                 if (remaining0) return false;
@@ -320,6 +330,7 @@ struct Options {
         if (preview && (!reveal_positions() || review || remaining0 || state || failures.name)) return false;
         if (positioned_list && (position.line || position.column ||
                                 mode == Mode::List || mode == Mode::Query || mode == Mode::Reset)) return false;
+        if (export_base && !export_pending) return false;
         if (export_pending && ((!review_state && !failures.inspect) || apply || replacement || failures.accept)) return false;
         if (!failures.expected_revision.empty() && !failures.retry) return false;
         if (retry_unknown && !resume && !failures.retry && !export_pending) return false;
@@ -1051,6 +1062,10 @@ int main(int argc, char **argv) {
         }
         fputs(usage, stderr);
         return Usage;
+    }
+    if (options.export_base && !options.export_root.prepare(options.export_base, true)) {
+        perror("xdg-open: --export-base");
+        return DocumentError;
     }
     Dispatch dispatch;
     Review review;
