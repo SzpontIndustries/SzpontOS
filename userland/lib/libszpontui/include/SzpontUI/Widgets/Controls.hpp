@@ -131,6 +131,8 @@ public:
         file_version_t parent{};
         // nullopt means the worker verified ENOENT for this exact name.
         std::optional<file_version_t> version;
+        // Advisory snapshot, not a reservation or permission to overwrite.
+        std::optional<uint64_t> available_bytes{};
         // Worker-only preflight/diagnosis. Publication must still use the original tokens.
         const char *conflict() const;
     };

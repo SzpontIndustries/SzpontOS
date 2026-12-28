@@ -33,6 +33,7 @@
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1153,11 +1154,12 @@ struct DocumentPreview {
 #include "PickerCloseState.hpp"
 #include "PickerDirectoryTree.hpp"
 #include "PickerRenameJournal.hpp"
+#include "PickerDestination.hpp"
 
 struct PickerIO {
     using Rename = PickerRenameJournal;
     enum class Action { Initial, Browse, Open, Save, Refresh, Create, Rename, Filter, Search, SortSearch, Recent,
-                        Collect, VerifyCollection, Preview, Paste };
+                        Collect, VerifyCollection, Preview, Paste, InspectDestination };
     enum class Publication { Unpublished, Uncertain, Published, SyncFailed };
     using Tree = PickerDirectoryTree;
     enum class Sort { Name, Modified, Size, Type };
@@ -1172,11 +1174,12 @@ struct PickerIO {
         std::vector<std::string> filter_ids;
         std::optional<PickerPosition> position;
         std::string save_extension;
+        PickerDestination destination;
         PickerIdentity parent;
         std::optional<PickerIdentity> checked, rescan;
         std::optional<file_version_t> bookmark;
         PickerLocations::Places places;
-        std::string relocation_hint, save_probe, probe_extension, probe_message;
+        std::string relocation_hint;
         bool hidden{};
         Tree tree;
         Tree::Operation tree_operation{Tree::Operation::Review};
@@ -1752,20 +1755,6 @@ struct PickerIO {
                         if (job->relocation_hint.empty()) job->relocation_hint = PickerLocations::directory(home);
                         if (job->relocation_hint.empty()) job->relocation_hint = "/";
                     }
-                    if (!job->error && !job->save_probe.empty()) {
-                        // Inspect the new sibling without accepting a save or carrying
-                        // an overwrite approval across the directory change.
-                        Job probe;
-                        probe.action = Action::Save;
-                        probe.generation = job->generation;
-                        probe.target = join_path(job->target, job->save_probe);
-                        probe.save_extension = job->probe_extension;
-                        probe.parent = job->snapshot.folder;
-                        if (int rc = execute(probe)) job->probe_message = picker_error(rc);
-                        else if (!probe.accepted || probe.parent.link.inode || (probe.checked && probe.checked->link.inode))
-                            job->probe_message = picker_text("Choose a regular file without links.");
-                        else if (probe.checked) job->probe_message = picker_text("File exists. Review before replacing.");
-                    }
                     // A failed removal or repair must not suppress an unrelated
                     // open. The close fence drains it first, and Add rechecks
                     // the original epoch under lock before publishing.
@@ -2315,6 +2304,11 @@ struct PickerIO {
     }
 
     static int validate(Job &job) {
+        if (job.action == Action::Save) {
+            auto folder = parent_dir(job.target);
+            if (int rc = check_folder(folder, job.parent, true)) return rc;
+            if (access(folder.c_str(), W_OK | X_OK)) return errno;
+        }
         int error = check_selection(job.target, job.parent, job.checked, job.action == Action::Save ||
                                     (job.checked && S_ISREG(job.checked->type)));
         if (error) job.conflict = true;
@@ -2643,6 +2637,12 @@ struct PickerIO {
             if (!getcwd(cwd, sizeof(cwd))) return errno;
             target = join_path(cwd, target);
         }
+        if (job.action == Action::InspectDestination) {
+            auto &result = job.destination;
+            result.error = result.inspect(target, job.save_extension, job.parent);
+            if (result.error) result.find_ancestor();
+            return 0;
+        }
         if (job.action == Action::Collect) {
             DocumentVersion version;
             if (int error = read_document(target, version)) {
@@ -2653,8 +2653,8 @@ struct PickerIO {
             return 0;
         }
         if (job.action == Action::Create) return create(job);
-        if (!job.save_extension.empty() && (target.size() < job.save_extension.size() ||
-            picker_key(target.substr(target.size() - job.save_extension.size())) != job.save_extension)) {
+        bool append_suffix = PickerDestination::needs_suffix(target, job.save_extension);
+        if (append_suffix) {
             // Preserve navigation into a typed directory. A row for the bare
             // name cannot authorize replacement of the suffixed file.
             struct stat st{};
@@ -2692,7 +2692,7 @@ struct PickerIO {
             }
             PickerIdentity actual;
             int error = actual.read(target);
-            if (!error && S_ISDIR(actual.type)) return scan(job);
+            if (!error && S_ISDIR(actual.type)) return append_suffix ? EISDIR : scan(job);
             if (error && (error != ENOENT || job.action == Action::Open)) return error;
             if (target.back() == '/') return ENOTDIR;
             if (!error) job.checked = actual;
@@ -2709,7 +2709,9 @@ struct PickerIO {
             }
         }
         bool save = job.action == Action::Save;
-        if (save && access(parent_dir(target).c_str(), W_OK | X_OK)) return errno;
+        if (save) {
+            if (int rc = job.destination.inspect(target, {}, job.parent)) return rc;
+        }
         // A read-only original can still be saved under a new sibling name.
         if (job.checked && (!save || job.save_choice != SaveChoice::Inspect) &&
             access(target.c_str(), save ? W_OK : R_OK)) return errno;
@@ -2732,8 +2734,10 @@ bool merge_recent(RecentProfile &current, const RecentRelocation &review, bool r
 
 const char *FilePicker::SaveTarget::conflict() const {
     file_version_t current{};
-    if (!parent.filesystem || szpont_lversion(parent_dir(path).c_str(), &current) ||
+    auto folder = parent_dir(path);
+    if (!parent.filesystem || szpont_lversion(folder.c_str(), &current) ||
         !PickerIdentity::same(parent, current)) return picker_text("Destination folder changed or unavailable.");
+    if (access(folder.c_str(), W_OK | X_OK)) return picker_text("Permission denied.");
     if (szpont_lversion(path.c_str(), &current)) {
         if (errno != ENOENT) return picker_text("Cannot verify the destination.");
         return version ? picker_text("The selected file was deleted.") : nullptr;
@@ -2808,6 +2812,11 @@ struct FilePicker::Content : Widget {
     Signal<const SaveTarget &> on_save;
     Signal<const std::string &, file_version_t> on_directory;
     std::string save_extension;
+    std::shared_ptr<Button> inspect_again, accessible_parent;
+    std::optional<PickerDestination> inspected;
+    std::string inspected_path, inspected_suffix;
+    uint64_t inspection_generation{};
+    int inspection_ticks{};
     std::vector<Filter> filters;
     std::string query;
     std::shared_ptr<TextBox> search{std::make_shared<NavigationInput<TextBox>>()};
@@ -3095,6 +3104,19 @@ struct FilePicker::Content : Widget {
             while (eventfd_write(io->fd, 1) < 0 && errno == EINTR) {}
         });
         add_child(path);
+        if (save) {
+            inspect_again = std::make_shared<Button>(picker_polish() ? "Odśwież (F5)" : "Refresh (F5)");
+            accessible_parent = std::make_shared<Button>(picker_polish() ? "Dostępny nadrzędny" : "Accessible parent");
+            add_child(inspect_again);
+            add_child(accessible_parent);
+            accessible_parent->set_visible(false);
+            inspect_again->on_click.connect([this] { refresh_destination(); });
+            accessible_parent->on_click.connect([this] {
+                if (!current_destination() || inspected->ancestor.empty()) return;
+                request(Action::Browse, inspected->ancestor, -1, false, false, {}, Tree::Operation::Review,
+                        SaveChoice::Inspect, inspected->ancestor_identity);
+            });
+        }
         if (!save) {
             add_child(paste);
             paste->on_click.connect([this] { picker.paste_files(); });
@@ -3421,7 +3443,10 @@ struct FilePicker::Content : Widget {
             clear_choices();
             selection.reset();
             conflict = false;
-            if (save) draft = text.substr(text.find_last_of('/') + 1);
+            if (save) {
+                draft = text.substr(text.find_last_of('/') + 1);
+                reset_destination();
+            }
             files->set_selected(-1);
             if (!busy || active != Action::Initial) invalidate_request();
             if (filter_pending && !busy) project_current();
@@ -4338,7 +4363,7 @@ struct FilePicker::Content : Widget {
         use_current->set_text(relocation ? (toggle && relocation->rows[index].selected ? picker_text("Exclude") : picker_text("Include")) :
                               issue && !collection[index].issue.observed ? picker_text("Choose again") : picker_text("Use current version"));
         recheck->set_enabled(io && idle && !collection.empty());
-        apply->set_enabled(!(save && location_changed) && (repair_source ? !replacement : !files->multiple_ ||
+        apply->set_enabled(!(save && (location_changed || blocked_destination())) && (repair_source ? !replacement : !files->multiple_ ||
                            (io && idle && !unresolved() && (!collected->is_visible() || !collection.empty()))));
     }
 
@@ -5001,7 +5026,8 @@ struct FilePicker::Content : Widget {
         pending_view.reset();
         conflict = false;
         if (!new_visit && !replaced) {
-            selection = visit.selection;
+            // A saved cursor must not replace a name typed in another folder.
+            if (!save || draft.empty()) selection = visit.selection;
             pending_view = visit.viewport;
             search->set_text(visit.search);
             if (!filters.empty()) types->set_selected(visit.type);
@@ -5015,6 +5041,7 @@ struct FilePicker::Content : Widget {
         }
         query = picker_key(search->text());
         directory = job.target;
+        if (save) reset_destination();
         if (!collection.empty()) {
             resume_folder.clear();
             int index = types->selected();
@@ -5121,7 +5148,10 @@ struct FilePicker::Content : Widget {
     void mark_location_changed() {
         if (location_changed) return;
         location_changed = true;
-        if (save) cancel_replacement();
+        if (save) {
+            cancel_replacement();
+            inspection_ticks = 8;
+        }
         bookmark_ticks = 12;
         update_buttons();
         update();
@@ -5210,6 +5240,86 @@ struct FilePicker::Content : Widget {
         watch = -1;
     }
 
+    std::string destination_path() const {
+        if (replacement) return replacement->path;
+        auto value = path->text();
+        if ((value.empty() || value.front() != '/') && !directory.empty()) value = join_path(directory, value);
+        return value;
+    }
+
+    bool current_destination() const {
+        return inspected && inspected_path == destination_path() && inspected_suffix == save_extension;
+    }
+
+    bool blocked_destination() const {
+        return current_destination() && inspected->error && !inspected->directory_name &&
+               !(selection && S_ISDIR(selection->identity.type));
+    }
+
+    void reset_destination() {
+        if (io && inspection_generation && io->generation == inspection_generation) ++io->generation;
+        inspection_generation = 0;
+        inspected.reset();
+        accessible_parent->set_visible(false);
+        update_buttons();
+        update();
+    }
+
+    void refresh_destination() {
+        if (!save || !io || closing->phase != Phase::Browsing || renaming || (busy && active != Action::Refresh)) return;
+        cancel_replacement();
+        status.clear();
+        reset_destination();
+        if (location_changed) request(Action::Browse, directory);
+        else if (!directory.empty()) request(Action::Refresh, directory);
+        else inspect_destination();
+    }
+
+    // Like previews, advisory checks borrow the idle worker. Navigation,
+    // filtering and explicit saves always supersede a pending inspection.
+    bool inspect_destination() {
+        if (inspection_generation == io->generation && inspection_generation) return true;
+        if (preview_generation && preview_generation == io->generation) return false;
+        auto target = destination_path();
+        if (target.empty()) return false;
+        if (current_destination() && ++inspection_ticks < 8) return false;
+        auto job = std::make_unique<PickerIO::Job>();
+        job->action = Action::InspectDestination;
+        job->revision = location_visit;
+        job->target = target;
+        job->save_extension = save_extension;
+        auto folder = parent_dir(target);
+        if (folder == directory) job->parent = files->snapshot.folder;
+        else if (inspected && inspected->folder == folder) job->parent = inspected->identity;
+        if (!current_destination()) reset_destination();
+        inspected_path = target;
+        inspected_suffix = save_extension;
+        io->request(std::move(job));
+        inspection_generation = io->generation;
+        return true;
+    }
+
+    void receive_destination(PickerIO::Job &job) {
+        if (job.generation != inspection_generation) return;
+        inspection_generation = 0;
+        if (job.revision != location_visit || inspected_path != destination_path() || inspected_suffix != save_extension) return;
+        inspection_ticks = 0;
+        auto &result = job.destination;
+        if (job.error) result.error = job.error;
+        if (result.folder == directory && !job.parent.same_revision(files->snapshot.folder)) return;
+        if (!result.error && PickerIO::check_folder(result.folder, result.identity, true)) {
+            result.error = EAGAIN;
+            result.available.reset();
+        }
+        // Keep the original pin even after a failed probe of a typed path.
+        if (result.error && job.parent.type) result.identity = job.parent;
+        if (result.error == EAGAIN && result.folder == directory) dirty = true;
+        inspected = std::move(result);
+        accessible_parent->set_visible(!inspected->ancestor.empty());
+        update_buttons();
+        update();
+    }
+
     void refresh() {
         if (!io || closing->phase != Phase::Browsing) return;
         if (clipboard->is_visible()) { current_paste(); return; }
@@ -5224,8 +5334,9 @@ struct FilePicker::Content : Widget {
             io->request(std::move(retry));
             return;
         }
-        if (!io || busy || renaming || filter_pending || searching || directory.empty()) return;
-        if (location_changed) return;
+        if (!io || busy || renaming || filter_pending || searching) return;
+        if (save && (!dirty || location_changed || directory.empty()) && inspect_destination()) return;
+        if (location_changed || directory.empty()) return;
         // Coalesce event bursts and periodically reconcile missed notifications.
         if (!dirty && ++ticks < (watch < 0 ? 8 : 60)) {
             sync_preview(++preview_ticks >= 8);
@@ -5418,7 +5529,8 @@ struct FilePicker::Content : Widget {
 
     void request(Action action, std::string target, int destination = -1, bool from_list = false,
                  bool open_after_collect = false, std::optional<file_version_t> bookmark = {},
-                 Tree::Operation operation = Tree::Operation::Review, SaveChoice choice = SaveChoice::Inspect) {
+                 Tree::Operation operation = Tree::Operation::Review, SaveChoice choice = SaveChoice::Inspect,
+                 std::optional<PickerIdentity> ancestor = {}) {
         if (!io || clipboard->is_visible() || append_review->is_visible() || closing->phase != Phase::Browsing ||
             (busy && active == Action::Create)) return;
         if (action == Action::Save && stale_location()) {
@@ -5455,14 +5567,9 @@ struct FilePicker::Content : Widget {
         }
         auto job = std::make_unique<PickerIO::Job>();
         job->action = action;
+        job->rescan = ancestor;
         job->bookmark = bookmark;
-        if (bookmark) {
-            job->places = locations;
-            if (save) {
-                job->save_probe = draft;
-                job->probe_extension = save_extension;
-            }
-        }
+        if (bookmark) job->places = locations;
         if (action == Action::Initial && target.empty()) {
             job->filter_key = filter_key;
             job->filter_ids = filter_ids;
@@ -5483,6 +5590,8 @@ struct FilePicker::Content : Widget {
             else job->tree = *folder_plan;
         }
         if (action == Action::Save) {
+            if (!job->parent.type && current_destination() && inspected->folder == parent_dir(job->target))
+                job->parent = inspected->identity;
             if (choice != SaveChoice::Inspect) {
                 job->save_choice = choice;
                 if (choice == SaveChoice::KeepBoth) status = picker_text("Finding copy…");
@@ -5670,6 +5779,7 @@ struct FilePicker::Content : Widget {
             SaveTarget target{job.target, job.parent.object, std::nullopt};
             if (job.checked) target.version = job.checked->object;
             if (job.action == Action::Save) {
+                target.available_bytes = job.destination.available;
                 save_check = std::make_unique<PickerIO::Job>();
                 save_check->action = Action::Save;
                 save_check->save_choice = SaveChoice::Recheck;
@@ -5925,7 +6035,9 @@ struct FilePicker::Content : Widget {
                 if (job->error) {
                     resume_browsing();
                     cancel_replacement();
+                    inspection_ticks = 8;
                     status = job->error == EEXIST ? picker_text("Name taken. Choose another name.") :
+                             job->error == ENOSPC ? picker_text("No space left on device.") :
                              job->error == EACCES || job->error == EPERM ? picker_text("Permission denied.") :
                              picker_text("Destination changed. Check the name and folder.");
                     update();
@@ -5941,6 +6053,7 @@ struct FilePicker::Content : Widget {
             io->retire(std::move(job));
             return;
         }
+        if (job->action == Action::InspectDestination) return receive_destination(*job);
         if (clipboard->is_visible() && (job->action == Action::Paste || job->action == Action::Open)) {
             receive_paste(*job);
             if (io) io->retire(std::move(job));
@@ -6116,8 +6229,6 @@ struct FilePicker::Content : Widget {
             retry->position = std::move(job->position);
             retry->bookmark = job->bookmark;
             retry->places = std::move(job->places);
-            retry->save_probe = std::move(job->save_probe);
-            retry->probe_extension = std::move(job->probe_extension);
             retry->rescan = job->snapshot.folder;
             retry->parent = job->parent;
             retry->expected = std::move(job->expected);
@@ -6133,6 +6244,7 @@ struct FilePicker::Content : Widget {
         update_buttons();
         pending_parent.clear();
         if (job->error) {
+            if (job->action == Action::Save) inspection_ticks = 8;
             if (refreshing) {
                 drop_watch();
                 if (job->error == EAGAIN && !job->conflict) {
@@ -6160,6 +6272,7 @@ struct FilePicker::Content : Widget {
             refresh_error = refreshing;
             switch (job->error) {
                 case EAGAIN: status = picker_text("Folder changed. Reopen it."); break;
+                case EISDIR: status = picker_text("Choose a regular file."); break;
                 case EINVAL: status = job->action == Action::Create ? picker_text("Invalid relative folder path.") : picker_text("Choose a regular file."); break;
                 case EEXIST: status = picker_text("Name already in use."); break;
                 case ENAMETOOLONG: status = picker_text("Name or path too long."); break;
@@ -6262,7 +6375,6 @@ struct FilePicker::Content : Widget {
                         reset_recent();
                         recent_controls(false);
                     }
-                    if (job->probe_extension == save_extension) status = job->probe_message;
                 }
                 ++location_visit;
                 visit_locations = locations;
@@ -6281,6 +6393,10 @@ struct FilePicker::Content : Widget {
                 if (job->action == Action::Create) path->set_focus();
             } else if (!filter_pending) {
                 pending_view = viewport();
+            }
+            if (save && refreshing && !files->snapshot.folder.same_revision(job->snapshot.folder)) {
+                if (replacement && parent_dir(replacement->path) == directory) cancel_replacement();
+                reset_destination();
             }
             files->snapshot.folder = job->snapshot.folder;
             update_buttons();
@@ -6353,6 +6469,12 @@ struct FilePicker::Content : Widget {
         }
         int sort_y = filter_y + row + gap;
         int top = sort_y + row + ui_px(28), list_height = height() - top - row - gap * 2 - ui_px(54);
+        if (save) {
+            list_height -= row + gap;
+            int y = top + list_height + gap;
+            inspect_again->set_bounds({width() - gap - ui_px(136), y, ui_px(136), row});
+            accessible_parent->set_bounds({inspect_again->bounds().x - gap - ui_px(190), y, ui_px(190), row});
+        }
         if (files->multiple_) {
             list_height -= row + gap;
             int y = top + list_height + gap;
@@ -6491,6 +6613,14 @@ struct FilePicker::Content : Widget {
             }
             painter.pop_clip();
         }
+        if (save) {
+            auto line = inspect_again->bounds();
+            line.width = (accessible_parent->is_visible() ? accessible_parent : inspect_again)->bounds().x - ui_px(24);
+            line.x = ui_px(12);
+            bool current = current_destination();
+            draw_message(painter, line, current ? inspected->message() : picker_text("Checking path…"),
+                         theme.caption_font(), current && inspected->error ? theme.danger() : theme.text_secondary(), 2);
+        }
         Rect message{ui_px(12), cancel->bounds().y - ui_px(60), width() - ui_px(24), ui_px(54)};
         int rows = 3;
         if (!recent_error.empty() || !view_error.empty() || !draft_error.empty()) {
@@ -6572,6 +6702,7 @@ void FilePicker::set_save_extension(std::string extension) {
         if (content_->busy && content_->active == Content::Action::Save) content_->invalidate_request();
         content_->cancel_replacement();
         content_->save_extension = std::move(extension);
+        if (content_->save) content_->reset_destination();
     }
 }
 
@@ -6709,6 +6840,11 @@ void FilePicker::on_key_down(KeyEvent &event) {
         content_->io->retry_profiles(!content_->view_error.empty(), recent);
         if (recent && content_->showing_recent && (!content_->busy || content_->active == Content::Action::Recent))
             content_->project_current();
+        event.accept();
+        return;
+    }
+    if (event.keysym() == XK_F5 && content_->save) {
+        content_->refresh_destination();
         event.accept();
         return;
     }
