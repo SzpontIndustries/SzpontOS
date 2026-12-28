@@ -28,7 +28,7 @@ struct SaveBatch {
         std::string summary() const;
     };
     enum class State { Pending, Saved, Changed, Unavailable, Skipped };
-    enum class Choice { Skip, Resume, Recreate, Split, Copy, Review, Keep };
+    enum class Choice { Skip, Resume, Recreate, Split, Copy, Review, Keep, Recheck };
     struct Record {
         SessionBase target{};
         unsigned long inode{}, revision{}, text{}, metadata{}, encoding{}, ending{}, length{};
@@ -48,6 +48,7 @@ struct SaveBatch {
         bool recreation{}; // Journal intent, never permission to resume.
         bool can_recreate{};
         bool splitting{}, can_split{}; // Only Choice::Split authorizes publication in this run.
+        bool recheck{}; // Another name was split, even if this is now the last link.
         // Picker tokens are valid only for this run. Recovery must ask again.
         std::optional<SzpontUI::FilePicker::SaveTarget> selection;
         std::string problem;
@@ -84,6 +85,7 @@ struct SaveBatch {
     void preflight();
     void select(std::string &error);
     bool bind_revision(FileJob &job);
+    void recheck_aliases(const Entry &published);
     void complete(FileJob &job);
     bool stage_creation(FileJob &job, const Publication &attempt, std::string &error);
 };

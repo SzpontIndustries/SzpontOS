@@ -1154,8 +1154,9 @@ class BatchReview final : public Widget {
         if (!plan || busy) return;
         const auto i = size_t(selected());
         const auto *e = i < plan->entries.size() ? &plan->entries[i] : nullptr;
-        guarded->set_text(e && e->can_split ? "Split this name" : "Recreate");
+        guarded->set_text(std::string(tr(e && e->can_split ? "Split this name" : "Recreate")));
         guarded->set_enabled(e && (e->can_recreate || e->can_split) && e->draft && (!live || e->base));
+        update();
     }
 
     void choose(Choice choice) {
@@ -1306,13 +1307,13 @@ public:
         name->set_visible(rescuing);
         skip->set_visible(!rescuing && !only);
         compare->set_visible(!rescuing && !only);
-        copy->set_text(rescuing ? "Change folder…" : "Save as copy…");
+        copy->set_text(std::string(tr(rescuing ? "Change folder…" : "Save as copy…")));
         cancel->set_text(rescuing && attempted ? "Done" : "Cancel");
         compare->set_text(live ? "Compare" : "Decide later");
-        skip->set_text(live ? "Skip" : "Keep in tab");
+        skip->set_text(std::string(tr(live ? "Skip" : "Keep in tab")));
         cancel->set_visible(true);
-        toggle->set_text(live ? "Original / Name…" : "Resume / review");
-        apply->set_text(only ? "Retry queue" : live ? "Recheck & save" : "Apply choices");
+        toggle->set_text(std::string(tr(live ? "Original / Name…" : "Resume / review")));
+        apply->set_text(std::string(tr(only ? "Retry queue" : live ? "Recheck & save" : "Apply choices")));
         if (rescuing) {
             toggle->set_text("Include / exclude");
             apply->set_text(plan->ready_to_copy ? "Publish copies" : "Check plan");
@@ -1341,7 +1342,9 @@ public:
                                      e.choice == Choice::Recreate ? "Recreate only if still missing" :
                                      e.choice == Choice::Split ? "Split this name · other names keep disk contents" :
                                      e.choice == Choice::Copy ? "Ready to copy" : "Ready to save";
-                if (e.record.target.links > 1) status = std::to_string(e.record.target.links) + " hard links · " + status;
+                status = tr(status);
+                if (e.record.target.links > 1 || e.recheck) status = std::string(tr("Names: ")) +
+                    std::to_string(e.record.target.links) + " · " + status;
                 rows.push_back({status, name, ":file"});
                 continue;
             }
@@ -1353,7 +1356,8 @@ public:
                 e.choice == Choice::Recreate ? " → Recreate" :
                 e.choice == Choice::Split ? " → Split this name only" :
                 e.choice == Choice::Review ? " → Open for review" : e.choice == Choice::Keep ? " → Keep in tab" : " → Decide later";
-            if (e.record.target.links > 1) title = std::to_string(e.record.target.links) + " hard links · " + title;
+            if (e.record.target.links > 1 || e.recheck) title = std::string(tr("Names: ")) +
+                std::to_string(e.record.target.links) + " · " + title;
             title += " · r" + std::to_string(e.record.revision) + " · " + encoding_name(Encoding(e.record.encoding));
             title += e.record.ending == Buffer::crlf ? " · CRLF" : e.record.ending == Buffer::cr ? " · CR" : " · LF";
             std::string label = e.path.empty() ? "Untitled" : display_path(e.path);
@@ -1404,8 +1408,11 @@ public:
             }
             return;
         }
+        const bool linked = size_t(selected()) < plan->entries.size() && plan->entries[selected()].can_split;
         p.draw_text({ui_px(6), 0, width(), ThemeManager::instance().control_height()},
                     plan->rescue_only ? "Recovery unavailable · Rescue journal in destination · Ctrl+Alt+R to reopen" :
+                    linked ? tr("Split changes only this name. Other names keep the old contents and need fresh approval.") :
+                    plan->committed && live ? tr("Queue paused · Review the remaining names before saving.") :
                     live ? "Save check · No files written · Compare leaves the queue · Esc cancels" :
                            "Interrupted save · Choose an action per document · Changed files require review (F7) or a copy",
                     theme.default_font(), theme.text_primary());
@@ -2195,7 +2202,7 @@ public:
             label += intent->recreates() && item->snapshot->publication == StoreResult::NotPublished ?
                      "\nSave recreates the file only if the name is free." :
                      intent->splits_link() && item->snapshot->publication == StoreResult::NotPublished ?
-                     "\nSave finishes the approved split." :
+                     "\nSave asks again before splitting this name." :
                      item->snapshot->publication == StoreResult::SyncPending ? "\nSave retries folder sync only." :
                      item->snapshot->publication == StoreResult::NotPublished ? "\nSave finishes the prepared revision." :
                      "\nOutcome unknown. Save checks both files again.";
@@ -4745,7 +4752,22 @@ private:
             status("Save in progress…");
             return;
         }
-        if (!choose && document_->unresolved) save_to(document_->unresolved->target.path, after);
+        const auto &intent = document_->unresolved;
+        if (!choose && after != Transition::Batch && document_->recovered && !document_->publication_barrier &&
+            intent && intent->splits_link()) {
+            if (buffer_.text != intent->submitted.text || buffer_.metadata() != intent->submitted.metadata())
+                return status("Prepared revision differs. Use Save as to keep your edits.", true);
+            const auto &target = intent->target;
+            return dialog_->present("Save this name independently?",
+                std::to_string(target.expected.st_nlink) + " hard links: " + display_path(target.path) +
+                "\nOnly this name changes. Others keep the disk contents.", "Split and save",
+                [this, after, base = document_, revision = revision_, generation = generation_]() {
+                    if (document_ != base || revision_ != revision || generation_ != generation || saving_)
+                        return status("Document changed. Review again.", true);
+                    save_to(base->unresolved->target.path, after, false, nullptr, false, nullptr, {}, {}, true);
+                });
+        }
+        if (!choose && intent) save_to(intent->target.path, after);
         else if (choose || document_->path.empty()) choose_file(document_->unresolved ? PickerMode::Copy : PickerMode::Save, after);
         else save_to(document_->path, after);
     }
@@ -4762,10 +4784,12 @@ private:
 
     void save_to(const std::string &destination, Transition after, bool copy = false,
                  const FilePicker::SaveTarget *selection = nullptr, bool automatic = false, const Buffer *submission = nullptr,
-                 std::optional<Inspection> external = {}, std::optional<uint64_t> bytes = {}) {
+                 std::optional<Inspection> external = {}, std::optional<uint64_t> bytes = {}, bool confirm_prepared_split = false) {
         ++generation_;
         auto job = request(Operation::Save);
         job->copy = copy;
+        job->confirm_prepared_split = confirm_prepared_split;
+        if (confirm_prepared_split) guard_picker_save(*job, document_->unresolved->contents.size());
         if (selection) {
             job->selection = *selection;
             guard_picker_save(*job, bytes);
@@ -8092,6 +8116,24 @@ void EditorTabs::save_result(const FileJob &job) {
         return;
     }
     save_results_.published(job.rescue);
+    if (plan_ && plan_->needs_review) {
+        for (auto &pending : saves_) {
+            auto &entry = plan_->entries.at(pending.index);
+            if (!entry.recheck || !entry.base) continue;
+            auto *tab = source(pending.owner);
+            if (!tab || pending.base.lock() != tab->document_ || pending.revision != tab->revision_ ||
+                pending.generation != tab->generation_) {
+                entry.choice = SaveBatch::Choice::Skip;
+                entry.can_split = false;
+                continue;
+            }
+            // Only the inspected metadata changed. Keep the widget, undo
+            // history and revision, and invalidate old disk observations.
+            tab->document_ = entry.base;
+            pending.base = entry.base;
+            tab->monitor_document();
+        }
+    }
     if (!job.batch_error.empty()) {
         progress_error_ = job.batch_error;
         if (!job.issue.recoverable()) stopping_ = true;

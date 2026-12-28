@@ -587,6 +587,7 @@ struct FileJob {
     std::string batch_error;
     bool copy{false}, confirm{false}, automatic{false}, rescue{false};
     bool recreate{false};
+    bool confirm_prepared_split{}; // One live prompt, never restored from a journal.
     bool nano{}; // Bound save, reload or three-way comparison for the handoff.
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;

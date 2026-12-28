@@ -18,6 +18,19 @@ inline std::string_view tr(std::string_view text) {
     if (!polish()) return text;
     // One shared catalog is used by both the editor widgets and document I/O.
     static constexpr LocaleEntry catalog[] = {
+        {"Names: ", "Liczba nazw: "}, {"Split this name", "Rozdziel tę nazwę"},
+        {"Split changes only this name. Other names keep the old contents and need fresh approval.",
+         "Tylko ta nazwa otrzyma nową treść. Pozostałe zachowają starą i wymagają ponownej zgody."},
+        {"Queue paused · Review the remaining names before saving.", "Kolejka wstrzymana · Sprawdź pozostałe nazwy przed zapisem."},
+        {"Split only this name, save a copy or skip.", "Rozdziel tylko tę nazwę, zapisz kopię lub pomiń."},
+        {"Split this name · other names keep disk contents", "Rozdziel tę nazwę · pozostałe zachowają treść z dysku"},
+        {"Last name left. Choose Original to save, copy or skip.", "Ostatnia nazwa. Wybierz Oryginał, zapisz kopię lub pomiń."},
+        {"Link count changed. Confirm Split again or save a copy.", "Liczba nazw się zmieniła. Ponownie potwierdź rozdzielenie lub zapisz kopię."},
+        {"File, links or folder changed. Review again or save a copy.", "Plik, dowiązania lub katalog uległy zmianie. Sprawdź ponownie lub zapisz kopię."},
+        {"Original / Name…", "Oryginał / Nazwa…"}, {"Resume / review", "Wznów / przejrzyj"},
+        {"Save as copy…", "Zapisz kopię…"}, {"Recheck & save", "Sprawdź i zapisz"},
+        {"Apply choices", "Zastosuj wybór"}, {"Keep in tab", "Zachowaj w karcie"},
+        {"Skip (keep draft)", "Pomiń (zachowaj szkic)"}, {"Skip", "Pomiń"}, {"Recreate", "Odtwórz"},
         {"Workspaces…", "Przestrzenie…"}, {"Account workspaces", "Przestrzenie pracy konta"},
         {"Name for save or rename", "Nazwa do zapisu lub zmiany nazwy"},
         {"Save new", "Zapisz nową"}, {"Rename", "Zmień nazwę"}, {"Update", "Aktualizuj"},

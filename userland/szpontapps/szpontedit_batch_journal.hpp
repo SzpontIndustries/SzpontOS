@@ -14,7 +14,8 @@ struct Extension {
     size_t image{}, destination{};
     file_version_t parent{}, staged{};
     // Optional intents keep the original BAT2 layout and Record::target snapshot.
-    static constexpr unsigned long uncertain = 1, recreate = 2, split = 4;
+    static constexpr unsigned long uncertain = 1, recreate = 2, split = 4, recheck = 8;
+    static constexpr unsigned long known = uncertain | recreate | split | recheck;
     unsigned long flags{};
 };
 

@@ -1232,6 +1232,12 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         const bool barrier_only = job.batch && unresolved->guarded_parent &&
             job.batch->entries.at(job.batch_index).choice != (unresolved->splits_link() ?
                 SaveBatch::Choice::Split : SaveBatch::Choice::Recreate);
+        if (!job.batch && recovered && unresolved->splits_link() && !publication_barrier && !sync_only_retry &&
+            (!job.confirm_prepared_split || job.superseded() || buffer.text != unresolved->submitted.text ||
+             buffer.metadata() != unresolved->submitted.metadata())) {
+            error = "Prepared split requires a fresh confirmation of the same draft. Save a copy if edited.";
+            return StoreResult::Conflict;
+        }
         return finish_publication(*this, dir, std::make_shared<Publication>(*unresolved), buffer, store, error, job,
                                   sync_only_retry || publication_barrier || barrier_only);
     }
@@ -5680,7 +5686,7 @@ bool SaveBatch::acquire(bool loading, std::string &error) {
             std::memcpy(&ext, rest.data(), sizeof(ext));
             rest.remove_prefix(sizeof(ext));
             if (ext.destination > 4096 || ext.destination > rest.size() || ext.image > rest.size() - ext.destination ||
-                (ext.flags & ~(ext.uncertain | ext.recreate | ext.split))) return recovery_error(error, "batch image", EINVAL);
+                (ext.flags & ~ext.known)) return recovery_error(error, "batch image", EINVAL);
             e.destination = rest.substr(0, ext.destination);
             if (!e.destination.empty() && !valid_name(e.destination)) return recovery_error(error, "destination", EINVAL);
             e.parent = ext.parent;
@@ -5688,6 +5694,10 @@ bool SaveBatch::acquire(bool loading, std::string &error) {
             e.uncertain = ext.flags & ext.uncertain;
             e.recreation = ext.flags & ext.recreate;
             e.splitting = ext.flags & ext.split;
+            e.recheck = ext.flags & ext.recheck;
+            if (e.recheck && (portable || r.copy || r.saved || r.skipped || e.recreation || e.splitting ||
+                e.staged.filesystem || !r.target.links || !r.target.version.filesystem || e.path.empty()))
+                return recovery_error(error, "batch link review", EINVAL);
             if (e.splitting && (e.recreation || r.target.links <= 1 || !r.target.version.filesystem ||
                 (e.staged.filesystem && same_generation(e.staged, r.target.version))))
                 return recovery_error(error, "batch split", EINVAL);
@@ -5731,7 +5741,7 @@ bool SaveBatch::write(std::string &error, bool clear) {
         bytes += e.path;
         BatchJournal::Extension ext{e.image.size(), e.destination.size(), e.parent, e.staged};
         ext.flags = (e.uncertain ? ext.uncertain : 0) | (e.recreation ? ext.recreate : 0) |
-                    (e.splitting ? ext.split : 0);
+                    (e.splitting ? ext.split : 0) | (e.recheck ? ext.recheck : 0);
         bytes.append(reinterpret_cast<const char *>(&ext), sizeof(ext));
         bytes += e.destination;
         bytes += e.image;
@@ -5811,7 +5821,7 @@ void SaveBatch::preflight() {
     std::vector<Space> volumes;
     for (auto &e : entries) {
         e.problem.clear();
-        if (!e.base || !e.draft || e.choice == Choice::Review || e.choice == Choice::Keep) continue;
+        if (e.record.saved || e.record.skipped || !e.base || !e.draft || e.choice == Choice::Review || e.choice == Choice::Keep) continue;
         // A skipped row can be re-enabled directly through the name picker.
         std::string bytes;
         e.output_bytes.reset();
@@ -5823,6 +5833,11 @@ void SaveBatch::preflight() {
         const bool copy = e.choice == Choice::Copy;
         const bool recreate = e.choice == Choice::Recreate;
         const bool split = e.choice == Choice::Split;
+        if (split && (e.path != doc.path || e.record.target.compare(doc) != DiskChange::Unchanged ||
+                      e.image != BatchJournal::freeze(doc, e.draft->buffer))) {
+            e.problem = "Split approval expired. Review the linked document again (F7).";
+            continue;
+        }
         if (!copy) e.can_recreate = false;
         const auto intent = copy ? nullptr : doc.unresolved;
         std::string path = e.selection ? e.selection->path : intent ? intent->target.path : doc.path;
@@ -5956,8 +5971,11 @@ void SaveBatch::preflight() {
     for (auto &t : targets) {
         for (auto &other : targets) {
             if (&t == &other) continue;
+            // Distinct directory entries may share an inode. Only guarded
+            // splits can target both; the first rename revokes the others.
+            const bool aliases = t.entry->can_split && other.entry->can_split && same_version(t.file, other.file);
             if ((same_generation(t.parent, other.parent) && t.leaf == other.leaf) ||
-                (t.file.filesystem && same_generation(t.file, other.file))) {
+                (!aliases && t.file.filesystem && same_generation(t.file, other.file))) {
                 t.entry->problem = "Duplicate save destination. " + t.entry->problem;
                 break;
             }
@@ -5972,7 +5990,9 @@ void SaveBatch::preflight() {
         }
     }
     for (auto &e : entries) {
-        if (e.choice == Choice::Split && !e.can_split) e.choice = Choice::Resume;
+        if (e.choice == Choice::Split && !e.can_split) e.choice = Choice::Recheck;
+        if (e.choice == Choice::Recheck && e.problem.empty())
+            e.problem = "Last name left. Choose Original to save, copy or skip.";
     }
     needs_review = std::any_of(entries.begin(), entries.end(), [](const Entry &e) { return !e.problem.empty(); });
 }
@@ -6167,12 +6187,12 @@ void SaveBatch::rescue(FileJob &job) {
     for (auto &e : entries) {
         if (!committed && !e.included) {
             e.record.skipped = 1;
-            e.recreation = e.splitting = false;
+            e.recreation = e.splitting = e.recheck = false;
             e.image.clear();
         }
         if (e.record.saved || e.record.skipped || !e.included) continue;
         e.destination = prefix + e.copy_name;
-        e.recreation = e.splitting = false;
+        e.recreation = e.splitting = e.recheck = false;
         e.parent = dir.id;
         e.record.copy = 1;
         e.staged = {};
@@ -6250,6 +6270,7 @@ void SaveBatch::inspect() {
         const auto matches_split = [&](const Publication &intent) {
             return !e.splitting || (intent.splits_link() && intent.target.path == e.path &&
                 same_generation(intent.target.parent, e.parent) && same_version(intent.target.version, r.target.version) &&
+                intent.target.expected.st_nlink == r.target.links &&
                 same_version(intent.staged, e.staged));
         };
         if (!r.saved && !e.image.empty()) {
@@ -6348,6 +6369,20 @@ void SaveBatch::inspect() {
         e.cost = recovery_cost(doc, buffer);
         // The single in-flight intent is additional to the accepted tab budget.
         if (!allowance.take(e.cost)) continue;
+        // Session headers omit timestamps and can predate a sibling's rename.
+        // Restore metadata only from the exact journal and disk snapshots.
+        const bool prepared_split = intent && intent->splits_link() && matches_split(*intent) &&
+            draft->publication == StoreResult::NotPublished && same_version(intent->target.version, disk.version) &&
+            same_generation(intent->target.parent, disk.parent) && same_metadata(intent->target.expected, disk.identity);
+        if (((e.recheck && !intent) || prepared_split) && readable && exact && doc.path == e.path && doc.saved == disk.saved &&
+            doc.same_identity(disk) && r.target.compare(disk) == DiskChange::Unchanged &&
+            e.image == BatchJournal::freeze(doc, buffer)) {
+            doc.identity = disk.identity;
+            doc.version = disk.version;
+            doc.parent = disk.parent;
+            doc.parent_info = disk.parent_info;
+            draft->disk.reset();
+        }
         const bool unchanged = e.path.empty() ? doc.path.empty() && draft->detached_path.empty() :
             readable && doc.path == e.path && r.target.compare(disk) == DiskChange::Unchanged &&
             doc.saved == disk.saved && !draft->disk;
@@ -6358,14 +6393,15 @@ void SaveBatch::inspect() {
             intent->submitted.metadata() == buffer.metadata() &&
             (!e.splitting || !e.staged.filesystem || same_version(e.staged, intent->staged))));
         if (exact && unchanged && !e.splitting && !e.can_split && !e.recreation && !e.uncertain &&
+            (r.copy || (r.target.links <= 1 && (!intent || !intent->splits_link()))) &&
             !e.fork_draft && diagnostic.empty() && (!intent ||
             (draft->publication == StoreResult::NotPublished && intent->submitted.text == buffer.text &&
              intent->submitted.metadata() == buffer.metadata()))) {
             e.state = State::Pending;
-            e.choice = r.copy ? Choice::Copy : Choice::Resume;
+            e.choice = e.recheck ? Choice::Keep : r.copy ? Choice::Copy : Choice::Resume;
         } else {
             if (readable || e.path.empty()) e.state = State::Changed;
-            e.choice = e.can_recreate || e.can_split ? Choice::Skip : Choice::Review;
+            e.choice = e.can_split ? Choice::Keep : e.can_recreate ? Choice::Skip : Choice::Review;
         }
         draft->disk.reset(); // Compare always obtains a fresh image through F7.
         e.store = std::move(store);
@@ -6409,6 +6445,7 @@ void SaveBatch::select(std::string &error) {
         }
         entry.recreation = recreate;
         entry.splitting = split;
+        if (!needs_review || entry.choice != Choice::Recheck) entry.recheck = false;
         if (recreate || split) {
             entry.destination = entry.path;
             entry.parent = entry.record.target.parent;
@@ -6430,7 +6467,20 @@ void SaveBatch::select(std::string &error) {
         for (auto &e : entries) if (e.base) e.record.skipped = 0;
         return;
     }
-    if (write(error)) for (auto &e : entries) {
+    if (!write(error)) return;
+    // Only a second split on the same object can reopen live review.
+    // Keep pending inputs for the next preflight (including space checks).
+    bool aliases = false;
+    for (const auto &e : entries) {
+        if (e.record.saved || e.record.skipped || !e.splitting) continue;
+        for (const auto &other : entries) {
+            if (&other == &e) break;
+            if (!other.record.saved && !other.record.skipped && other.splitting &&
+                same_generation(e.record.target.version, other.record.target.version)) aliases = true;
+        }
+    }
+    for (auto &e : entries) {
+        if (aliases && !e.record.saved && !e.record.skipped) continue;
         e.draft.reset();
         e.base.reset();
     }
@@ -6441,6 +6491,11 @@ void SaveBatch::select(std::string &error) {
 bool SaveBatch::bind_revision(FileJob &job) {
     auto &entry = entries.at(job.batch_index);
     auto &r = entry.record;
+    if (entry.recheck || entry.choice == Choice::Recheck) {
+        job.result = StoreResult::Conflict;
+        job.error = "Link count changed. Review again or save a copy.";
+        return false;
+    }
     if (r.saved || r.skipped) {
         job.error = "Queue entry already completed.";
         errno = EALREADY;
@@ -6450,6 +6505,9 @@ bool SaveBatch::bind_revision(FileJob &job) {
     const bool split = !job.rescue && entry.choice == Choice::Split;
     if (job.split_link || split) {
         const bool prepared = doc.unresolved && doc.unresolved->splits_link() &&
+            doc.unresolved->target.path == entry.path && same_generation(doc.unresolved->target.parent, entry.parent) &&
+            same_version(doc.unresolved->target.version, r.target.version) &&
+            doc.unresolved->target.expected.st_nlink == r.target.links &&
             same_version(entry.staged, doc.unresolved->staged) &&
             doc.unresolved->submitted.text == job.buffer.text &&
             doc.unresolved->submitted.metadata() == job.buffer.metadata();
@@ -6463,9 +6521,11 @@ bool SaveBatch::bind_revision(FileJob &job) {
         }
         if (!split || !entry.splitting || !entry.can_split || (!job.split_link && !prepared) ||
             entry.path != job.path || entry.destination != job.path || !doc.can_split(*job.target) ||
+            !same_version(r.target.version, job.target->version) || r.target.links != job.target->expected.st_nlink ||
             !same_generation(entry.parent, job.target->parent) || r.target.compare(doc) != DiskChange::Unchanged ||
             r.revision != job.revision || r.inode != job.store->session_inode() ||
             entry.image != BatchJournal::freeze(doc, job.buffer) || job.superseded()) {
+            job.result = StoreResult::Conflict;
             job.error = "Split approval expired. Review the linked document again (F7).";
             return false;
         }
@@ -6533,6 +6593,40 @@ bool SaveBatch::stage_creation(FileJob &job, const Publication &attempt, std::st
     return write(error);
 }
 
+void SaveBatch::recheck_aliases(const Entry &published) {
+    const auto &old = published.record.target;
+    for (auto &e : entries) {
+        auto &r = e.record;
+        if (r.saved || r.skipped || !e.splitting || !same_generation(old.version, r.target.version)) continue;
+        needs_review = true;
+        e.choice = Choice::Recheck;
+        e.can_split = false;
+        e.problem = "File, links or folder changed. Review again or save a copy.";
+        // Never retarget a prepared temporary file. A fresh approval can
+        // only cover the expected one-link decrement and identical bytes.
+        if (e.staged.filesystem || !e.base || !e.draft || e.base->unresolved ||
+            !same_version(old.version, r.target.version) || old.links != r.target.links) continue;
+        Destination now(e.path);
+        const auto &before = *e.base;
+        if (now.state != FileResult::Ok || !same_generation(now.version, old.version) ||
+            !same_generation(now.parent, r.target.parent) || !same_folder_metadata(folder(e.path), before.parent_info.identity) ||
+            !same_file(now.expected, before.identity) || !same_ownership(now.expected, before.identity) ||
+            now.expected.st_mode != old.mode || now.expected.st_nlink != old.links - 1 || now.before != before.saved ||
+            now.expected.st_mtim.tv_sec != old.modified.tv_sec || now.expected.st_mtim.tv_nsec != old.modified.tv_nsec) continue;
+        auto next = std::make_shared<Document>(before);
+        next->identity = now.expected;
+        next->version = now.version;
+        next->parent = now.parent;
+        r.target = SessionBase::capture(*next);
+        e.base = std::move(next);
+        e.splitting = false;
+        e.recheck = true;
+        e.can_split = e.base->can_split(now);
+        e.problem = r.target.links == 1 ? "Last name left. Choose Original to save, copy or skip." :
+                                         "Link count changed. Confirm Split again or save a copy.";
+    }
+}
+
 void SaveBatch::complete(FileJob &job) {
     auto &entry = entries.at(job.batch_index);
     if (job.op == Operation::SkipBatch) {
@@ -6543,6 +6637,11 @@ void SaveBatch::complete(FileJob &job) {
         entry.uncertain = false;
         if (!job.rescue) entry.path = job.document.path;
         entry.state = State::Saved;
+        if (entry.splitting && !job.rescue) recheck_aliases(entry);
+    }
+    if (job.op == Operation::Save || job.op == Operation::SkipBatch) {
+        entry.draft.reset();
+        entry.base.reset();
     }
     entry.image.clear();
     if (!write(job.batch_error)) {
