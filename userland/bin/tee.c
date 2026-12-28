@@ -10,7 +10,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/random.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 typedef enum { AUTO, RAW, UTF8, UTF16LE, UTF16BE, WINDOWS1250, ISO88592 } Encoding;
@@ -251,6 +253,18 @@ typedef struct {
     unsigned long checksum;
 } Decision;
 
+enum { COPYING = 1, PUBLISHING, SYNC_PENDING };
+typedef struct {
+    Receipt base;
+    file_version_t directory, work;
+    unsigned long nonce, phase;
+    off_t size;
+    char path[PATH_MAX];
+    unsigned long checksum;
+} Relocation;
+
+typedef union { Receipt base; Decision decision; Relocation move; } Record;
+
 static unsigned long fingerprint(const void *data, size_t size) {
     const unsigned char *p = data;
     unsigned long hash = 14695981039346656037UL;
@@ -303,23 +317,29 @@ static int transfer_receipt(int fd, void *data, size_t left, bool writing) {
     return 0;
 }
 
-static int write_record(Output *out, const char *choice, file_version_t *version) {
-    Decision d = {.base = {.parent = out->directory, .target = out->target,
-                           .draft = out->draft, .nonce = out->nonce}};
-    memcpy(d.base.magic, choice ? "SZTEE02" : "SZTEE01", 8);
-    strcpy(d.base.leaf, out->leaf);
-    if (choice) strcpy(d.name, choice);
+static int write_record(Output *out, const char *choice, const Relocation *move, file_version_t *version) {
+    Record d;
+    memset(&d, 0, sizeof(d));
+    if (move) d.move = *move;
+    else if (choice) strcpy(d.decision.name, choice);
+    Receipt *base = move ? &d.move.base : choice ? &d.decision.base : &d.base;
+    *base = (Receipt){.parent = out->directory, .target = out->target,
+                      .draft = out->draft, .nonce = out->nonce};
+    memcpy(base->magic, move ? "SZTEE03" : choice ? "SZTEE02" : "SZTEE01", 8);
+    strcpy(base->leaf, out->leaf);
     unsigned long id = out->nonce;
-    if (choice && RETRY(getentropy(&id, sizeof(id)))) return errno;
+    if ((choice || move) && RETRY(getentropy(&id, sizeof(id)))) return errno;
     char *name = out->pending + (out->leaf - out->path);
     snprintf(name, 32, ".tee-log-%016lx", id);
     int fd = RETRY(openat(out->dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600));
     if (fd < 0) return errno;
     int error = 0;
-    if (RETRY(fchmod(fd, 0600)) || RETRY(fversion(fd, &d.base.receipt))) error = errno;
-    d.base.checksum = fingerprint(&d.base, offsetof(Receipt, checksum));
-    d.checksum = fingerprint(&d, offsetof(Decision, checksum));
-    if (!error) error = transfer_receipt(fd, &d, choice ? sizeof(d) : sizeof(Receipt), true);
+    if (RETRY(fchmod(fd, 0600)) || RETRY(fversion(fd, &base->receipt))) error = errno;
+    base->checksum = fingerprint(base, offsetof(Receipt, checksum));
+    if (move) d.move.checksum = fingerprint(&d, offsetof(Relocation, checksum));
+    else if (choice) d.decision.checksum = fingerprint(&d, offsetof(Decision, checksum));
+    size_t size = move ? sizeof(Relocation) : choice ? sizeof(Decision) : sizeof(Receipt);
+    if (!error) error = transfer_receipt(fd, &d, size, true);
     if (!error && RETRY(fsync(fd))) error = errno;
     if (RETRY(fversion(fd, version))) error = errno;
     if (close(fd) && !error) error = errno;
@@ -329,7 +349,7 @@ static int write_record(Output *out, const char *choice, file_version_t *version
 static void register_stage(Output *out) {
     /* Persist the staging name before making any receipt discoverable. */
     int error = RETRY(fsync(out->dir)) ? errno : 0;
-    if (!error) error = write_record(out, NULL, &out->journal);
+    if (!error) error = write_record(out, NULL, NULL, &out->journal);
     if (error) {
         fail(out, "cannot prepare recovery record", error);
         if (out->journal.filesystem) discard(out, out->pending, &out->journal);
@@ -361,20 +381,21 @@ static int copy_path(Output *out, const char *name, char **path) {
     return 0;
 }
 
-static int load_receipt(Output *out, int fd) {
+static int load_receipt(Output *out, int fd, Relocation *move) {
     struct stat st;
     file_version_t before;
     if (RETRY(fversion(fd, &before)) || RETRY(fstat(fd, &st))) return errno;
     bool decided = st.st_size == sizeof(Decision);
-    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || (!decided && st.st_size != sizeof(Receipt)) ||
+    bool moving = st.st_size == sizeof(Relocation);
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || (!moving && !decided && st.st_size != sizeof(Receipt)) ||
         st.st_uid != geteuid() || (st.st_mode & 07777) != 0600) return EINVAL;
-    Decision d;
+    Record d;
     int error = transfer_receipt(fd, &d, st.st_size, false);
     if (error) return error;
     Receipt r = d.base;
     if (RETRY(fversion(fd, &out->journal))) return errno;
     if (!exact(before, out->journal) || !identity(before, r.receipt) ||
-        memcmp(r.magic, decided ? "SZTEE02" : "SZTEE01", 8) ||
+        memcmp(r.magic, moving ? "SZTEE03" : decided ? "SZTEE02" : "SZTEE01", 8) ||
         r.checksum != fingerprint(&r, offsetof(Receipt, checksum)) ||
         !identity(r.parent, out->directory) || memcmp(r.leaf, out->leaf, strlen(out->leaf) + 1) ||
         r.draft.filesystem != r.parent.filesystem || identity(r.draft, r.target) ||
@@ -384,9 +405,18 @@ static int load_receipt(Output *out, int fd) {
     out->target = r.target;
     out->draft = r.draft;
     out->nonce = r.nonce;
-    if (decided) {
-        if (d.checksum != fingerprint(&d, offsetof(Decision, checksum)) || d.name[NAME_MAX]) return EINVAL;
-        if (*d.name) return copy_path(out, d.name, &out->copy);
+    if (moving) {
+        *move = d.move;
+        if (move->checksum != fingerprint(move, offsetof(Relocation, checksum)) ||
+            move->phase < COPYING || move->phase > SYNC_PENDING || move->size < 0 ||
+            move->path[0] != '/' || move->path[PATH_MAX - 1] || !move->directory.filesystem ||
+            move->work.filesystem != move->directory.filesystem || identity(move->work, r.draft) ||
+            identity(move->directory, r.parent)) return EINVAL;
+        const char *leaf = strrchr(move->path, '/') + 1;
+        if (check_leaf(leaf) || !strncmp(leaf, ".tee-", 5)) return EINVAL;
+    } else if (decided) {
+        if (d.decision.checksum != fingerprint(&d, offsetof(Decision, checksum)) || d.decision.name[NAME_MAX]) return EINVAL;
+        if (*d.decision.name) return copy_path(out, d.decision.name, &out->copy);
         out->abandoning = true;
     }
     return 0;
@@ -419,7 +449,7 @@ static int decide(Output *out, const char *choice, char *copy) {
             !exact(draft, out->draft)) break;
         if (dest.filesystem) { error = EEXIST; break; }
         if (!next.filesystem) {
-            error = write_record(out, choice, &next);
+            error = write_record(out, choice, NULL, &next);
             if (error) break;
             error = EAGAIN;
             continue;
@@ -440,12 +470,29 @@ static int decide(Output *out, const char *choice, char *copy) {
     return interrupted ? EINTR : error;
 }
 
-static int select_action(Output *out, const char *choice) {
+static void release(Output *out);
+#include "tee_relocation.h"
+
+static int select_action(Output *out, const char *choice, Relocation *move) {
+    if (move->phase) {
+        char path[PATH_MAX];
+        if (!strchr(choice, '/')) return EBUSY;
+        int error = absolute_choice(choice, path);
+        return error ? error : strcmp(path, move->path) ? EBUSY : 0;
+    }
     if (!*choice) return out->abandoning ? 0 : decide(out, choice, NULL);
     const char *slash = strrchr(choice, '/');
     if (slash) {
         size_t prefix = slash + 1 - choice;
-        if (prefix != (size_t)(out->leaf - out->path) || memcmp(choice, out->path, prefix)) return EXDEV;
+        if (prefix != (size_t)(out->leaf - out->path) || memcmp(choice, out->path, prefix)) {
+            Output dest = {.path = move->path, .dir = -1, .fd = -1};
+            int error = absolute_choice(choice, move->path);
+            if (!error) error = open_parent(&dest);
+            bool sibling = !error && identity(dest.directory, out->directory);
+            if (!error && !sibling) error = start_move(out, &dest, move);
+            release(&dest);
+            if (error || !sibling) return error;
+        }
         choice += prefix;
     }
     if (out->copy && !strcmp(choice, out->copy + (out->leaf - out->path))) return 0;
@@ -529,15 +576,25 @@ static void recover(Output *out, bool resume, const char *choice) {
         else fail(out, "cannot open recovery record", errno);
         return;
     }
-    int error = load_receipt(out, fd);
+    Relocation move = {0};
+    int error = load_receipt(out, fd, &move);
     if (close(fd) && !error) error = errno;
     if (error) fail(out, "invalid recovery record", error);
     /* The writer may have stopped just before syncing the receipt rename. */
     else if (resume && RETRY(fsync(out->dir))) fail(out, "cannot sync recovery record", errno);
-    else if (choice && (error = select_action(out, choice)))
+    else if (choice && (error = select_action(out, choice, &move)))
         fail(out, "cannot resolve pending draft; use --atomic --inspect", error);
     else if (choice && RETRY(fsync(out->dir))) fail(out, "decision pending; use --atomic --resume", errno);
-    else reconcile(out, resume, true);
+    else if (move.phase) {
+        Output dest = {.path = move.path, .dir = -1, .fd = -1};
+        error = open_parent(&dest);
+        if (!error) error = recover_move(out, &dest, &move, resume);
+        if (error) {
+            fprintf(stderr, "tee: %s: save as %s; %s\n", out->path, move.path, move_state(move.phase));
+            fail(out, "relocation pending; use --atomic --resume", error);
+        }
+        release(&dest);
+    } else reconcile(out, resume, true);
 }
 
 static void prepare(Output *out, bool complete) {
@@ -578,7 +635,7 @@ static void send_bytes(Output *out, const char *buf, size_t size) {
 
 static int usage(void) {
     fprintf(stderr, "Usage: tee [-ai] [--] [FILE ...]\n       tee --atomic [-i] [--encoding=NAME | --inspect | --resume] [--] FILE ...\n"
-                    "       tee --atomic --save-as [--] FILE NEW_NAME (same directory, no overwrite)\n"
+                    "       tee --atomic --save-as [--] FILE NEW_PATH (no overwrite; bare name beside FILE)\n"
                     "       tee --atomic --discard [--] FILE\n"
                     "  --encoding=NAME  Convert UTF-8 for files only; stdout stays unchanged.\n"
                     "    UTF-8 preserves the input BOM, UTF-16LE and UTF-16BE always write a BOM,\n"
