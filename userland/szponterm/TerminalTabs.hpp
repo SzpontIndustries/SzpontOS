@@ -67,6 +67,8 @@ public:
     TerminalTabs(SzpontUI::Window &window, Workspace &workspace);
     ~TerminalTabs() override;
     void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {}, int completion = -1);
+    void open_project(const std::string &path, std::string prefix, std::string base,
+                      const std::string &title, file_version_t expected = {});
     void open_documents(const std::string &path, bool positions, const std::string &base,
                         const std::string &title = {}, file_version_t expected = {});
     void open_directories(const std::vector<std::string> &paths,
@@ -195,7 +197,7 @@ private:
     size_t failed_spawns_{};
     size_t restore_index_{}, restore_active_{};
     std::weak_ptr<SzpontTerminal::TerminalWidget> restored_active_;
-    void attach_tab(Tab tab, bool shell, bool background = false);
+    void attach_tab(Tab tab, bool shell, bool background = false, int split_index = -1);
     Tab pending_;
     void request_close(Tab target, const Review &approved = {}, bool committed = false,
                        std::optional<uint64_t> close_generation = {}, bool entire_tab = false);
@@ -264,6 +266,7 @@ private:
     uint64_t project_request_{};
     std::shared_ptr<ProjectImport> project_review_, project_launch_, project_retry_;
     void choose_project(bool clipboard);
+    void map_project(std::shared_ptr<ProjectImport> project, std::optional<std::string> prefix = {});
     void review_project(std::shared_ptr<ProjectImport> project, int index = 0);
     void select_project(int index);
     void next_project_folder();

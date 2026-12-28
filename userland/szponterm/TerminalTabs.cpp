@@ -224,12 +224,31 @@ bool under_prefix(const std::string &path, const std::string &prefix) {
            (prefix == "/" || path.size() == prefix.size() || path[prefix.size()] == '/');
 }
 
-bool clean_path(const std::string &path) {
-    if (path.empty() || path.front() != '/' || !valid_name(path)) return false;
+bool clean_path(const std::string &path, bool literal = false) {
+    if (path.empty() || path.front() != '/' || path.size() > max_directory ||
+        !Utf8::valid(path) || (!literal && !valid_name(path))) return false;
     if (path == "/") return true;
     auto terminated = path + '/';
     return terminated.find("//") == std::string::npos && terminated.find("/./") == std::string::npos &&
            terminated.find("/../") == std::string::npos;
+}
+
+// Escape for list rows only; the NUL records and PTY paths stay byte-for-byte intact.
+std::string folder_label(const std::string &path) {
+    if (!Utf8::valid(path)) return "[Invalid UTF-8]";
+    std::string text;
+    for (unsigned char c : path) {
+        if (c == '\\') text += "\\\\";
+        else if (c == '\n') text += "\\n";
+        else if (c == '\t') text += "\\t";
+        else if (c < 32 || c == 127) {
+            constexpr char hex[] = "0123456789abcdef";
+            text += "\\x";
+            text += hex[c >> 4];
+            text += hex[c & 15];
+        } else text += c;
+    }
+    return text;
 }
 
 // Coordinates refer to an immutable decoded layout, including legacy layouts
@@ -1709,7 +1728,7 @@ void TerminalTabs::browse_folders(FolderScope scope, Tab origin) {
                 auto title = tab_title(*tabs_[i].selected);
                 if (!title.empty() && valid_name(title)) label += " · " + title;
                 if (saved != shell_dirs_.end()) dir.id = saved->second.id;
-                if (!clean_path(dir.path)) problem = "Folder unavailable";
+                if (!clean_path(dir.path, true)) problem = "Folder unavailable";
                 else if (check_directory(dir) != Location::Ready || access(dir.path.c_str(), R_OK | X_OK))
                     problem = "Unavailable or replaced";
             } else if (clean_path(dir.path) && !dir.identity.filesystem) check_directory(dir);
@@ -1734,7 +1753,7 @@ void TerminalTabs::show_folders(int index) {
             if (status.empty()) status = !source.selected ? "Available" :
                 project.add(source.directory) ? "Ready" : "Duplicate · saved once";
             rows.push_back({(source.selected ? "[x] " : "[ ] ") + source.label +
-                            (clean_path(path) ? " — " + path : ""), status, {}});
+                            (clean_path(path, true) ? " — " + folder_label(path) : ""), status, {}});
             continue;
         }
         rows.push_back({(source.selected ? "[x] " : "[ ] ") + source.label + " — " +
@@ -3678,6 +3697,12 @@ bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generati
 }
 
 struct TerminalTabs::ProjectImport {
+    enum class Placement { Tabs, Columns, Rows } placement{};
+    std::weak_ptr<TerminalWidget> pair;
+    std::string title, prefix;
+    SessionDirectory base;
+    std::vector<std::string> originals;
+
     struct Row {
         X11Backend::FileSource source;
         file_version_t parent{};
@@ -3685,10 +3710,13 @@ struct TerminalTabs::ProjectImport {
         std::string error{};
         bool selected{}, duplicate{}, opened{}, failed{};
 
-        std::string inspect() {
+        std::string inspect(const ProjectImport &project) {
             using SzpontDesktop::DocumentLaunch::same_object;
             auto &path = source.path;
-            if (!clean_path(path)) return "Invalid absolute path";
+            const bool folders = !project.list.empty();
+            if (path.empty() && !error.empty()) return error;
+            if (path.size() > max_directory) return "Path too long";
+            if (!clean_path(path, folders)) return "Invalid absolute path";
             file_version_t named{};
             if (szpont_lversion(path.c_str(), &named) || !named.filesystem || !named.generation)
                 return "Source unavailable";
@@ -3702,9 +3730,11 @@ struct TerminalTabs::ProjectImport {
             struct stat st{};
             if (!realpath(path.c_str(), resolved) || stat(resolved, &st)) return "Source unavailable";
             std::string target = resolved;
+            if (S_ISREG(st.st_mode) && folders) return "File · use nano import";
             if (S_ISREG(st.st_mode)) target.resize(std::max<size_t>(1, target.rfind('/')));
             else if (!S_ISDIR(st.st_mode)) return "Not a folder or document";
-            if (!clean_path(target)) return "Invalid or long folder path";
+            if (!clean_path(target, folders)) return "Invalid or long folder path";
+            if (!project.base.path.empty() && !under_prefix(target, project.base.path)) return "Outside new base";
             if (!directory.path.empty() && directory.path != target) return "Target changed";
             SessionDirectory candidate{target, directory.identity};
             auto problem = prepare_directory(candidate);
@@ -3722,6 +3752,49 @@ struct TerminalTabs::ProjectImport {
     size_t cursor{}, duplicates{}, opened{};
     bool cut{}, report{};
 
+    size_t controls() const { return list.empty() || opened ? 5 : base.path.empty() ? 6 : 7; }
+
+    std::string remap(std::string old, std::string replacement) {
+        while (old.size() > 1 && old.back() == '/') old.pop_back();
+        SessionDirectory root{replacement};
+        if (!old.empty() && (!clean_path(old, true) || replacement.empty())) return "Invalid old folder prefix.";
+        if (!replacement.empty()) {
+            auto issue = prepare_directory(root);
+            if (!issue.empty()) return "New base: " + issue;
+            if (!clean_path(root.path, true)) return "Invalid new base.";
+        }
+        FileSelection selection;
+        for (const auto &name : originals) {
+            std::string path = name;
+            if (!root.path.empty()) {
+                if (old.empty() ? name.front() == '/' : !under_prefix(name, old)) path.clear();
+                else {
+                    auto suffix = name.substr(old.size());
+                    if (!suffix.empty() && suffix.front() == '/' && old != "/") suffix.erase(0, 1);
+                    path = root.path;
+                    if (!suffix.empty()) path += (path == "/" ? "" : "/") + suffix;
+                }
+            }
+            selection.files.push_back({std::move(path), {}});
+        }
+        prefix = std::move(old);
+        base = std::move(root);
+        rows.clear();
+        report = false;
+        prepare(std::move(selection));
+        return {};
+    }
+
+    std::string validate(Row &row) {
+        if (!base.path.empty() && check_directory(base) != Location::Ready) return "Base folder changed";
+        return row.inspect(*this);
+    }
+
+    bool unchanged() const {
+        file_version_t token{};
+        return list.empty() || (DocumentSetImport::inspect(list, token) && same_version(token, version));
+    }
+
     void prepare(FileSelection selection) {
         cut = selection.cut;
         duplicates = selection.duplicates;
@@ -3729,7 +3802,7 @@ struct TerminalTabs::ProjectImport {
         for (auto &file : selection.files) {
             Row row{std::move(file)};
             if (!selection.parents.empty()) row.parent = selection.parents[rows.size()];
-            row.error = row.inspect();
+            row.error = row.source.path.empty() && !list.empty() ? "Outside source base" : row.inspect(*this);
             row.failed = !row.error.empty();
             if (row.error.empty()) {
                 row.duplicate = !unique.add(row.directory);
@@ -3774,25 +3847,50 @@ void TerminalTabs::choose_project(bool clipboard) {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || self->closing_window_ || self->dialog_->is_visible() || self->session_busy()) return;
         if (files.size() != 1) return self->session_notice("Select one project collection.");
-        auto project = std::make_shared<ProjectImport>();
-        project->list = files.front().path;
-        std::string bytes;
-        if (!read_snapshot(project->list, project->version, bytes, DocumentSetImport::byte_limit, false) ||
-            !same_version(files.front().version, project->version))
-            return self->session_notice("Collection unreadable, changed or larger than 512 KiB.");
-        if (bytes.empty() || bytes.back() != '\0') return self->session_notice("Empty or incomplete files0 collection.");
-        FileSelection selection;
-        for (size_t pos = 0; pos < bytes.size();) {
-            if (selection.files.size() == DocumentSetImport::record_limit)
-                return self->session_notice("Collection exceeds 1024 locations.");
-            auto end = bytes.find('\0', pos);
-            selection.files.push_back({bytes.substr(pos, end - pos), {}});
-            pos = end + 1;
-        }
-        project->prepare(std::move(selection));
-        self->review_project(std::move(project));
+        self->open_project(files.front().path, {}, {}, {}, files.front().version);
     });
     project_picker_->show();
+}
+
+void TerminalTabs::open_project(const std::string &path, std::string prefix, std::string base,
+                                const std::string &title, file_version_t expected) {
+    if (closing_window_ || dialog_->is_visible() || session_busy()) return;
+    auto project = std::make_shared<ProjectImport>();
+    project->list = path;
+    project->title = title;
+    std::string bytes;
+    if (!read_snapshot(path, project->version, bytes, DocumentSetImport::byte_limit, false) ||
+        (expected.filesystem && !same_version(expected, project->version)))
+        return session_notice("Collection unreadable, changed or larger than 512 KiB.");
+    if (bytes.empty() || bytes.back() != '\0') return session_notice("Empty or incomplete files0 collection.");
+    for (size_t pos = 0; pos < bytes.size();) {
+        if (project->originals.size() == DocumentSetImport::record_limit)
+            return session_notice("Collection exceeds 1024 locations.");
+        auto end = bytes.find('\0', pos);
+        if (end == pos || end - pos >= PATH_MAX)
+            return session_notice("Empty or oversized folder record #" + std::to_string(project->originals.size() + 1));
+        project->originals.emplace_back(bytes, pos, end - pos);
+        pos = end + 1;
+    }
+    auto error = project->remap(std::move(prefix), std::move(base));
+    if (!error.empty()) return session_notice(error);
+    review_project(std::move(project));
+}
+
+void TerminalTabs::map_project(std::shared_ptr<ProjectImport> project, std::optional<std::string> prefix) {
+    name_input_->set_placeholder(prefix ? "New absolute directory" : "Old absolute prefix (blank for relative records)");
+    name_input_->set_text(prefix ? project->base.path : project->prefix);
+    name_input_->set_visible(true);
+    submit_input_ = [this, project, prefix](const std::string &value) {
+        if (!prefix) return map_project(project, value);
+        auto issue = value.empty() || value.front() != '/' ? "Enter an absolute destination." : project->remap(*prefix, value);
+        if (issue.empty()) return review_project(project);
+        dialog_->present("Cannot map folders", issue, "Edit", [this, project, prefix] { map_project(project, prefix); },
+                         "Back", [this, project] { review_project(project); });
+    };
+    dialog_->present(prefix ? "New project base" : "Old project base", "", prefix ? "Preview" : "Next",
+        [this, submit = submit_input_] { submit(name_input_->text()); }, "Back", [this, project] { review_project(project); });
+    name_input_->set_focus();
 }
 
 void TerminalTabs::review_project(std::shared_ptr<ProjectImport> project, int index) {
@@ -3803,26 +3901,34 @@ void TerminalTabs::review_project(std::shared_ptr<ProjectImport> project, int in
         dialog_->present("Project folders", "", "Cancel", {});
     }
     size_t selected = 0, failed = 0;
-    std::vector<ListEntry> entries(4);
+    std::vector<ListEntry> entries(project->controls());
     size_t n = 0;
     for (const auto &row : project->rows) {
         selected += row.selected;
         failed += row.failed;
         auto label = std::to_string(++n) + (row.selected ? " [x] " : " [ ] ");
-        if (!row.directory.path.empty()) label += row.directory.path;
-        else if (valid_name(row.source.path)) label += row.source.path;
-        if (!row.directory.path.empty() && row.directory.path != row.source.path) label += " ← " + row.source.path;
+        const auto &original = project->list.empty() ? row.source.path : project->originals[n - 1];
+        const auto &target = row.directory.path.empty() ? row.source.path : row.directory.path;
+        label += folder_label(target.empty() ? original : target);
+        if (!target.empty() && target != original) label += " ← " + folder_label(original);
         std::string status = row.opened ? "Opened" : row.duplicate ? "Duplicate" :
                              row.error.empty() ? "Ready" : row.error;
         entries.push_back({std::move(label), std::move(status), {}});
     }
     auto capacity = document_capacity();
-    entries[0] = {(project->report ? "Retry " : "Open ") + std::to_string(selected) + " in new tabs",
+    using Placement = ProjectImport::Placement;
+    const char *mode = project->placement == Placement::Tabs ? "New tabs" :
+                       project->placement == Placement::Columns ? "Paired columns" : "Paired rows";
+    entries[0] = {(project->report ? "Retry " : "Open ") + std::to_string(selected) + " · " + mode,
                   (selected > capacity ? "Tab limit · " : "") + std::to_string(capacity) + " free", {}};
     entries[1] = {"Clear selection", std::to_string(project->opened) + " opened · " + std::to_string(failed) + " failed", {}};
     entries[2] = {project->report ? "Select failed up to limit" : "Select up to limit",
                   std::to_string(project->duplicates) + " duplicates", {}};
     entries[3] = {"Cancel", project->cut ? "Cut · no files will move" : "Toggle a row to recheck", {}};
+    entries[4] = {"Placement: " + std::string(mode), "Cycle tabs / columns / rows", {}};
+    if (project->controls() >= 6)
+        entries[5] = {"Map project base…", project->base.path.empty() ? "Preview moved folders" : folder_label(project->base.path), {}};
+    if (project->controls() == 7) entries[6] = {"Reset mapping", "Use original paths", {}};
     repairs_->arrange({0, 0, width(), height()});
     repairs_->set_entries(std::move(entries), index != 0);
     repairs_->set_selected(index);
@@ -3832,24 +3938,53 @@ void TerminalTabs::review_project(std::shared_ptr<ProjectImport> project, int in
 
 void TerminalTabs::select_project(int index) {
     auto project = project_review_;
-    if (index < 0 || size_t(index) >= project->rows.size() + 4) return;
+    int first = int(project->controls());
+    if (index < 0 || size_t(index) >= project->rows.size() + first) return;
     if (index == 3) return dialog_->dismiss();
+    if (index == 4) {
+        using Placement = ProjectImport::Placement;
+        project->placement = project->placement == Placement::Tabs ? Placement::Columns :
+                             project->placement == Placement::Columns ? Placement::Rows : Placement::Tabs;
+        return review_project(project, index);
+    }
+    if (index == 5 && index < first) {
+        dialog_->dismiss();
+        return map_project(project);
+    }
+    if (index == 6 && index < first) {
+        project->remap({}, {});
+        return review_project(project);
+    }
     auto capacity = document_capacity();
     if (!index) {
         size_t count = std::count_if(project->rows.begin(), project->rows.end(), [](auto &r) { return r.selected; });
         if (!count || count > capacity || session_busy()) return review_project(project);
+        if (!project->unchanged()) {
+            dialog_->dismiss();
+            return session_notice("Collection changed. Open it again to review the current folders.");
+        }
+        bool changed = false;
+        for (auto &row : project->rows) if (row.selected) {
+            row.error = project->validate(row);
+            if (!row.error.empty()) {
+                row.selected = false;
+                row.failed = changed = true;
+            }
+        }
+        if (changed) return review_project(project);
         dialog_->dismiss();
         project->cursor = 0;
+        project->pair.reset();
         project_launch_ = std::move(project);
         return next_project_folder();
     }
     for (auto &row : project->rows) {
-        if (index >= 4 && &row != &project->rows[index - 4]) continue;
+        if (index >= first && &row != &project->rows[index - first]) continue;
         if (row.opened || row.duplicate) continue;
-        if (index == 1 || (index >= 4 && row.selected)) { row.selected = false; continue; }
+        if (index == 1 || (index >= first && row.selected)) { row.selected = false; continue; }
         if (index == 2 && (!capacity || (project->report && !row.failed))) { row.selected = false; continue; }
         if (!row.error.empty()) {
-            row.error = row.inspect();
+            row.error = project->validate(row);
             if (!row.error.empty()) continue;
             for (const auto &other : project->rows) {
                 if (&other != &row && !other.duplicate &&
@@ -3874,12 +4009,10 @@ void TerminalTabs::next_project_folder() {
         if (!row.selected) continue;
         row.selected = false;
         row.failed = true;
-        file_version_t token{};
         if (!document_capacity()) row.error = "Tab limit reached";
-        else if (!batch.list.empty() && (!DocumentSetImport::inspect(batch.list, token) || !same_version(token, batch.version)))
-            row.error = "Collection changed";
-        else row.error = row.inspect();
-        if (row.error.empty()) return start_tab({}, {}, row.directory);
+        else if (!batch.unchanged()) row.error = "Collection changed";
+        else row.error = batch.validate(row);
+        if (row.error.empty()) return start_tab({}, batch.title, row.directory);
     }
     auto done = std::move(project_launch_);
     if (close_after_spawn_) {
@@ -4485,8 +4618,25 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
                 row.opened = true;
                 row.failed = false;
                 ++batch->opened;
+                // Split only a single-pane tab created by this batch, and only
+                // after both PTYs started. Focus may have moved in the meantime.
+                int split = -1;
+                using Placement = ProjectImport::Placement;
+                if (batch->placement != Placement::Tabs) {
+                    if (auto first = batch->pair.lock()) {
+                        for (size_t i = 0; i < self->tabs_.size(); ++i) {
+                            auto &group = self->tabs_[i];
+                            if (group.panes.size() != 1 || group.selected != first || first->closing()) continue;
+                            directory.slot = split_slot(group.panes.front().slot, batch->placement == Placement::Columns);
+                            split = int(i);
+                            break;
+                        }
+                    }
+                    if (split < 0) batch->pair = tab;
+                    else batch->pair.reset();
+                }
                 self->shell_dirs_[tab.get()] = std::move(directory);
-                self->attach_tab(std::move(tab), true);
+                self->attach_tab(std::move(tab), true, false, split);
                 return self->next_project_folder();
             }
             row.error = tab->start_error().empty() ? "Shell launch failed" : tab->start_error();
@@ -4559,7 +4709,7 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
     }, approved);
 }
 
-void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
+void TerminalTabs::attach_tab(Tab tab, bool shell, bool background, int split_index) {
     // Install once. The widget owns both its PTY watchers and these actions;
     // look up the current parent at dispatch rather than retaining a window.
     auto owner = [view = tab.get()] { return dynamic_cast<TerminalTabs *>(view->parent()); };
@@ -4658,7 +4808,7 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
         action("Clear Last Session…", [](TerminalTabs &t) { t.clear_session(); });
     }
     action("Preferences", [](TerminalTabs &t) { t.open_preferences(); });
-    adopt_tab(std::move(tab), shell, background);
+    adopt_tab(std::move(tab), shell, background, {}, split_index);
 }
 
 void TerminalTabs::choose_pane_target() {

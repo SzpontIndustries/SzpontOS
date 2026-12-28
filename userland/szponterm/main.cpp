@@ -71,8 +71,8 @@ int main(int argc, char *argv[]) {
     std::string disp_name;
     std::string custom_title;
     std::string session_set;
-    std::string collection, base;
-    bool positions = false;
+    std::string collection, base, old_base;
+    bool positions = false, folders = false;
     std::vector<std::string> directories;
     std::vector<std::string> exec_cmd;
     const char *setting = getenv("SZPONTERM_RESTORE");
@@ -84,17 +84,20 @@ int main(int argc, char *argv[]) {
         std::string option = argv[i];
         auto equal = option.find('=');
         option.resize(equal == option.npos ? option.size() : equal);
-        if (option == "--files0-from" || option == "--positions0-from" || option == "--base-directory") {
-            bool folder = option == "--base-directory";
-            auto &target = folder ? base : collection;
+        if (option == "--files0-from" || option == "--positions0-from" || option == "--folders0-from" ||
+            option == "--base-directory" || option == "--old-base-directory") {
+            auto &target = option == "--base-directory" ? base : option == "--old-base-directory" ? old_base : collection;
             const char *value = equal != option.npos ? argv[i] + equal + 1 :
                 (i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : nullptr);
             if (!target.empty() || !value || !*value) {
-                std::fprintf(stderr, "szponterm: specify one document list and at most one base directory\n");
+                std::fprintf(stderr, "szponterm: provide one nonempty collection and each base at most once\n");
                 return 1;
             }
             target = value;
-            if (!folder) positions = option == "--positions0-from";
+            if (&target == &collection) {
+                positions = option == "--positions0-from";
+                folders = option == "--folders0-from";
+            }
         } else if (!strcmp(argv[i], "--nano-completion-fd")) {
             if (completion >= 0 || ++i == argc || (completion = NanoCompletion::receive_fd(argv[i])) < 0) return 1;
         } else if (strcmp(argv[i], "-display") == 0 && i + 1 < argc) {
@@ -143,9 +146,10 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if ((!base.empty() && collection.empty()) || (!collection.empty() &&
+    if ((!old_base.empty() && (!folders || base.empty())) || (!base.empty() && collection.empty()) || (!collection.empty() &&
         (!directories.empty() || !exec_cmd.empty() || completion >= 0 || (explicit_restore && restore)))) {
-        std::fprintf(stderr, "Usage: szponterm [--base-directory DIR] (--files0-from FILE | --positions0-from FILE)\n");
+        std::fprintf(stderr, "Usage: szponterm [--base-directory DIR] (--files0-from FILE | --positions0-from FILE)\n"
+                             "       szponterm --folders0-from FILE [--base-directory NEW [--old-base-directory OLD]]\n");
         return 1;
     }
     const bool isolated = !collection.empty() || !directories.empty() || !exec_cmd.empty();
@@ -178,10 +182,12 @@ int main(int argc, char *argv[]) {
 
     SzponTerm::Workspace workspace{};
     workspace.size = {init_w, init_h};
-    workspace.isolated = isolated;
+    // Project shells can be saved as a named set. Automatic saving stays off.
+    workspace.isolated = isolated && !folders;
     auto *terminal = workspace.create(custom_title);
     if (!terminal) return 1;
-    if (!collection.empty()) terminal->open_documents(collection, positions, base, custom_title);
+    if (folders) terminal->open_project(collection, old_base, base, custom_title);
+    else if (!collection.empty()) terminal->open_documents(collection, positions, base, custom_title);
     else if (!directories.empty()) terminal->open_directories(directories, exec_cmd, custom_title);
     else if (workspace.isolated || !restore || (!custom_title.empty() && !explicit_restore))
         terminal->add_tab(exec_cmd, custom_title, completion);
