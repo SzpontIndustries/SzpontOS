@@ -43,6 +43,10 @@ struct ExportUndoJournal {
     bool current(unsigned slot) const {
         return current_path(path(slot));
     }
+    bool can_relink(const SingleExportJournal &record) const {
+        return phase == Complete && record.slot >= SingleExportJournal::first_undo &&
+               record.slot < SingleExportJournal::slots && record.current() && current(record.slot);
+    }
     bool current_path(const std::string &name) const {
         file_version_t named{};
         return !szpont_lversion(name.c_str(), &named) && same(named, payload);

@@ -192,7 +192,8 @@ struct ImageViewerWindow::Export {
                                              comparison ? SingleExportJournal::comparison_limit : 2048);
     }
     int prepare_sheet(std::unique_ptr<SingleExportJournal::Profile> &lock);
-    int record_stage(SingleExportJournal::Profile &lock, const std::string &bytes);
+    int record_stage(SingleExportJournal::Profile &lock, const std::string &bytes,
+                     const std::function<bool()> &recheck = {});
     std::function<int(Worker &, Export &)> batch_step;
     std::function<int()> before_publish;
     std::function<bool()> publication_guard;
@@ -480,7 +481,8 @@ int ImageViewerWindow::Export::prepare_sheet(std::unique_ptr<SingleExportJournal
 
 // Replace the pinned recipe in the same locked slot. A failed promotion
 // leaves the recipe resumable; an ambiguous promotion must retain the PNG.
-int ImageViewerWindow::Export::record_stage(SingleExportJournal::Profile &lock, const std::string &bytes) {
+int ImageViewerWindow::Export::record_stage(SingleExportJournal::Profile &lock, const std::string &bytes,
+                                            const std::function<bool()> &recheck) {
     checkpoint_unchanged = true;
     if (lock.snapshot([&](int, const std::string &) { return journal.current(); }) != ProfileRead::Loaded)
         return EAGAIN;
@@ -493,7 +495,7 @@ int ImageViewerWindow::Export::record_stage(SingleExportJournal::Profile &lock, 
         return !cause;
     }, {}, message, [&](int fd, const std::string &) {
         std::string check;
-        return journal.read_record(fd, next, check) && check == bytes;
+        return journal.read_record(fd, next, check) && check == bytes && (!recheck || recheck());
     });
     if (!cause && result != ProfileSave::Saved) cause = errno;
     checkpoint_unchanged = result == ProfileSave::Failed;
@@ -1961,9 +1963,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::string picked_folder;
     file_version_t picked_version{};
     std::shared_ptr<Button> browse = std::make_shared<Button>("Browse…");
+    std::shared_ptr<Button> relink = std::make_shared<Button>("Relink…");
+    using Match = SingleExportJournal::Match;
+    std::string link_folder;
+    file_version_t link_parent{};
+    std::vector<std::pair<size_t, Match>> links;
     std::shared_ptr<CheckBox> replace_files = std::make_shared<CheckBox>("Replace existing files (ask first)");
     enum class Operation { Load, Forget, Plan, Begin, ExportRow, Open, Reveal, List, Copy, QueueUndo, UndoRow,
-                           PlanRecovery, RecoverRow } operation = Operation::Load;
+                           PlanRecovery, RecoverRow, FindLinks, ApplyLinks } operation = Operation::Load;
     // A separate, transient result list. Only the original rows may be checkpointed.
     std::vector<size_t> recovery_indices;
     std::vector<Row> recovered;
@@ -2040,7 +2047,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
             widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
         };
         place(std::make_shared<Label>("Output folder"), 14, 10, 126);
-        place(destination, 144, 10, 432);
+        place(destination, 144, 10, 324);
+        place(relink, 474, 10, 102);
+        relink->on_click.connect([this] { choose_links(); });
         place(browse, 582, 10, 108);
         browse->on_click.connect([this] {
             if (active || blocked || preview || (picker && picker->is_visible())) return;
@@ -2187,6 +2196,10 @@ struct ImageViewerWindow::BatchWindow final : Window {
         action->set_accent(true);
         back->on_click.connect([this] {
             if (active) return;
+            if (!links.empty()) {
+                links.clear();
+                return report(false);
+            }
             if (!recovered.empty()) {
                 recovered.clear();
                 recovery_indices.clear();
@@ -2207,6 +2220,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         });
         action->on_click.connect([this] {
             if (active) return;
+            if (!links.empty()) return check_links(true);
             if (!recovered.empty()) {
                 cursor = 0;
                 return advance_recovery();
@@ -2296,6 +2310,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
         history->set_enabled(idle);
         fresh->set_enabled(idle && (recorded || blocked));
         bool review = idle && recorded && !blocked && !preview;
+        relink->set_enabled(review && recovered.empty() && std::any_of(rows.begin(), rows.end(), [](const Row &r) {
+            return r.state == Row::Saved && !r.undo;
+        }));
         recover->set_enabled(review && prior_rows.empty() && std::any_of(rows.begin(), rows.end(), [](const Row &row) {
             return row.previous || row.retained;
         }));
@@ -2338,6 +2355,17 @@ struct ImageViewerWindow::BatchWindow final : Window {
         action->set_enabled(!active && !blocked && (!pages || started || !choices.empty()));
         action->set_text(preview ? (!prior_rows.empty() ? "Apply & resume" : started ? "Resume all ready" : originals ? "Copy originals" : "Export PNG") :
                          started ? "Verify batch" : pages ? "Preview pages" : "Preview selected");
+        if (!active && !links.empty()) {
+            for (auto button : {history, fresh, undo_marked, undo_all, resume_undo, recover, forget, replace,
+                                save_paths, copy_results, compare, browse, relink, open_results, reveal, retry, recheck})
+                button->set_enabled(false);
+            copies->set_enabled(false);
+            replace_files->set_enabled(false);
+            back->set_enabled(true);
+            back->set_text("Discard mapping");
+            action->set_text("Relink verified");
+            action->set_enabled(std::any_of(links.begin(), links.end(), [](auto link) { return link.second == Match::Verified; }));
+        }
         if (!recovered.empty()) {
             for (auto button : {history, fresh, undo_marked, undo_all, resume_undo, recover, forget, replace,
                                 save_paths, copy_results, compare, browse}) button->set_enabled(false);
@@ -2644,7 +2672,10 @@ struct ImageViewerWindow::BatchWindow final : Window {
         for (auto candidate : image_extensions) if (folded == candidate) return ext;
         return {};
     }
-    bool transfer(std::string &bytes, bool reading) {
+    bool transfer(std::string &bytes, bool reading, std::vector<Row> *replacement = nullptr, bool move_route = false) {
+        auto &rows = replacement ? *replacement : this->rows;
+        auto &route = move_route ? link_folder : folder;
+        auto &route_parent = move_route ? link_parent : parent;
         BatchExportJournal::Codec io{bytes, reading};
         constexpr uint32_t spb1 = 0x31425053, spb2 = 0x32425053, spb3 = 0x33425053;
         constexpr uint32_t spb4 = 0x34425053; // Full preset, independent of the account catalog.
@@ -2666,7 +2697,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             magic != spb1 && magic != spb2 && magic != spb3 && magic != spb4 && magic != spb5) ||
             !io.scalar(count) || !count || count > 4096 ||
             !io.scalar(flags) || flags > (magic == spb3 ? 7 : 3) || !io.scalar(longest) || longest < 0 || longest > PngSize::max_side ||
-            !io.path(folder) || folder.empty() || !io.token(parent) || !parent.filesystem) return false;
+            !io.path(route) || route.empty() || !io.token(route_parent) || !route_parent.filesystem) return false;
         if (originals && (longest || flags == 3)) return false;
         if (magic == spb5 && (longest || flags > 1)) return false;
         if (pages && (longest || flags > 1 || !pages->transfer(io, sources, count, magic == spp1))) return false;
@@ -3255,6 +3286,106 @@ struct ImageViewerWindow::BatchWindow final : Window {
         const auto &row = rows[index];
         return row.retained ? row.retained->path : row.path;
     }
+    void choose_links() {
+        if (active || blocked || !recorded || preview || !recovered.empty() || (picker && picker->is_visible())) return;
+        picker = std::make_shared<FilePicker>("Find completed exports in moved folder", false, "/", this);
+        picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
+            if (active || blocked || preview || !recorded || !recovered.empty()) return;
+            link_folder = path;
+            link_parent = version;
+            check_links(false);
+        });
+        picker->show();
+    }
+    void check_links(bool apply) {
+        operation = apply ? Operation::ApplyLinks : Operation::FindLinks;
+        message->set_text(apply ? "Rechecking verified results…" : "Checking completed exports by version and checksum…");
+        auto job = std::make_shared<Export>();
+        job->batch_step = [this, apply](Worker &, Export &task) {
+            using Log = SingleExportJournal;
+            File dir(link_folder, O_DIRECTORY | O_NOFOLLOW);
+            Snapshot bound;
+            if (!link_parent.filesystem || !bound.capture(dir.fd) || !bound.matches_token(link_parent) || !journal.current())
+                return EAGAIN;
+            // Reserve other outputs (including pending names) and inputs.
+            // A conflicting spelling must not become an undo destination.
+            std::set<std::string> reserved;
+            for (const auto &source : *sources)
+                if (bound.matches_token(source.parent) || parent_path(source.path) == link_folder)
+                    reserved.insert(Log::relocated(link_folder, source.path));
+            for (const auto &row : rows) if (!row.path.empty() &&
+                (parent_path(row.path) == link_folder || (bound.matches_token(binding(row)) && row.state != Row::Saved)))
+                reserved.insert(Log::relocated(link_folder, row.path));
+            auto proposed = rows;
+            auto inspect = [&](size_t i) {
+                auto &row = proposed[i];
+                row.path = Log::relocated(link_folder, row.path);
+                row.temporary = Log::relocated(link_folder, row.temporary);
+                row.directory = bound.version;
+                auto match = Log::candidate(row.path, row.temporary, row.staged);
+                if (match != Match::Verified) return match;
+                if (reserved.count(row.path)) return Match::Ambiguous;
+                return verify(row, task) && row.confirmed() ? Match::Verified : Match::Changed;
+            };
+            if (!apply) {
+                links.clear();
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    if (task.cancelled) return ECANCELED;
+                    const auto &row = rows[i];
+                    if (row.state != Row::Saved || row.undo || parent_path(row.path) == link_folder) continue;
+                    file_version_t old{};
+                    if (!szpont_lversion(row.path.c_str(), &old) && ExportUndoJournal::same(old, row.staged)) continue;
+                    links.emplace_back(i, inspect(i));
+                }
+                return 0;
+            }
+            for (auto [i, match] : links) if (match == Match::Verified) {
+                if (task.cancelled) return ECANCELED;
+                if (inspect(i) != Match::Verified) return EAGAIN;
+            }
+            std::string bytes;
+            // Leave the default route for unfinished items alone.
+            bool move_route = std::all_of(proposed.begin(), proposed.end(), [&](const Row &row) {
+                return row.confirmed() && parent_path(row.path) == link_folder;
+            });
+            if (!transfer(bytes, false, &proposed, move_route)) return EINVAL;
+            journal_error = ENOMEM;
+            journal_error = journal.relink(bytes, [&] {
+                file_version_t named{};
+                for (auto [i, match] : links) if (match == Match::Verified) {
+                    const auto &row = proposed[i];
+                    if (task.cancelled || Log::candidate(row.path, row.temporary, row.staged) != Match::Verified) return false;
+                }
+                return !szpont_lversion(link_folder.c_str(), &named) && ExportUndoJournal::same(named, bound.version);
+            });
+            if (!journal_error) {
+                rows.swap(proposed);
+                if (move_route) {
+                    folder.swap(link_folder);
+                    parent = link_parent;
+                }
+            }
+            return journal_error;
+        };
+        submit(job);
+    }
+    void show_links() {
+        std::vector<ListEntry> items;
+        size_t verified = 0, ambiguous = 0;
+        for (auto [i, match] : links) {
+            const auto &path = rows[i].path;
+            verified += match == Match::Verified;
+            ambiguous += match == Match::Ambiguous;
+            items.push_back({std::string(SingleExportJournal::describe(match)) + " · " + path + " → " + link_folder,
+                             SingleExportJournal::relocated(link_folder, path), {}});
+        }
+        list->set_entries(std::move(items));
+        capacity->set_text("New location: " + link_folder);
+        totals->set_text(std::to_string(verified) + " verified · " + std::to_string(ambiguous) + " ambiguous · " +
+                         std::to_string(links.size() - verified - ambiguous) + " changed or missing");
+        message->set_text("Only verified results and their undo paths will change. No images will be written.");
+        controls();
+    }
     void choose_recovery() {
         if (active || blocked || !recorded || preview || !recovered.empty() || (picker && picker->is_visible())) return;
         std::vector<size_t> indices;
@@ -3684,6 +3815,17 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (!job) return;
         active.reset();
         resolve = -1;
+        if (operation == Operation::FindLinks || operation == Operation::ApplyLinks) {
+            if (operation == Operation::FindLinks && !job->error && !job->cancelled && !links.empty()) return show_links();
+            links.clear();
+            if (!journal_error) {
+                destination->set_text(folder);
+                report(false);
+                if (operation == Operation::ApplyLinks && !job->error) return message->set_text("Verified results relinked.");
+                return message->set_text(job->error || job->cancelled ? "Relink stopped. Check folder and result versions." :
+                    "No lost completed results to relink here.");
+            }
+        }
         if (operation == Operation::PlanRecovery || operation == Operation::RecoverRow) return finish_recovery(*job);
         if (operation == Operation::Copy) return finish_results(job->cancelled ? ECANCELED : job->error);
         if (operation == Operation::Open || operation == Operation::Reveal || operation == Operation::List)
@@ -5284,11 +5426,24 @@ void ImageViewerWindow::review_backup(std::shared_ptr<Export> job, int error) {
         return;
     }
     if (error || phase == Undo::Restored || (phase == Undo::Complete && !published)) {
+        if (phase == Undo::Complete) {
+            confirm_->present("Find moved PNG", detail + "\nImage or folder changed. Choose the new folder to verify the result.",
+                "Relink…", [this, job] {
+                    picker_ = std::make_shared<FilePicker>("Find completed PNG", false, "/", this);
+                    picker_->choose_directory().connect([this, job](const std::string &folder, file_version_t parent) {
+                        relink_png(job, folder, parent, false);
+                    });
+                    picker_->show();
+                }, "More…", [this, detail, options, next] {
+                    confirm_->present("Previous image", detail, "Backup…", options, "Next", next);
+                });
+            return;
+        }
         if (phase != Undo::Preparing && phase != Undo::Restored) detail += "\nImage or folder changed. Direct recovery blocked.";
         confirm_->present(title, detail, "Backup…", options, "Next", next);
         return;
     }
-    confirm_->present(title, detail, "Actions…", [this, job, phase, published, options] {
+    auto actions = [this, job, phase, published, options] {
         bool complete = phase == Undo::Complete;
         confirm_->present(complete ? "Undo replacement?" : published ? "Finish synchronization?" : "Finish publication?",
             job->target.path + (complete ? "\nRestore the previous image over this export?" :
@@ -5297,7 +5452,83 @@ void ImageViewerWindow::review_backup(std::shared_ptr<Export> job, int error) {
                 if (complete) restore_backup(job);
                 else recover_png(job);
             }, "Backup…", options);
+    };
+    confirm_->present(title, detail, "Actions…", [this, job, phase, actions] {
+        if (phase != Undo::Complete) return actions();
+        confirm_->present("Verified PNG", job->target.path, "View…", [this, job] {
+            confirm_->present("Exported PNG", job->target.path, "Open", [this, job] { use_png(job, false); },
+                              "Show in folder", [this, job] { use_png(job, true); });
+        }, "Undo / backup…", actions);
     }, "Next", next);
+}
+
+void ImageViewerWindow::use_png(std::shared_ptr<Export> job, bool reveal) {
+    auto files = std::make_shared<Files>();
+    checking_png_ = true;
+    dispatch([job, files, reveal] {
+        File png(job->target.path, O_NOFOLLOW);
+        Snapshot pin;
+        if (!job->journal.current() || !job->verified(png.fd) || !pin.capture(png.fd) || job->reconcile(0, true) ||
+            job->outcome != Export::Published) return EAGAIN;
+        files->push_back({{job->target.path, job->staged, job->target.parent}, pin});
+        if (!reveal) return 0;
+        Handoff::Input input;
+        auto cancelled = [&] { return job->cancelled.load(); };
+        if (int error = input.prepare(*files, cancelled)) return error;
+        return Handoff::run(input, {}, nullptr, cancelled);
+    }, [this, files, reveal](int error) {
+        checking_png_ = false;
+        update();
+        if (error) { fail("PNG result", error == EAGAIN ? "Result changed" : Handoff::diagnosis(error)); return; }
+        if (!reveal) start_open(files->front().path, files, 0, OpenMode::Next, 1);
+    });
+}
+
+void ImageViewerWindow::relink_png(std::shared_ptr<Export> job, std::string folder, file_version_t parent, bool apply) {
+    using Log = SingleExportJournal;
+    auto match = std::make_shared<Log::Match>(Log::Match::Changed);
+    checking_png_ = true;
+    dispatch([job, folder, parent, apply, match] {
+        Export moved;
+        moved.journal.slot = job->journal.slot;
+        Log::Profile lock(Log::name(moved.journal.slot));
+        std::string original;
+        if (!parent.filesystem || !moved.journal.load(lock, original) || !job->journal.current() ||
+            !moved.transfer(original, true) || !moved.undo.can_relink(moved.journal)) return EAGAIN;
+        moved.folder = folder;
+        moved.target.parent = parent;
+        moved.target.path = Log::relocated(folder, moved.target.path);
+        moved.temporary = Log::relocated(folder, moved.temporary);
+        *match = Log::candidate(moved.target.path, moved.temporary, moved.staged);
+        if (*match != Log::Match::Verified) return EAGAIN;
+        moved.directory = std::make_unique<File>(folder, O_DIRECTORY | O_NOFOLLOW);
+        moved.outcome = Export::Published;
+        File png(moved.target.path, O_NOFOLLOW);
+        if (!moved.verified(png.fd) || moved.reconcile(0, true)) {
+            *match = Log::Match::Changed;
+            return EAGAIN;
+        }
+        if (!apply) return 0;
+        std::string bytes;
+        if (!moved.transfer(bytes, false)) return EINVAL;
+        int error = moved.record_stage(lock, bytes, [&] {
+            return moved.undo.can_relink(moved.journal) && !moved.reconcile(0, true);
+        });
+        if (error && !moved.checkpoint_unchanged && !job->journal.current() && moved.journal.current())
+            moved.record_stage(lock, original);
+        return error;
+    }, [this, job, folder, parent, apply, match](int error) {
+        checking_png_ = false;
+        update();
+        if (error) {
+            fail("Relink PNG", *match == Log::Match::Verified ? "Journal update unconfirmed. Reopen PNG log. Backup kept." :
+                 Log::describe(*match));
+        } else if (apply) review_png(job->journal.slot);
+        else confirm_->present("Verified PNG · relink?", job->target.path + "\n→ " + Log::relocated(folder, job->target.path) +
+            "\nUpdate the result and undo path only.", "Relink", [this, job, folder, parent] {
+                relink_png(job, folder, parent, true);
+            });
+    });
 }
 
 void ImageViewerWindow::restore_backup(std::shared_ptr<Export> job, std::optional<FilePicker::SaveTarget> copy) {

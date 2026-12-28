@@ -493,6 +493,8 @@ private:
     void scan_png();
     void review_png(unsigned first = 0);
     void review_backup(std::shared_ptr<Export> job, int error);
+    void relink_png(std::shared_ptr<Export> job, std::string folder, file_version_t parent, bool apply);
+    void use_png(std::shared_ptr<Export> job, bool reveal);
     void restore_backup(std::shared_ptr<Export> job, std::optional<SzpontUI::FilePicker::SaveTarget> copy = {});
     void recover_png(std::shared_ptr<Export> job, std::optional<SzpontUI::FilePicker::SaveTarget> copy = {});
     struct SheetWindow;

@@ -38,6 +38,33 @@ struct SingleExportJournal {
         return leaf.size() == 24 && !leaf.compare(0, 12, ".szpontview-") &&
                leaf.find_first_not_of("0123456789abcdef", 12) == std::string::npos;
     }
+    // The old stage is only a negative witness after publication. Move its
+    // recorded name with the result; never create or remove either file.
+    static std::string relocated(const std::string &folder, const std::string &path) {
+        return folder + (folder == "/" ? "" : "/") + path.substr(path.rfind('/') + 1);
+    }
+    enum class Match { Verified, Missing, Changed, Ambiguous, TooLong };
+    static Match candidate(const std::string &path, const std::string &stage, file_version_t expected) {
+        if (path.size() > 255 || stage.size() > 255) return Match::TooLong;
+        struct stat st{};
+        if (lstat(path.c_str(), &st)) return errno == ENOENT ? Match::Missing : Match::Changed;
+        if (!S_ISREG(st.st_mode)) return Match::Changed;
+        if (st.st_nlink != 1) return Match::Ambiguous;
+        file_version_t named{};
+        if (!szpont_lversion(stage.c_str(), &named) || errno != ENOENT) return Match::Ambiguous;
+        return expected.filesystem && !szpont_lversion(path.c_str(), &named) &&
+            named.filesystem == expected.filesystem && named.inode == expected.inode &&
+            named.generation == expected.generation && named.changes == expected.changes ? Match::Verified : Match::Changed;
+    }
+    static const char *describe(Match match) {
+        switch (match) {
+        case Match::Verified: return "Verified";
+        case Match::Missing: return "Missing";
+        case Match::Ambiguous: return "Ambiguous name or links";
+        case Match::TooLong: return "Path too long";
+        default: return "Changed or unavailable";
+        }
+    }
 
     static std::string name(unsigned i) {
         return (i < first_sheet ? "szpontview-png-" : i < first_undo ? "szpontview-sheet-" : "szpontview-undo-") +

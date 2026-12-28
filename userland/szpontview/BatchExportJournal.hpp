@@ -88,12 +88,12 @@ public:
         return true;
     }
 private:
-    bool matches(Profile &file) const {
+    bool matches(Profile &file, std::string *original = nullptr) const {
         using SzpontUI::ProfileRead;
         if (!attached() || file.open_locked(true) != ProfileRead::Loaded) return false;
         auto state = file.snapshot([&](int fd, const std::string &) {
             file_version_t token{};
-            return !fversion(fd, &token) && exact(token, base);
+            return !fversion(fd, &token) && exact(token, base) && (!original || read_bytes(fd, *original));
         });
         return state == (base.filesystem ? ProfileRead::Loaded : ProfileRead::Missing);
     }
@@ -148,14 +148,15 @@ public:
         record_bytes = bytes.size();
         return 0;
     }
-    int store(const std::string &bytes, bool *unchanged) {
+    int store(const std::string &bytes, bool *unchanged, const std::function<bool()> &recheck = {},
+              std::string *original = nullptr, file_version_t *published = nullptr) {
         using namespace SzpontUI;
         sync_pending = false;
         if (unchanged) *unchanged = true;
         if (bytes.size() > maximum) return EFBIG;
         Profile file(name);
         errno = 0;
-        if (!matches(file)) return classify(errno) != Failure::Clear ? errno : EAGAIN;
+        if (!matches(file, original)) return classify(errno) != Failure::Clear ? errno : EAGAIN;
         file_version_t next{};
         std::string error;
         int cause = 0;
@@ -166,19 +167,34 @@ public:
             return false;
         }, {}, error, [&](int fd, const std::string &) {
             std::string check;
-            return !fversion(fd, &next) && read_bytes(fd, check) && check == bytes && attached();
+            return !fversion(fd, &next) && read_bytes(fd, check) && check == bytes && attached() && (!recheck || recheck());
         });
         if (result != ProfileSave::Saved) {
             // Failed means the old record survived. On an ambiguous commit
             // the new record may already refer to the staged image.
             if (unchanged) *unchanged = result == ProfileSave::Failed;
             sync_pending = result == ProfileSave::PublishedUnsynced;
+            if (published && (sync_pending || result == ProfileSave::Indeterminate)) *published = next;
             if (!cause) cause = errno;
             return classify(cause) != Failure::Clear ? cause : EIO;
         }
         base = next;
         record_bytes = bytes.size();
         return 0;
+    }
+    // Keep the exact old encoding (including legacy records) until the new
+    // directory entry is durable. Never roll back over another writer.
+    int relink(const std::string &bytes, const std::function<bool()> &recheck) {
+        std::string original;
+        file_version_t published{};
+        int error = store(bytes, nullptr, recheck, &original, &published);
+        if (error && published.filesystem) {
+            auto old = base;
+            base = published;
+            if (!current()) base = old;
+            else if (store(original, nullptr)) sync_pending = true;
+        }
+        return error;
     }
     int forget() {
         Profile file(name);
