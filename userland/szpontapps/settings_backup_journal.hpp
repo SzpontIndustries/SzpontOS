@@ -178,22 +178,28 @@ public:
         return saved.capture() && saved.export_to(map, section);
     }
 
-    static bool capture_regions(const SettingsTransfer::Regions::Snapshot &reviewed, const std::set<std::string> &selected,
-                                SettingsTransfer::Regions::Section &section) {
+    template<class Policy>
+    static bool capture_library(const typename SettingsTransfer::Regions::LibraryTransfer<Policy>::Snapshot &reviewed,
+                                const std::set<std::string> &selected,
+                                typename SettingsTransfer::Regions::LibraryTransfer<Policy>::Section &section) {
+        using Transfer = SettingsTransfer::Regions::LibraryTransfer<Policy>;
         SettingsPresets::Store store;
-        if (selected.empty() || !SettingsTransfer::Regions::open_store(store, false) ||
+        if (selected.empty() || !Transfer::open_store(store, false) ||
             !store.current(reviewed.directory)) return false;
-        SettingsTransfer::Regions::Library captured;
+        typename Transfer::Library captured;
         for (const auto &name : selected) {
             auto it = reviewed.files.find(name);
             Snapshot file;
             if (it == reviewed.files.end() || !store.read(name, file) || !file.matches(it->second.base) ||
-                file.data != it->second.data || !RegionalProfiles::decode(file.data, captured[name])) return false;
+                file.data != it->second.data || !Policy::decode(file.data, captured[name])) return false;
         }
         if (!reviewed.matches()) return false;
         section = std::move(captured);
         return true;
     }
+
+    static constexpr auto capture_regions = capture_library<SettingsTransfer::Regions::RegionalPolicy>;
+    static constexpr auto capture_presets = capture_library<SettingsTransfer::Named::Policy>;
 
     static bool capture_sets(const SettingsTransfer::Picker::Snapshot &reviewed, const std::set<std::string> &selected,
                              SettingsTransfer::Picker::Section &section) {

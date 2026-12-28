@@ -71,6 +71,7 @@ namespace Keys = SzpontDesktop::Shortcuts;
 namespace Bindings = SettingsTransfer::Bindings;
 namespace Sets = SettingsTransfer::Picker;
 namespace Regions = SettingsTransfer::Regions;
+namespace Named = SettingsTransfer::Named;
 namespace Trial = SettingsMimeTrial;
 
 using namespace SzpontUI;
@@ -5792,8 +5793,9 @@ private:
                               EditorTransfer::Section *editor = nullptr, Places::Section *bookmarks = nullptr,
                               RuleSection *rules = nullptr, Clips::Section *snippets = nullptr,
                               Launcher::Section *queries = nullptr, Searches::Sections *catalogs = nullptr,
-                              Bindings::Section *keys = nullptr, Sets::Section *sets = nullptr, Regions::Section *regions = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions) : draft.decode(bytes))
+                              Bindings::Section *keys = nullptr, Sets::Section *sets = nullptr, Regions::Section *regions = nullptr,
+                              Named::Section *named = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -5822,6 +5824,11 @@ public:
 
 private:
     void select_point_part(int i) {
+        if (point_export_ && point_export_->preset_row(i)) {
+            point_include_->set_enabled(true);
+            point_include_->set_checked(point_export_->selected_presets.count(point_export_->preset_names[i - PointExport::Count]), false);
+            return;
+        }
         bool valid = point_export_ && i >= 0 && i < PointExport::Count && point_export_->available[i];
         point_include_->set_enabled(valid);
         point_include_->set_checked(valid && point_export_->selected[i], false);
@@ -5835,6 +5842,8 @@ private:
                 auto status = !plan.available[i] ? plan.omission(i) : plan.selected[i] ? "Included" : "Excluded";
                 rows.push_back({tr(PointExport::labels[i]), tr(status), {}});
             }
+            for (const auto &name : plan.preset_names)
+                rows.push_back({tr("Session presets") + " · " + name, tr(plan.selected_presets.count(name) ? "Included" : "Excluded"), {}});
             rows.push_back({tr("Default terminal"), tr("Skipped: local only"), {}});
             for (const auto &type : plan.missing_types) rows.push_back({type, tr("Skipped: not in point"), {}});
             save_point_->set_text(tr("Save backup") + " #" + std::to_string(plan.point.sequence));
@@ -5934,7 +5943,8 @@ private:
         Bindings::Section keys;
         Sets::Section sets;
         Regions::Section regions;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys, &sets, &regions))
+        Named::Section named;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets, &queries, &catalogs, &keys, &sets, &regions, &named))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -5949,7 +5959,7 @@ private:
             source.choose_destination(source.embedded->bytes.front());
             check.look.wallpaper = "/-";
         }
-        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1] || keys || sets || regions) {
+        if (source.embedded || !snippets.empty() || queries || catalogs[0] || catalogs[1] || keys || sets || regions || named) {
             // Keep only the portable fields for repeated comparisons. Optional
             // sections have their own immutable snapshots and file.base still
             // guards the complete original backup through Apply.
@@ -6042,6 +6052,8 @@ private:
         preset_file_ = std::move(file);
         reset_sets(std::move(sets));
         backup_regions_ = std::move(regions);
+        backup_named_ = std::move(named);
+        refresh_named_import();
         refresh_region_import();
         if (active_tab_ != presets_tab_ || browse_index_ >= 0) select_tab(presets_tab_);
         else preview_preset();
@@ -6093,6 +6105,10 @@ private:
                 validation_error = decode_preset(bytes, check, true);
                 if (validation_error) return BackupState::Invalid;
                 if (!target) return journal.finish();
+                if (!point && export_named_->is_checked() && !named_export_.matches()) {
+                    validation_error = Named::changed;
+                    return BackupState::Failed;
+                }
                 if (!point && export_regions_->is_checked() && !region_export_.matches()) {
                     validation_error = Regions::changed;
                     return BackupState::Failed;
@@ -6239,14 +6255,20 @@ private:
                 validation_error = region_marks_.empty() ? "Select regional profiles first." : Regions::changed;
                 return BackupState::Failed;
             }
+            Named::Section named;
+            if (export_named_->is_checked() && !SettingsBackup::Journal::capture_presets(named_export_, named_marks_, named)) {
+                validation_error = named_marks_.empty() ? "Select session presets first." : Named::changed;
+                return BackupState::Failed;
+            }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions);
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named);
             std::string().swap(image);
             auto result = publish(bytes);
             if (result == BackupState::Complete || journal.version.filesystem) {
                 reset_file_export(false);
                 reset_set_export(false);
                 reset_region_export(false);
+                reset_named_export(false);
                 catalogs_[Searches::Terminal].include->set_checked(false, false);
             }
             if (queries.catalog && (result == BackupState::Complete || journal.version.filesystem)) reset_query_export(false);
@@ -6761,6 +6783,8 @@ private:
         backup_keys_.reset();
         reset_sets({});
         backup_regions_.reset();
+        backup_named_.reset();
+        refresh_named_import();
         refresh_region_import();
         reset_key_preview();
         backup_catalogs_ = {};
@@ -6813,11 +6837,11 @@ private:
         if (!ready && !name.empty()) set_status(tr(SettingsPresets::io_error), true);
     }
 
-    void reload_presets(std::string name) {
+    void reload_presets(std::string name, bool keep_backup = false) {
         SettingsPresets::Store store;
         preset_names_.clear();
         // Keep deletion available if a legacy directory exceeds the cap.
-        bool ok = store.open(true) && store.list(preset_names_, true);
+        bool ok = Named::open_store(store, true) && store.list(preset_names_, true);
         if (!ok) preset_names_.clear();
         preset_generation_ = ok ? store.generation : file_version_t{};
         std::vector<ListEntry> rows;
@@ -6827,8 +6851,8 @@ private:
             rows.push_back({item, {}, {}});
         }
         preset_list_->set_entries(std::move(rows));
-        preset_list_->set_selected(index, false);
-        select_preset(ok ? &store : nullptr);
+        preset_list_->set_selected(keep_backup ? -1 : index, false);
+        if (!keep_backup) select_preset(ok ? &store : nullptr);
         if (!ok) set_status(tr("Presets busy or recovery incomplete. Refresh to retry."), true);
     }
 
@@ -6972,7 +6996,7 @@ private:
         Result result;
         {
             Store store;
-            if (!store.open(false)) return set_status(tr(io_error), true);
+            if (!Named::open_store(store, false)) return set_status(tr(io_error), true);
             if (!preset_mime_.current(app_drafts_)) return set_status(tr(Trial::conflict), true);
             result = store.update(name, preset_file_, bytes, preset_generation_);
         }
@@ -6987,7 +7011,7 @@ private:
         SettingsPresets::Result result;
         {
             SettingsPresets::Store store;
-            if (!store.open(true)) return set_status(tr("Presets busy or recovery incomplete. Refresh to retry."), true);
+            if (!Named::open_store(store, true)) return set_status(tr("Presets busy or recovery incomplete. Refresh to retry."), true);
             if (!store.current(preset_generation_)) return set_status(tr(SettingsPresets::io_error), true);
             if (rename) {
                 result = store.move(preset_file_, name, false, preset_generation_);
@@ -7083,7 +7107,7 @@ private:
             }
         } else {
             Store store;
-            unchanged = store.open(false) && store.current(preset_generation_) &&
+            unchanged = Named::open_store(store, false) && store.current(preset_generation_) &&
                         store.path(selected_preset()) == preset_file_.path && preset_file_.matches(preset_file_.base);
         }
         Draft next;
@@ -7236,6 +7260,143 @@ private:
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
     }
 
+    Named::Snapshot named_export_;
+    std::set<std::string> named_marks_;
+    Named::Section backup_named_;
+    std::optional<Named::Plan> named_import_;
+    std::shared_ptr<Switch> export_named_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<ListBox> named_exports_{std::make_shared<ListBox>()}, named_rows_{std::make_shared<ListBox>()},
+                             named_details_{std::make_shared<ListBox>()};
+    std::shared_ptr<TextBox> named_target_{std::make_shared<TextBox>()};
+    std::shared_ptr<Button> named_add_{button("Include")}, named_replace_{button("Replace")};
+
+    void show_named_export(int index) {
+        std::vector<ListEntry> rows;
+        for (const auto &[name, data] : named_export_.profiles) {
+            std::vector<std::string> fields;
+            if (!SettingsPresets::parse_fields(data, fields)) continue;
+            auto state = named_marks_.count(name) ? "Included" : "Excluded";
+            rows.push_back({tr(state) + " · " + name, fields[10] + " · " + fields[28] + " · " + fields[13], {}});
+        }
+        named_exports_->set_entries(std::move(rows));
+        named_exports_->set_selected(index, false);
+    }
+    void reset_named_export(bool enabled) {
+        named_marks_.clear();
+        if (enabled && (!named_export_.capture() || named_export_.profiles.empty())) {
+            enabled = false;
+            set_status(tr("No readable session presets."), true);
+        }
+        if (!enabled) named_export_ = {};
+        export_named_->set_checked(enabled, false);
+        show_named_export(enabled ? 0 : -1);
+    }
+    void select_named_import(size_t index) {
+        named_target_->clear();
+        std::vector<ListEntry> details;
+        bool collision = false, remove = false, available = false;
+        if (named_import_ && index < named_import_->rows.size()) {
+            const auto &row = named_import_->rows[index];
+            const auto &local = named_import_->base.profiles;
+            collision = local.count(row.name);
+            remove = row.remove;
+            available = !row.missing;
+            if (row.name != row.target) named_target_->set_text(row.target);
+            std::vector<std::string> before, after;
+            XdgRegistry::Choices old_apps, new_apps;
+            if (collision) SettingsPresets::parse_fields(local.at(row.name), before, &old_apps);
+            if (!remove) SettingsPresets::parse_fields(backup_named_->at(row.name), after, &new_apps);
+            auto compare = [&](std::string label, std::string a, std::string b) {
+                if (a.empty()) a = "—";
+                if (b.empty()) b = "—";
+                details.push_back({label, a == b ? a : a + " → " + b, {}});
+            };
+            auto labels = current_preset().fields();
+            for (size_t i = 0; i < labels.size(); ++i)
+                compare(tr(labels[i].label), collision ? before[i + 1] : "", remove ? "" : after[i + 1]);
+            if (before.size() == 37 || after.size() == 37) {
+                static constexpr const char *mode[] = {"Connector", "Width", "Height", "Refresh (mHz)", "Monitor", "Topology", "Mode key"};
+                for (size_t i = 0; i < 7; ++i)
+                    compare(tr(mode[i]), before.size() == 37 ? before[29 + i] : "", after.size() == 37 ? after[29 + i] : "");
+            }
+            for (const auto &type : XdgRegistry::document_types()) if (old_apps.count(type) || new_apps.count(type)) {
+                auto handler = [&](const auto &apps) -> std::string {
+                    return !apps.count(type) ? "" : apps.at(type).empty() ? tr("Inherit") : apps.at(type);
+                };
+                compare(type, handler(old_apps), handler(new_apps));
+            }
+        }
+        named_details_->set_entries(std::move(details));
+        named_add_->set_text(tr(collision ? "Keep both" : "Include"));
+        named_add_->set_enabled(available && !remove);
+        named_replace_->set_text(tr(remove ? "Delete" : "Replace"));
+        named_replace_->set_enabled(available && collision);
+    }
+    void show_named_import(int index) {
+        std::vector<ListEntry> rows;
+        if (named_import_) for (const auto &row : named_import_->rows) {
+            const auto &local = named_import_->base.profiles;
+            auto action = row.missing ? "Unavailable" : !row.include ? "Excluded" : row.remove ? "Delete" :
+                row.target != row.name ? "Keep both" : local.count(row.name) ? "Replace" : "Included";
+            auto info = row.remove ? "Absent from restore point" : !local.count(row.name) ? "New profile" :
+                local.at(row.name) == backup_named_->at(row.name) ? "Identical profile" : "Same name";
+            rows.push_back({tr(action) + " · " + row.name, row.target == row.name ? tr(info) : "→ " + row.target, {}});
+        }
+        if (rows.empty()) rows.push_back({tr(backup_named_ && !named_import_ ? Named::changed : "No session presets in backup."), {}, {}});
+        named_rows_->set_entries(std::move(rows));
+        named_rows_->set_selected(index, false);
+        select_named_import(index);
+    }
+    void refresh_named_import() {
+        named_import_.reset();
+        if (backup_named_ && preset_file_.matches(preset_file_.base) &&
+            !named_import_.emplace().preview(*backup_named_, history_local_.has_value())) named_import_.reset();
+        show_named_import(0);
+    }
+    void mark_named(bool include, bool replace) {
+        size_t i = named_rows_->selected();
+        if (!named_import_ || i >= named_import_->rows.size()) return;
+        if (auto error = named_import_->mark(i, include, replace, named_target_->text(), *backup_named_))
+            return set_status(tr(error), true);
+        show_named_import(i);
+    }
+    void apply_named_import(bool confirmed) {
+        if (saving_ || recovering() || pending_mode_ || !portable_ || !named_import_ || !backup_named_ ||
+            !preset_file_.matches(preset_file_.base) || !named_import_->base.matches()) return set_status(tr(Named::changed), true);
+        auto &base = named_import_->base;
+        if (!confirmed) {
+            size_t add = 0, replace = 0, remove = 0;
+            for (const auto &row : named_import_->rows) if (row.include) {
+                if (row.remove) ++remove;
+                else if (base.files.count(row.target)) ++replace;
+                else ++add;
+            }
+            if (!add && !replace && !remove) return set_status(tr("Select session presets first."), true);
+            return mode_dialog_->present(tr("Restore session presets"), tr("Save") + ": " + std::to_string(add) +
+                " · " + tr("Replace") + ": " + std::to_string(replace) + " · " + tr("Delete") + ": " + std::to_string(remove) +
+                "\n" + tr("Active settings stay unchanged."), tr("Apply"), [this] { apply_named_import(true); });
+        }
+        auto checkpoint = [&] {
+            SettingsPresets::Draft prior{saved_region_, displayed_app_, saved_terminal_}, checked;
+            SettingsHistory::Local local;
+            local.shell = prior.term.shell;
+            if (!SettingsTransfer::artwork(prior.look.wallpaper)) local.wallpaper = prior.look.wallpaper;
+            // Even an empty library is a real undo point for the first import.
+            auto bytes = SettingsTransfer::encode(prior, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, base.profiles);
+            SettingsHistory::Store history;
+            bool ready = !SettingsTransfer::decode(bytes, prior, checked) && base.matches() &&
+                history.stage(local, bytes, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &preset_file_) &&
+                history.ready() && preset_file_.matches(preset_file_.base) && base.matches();
+            return history.finish(ready) && ready;
+        };
+        auto error = named_import_->apply(preset_file_, *backup_named_, checkpoint);
+        reset_named_export(false);
+        reload_presets({}, true);
+        refresh_history();
+        refresh_named_import();
+        set_status(tr(error ? error : "Presets saved without activation. Use Restore points to undo."), !!error);
+    }
+
     Regions::Snapshot region_export_;
     std::set<std::string> region_marks_;
     std::set<std::string> region_unavailable_;
@@ -7339,19 +7500,8 @@ private:
     void mark_region(bool include, bool replace) {
         size_t i = import_region_list_->selected();
         if (!region_import_ || i >= region_import_->rows.size()) return;
-        auto &row = region_import_->rows[i];
-        if (include && row.missing) return set_status(tr("Invalid or unavailable"), true);
-        auto target = row.name;
-        if (include && !replace) {
-            if (row.remove) return;
-            if (!region_target_->text().empty()) target = region_target_->text();
-            else if (region_import_->base.profiles.count(row.name))
-                target = region_import_->alternate(row.name, *backup_regions_);
-            if (!region_import_->free_target(row, target, *backup_regions_))
-                return set_status(tr(Regions::invalid_target), true);
-        }
-        row.include = include;
-        row.target = std::move(target);
+        if (auto error = region_import_->mark(i, include, replace, region_target_->text(), *backup_regions_))
+            return set_status(tr(error), true);
         show_region_import(i);
     }
     void apply_region_import(bool confirmed) {
@@ -7550,6 +7700,12 @@ private:
         point_parts_->on_selected.connect([this](int i) { select_point_part(i); });
         point_include_->on_toggled.connect([this](bool checked) {
             int i = point_parts_->selected();
+            if (point_export_ && point_export_->preset_row(i)) {
+                auto &name = point_export_->preset_names[i - PointExport::Count];
+                if (checked) point_export_->selected_presets.insert(name);
+                else point_export_->selected_presets.erase(name);
+                return show_point_parts(i);
+            }
             if (!point_export_ || i < 0 || i >= PointExport::Count || !point_export_->available[i]) return;
             point_export_->selected[i] = checked;
             show_point_parts(i);
@@ -7561,7 +7717,7 @@ private:
         save_point_->on_click.connect([this] { if (point_export_) pick_backup(true, point_export_); });
         history->add_full_widget(save_point_, 38);
         page->add_card(history);
-        auto backup = std::make_shared<SectionCard>("Settings backup", "Export saved settings without custom wallpaper paths or shell commands.");
+        auto backup = std::make_shared<SectionCard>("Settings backup", "Always included: region, input, appearance, desktop and terminal");
         backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);
         backup->add_row("Export startup apps", "Application IDs and login preferences only", export_startup_);
         backup->add_row("Export shell preference", "Only sh and zsh identifiers", export_shell_);
@@ -7582,6 +7738,18 @@ private:
             show_region_export(i);
         });
         backup->add_full_widget(mark_profile, 38);
+        backup->add_row("Export session presets", "Selected presets include wallpaper and shell paths, display IDs and MIME choices.", export_named_);
+        export_named_->on_toggled.connect([this](bool enabled) { reset_named_export(enabled); });
+        backup->add_full_widget(named_exports_, 132);
+        auto mark_preset = button("Include / exclude preset");
+        mark_preset->on_click.connect([this] {
+            size_t i = named_exports_->selected();
+            if (i >= named_export_.profiles.size()) return;
+            const auto &name = std::next(named_export_.profiles.begin(), i)->first;
+            if (!named_marks_.erase(name)) named_marks_.insert(name);
+            show_named_export(i);
+        });
+        backup->add_full_widget(mark_preset, 38);
         backup->add_row("Export document sets", "Selected names and paths are saved unencrypted.", export_sets_);
         export_sets_->on_toggled.connect([this](bool enabled) { reset_set_export(enabled); });
         backup->add_full_widget(export_set_list_, 132);
@@ -7662,6 +7830,21 @@ private:
         refresh->on_click.connect([this] { refresh_backup(); set_status({}); });
         backup->add_full_widget(dir_actions({finish_backup_, discard_backup_, refresh}), 38);
         page->add_card(backup);
+        auto named = std::make_shared<SectionCard>("Restore session presets", "Account → backup. Active settings stay unchanged.");
+        named->add_full_widget(named_rows_, 156);
+        named_rows_->on_selected.connect([this](int i) { select_named_import(i); });
+        named->add_full_widget(named_details_, 204);
+        named->add_row("Import as", "Include or Keep both: leave blank for automatic naming", named_target_);
+        auto skip_named = button("Skip"), save_named = button("Restore session presets"), reload_named = button("Refresh");
+        named_add_->on_click.connect([this] { mark_named(true, false); });
+        named_replace_->on_click.connect([this] { mark_named(true, true); });
+        skip_named->on_click.connect([this] { mark_named(false, false); });
+        reload_named->on_click.connect([this] { refresh_named_import(); });
+        save_named->on_click.connect([this] { apply_named_import(false); });
+        named->add_full_widget(dir_actions({named_add_, named_replace_, skip_named}), 38);
+        named->add_full_widget(dir_actions({reload_named, save_named}), 38);
+        page->add_card(named);
+        refresh_named_import();
         auto regional = std::make_shared<SectionCard>("Restore regional profiles", "Account → backup. Active settings stay unchanged.");
         regional->add_full_widget(import_region_list_, 156);
         import_region_list_->on_selected.connect([this](int i) { select_region_import(i); });
@@ -7869,7 +8052,7 @@ private:
                 SettingsPresets::Result result;
                 {
                     SettingsPresets::Store store;
-                    if (!store.open(false)) return set_status(tr("Presets busy or recovery incomplete. Refresh to retry."), true);
+                    if (!Named::open_store(store, false)) return set_status(tr("Presets busy or recovery incomplete. Refresh to retry."), true);
                     result = store.move(file, {}, true, generation);
                 }
                 finish_preset(result, {});
@@ -7877,7 +8060,7 @@ private:
         });
         preset_list_->on_selected.connect([this](int) {
             SettingsPresets::Store store;
-            select_preset(store.open(false) ? &store : nullptr);
+            select_preset(Named::open_store(store, false) ? &store : nullptr);
         });
         files->add_full_widget(dir_actions({create, rename_preset_, delete_preset_}), 38);
         auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → selection. Apply saves all pending changes.");
@@ -9879,7 +10062,14 @@ private:
                 history_versions[regional.root] = regional.directory;
                 for (auto &[name, file] : regional.files) history_versions[file.path] = file.base;
             }
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, library);
+            Named::Snapshot presets;
+            Named::Section named;
+            if (presets.capture() && !presets.profiles.empty()) {
+                named = std::move(presets.profiles);
+                history_versions[presets.root] = presets.directory;
+                for (auto &[name, file] : presets.files) history_versions[file.path] = file.base;
+            }
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, library, named);
             std::string().swap(image);
             SettingsPresets::Draft checked;
             if (cancelled || SettingsTransfer::decode(data, prior, checked) ||
@@ -10556,7 +10746,7 @@ private:
                     if (!stat(ref->c_str(), &other) && other.st_dev == st.st_dev && other.st_ino == st.st_ino) return false;
                 }
                 SettingsPresets::Store presets;
-                return presets.open(true) && !presets.retains(path, st) &&
+                return Named::open_store(presets, true) && !presets.retains(path, st) &&
                        !szpont_publish_file(path.c_str(), nullptr, 0, &v, nullptr);
             };
             if (imported.filesystem) {

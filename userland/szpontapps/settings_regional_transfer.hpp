@@ -25,16 +25,41 @@ inline bool checksum(Codec &codec) {
     return codec.number(expected) && expected == hash;
 }
 
-inline bool append(std::string &bytes, const Library &profiles) {
+struct RegionalPolicy {
+    using Record = Values;
+    static constexpr auto bound = record_limit;
+    static constexpr auto collection = Store::Collection::Regional;
+    static constexpr auto journal = "/.region-import";
+    static constexpr uint64_t magic = 0x31474552505a53ULL;
+    static constexpr auto stale = changed;
+    static constexpr auto full = "Too many regional profiles (maximum 256).";
+    static constexpr auto encode = RegionalProfiles::encode;
+    static constexpr auto parse_record = RegionalProfiles::parse_record;
+    static constexpr auto decode = RegionalProfiles::decode;
+    static unsigned unavailable(const Record &record, bool) { return RegionalProfiles::unavailable(record); }
+};
+
+// Both libraries use the same bounded envelope and publication protocol.
+// A distinct directory, log name and magic bind each intent to its store.
+template<class Policy>
+struct LibraryTransfer {
+using Values = typename Policy::Record;
+using Library = std::map<std::string, Values>;
+using Section = std::optional<Library>;
+static constexpr size_t record_limit = Policy::bound;
+static constexpr size_t limit = 16 + capacity * (80 + record_limit);
+static constexpr auto changed = Policy::stale;
+
+static bool append(std::string &bytes, const Library &profiles) {
     Codec codec;
     uint64_t count = profiles.size();
     if (count > capacity || !codec.number(count)) return false;
     for (auto &[key, fields] : profiles) {
-        auto name = key, record = RegionalProfiles::encode(fields);
+        auto name = key, record = Policy::encode(fields);
         Values check;
         uint64_t size = record.size();
         if (!SettingsPresets::valid_name(name) || !codec.text(name, 64) || size > record_limit ||
-            !RegionalProfiles::parse_record(record, check) || check != fields || !codec.number(size)) return false;
+            !Policy::parse_record(record, check) || check != fields || !codec.number(size)) return false;
         codec.bytes += record;
     }
     if (!checksum(codec)) return false;
@@ -42,7 +67,7 @@ inline bool append(std::string &bytes, const Library &profiles) {
     return true;
 }
 
-inline bool consume(std::string_view &tail, Section &out) {
+static bool consume(std::string_view &tail, Section &out) {
     Codec codec{std::string(tail.substr(0, limit)), 0, true};
     uint64_t count{}, size{};
     Library profiles;
@@ -52,7 +77,7 @@ inline bool consume(std::string_view &tail, Section &out) {
         Values fields;
         if (!codec.text(name, 64) || !SettingsPresets::valid_name(name) || !codec.number(size) ||
             size > record_limit || size > codec.bytes.size() - codec.pos ||
-            !RegionalProfiles::parse_record(codec.bytes.substr(codec.pos, size), fields) ||
+            !Policy::parse_record(codec.bytes.substr(codec.pos, size), fields) ||
             !profiles.emplace(name, std::move(fields)).second) return false;
         codec.pos += size;
     }
@@ -62,7 +87,7 @@ inline bool consume(std::string_view &tail, Section &out) {
     return true;
 }
 
-// The regional store owns the exclusive directory lock. Prepare every file
+// The store owns the exclusive directory lock. Prepare every file
 // before committing the batch. An interrupted preparation only removes hidden
 // stages; a committed intent replays by inode without allocating profile data.
 struct Batch {
@@ -80,13 +105,13 @@ struct Batch {
     explicit Batch(const Store &store) : parent(store.generation) {
         auto path = store.path("");
         root = path.substr(0, path.rfind('/'));
-        log = root + "/.region-import";
+        log = root + Policy::journal;
     }
     std::string stage(size_t i) const { return log + "-" + std::to_string(i); }
     bool transfer(Codec &codec) {
-        uint64_t tag = 0x31474552505a53ULL, uid = geteuid(), committed = ready, n = edits.size();
+        uint64_t tag = Policy::magic, uid = geteuid(), committed = ready, n = edits.size();
         auto dir = parent;
-        if (!codec.number(tag) || tag != 0x31474552505a53ULL || !codec.number(uid) || uid != geteuid() ||
+        if (!codec.number(tag) || tag != Policy::magic || !codec.number(uid) || uid != geteuid() ||
             !codec.version(dir) || !session_same_object(&dir, &parent) || !codec.number(committed) || committed > 1 ||
             !codec.number(n) || !n || n > capacity * 2) return false;
         ready = committed;
@@ -130,7 +155,7 @@ struct Batch {
             // Availability was checked before commit. Missing resources after
             // a reboot must not strand a partially published library.
             if (!settings_matches(path.c_str(), &e.old) || (!e.remove &&
-                (!session_same_version(&temp.base, &e.staged) || !RegionalProfiles::parse_record(temp.data, fields)))) return false;
+                (!session_same_version(&temp.base, &e.staged) || !Policy::parse_record(temp.data, fields)))) return false;
             pending.push_back(i);
         }
         for (auto i : pending) {
@@ -157,8 +182,8 @@ struct Batch {
     }
 };
 
-inline bool open_store(Store &store, bool create) {
-    return store.open(create, Store::Collection::Regional) && Batch(store).recover(store);
+static bool open_store(Store &store, bool create) {
+    return store.open(create, Policy::collection) && Batch(store).recover(store);
 }
 
 struct Snapshot {
@@ -183,7 +208,7 @@ struct Snapshot {
         profiles.clear();
         files.clear();
         for (auto &name : names)
-            if (!store.read(name, files[name]) || !RegionalProfiles::parse_record(files[name].data, profiles[name])) return false;
+            if (!store.read(name, files[name]) || !Policy::parse_record(files[name].data, profiles[name])) return false;
         return matches();
     }
 };
@@ -196,12 +221,14 @@ struct Plan {
         unsigned missing{};
     };
     std::vector<Row> rows;
+    bool from_history{};
 
     bool preview(const Library &source, bool local) {
         if (!base.capture()) return false;
+        from_history = local;
         rows.clear();
         for (auto &[name, values] : source)
-            rows.push_back({name, name, false, false, RegionalProfiles::unavailable(values)});
+            rows.push_back({name, name, false, false, Policy::unavailable(values, local)});
         if (local) for (auto &[name, values] : base.profiles)
             if (!source.count(name)) rows.push_back({name, name, false, true});
         return true;
@@ -221,6 +248,19 @@ struct Plan {
                 [&](const Row &row) { return row.include && row.target == next; })) return next;
         }
     }
+    const char *mark(size_t index, bool include, bool replace, std::string target, const Library &source) {
+        auto &row = rows.at(index);
+        if (include && row.missing) return "Invalid or unavailable";
+        if (!include || replace) target = row.name;
+        else {
+            if (row.remove) return invalid_target;
+            if (target.empty()) target = base.profiles.count(row.name) ? alternate(row.name, source) : row.name;
+            if (!free_target(row, target, source)) return invalid_target;
+        }
+        row.include = include;
+        row.target = std::move(target);
+        return nullptr;
+    }
     template<class Checkpoint>
     const char *apply(const FileSnapshot &source, const Library &profiles, Checkpoint checkpoint) const {
         Store store;
@@ -232,7 +272,7 @@ struct Plan {
         for (auto &row : rows) if (row.include) {
             if (row.missing) return changed;
             if (row.target != row.name && (row.remove || !free_target(row, row.target, profiles))) return invalid_target;
-            Batch::Edit edit{row.target};
+            typename Batch::Edit edit{row.target};
             auto old = base.files.find(row.target);
             if (old != base.files.end()) edit.old = old->second.base;
             if (row.remove) {
@@ -241,9 +281,9 @@ struct Plan {
             } else {
                 if (old == base.files.end()) ++total;
                 auto &data = writes[row.target];
-                data = RegionalProfiles::encode(profiles.at(row.name));
+                data = Policy::encode(profiles.at(row.name));
                 Values check;
-                if (!RegionalProfiles::decode(data, check)) return changed;
+                if (!Policy::parse_record(data, check) || Policy::unavailable(check, from_history)) return changed;
                 if (old != base.files.end() && data == old->second.data) continue;
                 edit.hash = settings_hash(data.data(), data.size());
             }
@@ -251,7 +291,7 @@ struct Plan {
             batch.edits.push_back(edit);
         }
         if (batch.edits.empty()) return "No differences in selected sections.";
-        if (total > capacity) return "Too many regional profiles (maximum 256).";
+        if (total > capacity) return Policy::full;
         if (!checkpoint() || !source.matches(source.base) || !base.matches() || !batch.save()) return failed;
         if (!settings_sync(batch.log.c_str())) return failed;
         for (size_t i = 0; i < batch.edits.size(); ++i) {
@@ -267,7 +307,8 @@ struct Plan {
             Store &store;
             const Snapshot &base;
             const FileSnapshot &source;
-        } guard{batch, store, base, source};
+            bool local;
+        } guard{batch, store, base, source, from_history};
         auto before = [](void *ctx, const file_version_t *) -> int {
             auto &g = *static_cast<Guard *>(ctx);
             for (size_t i = 0; i < g.batch.edits.size(); ++i) {
@@ -277,7 +318,8 @@ struct Plan {
                 FileSnapshot file;
                 Values fields;
                 if (!Batch::read(g.batch.stage(i), file, record_limit) || !file.matches(e.staged) ||
-                    settings_hash(file.data.data(), file.data.size()) != e.hash || !RegionalProfiles::decode(file.data, fields)) return 0;
+                    settings_hash(file.data.data(), file.data.size()) != e.hash || !Policy::parse_record(file.data, fields) ||
+                    Policy::unavailable(fields, g.local)) return 0;
             }
             // Staging advances the directory generation. Compare membership
             // under that new generation as well as all prior file versions.
@@ -292,4 +334,12 @@ struct Plan {
         return batch.finish(store) ? nullptr : failed;
     }
 };
+};
+using Transfer = LibraryTransfer<RegionalPolicy>;
+using Snapshot = Transfer::Snapshot;
+using Plan = Transfer::Plan;
+using Batch = Transfer::Batch;
+inline constexpr auto append = Transfer::append;
+inline constexpr auto consume = Transfer::consume;
+inline constexpr auto open_store = Transfer::open_store;
 } // namespace SettingsTransfer::Regions

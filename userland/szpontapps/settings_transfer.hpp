@@ -13,6 +13,7 @@
 #include "settings_shortcuts_transfer.hpp"
 #include "settings_picker_transfer.hpp"
 #include "settings_regional_transfer.hpp"
+#include "settings_presets_transfer.hpp"
 #include "settings_bookmarks_transfer.hpp"
 #include "settings_placement_transfer.hpp"
 #include "settings_clipboard_transfer.hpp"
@@ -59,7 +60,7 @@ inline constexpr const char *invalid = "Invalid or unsupported settings backup."
 // entire section at a file boundary cannot look like an intentional omission.
 inline constexpr std::string_view with_snippets = "ContainsClipboardPins\n";
 inline constexpr std::string_view with_launcher = "ContainsLauncherSearches\n";
-inline constexpr size_t limit = Regions::limit + Picker::limit + AppSearch::limit + Launcher::limit + with_launcher.size() + header.size() + SettingsPresets::limit + Screen::limit + Directories::limit +
+inline constexpr size_t limit = Named::limit + Regions::limit + Picker::limit + AppSearch::limit + Launcher::limit + with_launcher.size() + header.size() + SettingsPresets::limit + Screen::limit + Directories::limit +
                                 Startup::limit + Shell::limit + Mime::limit + Wallpaper::limit + Viewer::limit + Bindings::limit + Bindings::marker.size() +
                                 Workspaces::limit + Editor::limit + Bookmarks::limit + Placement::limit + Snippets::limit + with_snippets.size();
 
@@ -79,7 +80,7 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
                           const Placement::Section &rules = {}, const Snippets::Section &snippets = {},
                           const Launcher::Section &launcher = {}, const AppSearch::Sections &catalogs = {},
                           const Bindings::Section &bindings = {}, const Picker::Section &sets = {},
-                          const Regions::Section &regions = {}) {
+                          const Regions::Section &regions = {}, const Named::Section &named = {}) {
     if (image.size() > Wallpaper::max_bytes) return {};
     auto shell = include_shell ? Shell::encode(draft.term.shell) : std::string{};
     draft.term.shell = "/bin/sh";
@@ -102,6 +103,7 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
     if (bindings) bytes += Bindings::marker;
     if (sets) bytes += Picker::marker;
     if (regions) bytes += Regions::marker;
+    if (named) bytes += Named::marker;
     bytes += draft.encode();
     bytes.reserve(bytes.size() + image.size() + 64 + display.size() + locations.size() + apps.size() + shell.size() + section.size());
     if (!image.empty() && !Wallpaper::append(bytes, image)) return {};
@@ -147,6 +149,7 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
     }
     if (sets && !Picker::append(bytes, *sets)) return {};
     if (regions && !Regions::append(bytes, *regions)) return {};
+    if (named && !Named::append(bytes, *named)) return {};
     bytes += display + locations + apps + shell + section;
     return bytes;
 }
@@ -159,7 +162,7 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
                    Editor::Section *editor = nullptr, Bookmarks::Section *bookmarks = nullptr,
                    Placement::Section *rules = nullptr, Snippets::Section *snippets = nullptr, Launcher::Section *launcher = nullptr,
                    AppSearch::Sections *catalogs = nullptr, Bindings::Section *bindings = nullptr, Picker::Section *sets = nullptr,
-                   Regions::Section *regions = nullptr) {
+                   Regions::Section *regions = nullptr, Named::Section *named = nullptr) {
     if (bytes.size() > limit || bytes.compare(0, header.size(), header)) return false;
     size_t pos = header.size();
     bool declared = !bytes.compare(pos, with_snippets.size(), with_snippets);
@@ -180,6 +183,9 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
     if (has_sets) pos += Picker::marker.size();
     bool has_regions = !bytes.compare(pos, Regions::marker.size(), Regions::marker);
     if (has_regions) pos += Regions::marker.size();
+    bool has_named = !bytes.compare(pos, Named::marker.size(), Named::marker);
+    if (has_named) pos += Named::marker.size();
+    Named::Section presets;
     Regions::Section library;
     Picker::Section collections;
     Bindings::Section keys;
@@ -216,11 +222,13 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
         !AppSearch::consume(tail, records) || (has_keys && !Bindings::consume(tail, keys)) ||
         (has_sets && !Picker::consume(tail, collections)) ||
         (has_regions && !Regions::consume(tail, library)) ||
+        (has_named && !Named::consume(tail, presets)) ||
         !Screen::consume(tail, mode) || !Directories::consume(tail, locations) ||
         !Startup::consume(tail, apps) || !Shell::consume(tail, name) || !Mime::decode(tail, choices)) return false;
     if (bindings) *bindings = std::move(keys);
     if (sets) *sets = std::move(collections);
     if (regions) *regions = std::move(library);
+    if (named) *named = std::move(presets);
     if (launcher) *launcher = std::move(queries);
     if (catalogs) *catalogs = std::move(records);
     if (snippets) *snippets = std::move(texts);
@@ -245,11 +253,11 @@ inline const char *decode(const std::string &bytes, const Draft &local, Draft &o
                           Editor::Section *editor = nullptr, Bookmarks::Section *bookmarks = nullptr,
                           Placement::Section *rules = nullptr, Snippets::Section *snippets = nullptr, Launcher::Section *launcher = nullptr,
                           AppSearch::Sections *catalogs = nullptr, Bindings::Section *bindings = nullptr, Picker::Section *sets = nullptr,
-                          Regions::Section *regions = nullptr) {
+                          Regions::Section *regions = nullptr, Named::Section *named = nullptr) {
     std::string payload;
     Mime::Registry::Choices choices;
     std::string_view data;
-    if (!unpack(bytes, payload, choices, screen, dirs, &data, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, launcher, catalogs, bindings, sets, regions)) return invalid;
+    if (!unpack(bytes, payload, choices, screen, dirs, &data, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets, launcher, catalogs, bindings, sets, regions, named)) return invalid;
     if (auto error = out.decode(payload)) return error == SettingsPresets::invalid ? invalid : error;
     out.term.shell = local.term.shell;
     if (image) image->reset();

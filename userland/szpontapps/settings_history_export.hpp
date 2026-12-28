@@ -15,6 +15,9 @@ struct Export {
     };
     Entry point;
     std::array<bool, Count> available{}, selected{};
+    std::vector<std::string> preset_names;
+    std::set<std::string> selected_presets;
+    bool preset_row(int i) const { return i >= Count && size_t(i - Count) < preset_names.size(); }
     std::vector<std::string> missing_types;
     bool local_wallpaper{}, private_names{};
 
@@ -52,7 +55,8 @@ struct Export {
         Bindings::Section keys;
         Picker::Section sets;
         Regions::Section regions;
-        if (!unpack(file.data, payload, apps, &screen, &dirs, &image, &startup, nullptr, &viewer, &workspaces, &editor, &bookmarks, &rules, nullptr, &searches, &catalogs, &keys, &sets, &regions))
+        Named::Section named;
+        if (!unpack(file.data, payload, apps, &screen, &dirs, &image, &startup, nullptr, &viewer, &workspaces, &editor, &bookmarks, &rules, nullptr, &searches, &catalogs, &keys, &sets, &regions, &named))
             return SettingsHistory::invalid;
         if (auto error = core.decode(payload)) return error;
         local_wallpaper = !local.wallpaper.empty();
@@ -64,6 +68,9 @@ struct Export {
                      workspaces && !private_names, bool(screen), bool(dirs), !image.empty() || artwork(core.look.wallpaper), bool(bookmarks), bool(rules),
                       bool(searches.catalog), !searches.scope.empty(), bool(catalogs[AppSearch::Files]), bool(catalogs[AppSearch::Terminal]), bool(keys), sets && !sets->sets.empty(), regions && !regions->empty()};
         if (!output) {
+            preset_names.clear();
+            selected_presets.clear();
+            if (named) for (const auto &[name, record] : *named) preset_names.push_back(name);
             selected = available;
             selected[Searches] = false; // Queries may contain private text.
             selected[Collections] = false;
@@ -92,12 +99,21 @@ struct Export {
         if (!selected[Shortcuts]) keys.reset();
         if (!selected[Collections]) sets.reset();
         if (!selected[RegionalLibrary]) regions.reset();
+        if (selected_presets.empty()) named.reset();
+        else {
+            if (!named) return SettingsHistory::invalid;
+            for (auto it = named->begin(); it != named->end();) {
+                if (!selected_presets.count(it->first)) it = named->erase(it);
+                else ++it;
+            }
+            if (named->size() != selected_presets.size()) return SettingsHistory::invalid;
+        }
         if (!selected[Background]) {
             core.look.wallpaper = "/-";
             image = {};
         }
         if (selected[ShellId]) core.term.shell = local.shell;
-        *output = SettingsTransfer::encode(core, apps, screen, dirs, image, startup, selected[ShellId], viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, regions);
+        *output = SettingsTransfer::encode(core, apps, screen, dirs, image, startup, selected[ShellId], viewer, workspaces, editor, bookmarks, rules, {}, searches, catalogs, keys, sets, regions, named);
         return output->empty() ? SettingsHistory::invalid : nullptr;
     }
 };

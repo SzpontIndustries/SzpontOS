@@ -122,17 +122,25 @@ struct Draft {
         return parse_fields(bytes, lines, &mime) && !mime.empty() ? nullptr : invalid;
     }
 
-    const char *decode(const std::string &bytes) {
+    // Validate the complete wire record without depending on the receiving
+    // account's installed time zones or executables. Activation checks both.
+    const char *decode_record(const std::string &bytes) {
         using SzpontUI::ProfileIO::integer;
         std::vector<std::string> lines;
         if (!parse_fields(bytes, lines, &mime)) return invalid;
         display.reset();
         if (lines.size() == 37 && !display.emplace().decode(lines)) return invalid;
-        if (!session_setting(&session, "TZ", lines[3].c_str())) return "Time zone unavailable";
-        std::string record = "LANG=" + lines[1] + "\nXKB_DEFAULT_LAYOUT=" + lines[2] + "\nTZ=" + lines[3] +
-            "\nKEYBOARD_REPEAT=" + lines[4] + "\nKEYBOARD_DELAY_MS=" + lines[5] + "\nKEYBOARD_RATE_HZ=" + lines[6] +
-            "\nPOINTER_ACCEL=" + lines[7] + "\nPOINTER_THRESHOLD=" + lines[8] + "\nDPMS_OFF_MINUTES=" + lines[9];
-        if (record.size() >= 255 || session_parse_profile(record.data(), &session)) return invalid;
+        const auto &zone = lines[3];
+        if (zone != ":/etc/localtime" && (zone.empty() || zone.size() > 47 || zone.front() == '/' || zone.back() == '/' ||
+            zone.find("//") != zone.npos || zone.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+-/") != zone.npos)) return invalid;
+        strcpy(session.zone, ("TZ=" + zone).c_str());
+        auto &input = session.input;
+        if (!session_setting(&session, "LANG", lines[1].c_str()) ||
+            !session_setting(&session, "XKB_DEFAULT_LAYOUT", lines[2].c_str()) ||
+            !integer(lines[4], 0, 1, input.repeat) || !integer(lines[5], SESSION_DELAY_MIN, SESSION_DELAY_MAX, input.delay_ms) ||
+            !integer(lines[6], SESSION_RATE_MIN, SESSION_RATE_MAX, input.rate_hz) || !integer(lines[7], 1, 8, input.acceleration) ||
+            !integer(lines[8], 0, 20, input.threshold) || !integer(lines[9], 0, 65535 / 60, session.dpms_minutes) ||
+            session_dpms_index(session.dpms_minutes) < 0) return invalid;
         auto flag = [](const std::string &text, bool &out) {
             out = text == "1";
             return out || text == "0";
@@ -170,6 +178,13 @@ struct Draft {
             !one_of(term.palette, {"theme", "emerald", "cyber", "contrast"}) ||
             !one_of(term.tab_mode, {"always", "multiple", "never"}) ||
             !one_of(term.padding, {"compact", "normal", "relaxed"}) || encode() != bytes) return invalid;
+        return nullptr;
+    }
+
+    const char *decode(const std::string &bytes) {
+        if (auto error = decode_record(bytes)) return error;
+        auto zone = std::string(session.zone + 3);
+        if (!session_setting(&session, "TZ", zone.c_str())) return "Time zone unavailable";
         if (!SzpontTerminal::shell_available(term.shell)) return "Unavailable. Choose an executable program.";
         return nullptr;
     }
