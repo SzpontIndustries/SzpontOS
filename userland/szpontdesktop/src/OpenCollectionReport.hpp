@@ -12,28 +12,58 @@ using namespace XdgCli;
 
 enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp, Print0 };
 struct Position {
+    static constexpr size_t metadata_limit = sizeof("Windows-1250:") - 1 + 4 * 16;
     size_t line{}, column{};
     std::string encoding{};
     std::string line_field{}, column_field{};
+    std::string metadata{};
+    file_version_t expected{};
 
-    bool read_fields(OpenDispatchJournal::Reader &in, size_t &left) {
+    bool parse_metadata(std::string_view field) {
+        auto colon = field.find(':');
+        if (colon == field.npos || field.size() != colon + 65 ||
+            !DocumentLaunch::position_encoding(field.substr(0, colon))) return false;
+        auto digits = field.data() + colon + 1;
+        for (auto word : {&expected.filesystem, &expected.inode, &expected.generation, &expected.changes}) {
+            auto result = std::from_chars(digits, digits + 16, *word, 16);
+            if (result.ec != std::errc{} || result.ptr != digits + 16) return false;
+            digits += 16;
+        }
+        if (!expected.filesystem) return false;
+        encoding = field.substr(0, colon);
+        metadata = field; // Preserve hex case as well as literal decimal coordinates.
+        return true;
+    }
+
+    bool matches(const file_version_t &file) const {
+        return metadata.empty() || (DocumentLaunch::same_object(expected, file) && expected.changes == file.changes);
+    }
+
+    bool read_fields(OpenDispatchJournal::Reader &in, size_t &left, bool versioned) {
         auto field = [&](std::string &text, size_t &value) {
             if (!in.text(text, left) || text.size() >= left || !number(text, value)) return false;
             left -= text.size() + 1;
             return true;
         };
-        return field(line_field, line) && field(column_field, column);
+        if (!field(line_field, line) || !field(column_field, column)) return false;
+        if (!versioned) return true;
+        std::string raw;
+        if (!in.text(raw, metadata_limit) || raw.size() >= left || !parse_metadata(raw)) return false;
+        left -= raw.size() + 1;
+        return true;
     }
 
     void write_fields(OpenDispatchJournal::Writer &out) const {
         out.text(line_field);
         out.text(column_field);
+        if (!metadata.empty()) out.text(metadata);
     }
 
     static bool valid(size_t value) { return value != 0 && value <= LONG_MAX; }
     void print_fields() const {
         if (line) printf("\tline=%zu\tcolumn=%zu", line, column);
         if (!encoding.empty()) printf("\tencoding=%s", encoding.c_str());
+        if (!metadata.empty()) printf("\tposition-version=%s", metadata.c_str() + encoding.size() + 1);
     }
     static bool number(std::string_view text, size_t &value) {
         if (value || text.empty()) return false;
@@ -78,7 +108,7 @@ struct OpenCollectionReport {
     const char *relocate{};
     std::map<std::string, OpenCollectionRoot> roots;
     bool retry{}, inspect{}, accept{}, literal{}, rooted{}, folder{}, created{}, base_ok{};
-    bool positioned{}, literal_positions{};
+    bool positioned{}, literal_positions{}, versioned{};
     std::string_view matches; // Borrowed from the immutable GrepMatchReview input.
     std::set<size_t> indices;
     std::string base;
@@ -93,6 +123,7 @@ struct OpenCollectionReport {
     std::vector<Item> items;
 
     const char *format() const {
+        if (versioned) return "collection-report/5";
         if (literal_positions) return "collection-report/4";
         if (!matches.empty()) return "collection-report/3";
         return positioned ? "collection-report/2" : "collection-report/1";
@@ -128,7 +159,8 @@ struct OpenCollectionReport {
             size_t flags;
             if (!in.text(tag, 32)) return false;
             const bool encoded = tag == "collection-report/3";
-            literal_positions = tag == "collection-report/4";
+            versioned = tag == "collection-report/5";
+            literal_positions = versioned || tag == "collection-report/4";
             positioned = literal_positions || encoded || tag == "collection-report/2";
             if ((!encoded && tag != format()) || !in.word(flags) || flags > 7 ||
                 !in.text(base) || base.front() != '/' || !in.word(count)) return false;
@@ -137,7 +169,7 @@ struct OpenCollectionReport {
             folder = flags & 4;
             // The folder bit changes delivery only; V2 triples and V3 matches
             // still describe the source documents, including repeated hits.
-            if (((rooted || positioned) && !literal) || (literal_positions && !folder)) return false;
+            if (((rooted || positioned) && !literal) || (literal_positions && !versioned && !folder)) return false;
             // V3 stores the original bounded SZGREP1 stream instead of triples.
             // Reuse its parser so retry checks the same match, range and context.
             if (encoded) {
@@ -149,7 +181,7 @@ struct OpenCollectionReport {
                 if (count > Options::max_paths) return false;
                 items.resize(count);
             }
-            size_t left = Options::max_bytes;
+            size_t left = Options::max_bytes - (versioned ? DocumentLaunch::position_header.size() : 0);
             for (size_t i = 0; i < count; ++i) {
                 auto &arg = options.operands.emplace_back();
                 if (!in.text(arg, left) || arg.size() >= left || (literal && arg.size() >= PATH_MAX)) return false;
@@ -157,7 +189,7 @@ struct OpenCollectionReport {
                 // V2 binds a positive pair to each literal operand in the immutable
                 // plan. Status and relocation frames only refer to original indices.
                 if (literal_positions) {
-                    if (!items[i].position.read_fields(in, left)) return false;
+                    if (!items[i].position.read_fields(in, left, versioned)) return false;
                 } else if (positioned) {
                     auto &pos = items[i].position;
                     if (!in.word(pos.line) || !in.word(pos.column) || !Position::valid(pos.line) ||
@@ -178,7 +210,7 @@ struct OpenCollectionReport {
             OpenCollectionRoot syntax;
             if (historical(item) || !in.text(item.path) || item.path.front() != '/' ||
                 !syntax.valid_record(std::string_view(item.path).substr(1)) || !in.text(item.mime) ||
-                !in.version(item.parent) || !in.version(item.file)) return false;
+                !in.version(item.parent) || !in.version(item.file) || !item.position.matches(item.file)) return false;
             auto slash = item.path.rfind('/');
             item.mapped = item.path.substr(0, slash ? slash : 1);
             item.replacement = item.path.substr(slash + 1);
@@ -191,7 +223,7 @@ struct OpenCollectionReport {
         for (size_t n = 0; n < count; ++n) {
             size_t index, reason, uncertain, path;
             if (!in.word(index) || index <= previous || index > items.size() || !in.word(reason) ||
-                reason > (matches.empty() ? Delivered : EncodingConflict) ||
+                reason > (matches.empty() && !versioned ? Delivered : EncodingConflict) ||
                 !in.word(uncertain) || uncertain > 1 || !in.word(path) || path > 2) return false;
             auto &item = items[index - 1];
             if (item.reason == Delivered) return false;
@@ -202,6 +234,7 @@ struct OpenCollectionReport {
             if ((path && (!in.text(item.path) || item.path.front() != '/')) ||
                 (path == 2 && !in.text(item.mime)) || !token(in, item.file) ||
                 !token(in, item.parent) || !token(in, item.base)) return false;
+            if (item.file.filesystem && !item.position.matches(item.file)) return false;
             updated.push_back(index);
             previous = index;
         }
@@ -246,7 +279,7 @@ struct OpenCollectionReport {
             else out.word(args.size());
             for (size_t i = 0; matches.empty() && i < args.size(); ++i) {
                 out.text(args[i]);
-                if (literal_positions) items[i].position.write_fields(out);
+                if (literal_positions || versioned) items[i].position.write_fields(out);
                 else if (positioned) {
                     out.word(items[i].position.line);
                     out.word(items[i].position.column);
@@ -306,7 +339,7 @@ struct OpenCollectionReport {
             if (!expected_revision.empty() && revision() != expected_revision) return Conflict;
             created = true;
             options.positioned_list = positioned;
-            if (options.review && matches.empty() && !(folder && positioned)) return Usage;
+            if (options.review && matches.empty() && !versioned && !(folder && positioned)) return Usage;
             if (!matches.empty() && !folder && (options.replacement || options.export_pending || accept)) {
                 fputs("xdg-open: encoded matches require their original source; use --retry-report or regenerate matches\n", stderr);
                 return Usage;

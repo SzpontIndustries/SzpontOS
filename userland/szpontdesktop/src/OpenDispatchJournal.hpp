@@ -76,6 +76,8 @@ public:
     static constexpr unsigned long reveal_files = 10;
     // Wrap document plans with a named input guard and per-run Exec snapshots.
     static constexpr unsigned long associations = 11;
+    // Literal coordinates plus the original SZPOS1 encoding and revision field.
+    static constexpr unsigned long versioned_positions = 12, reveal_versioned = 13;
     // A chained edit refers to immutable source/position indices, never paths
     // supplied by a subsequent invocation.
     static constexpr unsigned long renewal = 5, renewal_version = 1;

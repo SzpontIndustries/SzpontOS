@@ -98,8 +98,11 @@ struct PendingExport {
             return Conflict;
         }
         std::string bytes;
+        const bool versioned = !documents.front().position.metadata.empty();
+        if (versioned) bytes.append(DocumentLaunch::position_header);
         std::vector<std::string> relative;
         for (const auto &doc : documents) {
+            if (versioned != !doc.position.metadata.empty()) return stale(doc.input_index);
             if (!doc.valid_position_type() || doc.operand.empty() || doc.operand.front() != '/' ||
                 doc.operand.size() >= PATH_MAX || (name && DocumentLaunch::same_object(source, doc.version)) ||
                 !doc.current()) return stale(doc.input_index);
@@ -117,6 +120,7 @@ struct PendingExport {
                 const auto &pos = doc.position;
                 bytes.append(pos.line_field.empty() ? std::to_string(pos.line) : pos.line_field).push_back('\0');
                 bytes.append(pos.column_field.empty() ? std::to_string(pos.column) : pos.column_field).push_back('\0');
+                if (versioned) bytes.append(pos.metadata).push_back('\0');
             }
             if (bytes.size() > Options::max_bytes) {
                 fputs("xdg-open: export exceeds 512 KiB; select fewer indices\n", stderr);

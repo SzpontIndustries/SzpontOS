@@ -51,6 +51,7 @@ inline int OpenCollectionReport::preview(const std::vector<std::string> &args) c
         }
         printf("\tto=%s", escaped(path).c_str());
         if (DocumentLaunch::same_object(report_file, file)) printf("\treport-rejected");
+        else if (!item.position.matches(file)) printf("\tstale-position:review-new-list");
         else if (const char *why = conflict(item, root.version(), parent, file))
             printf("\t%s\trequires=--index=%zu --accept-changed", why, i + 1);
         else printf("\t%s", path == item.path ? "same-document" : "moved");

@@ -138,11 +138,12 @@ struct Dispatch {
             // so they can never acquire an intent or be resumed.
             if (options.positions.size() != items.size()) return false;
             for (size_t i = 0; i < items.size(); ++i) items[i].position = options.positions[i];
-            plan.word(options.grep ? OpenDispatchJournal::reveal_matches_v2 : OpenDispatchJournal::reveal_positions_v2);
+            plan.word(options.grep ? OpenDispatchJournal::reveal_matches_v2 :
+                      options.failures.versioned ? OpenDispatchJournal::reveal_versioned : OpenDispatchJournal::reveal_positions_v2);
         } else if (options.positioned_list && !options.grep) {
             if (options.positions.size() != items.size()) return false;
             for (size_t i = 0; i < items.size(); ++i) items[i].position = options.positions[i];
-            plan.word(OpenDispatchJournal::grouped_positions);
+            plan.word(options.failures.versioned ? OpenDispatchJournal::versioned_positions : OpenDispatchJournal::grouped_positions);
         } else if (options.positioned_list) {
             size_t next = 0;
             for (const auto &batch : batches) for (const auto &doc : batch.documents) {
@@ -232,14 +233,16 @@ struct Dispatch {
         const bool project = defaults == project_plan;
         if (project && (!in.word(defaults) || defaults > 1)) return false;
         const bool snapshot = defaults == OpenDispatchJournal::reveal_matches_v2;
-        const bool literal = defaults == OpenDispatchJournal::reveal_positions_v2;
+        const bool versioned = defaults == OpenDispatchJournal::versioned_positions || defaults == OpenDispatchJournal::reveal_versioned;
+        const bool literal = defaults == OpenDispatchJournal::reveal_positions_v2 || defaults == OpenDispatchJournal::reveal_versioned;
+        if (versioned && (literal == associations || atomic_windows || project)) return false;
         const bool reveal = literal || snapshot || defaults == OpenDispatchJournal::reveal_positions ||
                             defaults == OpenDispatchJournal::reveal_matches;
         directory_selection = reveal || atomic_windows;
         const bool encoded = defaults == OpenDispatchJournal::encoded_positions || defaults == OpenDispatchJournal::reveal_matches;
-        const bool grouped = !reveal && (encoded || defaults == OpenDispatchJournal::grouped_positions);
+        const bool grouped = !reveal && (encoded || versioned || defaults == OpenDispatchJournal::grouped_positions);
         // New positions0 plans retain skipped indices and literal decimal fields.
-        const bool sparse = associations && defaults == OpenDispatchJournal::grouped_positions;
+        const bool sparse = associations && (versioned || defaults == OpenDispatchJournal::grouped_positions);
         const bool positioned = reveal || grouped || defaults == OpenDispatchJournal::positioned_plan;
         if (positioned) {
             if (!in.word(defaults)) return false;
@@ -264,7 +267,7 @@ struct Dispatch {
         }
         if (count > Options::max_paths || (pos.line && (folder || count != 1))) return false;
         items.resize(count);
-        size_t available = Options::max_bytes;
+        size_t available = Options::max_bytes - (versioned ? DocumentLaunch::position_header.size() : 0);
         for (size_t i = 0; i < count; ++i) {
             auto &location = items[i].position;
             if (snapshot) {
@@ -284,7 +287,7 @@ struct Dispatch {
                 item.origin = record.substr(0, length);
             }
             if (literal || sparse) {
-                if (record.size() >= PATH_MAX || !location.read_fields(in, available)) return false;
+                if (record.size() >= PATH_MAX || !location.read_fields(in, available, versioned)) return false;
             } else if (positioned) {
                 if (record.size() >= PATH_MAX || !in.word(location.line) || !Position::valid(location.line) ||
                     !in.word(location.column) || !Position::valid(location.column)) return false;
@@ -334,7 +337,7 @@ struct Dispatch {
                 }
                 if (!in.text(doc.operand) || doc.operand.front() != '/' || !in.text(doc.path) || doc.path.front() != '/' ||
                     !in.text(doc.mime) || !doc.valid_position_type() || !in.version(doc.version) ||
-                    !in.version(doc.directory)) return false;
+                    !doc.position.matches(doc.version) || !in.version(doc.directory)) return false;
                 if (grouped && !budget.add(doc.path, doc.version, doc.position.line, doc.position.column,
                                            doc.position.encoding)) return false;
                 items[index].group = i + 1;
@@ -528,6 +531,7 @@ struct Dispatch {
             const auto &item = items[doc.input_index];
             doc.directory = item.parent;
             doc.version = item.file;
+            if (!doc.position.matches(doc.version)) return Conflict;
             if (item.destination.empty()) continue;
             doc.operand = doc.path = item.destination + (item.destination == "/" ? "" : "/") + item.record;
             doc.parent = doc.path.substr(0, std::max<size_t>(1, doc.path.rfind('/')));

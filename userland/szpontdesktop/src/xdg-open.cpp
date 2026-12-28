@@ -57,6 +57,7 @@ constexpr const char *usage =
     "                         (32 levels, 8192 children, 4096 records, 512 KiB). Retry unavailable\n"
     "                         branches during review or save them to a new --remaining0 file.\n"
     "  --positions0-from=FILE Read literal PATH NUL LINE NUL COLUMN NUL records (- for stdin)\n"
+    "                         SZPOS1 also binds each position to its encoding and exact file version.\n"
     "                         SzpontEdit groups up to 512 tabs; repeated files keep all positions.\n"
     "                         System nano opens each match separately (UTF-8).\n"
     "                         Both input formats: at most 4096 records and 512 KiB including NULs.\n"
@@ -101,7 +102,7 @@ constexpr const char *usage =
     "  --review     Review up to 4096 records (512 KiB) on /dev/tty; each position is independent\n"
     "               y selects a group, n skips it, l lists records, i selects individually, q cancels all\n"
     "               Append a space and text to l or i to match part of a path or +LINE:COLUMN.\n"
-    "  --print0     With --review, export selected paths or original NUL triples in input order\n"
+    "  --print0     With --review, export selected paths or original position records in input order\n"
     "               instead of opening; no default application required\n"
     "  --export-selected0=FILE With --review, save selected records to a new manifest without launching.\n"
     "                         Paths and clipboard files produce files0; positions and grep hits produce\n"
@@ -153,6 +154,9 @@ struct Options {
     std::vector<Position> positions;
     // Preserve decimal spelling (including leading zeroes) for NUL output.
     std::vector<std::string> position_records;
+    // Selected SZPOS1 records stay pending even if a late version check
+    // removes them from an editor run before the surviving files launch.
+    std::set<size_t> pending_positions;
     const char *base_directory{};
     OpenCollectionRoot root;
     const char *remaining0{};
@@ -473,7 +477,8 @@ struct Options {
         }
         size_t total = 0;
         const bool preserve = positioned_list && ((mode == Mode::Print0 && !export_selected) || filtering() || remaining0);
-        const bool save_fields = export_selected || state || (reveal_positions() && failures.name);
+        constexpr auto magic = DocumentLaunch::position_header;
+        size_t header = 0;
         char buffer[8192];
         std::string path, field;
         Position location;
@@ -486,17 +491,23 @@ struct Options {
             ssize_t n = read(fd, buffer, sizeof(buffer));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) return fail(strerror(errno));
-            if (!n) return (path.empty() && field.empty()) ||
+            if (!n) return (path.empty() && field.empty() && (!header || (header == magic.size() && !operands.empty()))) ||
                            fail(positioned_list ? "incomplete position record" : "missing final NUL");
             for (ssize_t i = 0; i < n; ++i) {
                 if (++total > max_bytes) return fail("input exceeds 512 KiB");
+                if (positioned_list && ((total == 1 && !buffer[i]) || (header && header < magic.size()))) {
+                    if (buffer[i] != magic[header++]) return fail("invalid SZPOS1 header");
+                    if (header == magic.size()) failures.versioned = true;
+                    continue;
+                }
                 if (operands.size() == max_paths) return fail("more than 4096 paths");
                 if (buffer[i]) {
                     if (path.empty() && field.size() == PATH_MAX - 1) return fail("path too long");
+                    if (location.column && field.size() == Position::metadata_limit) return fail("oversized SZPOS1 metadata");
                     field += buffer[i];
                     continue;
                 }
-                // Retain the path until both coordinates have been terminated and validated.
+                // Commit only complete records, even when a field spans reads.
                 if (path.empty()) {
                     if (field.empty()) return fail("empty path");
                     path.swap(field);
@@ -504,15 +515,21 @@ struct Options {
                     if (positioned_list) continue;
                 } else if (!location.line) {
                     if (!Position::number(field, location.line)) return fail("invalid or out-of-range line");
-                    if (save_fields) location.line_field = field;
-                    if (preserve) position_records.push_back(path + '\0' + field);
-                    field.clear();
+                    location.line_field.swap(field);
                     continue;
                 } else {
-                    if (!Position::number(field, location.column)) return fail("invalid or out-of-range column");
-                    if (save_fields) location.column_field = field;
-                    if (preserve) position_records.back().append(1, '\0').append(field);
-                    field.clear();
+                    if (!location.column) {
+                        if (!Position::number(field, location.column)) return fail("invalid or out-of-range column");
+                        location.column_field.swap(field);
+                        if (failures.versioned) continue;
+                    } else {
+                        if (!location.parse_metadata(field)) return fail("invalid SZPOS1 encoding or version");
+                        field.clear();
+                    }
+                    if (preserve) {
+                        auto &raw = position_records.emplace_back(path + '\0' + location.line_field + '\0' + location.column_field);
+                        if (failures.versioned) raw.append(1, '\0').append(location.metadata);
+                    }
                     if (failures.name) failures.items.emplace_back().position = location;
                     else positions.push_back(location);
                     location = {};
@@ -611,13 +628,14 @@ struct OpenDocument : Document {
     }
 
     bool probe(std::string &type) const {
+        if (!position.matches(version)) return fail("SZPOS1 document changed; review a fresh position list");
         if (!Document::probe(type)) return false;
         if (!type.empty() || position.encoding.empty()) return true;
         struct stat st{};
         if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || !current()) return false;
         // The bounded MIME probe cannot recognize BOM-less UTF-16 or
-        // extensionless legacy text. Only checked grep snapshots have an
-        // explicit interpretation; retain any concrete text association.
+        // extensionless legacy text. An explicit interpretation is bound
+        // to a checked snapshot; retain any concrete text association.
         auto name = path.substr(path.rfind('/') + 1);
         auto named = XdgRegistry::document_type(name, "");
         if (named == "text/plain" || XdgRegistry::document_parent(named) == "text/plain") type = named;
@@ -631,6 +649,7 @@ struct OpenDocument : Document {
     }
 
     bool current() const {
+        if (!position.matches(version)) return fail("stale SZPOS1 position");
         if (workspace()) {
             // A new sibling (including --state) can change a directory's
             // contents without replacing the workspace approved by the user.
@@ -712,15 +731,24 @@ struct OpenDocument : Document {
         }
         const bool mapped = options.failures.relocate ||
             (options.failures.created && !options.failures.items[input_index].mapped.empty());
-        if (options.grep && !mapped) {
-            operand = arg; // Literal absolute path from SZGREP1.
+        if (!mapped && (options.grep || (!position.metadata.empty() && !options.base_directory))) {
+            // Use the encoding-aware probe even for unrooted literal names.
+            operand = arg;
+            if (arg.front() != '/' && options.failures.name) {
+                root = collection;
+                operand = root->join(arg);
+            } else if (arg.front() != '/' && options.export_selected) {
+                char cwd[PATH_MAX];
+                if (!getcwd(cwd, sizeof(cwd))) return fail(strerror(errno));
+                operand = std::string(cwd) + (strcmp(cwd, "/") ? "/" : "") + arg;
+            }
             char resolved[PATH_MAX];
-            if (!realpath(arg.c_str(), resolved)) return false;
+            if (!realpath(operand.c_str(), resolved)) return fail(strerror(errno));
             path = resolved;
             parent = path.substr(0, std::max<size_t>(1, path.rfind('/')));
             check_access = true;
             if (szpont_lversion(parent.c_str(), &directory) || szpont_lversion(path.c_str(), &version) ||
-                !probe(mime) || mime.empty()) return false;
+                !probe(mime) || mime.empty() || !current()) return false;
             source_mime = mime;
             return true;
         }
@@ -909,7 +937,7 @@ struct Review {
                 label = "#" + std::to_string(doc.input_index + 1) + (doc.workspace() ? "  workspace: " : "  select: ") + label;
                 if (!doc.workspace()) label += "  [" + printable(doc.source_mime) + "]";
             } else if (resuming && !doc.origin) label = "#" + std::to_string(doc.input_index + 1) + "  " + label;
-            if (resuming && !doc.grep && !doc.position.encoding.empty()) label += " [" + doc.position.encoding + "]";
+            if (!doc.grep && !doc.position.encoding.empty()) label += " [" + doc.position.encoding + "]";
             if (doc.grep ? !doc.grep->inspect(doc.grep_index, filter, label) : label.find(filter) == std::string::npos)
                 continue;
             matched = true;
@@ -1163,6 +1191,12 @@ int finish(Options &options, const std::vector<Batch> &batches, size_t launched,
             }
         }
         if (i == pending.size()) break;
+        if (report.versioned) {
+            if (!options.pending_positions.count(i)) continue;
+            if (!count++) bytes.append(DocumentLaunch::position_header);
+            bytes.append(options.position_records[i]).push_back('\0');
+            continue;
+        }
         const auto *doc = pending[i];
         if (!doc) continue;
         // A path-only retry must not silently approve a replacement document.
@@ -1190,7 +1224,7 @@ int emit_paths(const Options &options, const std::vector<OpenDocument> &document
                const std::map<std::string, Handler> &handlers, const XdgRegistry::Versions &versions) {
     // Filters depend on non-matches too. Manual approval only binds selected
     // documents, in first-occurrence order rather than MIME prompt order.
-    std::vector<const std::string *> output;
+    std::vector<std::string_view> output;
     auto selected = [&](const OpenDocument &doc) {
         return options.mode != Mode::Print0 || doc.selected || handlers.at(doc.mime).selected;
     };
@@ -1204,7 +1238,8 @@ int emit_paths(const Options &options, const std::vector<OpenDocument> &document
             doc.fail("path too long for atomic pipe output");
             return DocumentError;
         }
-        output.push_back(&record);
+        if (output.empty() && !doc.position.metadata.empty()) output.push_back(DocumentLaunch::position_header);
+        output.emplace_back(record.c_str(), record.size() + 1);
     }
     for (const auto &[mime, version] : versions) {
         XdgRegistry::Version current;
@@ -1222,10 +1257,10 @@ int emit_paths(const Options &options, const std::vector<OpenDocument> &document
         return DocumentError;
     }
     // Include the final NUL even for records containing embedded separators.
-    for (const auto *record : output) {
-        size_t offset = 0, size = record->size() + 1;
+    for (auto record : output) {
+        size_t offset = 0, size = record.size();
         while (offset < size) {
-            ssize_t n = write(STDOUT_FILENO, record->c_str() + offset, size - offset);
+            ssize_t n = write(STDOUT_FILENO, record.data() + offset, size - offset);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
                 if (!n) errno = EIO;
@@ -1338,6 +1373,12 @@ int main(int argc, char **argv) {
         return finish(options, {}, 0, AssociationError);
     };
     if (options.review && review.tty < 0 && !review.connect()) return report.retry ? int(AssociationError) : prompt_error();
+    // Pin the receiver that understands the sealed SZPOS1 stream, even if
+    // the ordinary text association points at a path-only editor.
+    if (report.versioned && !options.folder && options.mode == Mode::Open) {
+        options.mode = Mode::App;
+        options.id = "szpontedit";
+    }
     const auto mode = options.mode;
     const bool persist = options.remember || mode == Mode::Reset;
     std::vector<OpenDocument> documents;
@@ -1385,7 +1426,12 @@ int main(int argc, char **argv) {
             return DocumentError;
         }
         if (report.name) {
-            if (DocumentLaunch::same_object(report.report_file, doc.version)) {
+            if (doc.version.filesystem && !location.matches(doc.version)) {
+                // Never replace the immutable source token with a newly probed
+                // revision, even on --accept-changed or a relocated retry.
+                report.mark(i, report.Changed);
+                ready = false;
+            } else if (DocumentLaunch::same_object(report.report_file, doc.version)) {
                 report.mark(i, report.Recognition);
                 ready = doc.fail("report cannot be opened as an input document");
             } else if (repaired && ready && doc.source_mime != report.items[i].mime) {
@@ -1518,9 +1564,10 @@ int main(int argc, char **argv) {
                 fputs("xdg-open: Szponter selection handler unavailable\n", stderr);
                 error = AssociationError;
             } else std::iter_swap(apps.begin(), receiver);
-        } else if (!error && options.review && options.positioned_list) {
-            apps.erase(std::remove_if(apps.begin(), apps.end(), [](const XdgApp &app) {
-                return app.position_format() == XdgApp::PositionFormat::Unsupported;
+        } else if (!error && (options.review || report.versioned) && options.positioned_list) {
+            apps.erase(std::remove_if(apps.begin(), apps.end(), [&](const XdgApp &app) {
+                return report.versioned ? app.position_format() != XdgApp::PositionFormat::SzpontEdit :
+                                          app.position_format() == XdgApp::PositionFormat::Unsupported;
             }), apps.end());
             if (apps.empty()) {
                 fprintf(stderr, "xdg-open: no position-aware editor for %s; try --choose or --app szpontedit\n", mime.c_str());
@@ -1588,12 +1635,27 @@ int main(int argc, char **argv) {
     // Preserve operand order when different MIME types share one %F/%U.
     FolderGroups folders;
     OpenPositionBatch positions;
+    PositionInterpretations interpretations;
+    if (report.versioned) for (const auto &doc : documents) {
+        const auto &handler = handlers.at(doc.mime);
+        if (!handler.count || (options.review && !handler.selected && !doc.selected)) continue;
+        if (options.remaining0) options.pending_positions.insert(doc.input_index);
+        if (!options.folder) interpretations.add(doc);
+    }
     for (auto &doc : documents) {
         auto &handler = handlers.at(doc.mime);
         if (!handler.count) continue;
         if (options.review && !handler.selected && !doc.selected) {
             // Narrowing a retry must not permanently discard other hits.
-            if (!report.retry || !options.reveal_positions()) report.mark(doc.input_index, report.Skipped);
+            if (!report.retry || (!options.reveal_positions() && !report.versioned)) report.mark(doc.input_index, report.Skipped);
+            continue;
+        }
+        if (interpretations.conflicting(doc)) {
+            fprintf(stderr, "xdg-open: conflicting encodings for %s; review and select one interpretation\n",
+                    printable(doc.path).c_str());
+            if (!report.name && !options.review) return finish(options, {}, 0, Conflict);
+            report.mark(doc.input_index, report.EncodingConflict);
+            review.failure = Conflict;
             continue;
         }
         if (doc.folder || doc.workspace()) {
@@ -1611,7 +1673,7 @@ int main(int argc, char **argv) {
             }
             if (!doc.current()) {
                 if (doc.grep) { report.mark(doc.input_index, report.Changed); review.failure = doc.invalid(); continue; }
-                if (!report.name) return doc.invalid();
+                if (!report.name) return report.versioned ? finish(options, {}, 0, doc.invalid()) : doc.invalid();
                 report.mark(doc.input_index, report.Changed);
                 review.failure = DocumentError;
                 continue;
@@ -1807,6 +1869,9 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
             if (!error) {
                 if (batch.hand_off(start, count, files, terminal, options.nano_completion) >= 0) {
                     mark(report.Delivered);
+                    if (!options.pending_positions.empty())
+                        for (size_t i = start; i < start + count; ++i)
+                            options.pending_positions.erase(batch.documents[i].input_index);
                     batch.handed_off += count;
                     ++launched;
                     if (!report.checkpoint(options.operands)) return PartialLaunch;
