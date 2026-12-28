@@ -121,7 +121,9 @@ private:
     std::string templates_path_;
     std::vector<FileOperations::DocumentTemplate> templates_;
     void begin_document();
-    void show_templates(FileOperations::Result result);
+    void show_templates(FileOperations::Result result, bool activate = true);
+    SzpontUI::Button save_template_{"Zapisz jako szablon…"};
+    void run_template_save(FileOperations::Request request);
     void run_project(FileOperations::Request request);
     std::vector<std::pair<std::string, std::string>> user_places_;
     enum class Route { Open, Bookmark, History, Refresh, Parent, Initial, Restore };
@@ -261,7 +263,7 @@ private:
     void open_terminal(bool selection = false);
     void launch_terminal(std::shared_ptr<TerminalPlan> plan);
     void toggle_hidden();
-    enum class NameEdit { Inactive, Folder, DirectoryTree, Document, Link, Rename, BatchRename, Paste };
+    enum class NameEdit { Inactive, Folder, DirectoryTree, Document, SaveTemplate, Link, Rename, BatchRename, Paste };
     void locate_link(const FileItem &item, bool enter);
     void repair_link(const FileItem &item);
     void repair_links(bool selected);
@@ -271,7 +273,7 @@ private:
     void preview_link(FileOperations::Request request, unsigned long navigation);
     void apply_link(FileOperations::Request request, bool open);
     void update_link_preview();
-    FileOperations::Request rename_batch_{};
+    FileOperations::Request selection_edit_{};
     void run_rename_batch(FileOperations::Request batch);
     bool editing_name() const { return name_edit_ != NameEdit::Inactive; }
     void end_name_edit();

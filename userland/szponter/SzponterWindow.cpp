@@ -2012,6 +2012,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             same_object(directory_, pending.directory)) begin_name_edit(NameEdit::DirectoryTree, pending.name);
         if (pending.operation == Operation::PreviewProject && current_path_ == DocumentManifest::folder(pending.destination) &&
             same_object(directory_, pending.directory)) begin_name_edit(NameEdit::Document, pending.name);
+        if (pending.operation == Operation::SaveTemplate && current_path_ == pending.source &&
+            same_object(directory_, pending.directory)) begin_name_edit(NameEdit::SaveTemplate, pending.name);
         update();
     });
     report_->direction->on_click.connect([this] {
@@ -2080,7 +2082,9 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         report_->pending = {};
         if (!request.resume.empty()) return resume_transfer(std::move(request));
         report_->done->on_click();
-        if (request.operation == Operation::PreviewProject) {
+        if (request.operation == Operation::SaveTemplate && request.template_plan) {
+            return run_template_save(std::move(request));
+        } else if (request.operation == Operation::PreviewProject) {
             request.operation = Operation::Copy;
             return run_project(std::move(request));
         } else if (request.operation == Operation::DirectoryTree) {
@@ -2278,6 +2282,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     find_selected_.on_click.connect([this] { find_duplicates(true); });
     import_list_.on_click.connect([this] { pick_manifest(false, false); });
     collect_files_.on_click.connect([this] { pick_manifest(false, true); });
+    save_template_.on_click.connect([this] { begin_name_edit(NameEdit::SaveTemplate); });
     export_selection_.on_click.connect([this] { pick_manifest(true, false); });
     export_results_.on_click.connect([this] { pick_manifest(true, true); });
     export_positions_.on_click.connect([this] { pick_manifest(true, false, true); });
@@ -5473,7 +5478,34 @@ void SzponterWindow::begin_document() {
     });
 }
 
-void SzponterWindow::show_templates(FileOperations::Result result) {
+void SzponterWindow::run_template_save(FileOperations::Request request) {
+    if (request_ || recursive_ || unavailable_ || current_path_ != request.source ||
+        !same_object(directory_, request.directory) || templates_path_ != request.destination ||
+        request.trash_root != trash_root_ || protected_path(request.destination))
+        return paste_status("Lokalizacja zmieniła się. Ponów zapis szablonu.");
+    auto job = request;
+    start_operation(std::move(job), [this, request = std::move(request)](auto result, auto, bool current) mutable {
+        if (result.published) {
+            templates_.clear();
+            auto message = result.ok ? "Zapisano szablon: " + request.name + " · Ctrl+N: użyj szablonu" :
+                                       "Opublikowano szablon, nie potwierdzono zapisu: " + result.detail;
+            if (current && current_path_ == request.destination) refresh_operation(message, request.name);
+            if (templates_path_ != request.destination) return paste_status(message);
+            return start_operation({Operation::ScanTemplates, templates_path_, {}},
+                [this, path = templates_path_, message](auto scan, auto, bool) {
+                    if (scan.ok && path == templates_path_) show_templates(std::move(scan), false);
+                    paste_status(message);
+                });
+        }
+        if (result.error == ECANCELED && !result.cleanup_failed) return;
+        if (!current || result.cleanup_failed) return paste_status(result.detail);
+        if (!result.ok) result.report.push_back("Cel: " + request.destination + "/" + request.name);
+        request.template_plan = std::move(result.template_plan);
+        show_report(std::move(result), std::move(request));
+    });
+}
+
+void SzponterWindow::show_templates(FileOperations::Result result, bool activate) {
     templates_.clear();
     std::vector<ListEntry> rows{{"Pusty dokument", "text/plain · 0 B", ":file"}};
     if (!result.ok) result.templates.clear();
@@ -5493,7 +5525,7 @@ void SzponterWindow::show_templates(FileOperations::Result result) {
     }
     template_list_->set_entries(std::move(rows));
     template_list_->set_selected(0, false);
-    begin_name_edit(NameEdit::Document);
+    if (activate) begin_name_edit(NameEdit::Document);
     if (result.error) paste_status(result.detail);
 }
 
@@ -5524,20 +5556,30 @@ void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) 
     if (mode == NameEdit::Rename && selected_.size() > 1) mode = NameEdit::BatchRename;
     if (mode == name_edit_) { new_folder_name_->set_focus(); return; }
     std::string text = initial;
-    if (mode == NameEdit::BatchRename) {
+    if (mode == NameEdit::BatchRename || mode == NameEdit::SaveTemplate) {
+        const bool saving = mode == NameEdit::SaveTemplate;
+        if (saving && (templates_path_.empty() || protected_path(templates_path_)))
+            return paste_status("Brak dostępnego katalogu szablonów konta.");
+        if (selected_.empty()) return;
         FileOperations::Request batch{Operation::PreviewRename, {}, current_path_, {}, directory_};
+        if (saving) {
+            batch.operation = Operation::SaveTemplate;
+            batch.source = current_path_;
+            batch.destination = templates_path_;
+        }
         batch.trash_root = trash_root_;
         for (auto index : visible_) {
             const auto &item = files_[index];
             auto selected = selected_.find(item.full_path);
             if (selected == selected_.end()) continue;
-            if (protected_path(item.full_path)) return paste_status("Nie można zmienić nazwy Kosza.");
+            if (protected_path(item.full_path)) return paste_status("Nie można użyć Kosza.");
+            if (saving && selected_.size() == 1 && text.empty()) text = item.name;
             batch.sources.push_back({item.full_path, selected->second});
         }
         if (batch.sources.size() != selected_.size()) return refresh_operation("Zaznaczenie uległo zmianie.");
-        rename_batch_ = std::move(batch);
+        selection_edit_ = std::move(batch);
         edit_target_ = {current_path_, navigation_, {}, directory_};
-        if (text.empty()) text = "Dokument {001}{ext}";
+        if (text.empty()) text = saving ? "Projekt" : "Dokument {001}{ext}";
     } else if (mode == NameEdit::Rename || mode == NameEdit::Link) {
         FileItem item;
         if (!selected_item(item) || protected_path(item.full_path) || !capture_selection(item, edit_target_)) return;
@@ -5557,7 +5599,7 @@ void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) 
                                       mode == NameEdit::DirectoryTree ? "Projekty/Łódź/Dokumenty" :
                                       mode == NameEdit::Folder ? "New folder name" : "New name");
     new_folder_name_->set_text(text);
-    create_folder_btn_->set_text(mode == NameEdit::BatchRename || mode == NameEdit::DirectoryTree ? "Podgląd" : mode == NameEdit::Rename ? "Rename" :
+    create_folder_btn_->set_text(mode == NameEdit::BatchRename || mode == NameEdit::SaveTemplate || mode == NameEdit::DirectoryTree ? "Podgląd" : mode == NameEdit::Rename ? "Rename" :
                                  mode == NameEdit::Paste ? "Paste" : "Create");
     int selected = template_list_->selected();
     if (mode == NameEdit::Document && selected > 0 && size_t(selected) <= templates_.size() && templates_[selected - 1].project)
@@ -5571,7 +5613,7 @@ void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) 
 }
 
 void SzponterWindow::end_name_edit() {
-    rename_batch_ = {};
+    selection_edit_ = {};
     name_edit_ = NameEdit::Inactive;
     new_folder_name_->set_visible(false);
     create_folder_btn_->set_visible(false);
@@ -5599,13 +5641,21 @@ void SzponterWindow::finish_name_edit() {
         return;
     }
     if (name_edit_ == NameEdit::BatchRename) {
-        auto batch = std::move(rename_batch_);
+        auto batch = std::move(selection_edit_);
         batch.name = std::move(name);
         end_name_edit();
         return run_rename_batch(std::move(batch));
     }
     if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos ||
         name.find('\0') != std::string::npos) return paste_status("Invalid name.");
+    if (name_edit_ == NameEdit::SaveTemplate) {
+        if (!Utf8::valid(name) || name.front() == '.' || (name.size() >= 8 && lower(name.substr(name.size() - 8)) == ".desktop"))
+            return paste_status("Podaj widoczną nazwę szablonu bez rozszerzenia .desktop.");
+        auto batch = std::move(selection_edit_);
+        batch.name = std::move(name);
+        end_name_edit();
+        return run_template_save(std::move(batch));
+    }
     auto full = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
     if (protected_path(full)) return paste_status("This name is reserved for Trash.");
     if (name_edit_ == NameEdit::Rename) {
@@ -5824,6 +5874,7 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
                        operation == Operation::DirectoryTree ? "Hierarchia katalogów" :
                        operation == Operation::ScanTemplates ? "Szablony" :
                        operation == Operation::PreviewProject ? "Podgląd projektu" :
+                       operation == Operation::SaveTemplate ? "Zapis szablonu" :
                        operation == Operation::CreateDocument ? "New document" :
                        operation == Operation::CreateLink ? "Create link" :
                        operation == Operation::RepairLink ? "Repair link" :
@@ -5942,6 +5993,7 @@ void SzponterWindow::poll_operation() {
     // Batch reports belong to their snapshot, independent of the active view.
     // Suppress stale confirmations for single operations after navigation.
     if (!current && result.ok && result.report.empty() && !result.emptied.filesystem && !result.comparison &&
+        active_operation_ != Operation::SaveTemplate && active_operation_ != Operation::ScanTemplates &&
         active_operation_ != Operation::DiscardComparison && active_operation_ != Operation::SplitLink &&
         active_operation_ != Operation::Restore && active_operation_ != Operation::Trash && !result.usage &&
         active_operation_ != Operation::Undo && active_operation_ != Operation::History &&
@@ -6672,6 +6724,11 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         report_->retry->set_text("Utwórz projekt");
         report_->retry->set_visible(result.ok);
     }
+    if (report_->pending.operation == Operation::SaveTemplate) {
+        report_->done->set_text("Edytuj");
+        report_->retry->set_text("Zapisz szablon");
+        report_->retry->set_visible(result.ok && bool(report_->pending.template_plan));
+    }
     report_->discard->set_text(result.trash_recovery ? "Stop pending" : recovery ? "Discard record" : "Forget undo");
     report_->discard->set_visible((recovery && !result.rename_recovery && (!result.trash_recovery || !report_->recheck)) || undo || history);
     report_->folder->set_text("");
@@ -7042,6 +7099,10 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         add(&purge_selected_);
     }
     if (writable_view) {
+        if (!selected_.empty() && !manifest_) {
+            save_template_.set_enabled(!executor_.active() && !waiting_ && !unavailable_);
+            add(&save_template_);
+        }
         clipboard_document_.set_enabled(!executor_.active() && !waiting_ && !unavailable_ && !manifest_);
         add(&clipboard_document_);
         find_copies_.set_enabled(!executor_.active() && !waiting_ && !unavailable_);
@@ -7234,6 +7295,8 @@ void SzponterWindow::on_paint(Painter &painter) {
         text = error_;
     } else if (name_edit_ == NameEdit::DirectoryTree) {
         text = "Ścieżka względna · Oddziel katalogi znakiem / · Enter: pokaż plan";
+    } else if (name_edit_ == NameEdit::SaveTemplate) {
+        text = "Nazwa szablonu · Enter: podgląd · " + selection_edit_.destination;
     } else if (name_edit_ == NameEdit::Document) {
         text = templates_.empty() ? "Brak dostępnych szablonów · Wpisz nazwę pustego dokumentu" :
             "Wybierz dokument lub projekt · Ctrl+N: lista · Enter: edytuj nazwę";

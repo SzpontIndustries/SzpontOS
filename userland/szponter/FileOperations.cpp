@@ -331,8 +331,8 @@ Result inspect_entry(Progress &progress, Tree &tree, const std::string &root, co
     return ok();
 }
 
-Result snapshot(Progress &progress, Tree &tree, const std::string &root, bool project = false) {
-    std::vector<PendingEntry> pending{{{}, 0}};
+Result snapshot(Progress &progress, Tree &tree, const std::string &root, bool project = false,
+                std::vector<PendingEntry> pending = {{{}, 0}}) {
     while (!pending.empty()) {
         auto item = std::move(pending.back());
         pending.pop_back();
@@ -1294,6 +1294,7 @@ struct Publication {
     std::string path, prefix, original;
     Naming naming;
     bool folder{};
+    bool saving_template{};
     size_t limit = component_limit;
     unsigned number{};
 
@@ -1493,7 +1494,9 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
         if (r.ok || tree.front().staged.filesystem || (r.error != EEXIST && r.error != ELOOP)) break;
     }
     flush(fd, r);
-    if (r.ok && (document || expected.moving || progress.staged_holes || (progress.log && progress.log->project))) {
+    if (r.ok && target.saving_template && same_object(tree.front().source, expected.directory))
+        ++tree.front().source.changes; // Selected siblings in Templates: our hidden staging root.
+    if (r.ok && (target.saving_template || document || expected.moving || progress.staged_holes || (progress.log && progress.log->project))) {
         Source current;
         if (document || expected.moving) r = pin_parent(src, current, from.version);
         if (r.ok) r = pin_parent(tmp, current, expected.directory);
@@ -1514,6 +1517,11 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             if (retry([&] { return fversion(fd, &directory); })) { r = fail(errno, "identify destination"); break; }
             Source current;
             r = pin_parent(dst, current, expected.directory);
+            if (r.ok && target.saving_template) {
+                auto staged_parent = expected.directory;
+                ++staged_parent.changes;
+                if (!same(directory, staged_parent)) r = fail(EAGAIN, "template folder changed");
+            }
             if (r.ok && from.version.filesystem) r = pin_parent(src, current, from.version);
             if (r.ok && progress.log) r = check_comparison_fence(*progress.log, dst);
             if (!r.ok) break;
@@ -1853,6 +1861,7 @@ Result pin_parent(const std::string &path, Source &parent, const file_version_t 
 }
 
 #include "DirectoryTemplates.inc"
+#include "TemplatePublication.hpp"
 
 Result scan_templates(Progress &p, const std::string &path) {
     if (path == "/" || reserved_trash_path(path)) return fail(EACCES, "template folder");
@@ -4278,6 +4287,7 @@ Result execute(Progress &progress, Request &request) {
     if (request.operation == Operation::FindDuplicates)
         result = DuplicateSearch::Scan(progress, request.trash_root).run(request.sources);
     else if (request.operation == Operation::ScanTemplates) result = scan_templates(progress, request.source);
+    else if (request.operation == Operation::SaveTemplate) result = save_template(progress, request);
     else if (request.operation == Operation::PreviewProject) result = preview_project(progress, request);
     else if (request.operation == Operation::Measure) result = measure(progress, request);
     else if (request.operation == Operation::Inspect || request.operation == Operation::Permissions)

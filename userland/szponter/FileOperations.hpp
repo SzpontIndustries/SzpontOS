@@ -210,6 +210,7 @@ struct Result {
     bool project_recovery{};
     std::vector<PropertyEntry> properties{};
     std::vector<DocumentTemplate> templates{};
+    std::shared_ptr<const TransferPlan> template_plan{};
     std::vector<DuplicateGroup> duplicates{};
     std::vector<Source> completed_duplicates{};
     std::vector<file_version_t> selection_parents{};
@@ -232,7 +233,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink, FindLinks, SplitLink, ClipboardDocument, PreviewProject, PreviewLinks, RepairLinks, PreparePurge, Purge, Usage };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink, FindLinks, SplitLink, ClipboardDocument, PreviewProject, PreviewLinks, RepairLinks, PreparePurge, Purge, Usage, SaveTemplate };
 
 std::string relative_link(const std::string &link, const std::string &target);
 std::string encode_path(const std::string &path);
@@ -304,6 +305,7 @@ struct Request {
     std::vector<PropertyEntry> properties{};
     mode_t permission_mask{}, permission_values{};
     DocumentTemplate document_template{}; // Empty path selects a blank document.
+    std::shared_ptr<const TransferPlan> template_plan{}; // Confirmation of the reviewed selection.
     Source keeper{}; // Other name when splitting a hard link.
     DuplicateKeepers keepers{}; // Checked inside the epoch of each Trash publication.
     // Ordered with sources on admission. Recovery uses the journal's pinned parents.
