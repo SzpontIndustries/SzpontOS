@@ -7,6 +7,7 @@
 #include "Config.hpp"
 #include "ClipboardManager.hpp"
 #include "ClipboardDocumentExport.hpp"
+#include <SzpontUI/Widgets/FileSelection.hpp>
 #include "LaunchHistory.hpp"
 #include "DisplayProfile.hpp"
 #include "DisplayReview.hpp"
@@ -273,6 +274,149 @@ struct PinJob {
     }
 };
 
+struct ClipboardFilesJob {
+    using Files = SessionMenu::ClipboardFiles;
+    using Issue = Files::Issue;
+    static constexpr size_t limit = 256;
+    int fd{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    std::atomic<bool> done{false}, cancelled{false};
+    std::shared_ptr<const X11Backend::SelectionData> offer;
+    Files result;
+    bool confirm{};
+    const char *error{}, *polish{};
+    ~ClipboardFilesJob() { if (fd >= 0) close(fd); }
+
+    static bool same_version(const file_version_t &a, const file_version_t &b) {
+        return DocumentLaunch::same_object(a, b) && a.changes == b.changes;
+    }
+
+    static std::optional<Issue> inspect(Files::Item &item, const file_version_t &expected,
+                                        const file_version_t &expected_parent = {}) {
+        auto &file = item.file;
+        const auto &path = file.path;
+        auto slash = path.rfind('/');
+        if (slash == path.npos || path.front() != '/' || path.back() == '/' || path.size() >= 256)
+            return Issue::Unsupported;
+        auto parent = path.substr(0, slash ? slash : 1);
+        char resolved[PATH_MAX];
+        struct stat st{};
+        if (!realpath(path.c_str(), resolved) || szpont_lversion(path.c_str(), &file.version) ||
+            szpont_lversion(parent.c_str(), &file.parent) || lstat(path.c_str(), &st)) return Issue::Unavailable;
+        if (path != resolved || (expected.filesystem && !same_version(expected, file.version)) ||
+            (expected_parent.filesystem && !DocumentLaunch::same_object(expected_parent, file.parent)))
+            return Issue::Changed;
+        bool directory = S_ISDIR(st.st_mode);
+        if (!directory && !S_ISREG(st.st_mode)) return Issue::Unsupported;
+        if (access(path.c_str(), directory ? R_OK | X_OK : R_OK)) return Issue::Unavailable;
+        // The registry probes bounded file contents with a checked read. Keep
+        // its answer only if it still describes the named object and parent.
+        int error = 0;
+        item.mime = directory ? "inode/directory" : XdgRegistry::document_type(path.substr(slash + 1), path, error);
+        file_version_t named{}, outer{};
+        if (!realpath(path.c_str(), resolved) || path != resolved || szpont_lversion(path.c_str(), &named) ||
+            !same_version(named, file.version) || szpont_lversion(parent.c_str(), &outer) ||
+            !DocumentLaunch::same_object(outer, file.parent)) return Issue::Changed;
+        if (error) return error == EAGAIN ? Issue::Changed : Issue::Unavailable;
+        if (item.mime.empty()) return Issue::Unsupported;
+        return {};
+    }
+
+    std::optional<FileSelection::Error> decode(FileSelection &selection) {
+        if (offer->format != FileSelection::gnome && offer->format != FileSelection::uris)
+            return FileSelection::decode(*offer, limit, selection);
+
+        // A URI list can contain both local paths and foreign or malformed
+        // entries. Keep the good paths; versioned native lists are atomic.
+        std::string_view bytes = offer->bytes;
+        if (bytes.find('\0') != bytes.npos) return FileSelection::Error::Invalid;
+        auto line = [&] {
+            auto end = bytes.find('\n');
+            auto record = bytes.substr(0, end);
+            bytes.remove_prefix(record.size() + (end != bytes.npos));
+            if (!record.empty() && record.back() == '\r') record.remove_suffix(1);
+            return record;
+        };
+        if (offer->format == FileSelection::gnome) {
+            auto action = line();
+            if (action != "copy" && action != "cut") return FileSelection::Error::Invalid;
+            selection.cut = action == "cut";
+        }
+        std::set<std::string> seen;
+        size_t count = 0;
+        while (!bytes.empty() && !cancelled) {
+            auto uri = line();
+            if (offer->format == FileSelection::uris && (uri.empty() || uri.front() == '#')) continue;
+            if (++count > limit) return FileSelection::Error::TooMany;
+            // Some URI publishers spell directory paths with a final slash.
+            auto operand = uri;
+            if (!operand.empty() && operand.back() == '/') operand.remove_suffix(1);
+            std::string path;
+            if (FileSelection::local_uri(operand, path)) {
+                if (seen.insert(path).second) selection.files.push_back({std::move(path), {}});
+                else ++selection.duplicates;
+            } else {
+                std::string label(uri.substr(0, 120));
+                for (auto &ch : label) if (static_cast<unsigned char>(ch) < 32 || static_cast<unsigned char>(ch) >= 127) ch = '?';
+                if (label.size() < uri.size()) label += "…";
+                result.skipped.emplace_back(std::move(label), Issue::InvalidUri);
+            }
+        }
+        if (!count) return FileSelection::Error::Invalid;
+        return {};
+    }
+
+    void check() {
+        if (confirm) {
+            auto ready = std::exchange(result.ready, {});
+            for (auto &item : ready) {
+                if (cancelled) return;
+                if (!item.selected) {
+                    result.ready.push_back(std::move(item));
+                    continue;
+                }
+                auto version = item.file.version, parent = item.file.parent;
+                if (auto issue = inspect(item, version, parent))
+                    result.skipped.emplace_back(std::move(item.file.path), *issue);
+                else result.ready.push_back(std::move(item));
+            }
+            return;
+        }
+        FileSelection selection;
+        if (auto issue = decode(selection)) {
+            if (*issue == FileSelection::Error::TooMany) {
+                error = "Too many clipboard files (limit: 256).";
+                polish = "Za dużo plików w schowku (limit: 256).";
+            } else {
+                error = "Invalid clipboard file list.";
+                polish = "Nieprawidłowa lista plików w schowku.";
+            }
+            return;
+        }
+        result.cut = selection.cut;
+        result.duplicates = selection.duplicates;
+        for (size_t i = 0; i < selection.files.size() && !cancelled; ++i) {
+            const auto &source = selection.files[i];
+            Files::Item item{{source.path}, {}};
+            auto parent = selection.parents.empty() ? file_version_t{} : selection.parents[i];
+            if (auto issue = inspect(item, source.version, parent)) result.skipped.emplace_back(source.path, *issue);
+            else result.ready.push_back(std::move(item));
+        }
+    }
+
+    static void *run(void *arg) {
+        std::unique_ptr<std::shared_ptr<ClipboardFilesJob>> owner(static_cast<std::shared_ptr<ClipboardFilesJob> *>(arg));
+        auto &job = **owner;
+        try { job.check(); }
+        catch (const std::bad_alloc &) {
+            job.error = "Not enough memory to check clipboard files.";
+            job.polish = "Brak pamięci do sprawdzenia plików ze schowka.";
+        }
+        job.done = true;
+        while (eventfd_write(job.fd, 1) < 0 && errno == EINTR) {}
+        return nullptr;
+    }
+};
+
 struct ConfigScan {
     explicit ConfigScan(const ConfigSources &paths) : sources(paths) {}
     ConfigSources sources;
@@ -399,6 +543,7 @@ public:
 
     ~DesktopSession() {
         close_ready();
+        cancel_clipboard_files();
         app_.cancel_timer(export_timer_);
         if (export_job_) pthread_join(export_job_->thread, nullptr);
         app_.cancel_timer(document_timer_);
@@ -570,6 +715,11 @@ public:
         };
         panel_.on_pin = [this](const std::string &id, bool pin) { pin_app(id, pin); };
         session_.on_settings = [this]() { launch(resolve_command("szpontsettings")); };
+        session_.on_read_files = [this] { read_clipboard_files(); };
+        session_.on_cancel_files = [this] { cancel_clipboard_files(); };
+        session_.on_confirm_files = [this](SessionMenu::ClipboardFiles files) {
+            read_clipboard_files(std::move(files));
+        };
         session_.on_save_document = [this](std::string text) { save_clipboard_document(std::move(text)); };
         session_.on_cancel_document = [this] {
             panel_.set_session_active(false);
@@ -1925,6 +2075,86 @@ private:
         focus_popup(*picker_);
     }
 
+    void cancel_clipboard_files() {
+        ++clipboard_files_serial_;
+        backend_.cancel_pastes(&session_);
+        clipboard_files_offer_.reset();
+        if (auto job = std::move(clipboard_files_job_)) {
+            job->cancelled = true;
+            app_.unwatch_fd(job->fd);
+        }
+    }
+
+    void read_clipboard_files(std::optional<SessionMenu::ClipboardFiles> preview = {}) try {
+        if (logout_ != Logout::Idle) return;
+        auto serial = ++clipboard_files_serial_;
+        backend_.paste_data(session_.backend_handle(),
+            {FileSelection::search_cut, FileSelection::native, FileSelection::gnome, FileSelection::uris},
+            [this, serial, preview = std::move(preview)](std::optional<X11Backend::SelectionData> data) mutable {
+                if (serial != clipboard_files_serial_ || logout_ != Logout::Idle || !session_.is_visible()) return;
+                auto previous = clipboard_files_offer_;
+                if (!data || !backend_.selection_current(data->owner) ||
+                    (preview && (!previous || previous->owner != data->owner || previous->format != data->format ||
+                                 previous->bytes != data->bytes))) {
+                    clipboard_files_offer_.reset();
+                    if (preview) session_.files_error(shell_text("Opening cancelled: clipboard changed.",
+                                                               "Anulowano otwieranie: schowek się zmienił."));
+                    else session_.files_error(shell_text("No clipboard file list available.",
+                                                         "Brak dostępnej listy plików w schowku."));
+                    return;
+                }
+                try {
+                    auto job = std::make_shared<ClipboardFilesJob>();
+                    job->confirm = bool(preview);
+                    if (preview) job->result = std::move(*preview);
+                    job->offer = preview ? std::move(previous) :
+                        std::make_shared<const X11Backend::SelectionData>(std::move(*data));
+                    if (start_worker(job)) {
+                        clipboard_files_job_ = job;
+                        app_.watch_fd(job->fd, [this] { complete_clipboard_files(); });
+                        return;
+                    }
+                } catch (const std::bad_alloc &) {
+                    cancel_clipboard_files();
+                }
+                session_.files_error(shell_text("Could not check clipboard files.", "Nie można sprawdzić plików ze schowka."));
+            }, &session_);
+    } catch (const std::bad_alloc &) {
+        cancel_clipboard_files();
+        session_.files_error(shell_text("Could not read the clipboard.", "Nie można odczytać schowka."));
+    }
+
+    void complete_clipboard_files() {
+        if (!clipboard_files_job_ || !clipboard_files_job_->done) return;
+        auto job = std::move(clipboard_files_job_);
+        app_.unwatch_fd(job->fd);
+        if (!session_.is_visible() || logout_ != Logout::Idle) return;
+        if (!backend_.selection_current(job->offer->owner)) {
+            clipboard_files_offer_.reset();
+            return session_.files_error(shell_text("Clipboard changed. Read the file list again.",
+                                                   "Schowek się zmienił. Odczytaj listę ponownie."));
+        }
+        if (job->error) return session_.files_error(shell_text(job->error, job->polish));
+        clipboard_files_offer_ = std::move(job->offer);
+        if (!job->confirm) return session_.preview_files(std::move(job->result));
+
+        DocumentRequest request;
+        request.clipboard = true;
+        request.skipped = job->result.skipped.size() + job->result.duplicates;
+        auto &ready = job->result.ready;
+        for (auto &item : ready) if (item.selected) request.selection.files.push_back(std::move(item.file));
+        if (request.selection.files.empty()) return session_.preview_files(std::move(job->result));
+        ready.erase(std::remove_if(ready.begin(), ready.end(), [](const auto &item) { return item.selected; }), ready.end());
+        if (!ready.empty() || request.skipped) session_.preview_files(std::move(job->result));
+        else {
+            session_.dismiss();
+            panel_.set_session_active(false);
+            restore_focus();
+        }
+        documents_.push_back(std::move(request));
+        open_next_document();
+    }
+
     void stop_documents() {
         documents_.clear();
         document_count_ = 0;
@@ -1948,9 +2178,22 @@ private:
         request.launched |= !result || result == XdgCli::PartialLaunch || result == DocumentLaunch::partial_stale_result;
         request.failed |= result != 0;
         request.stale |= stale;
+        if (request.clipboard && result) {
+            ++request.clipboard_failures;
+            if (stale) ++request.clipboard_conflicts;
+        }
         if (request.next != selection.files.size()) return;
 
-        if (request.failed) {
+        if (request.clipboard) {
+            auto opened = std::to_string(selection.files.size() - request.clipboard_failures);
+            auto failed = std::to_string(request.clipboard_failures);
+            auto skipped = std::to_string(request.skipped);
+            auto changed = std::to_string(request.clipboard_conflicts);
+            panel_.report("Clipboard: opened " + opened + " · failed " + failed + " · skipped " + skipped +
+                              (request.stale ? " · changed or unavailable " + changed : ""),
+                          "Schowek: otwarto " + opened + " · nie otwarto " + failed + " · pominięto " + skipped +
+                              (request.stale ? " · zmienione lub niedostępne " + changed : ""));
+        } else if (request.failed) {
             if (request.search) {
                 launcher_.report_hits(std::move(selection), std::move(*request.search));
                 if (request.launched)
@@ -1992,7 +2235,10 @@ private:
                 return complete_document_batch(end - begin, DocumentLaunch::stale_result);
             }
             // The +line:column operand is defined only for a single file.
-            if (first->line || request.parent) count = 1;
+            // A clipboard item with no handler or a late version conflict
+            // must not prevent other items from dispatching. Each exit status
+            // identifies one item and no attempted item is sent a second time.
+            if (request.clipboard || first->line || request.parent) count = 1;
             else count = std::find_if(first, first + count, [](const auto &file) { return file.line; }) - first;
             for (;;) {
                 const std::vector<DocumentLaunch::File> files(first, first + count);
@@ -2710,11 +2956,16 @@ private:
         std::optional<LauncherWindow::SearchCriteria> search;
         size_t next{};
         bool launched{}, failed{}, stale{};
+        bool clipboard{};
+        size_t skipped{}, clipboard_failures{}, clipboard_conflicts{};
     };
     std::deque<DocumentRequest> documents_;
     pid_t document_pid_{};
     size_t document_count_{};
     TimerId document_timer_{};
+    uint64_t clipboard_files_serial_{};
+    std::shared_ptr<const X11Backend::SelectionData> clipboard_files_offer_;
+    std::shared_ptr<ClipboardFilesJob> clipboard_files_job_;
     LaunchHistory history_;
     std::optional<std::chrono::steady_clock::time_point> history_deadline_;
     bool leave_history_{};

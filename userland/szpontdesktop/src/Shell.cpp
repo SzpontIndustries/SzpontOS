@@ -3655,6 +3655,7 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
     filter_->set_visible(false);
     add_child(filter_);
     add_child(choices_);
+    set_close_guard([this] { dismiss(); return false; });
     filter_->on_text_changed.connect([this](const std::string &) {
         if (!browsing_ || editing_pin_) return;
         refresh_history();
@@ -3665,7 +3666,14 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
         else choices_->set_focus();
     });
     choices_->on_activated.connect([this](int index) {
+        if (reviewing_files_) return activate_files(index);
         if (browsing_) return activate_history(index);
+        if (index == files_row_ && on_read_files) {
+            reviewing_files_ = checking_files_ = true;
+            open(area_, right_x_);
+            choices_->set_selected(0);
+            return on_read_files();
+        }
         if (document_row_ >= 0 && index >= document_row_) {
             dismiss();
             if (saving_document_ && on_cancel_document) on_cancel_document();
@@ -3694,6 +3702,12 @@ void SessionMenu::document_status(bool saving, std::string path) {
 }
 
 bool SessionMenu::back() {
+    if (reviewing_files_) {
+        reset_files();
+        open(area_, right_x_);
+        choices_->set_selected(files_row_);
+        return true;
+    }
     if (!browsing_) return false;
     if (discard_pins_) discard_pins_ = false;
     else if (reviewing_pins_) reviewing_pins_ = false;
@@ -3870,6 +3884,72 @@ static std::string clipboard_preview(const std::string &text) {
     return preview;
 }
 
+void SessionMenu::reset_files() {
+    reviewing_files_ = checking_files_ = false;
+    files_ = {};
+    files_error_.clear();
+    if (on_cancel_files) on_cancel_files();
+}
+
+void SessionMenu::preview_files(ClipboardFiles files) {
+    checking_files_ = false;
+    files_ = std::move(files);
+    open(area_, right_x_);
+    choices_->set_selected(0);
+}
+
+void SessionMenu::files_error(const char *message) {
+    files_error_ = message;
+    preview_files({});
+}
+
+void SessionMenu::activate_files(int index) {
+    if (!index) { back(); return; }
+    if (checking_files_ || index < 1) return;
+    if (index == 1) {
+        if (!on_confirm_files || std::none_of(files_.ready.begin(), files_.ready.end(),
+                                              [](const auto &item) { return item.selected; })) return;
+        checking_files_ = true;
+        auto selection = std::exchange(files_, {});
+        open(area_, right_x_);
+        choices_->set_selected(0);
+        return on_confirm_files(std::move(selection));
+    }
+    if (size_t(index - 2) >= files_.ready.size()) return;
+    auto &item = files_.ready[index - 2];
+    item.selected = !item.selected;
+    open(area_, right_x_);
+}
+
+void SessionMenu::append_files(std::vector<ListEntry> &rows) const {
+    rows.push_back({shell_text("‹ Back", "‹ Wstecz"), shell_text("Clipboard files", "Pliki ze schowka"), {}});
+    if (checking_files_ || !files_error_.empty()) {
+        rows.push_back({checking_files_ ? shell_text("Checking files…", "Sprawdzanie plików…") : files_error_, {}, {}});
+        return;
+    }
+    auto selected = std::count_if(files_.ready.begin(), files_.ready.end(), [](const auto &item) { return item.selected; });
+    size_t skipped = files_.skipped.size() + files_.duplicates;
+    std::string detail = files_.cut ? shell_text("Cut · open only", "Wycięte · bez przenoszenia")
+                                    : shell_text("Default apps", "Domyślne aplikacje");
+    if (skipped) detail += std::string(shell_text(" · Skipped: ", " · Pominięto: ")) + std::to_string(skipped);
+    rows.push_back({std::string(shell_text("Open selected: ", "Otwórz zaznaczone: ")) + std::to_string(selected), detail, {}});
+    auto label = [](const std::string &path) { return clipboard_preview(path.substr(path.rfind('/') + 1)); };
+    for (const auto &item : files_.ready)
+        rows.push_back({(item.selected ? "[✓] " : "[ ] ") + label(item.file.path),
+                        item.mime + " · " + clipboard_preview(item.file.path), {}});
+    if (!skipped) return;
+    rows.push_back({shell_text("Skipped", "Pominięte"), std::to_string(skipped), {}});
+    if (files_.duplicates) rows.push_back({shell_text("Duplicates", "Duplikaty"), std::to_string(files_.duplicates), {}});
+    for (const auto &[path, issue] : files_.skipped) {
+        auto reason = issue == ClipboardFiles::Issue::Changed ? shell_text("Changed", "Zmieniono") :
+                      issue == ClipboardFiles::Issue::Unsupported ? shell_text("Unsupported", "Nieobsługiwany typ") :
+                      issue == ClipboardFiles::Issue::InvalidUri ? shell_text("Invalid local URI", "Nieprawidłowy lokalny URI") :
+                      shell_text("Unavailable", "Niedostępny");
+        rows.push_back({issue == ClipboardFiles::Issue::InvalidUri ? clipboard_preview(path) : label(path),
+                        std::string(reason) + " · " + clipboard_preview(path), {}});
+    }
+}
+
 void SessionMenu::open(Rect area, int right_x) {
     area_ = area;
     right_x_ = right_x;
@@ -3879,6 +3959,7 @@ void SessionMenu::open(Rect area, int right_x) {
     const char *restart = shell_text("Restart…", "Uruchom ponownie…");
     const char *off = shell_text("Power off…", "Wyłącz…");
     const char *history = shell_text("Clipboard history", "Historia schowka");
+    const char *files = shell_text("Open files from clipboard…", "Otwórz pliki ze schowka…");
     const char *status = clipboard_.collecting() ? shell_text("Collecting", "Zbieranie włączone")
                                                  : shell_text("Paused", "Zbieranie wstrzymane");
     const char *detail = "";
@@ -3925,7 +4006,8 @@ void SessionMenu::open(Rect area, int right_x) {
     case PinState::Conflict: pin_detail = shell_text("Profile changed", "Profil zmieniony"); break;
     case PinState::Unsynced: pin_detail = shell_text("Sync failed", "Błąd synchronizacji"); break;
     }
-    if (discard_pins_) {
+    if (reviewing_files_) append_files(rows);
+    else if (discard_pins_) {
         rows.push_back({shell_text("‹ Cancel", "‹ Anuluj"), {}, {}});
         rows.push_back({shell_text("Discard my changes and reload pins", "Porzuć moje zmiany i odczytaj przypięcia"), {}, {}});
         first_history_entry_ = rows.size();
@@ -4060,6 +4142,8 @@ void SessionMenu::open(Rect area, int right_x) {
     } else {
         rows = {{settings, {}, "szpontsettings"}, {logout, {}, {}}, {restart, {}, {}}, {off, {}, {}}};
         if (clipboard_.available()) rows.push_back({history, *detail ? detail : status, {}});
+        files_row_ = static_cast<int>(rows.size());
+        rows.push_back({files, {}, {}});
         document_row_ = static_cast<int>(rows.size());
         if (saving_document_) rows.push_back({shell_text("Cancel document save", "Anuluj zapis dokumentu"), {}, {}});
         else if (!saved_document_.empty()) {
@@ -4078,9 +4162,9 @@ void SessionMenu::open(Rect area, int right_x) {
         choices_->set_selected(row);
     }
     auto font = current_theme().default_font();
-    int labels = std::max({text_width(settings, font), text_width(logout, font),
+    int labels = std::max({text_width(files, font), text_width(settings, font), text_width(logout, font),
                            text_width(restart, font), text_width(off, font), text_width(history, font)});
-    int w = std::min(std::max(ui_px(browsing_ || saving_document_ || !saved_document_.empty() ? 510 : 213), labels + ui_px(88)), area.width - ui_px(24));
+    int w = std::min(std::max(ui_px(reviewing_files_ ? 700 : browsing_ || saving_document_ || !saved_document_.empty() ? 510 : 213), labels + ui_px(88)), area.width - ui_px(24));
     if (filter_->is_visible()) ++count;
     int h = std::min(area.height - ui_px(10), count * (ThemeManager::instance().control_height() + ui_px(4)) + ui_px(16));
     if (w <= 0 || h <= 0) return;
@@ -4103,6 +4187,7 @@ void SessionMenu::open(Rect area, int right_x) {
 
 void SessionMenu::dismiss() {
     if (is_visible()) hide();
+    if (reviewing_files_) reset_files();
     if (browsing_) reset_history_panel();
 }
 

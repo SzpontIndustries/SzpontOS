@@ -389,6 +389,22 @@ private:
 
 class SessionMenu final : public SzpontUI::Window {
 public:
+    struct ClipboardFiles {
+        enum class Issue { Changed, Unavailable, Unsupported, InvalidUri };
+        struct Item {
+            DocumentLaunch::File file;
+            std::string mime;
+            bool selected{true};
+        };
+        std::vector<Item> ready;
+        std::vector<std::pair<std::string, Issue>> skipped;
+        size_t duplicates{};
+        bool cut{};
+    };
+    std::function<void()> on_read_files, on_cancel_files;
+    std::function<void(ClipboardFiles)> on_confirm_files;
+    void preview_files(ClipboardFiles files);
+    void files_error(const char *message);
     enum class Action { Logout, Restart, PowerOff };
     explicit SessionMenu(ClipboardManager &clipboard);
     bool back();
@@ -410,6 +426,13 @@ protected:
 
 private:
     ClipboardManager &clipboard_;
+    int files_row_{-1};
+    bool reviewing_files_{}, checking_files_{};
+    ClipboardFiles files_;
+    std::string files_error_;
+    void activate_files(int index);
+    void reset_files();
+    void append_files(std::vector<SzpontUI::ListEntry> &rows) const;
     bool saving_document_{};
     std::string saved_document_;
     int document_row_{-1};

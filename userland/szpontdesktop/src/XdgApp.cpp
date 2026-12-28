@@ -2803,7 +2803,8 @@ bool Document::probe(std::string &type) const {
     struct stat st{};
     if (lstat(path.c_str(), &st) < 0) return fail(strerror(errno));
     if (!current()) return false;
-    if (approved && !S_ISREG(st.st_mode)) return fail("expected a regular search result");
+    if (approved && !S_ISREG(st.st_mode) && (folder || !S_ISDIR(st.st_mode)))
+        return fail("expected a regular document or directory");
     if (folder || S_ISDIR(st.st_mode)) type = "inode/directory";
     else if (S_ISREG(st.st_mode)) {
         int error;
