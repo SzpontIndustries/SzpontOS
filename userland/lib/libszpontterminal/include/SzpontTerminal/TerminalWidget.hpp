@@ -98,14 +98,23 @@ protected:
 private:
     // Only UI identifiers are translated. Dynamic fields are appended verbatim.
     struct Message {
-        std::string en, pl;
+        enum class Kind { Identifier, Literal, ExportError };
+        struct Part {
+            Kind kind;
+            std::string value;
+            int code{};
+        };
+        std::vector<Part> parts;
         Message() = default;
         Message(const char *id);
         static Message literal(std::string text);
-        const std::string &text() const;
-        bool empty() const { return en.empty(); }
-        void clear() { en.clear(); pl.clear(); }
-        Message &operator+=(const Message &part) { en += part.en; pl += part.pl; return *this; }
+        std::string text() const;
+        bool empty() const { return parts.empty(); }
+        void clear() { parts.clear(); }
+        Message &operator+=(const Message &part) {
+            parts.insert(parts.end(), part.parts.begin(), part.parts.end());
+            return *this;
+        }
         friend Message operator+(Message left, const Message &part) { left += part; return left; }
         Message operator+(const std::string &data) const { return *this + literal(data); }
         Message operator+(const char *id) const { return *this + Message(id); }
@@ -223,6 +232,7 @@ private:
     std::shared_ptr<TerminalSession> starting_;
     SzpontUI::TimerId start_timer_{};
     std::string start_error_, start_notice_;
+    Message start_failure_;
     void stop_events();
     bool cursor_focused() const;
     void sync_blink();
@@ -332,6 +342,8 @@ private:
     Message toast_text_;
     std::chrono::steady_clock::time_point toast_until_{};
 
+    // Signal::emit copies its slots; disconnect cannot revoke an in-flight copy.
+    std::shared_ptr<int> observer_lifetime_ = std::make_shared<int>(0);
     SzpontUI::ConnectionId theme_conn_{0};
     SzpontUI::ConnectionId region_conn_{0};
     SzpontUI::ConnectionId term_conn_{0};

@@ -37,20 +37,34 @@ namespace SzpontTerminal {
 using namespace SzpontUI;
 using WidgetLocale::tr;
 
-TerminalWidget::Message::Message(const char *id) : en(id), pl(WidgetLocale::translation(id)) {}
+TerminalWidget::Message::Message(const char *id) {
+    if (id && *id) parts.push_back({Kind::Identifier, id});
+}
 
 TerminalWidget::Message TerminalWidget::Message::literal(std::string text) {
     Message result;
-    result.en = result.pl = std::move(text);
+    if (!text.empty()) result.parts.push_back({Kind::Literal, std::move(text)});
     return result;
 }
 
-const std::string &TerminalWidget::Message::text() const {
-    return WidgetLocale::polish() ? pl : en;
+std::string TerminalWidget::Message::text() const {
+    const bool polish = WidgetLocale::polish();
+    std::string result;
+    for (const auto &part : parts) {
+        if (part.kind == Kind::ExportError) {
+            auto reason = ExportRecovery::reason(part.code);
+            result += polish ? WidgetLocale::translation(reason.c_str()) : reason.c_str();
+        } else if (polish && part.kind == Kind::Identifier) {
+            result += WidgetLocale::translation(part.value.c_str());
+        } else result += part.value;
+    }
+    return result;
 }
 
 TerminalWidget::Message TerminalWidget::export_error(int code) {
-    return Message(ExportRecovery::reason(code).c_str());
+    Message result;
+    result.parts.push_back({Message::Kind::ExportError, {}, code});
+    return result;
 }
 
 void TerminalWidget::translate_controls() {
@@ -60,22 +74,19 @@ void TerminalWidget::translate_controls() {
     search_regex_->set_text(tr("Regex (Ctrl+R)"));
     search_copy_->set_text(tr("Copy match"));
     search_export_->set_text(tr("Export lines…"));
-    if (refresh_dialog_ && replace_dialog_->is_visible()) {
-        auto *focus = window() ? window()->focused_widget() : nullptr;
-        refresh_dialog_();
-        if (focus && window()) window()->set_focused_widget(focus);
-    }
+    start_error_ = start_failure_.text();
+    if (refresh_dialog_ && replace_dialog_->is_visible()) refresh_dialog_();
     update();
 }
 
 void TerminalWidget::present_dialog(Message title, Message detail, Message action, std::function<void()> accept,
                                     Message alternative, std::function<void()> other) {
-    // Rebind the same decision, never replay the operation that produced it.
-    refresh_dialog_ = [this, title, detail, action, accept, alternative, other] {
-        replace_dialog_->present(title.text(), detail.text(), action.text(), accept, alternative.text(), other);
-        // DialogPanel owns the cancel button, first in its keyboard order.
-        auto cancel = std::dynamic_pointer_cast<Button>(replace_dialog_->children().front());
-        if (cancel) cancel->set_text(tr("Cancel"));
+    replace_dialog_->present(title.text(), detail.text(), action.text(), std::move(accept),
+                             alternative.text(), std::move(other));
+    // Relabel in place: keep keyboard focus and the original decision callbacks.
+    refresh_dialog_ = [this, title = std::move(title), detail = std::move(detail),
+                       action = std::move(action), alternative = std::move(alternative)] {
+        replace_dialog_->set_labels(title.text(), detail.text(), action.text(), alternative.text(), tr("Cancel"));
     };
     refresh_dialog_();
 }
@@ -262,7 +273,8 @@ struct TerminalWidget::BookmarkPanel {
     std::shared_ptr<FilePicker> picker;
     bool unconfirmed{};
     size_t selected{}, offset{};
-    std::string name, message;
+    std::string name;
+    Message message;
     bool writable{};
 };
 
@@ -273,7 +285,7 @@ struct TerminalWidget::SearchReview {
     std::vector<Position> pages;
     Position next{};
     std::vector<std::pair<Rect, uint32_t>> buttons;
-    std::string message;
+    Message message;
     bool painted{};
 
     void reset_page() {
@@ -1069,6 +1081,16 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
     add_child(search_close_);
 
     auto &tm = ThemeManager::instance();
+    // weak_from_this() is not bound yet during construction. Check the token
+    // before accessing this, then pin the widget across reentrant UI calls.
+    auto observe = [this, life = std::weak_ptr(observer_lifetime_)](auto callback) {
+        return [this, life, callback](auto &&...) {
+            if (life.expired()) return;
+            auto owner = weak_from_this().lock();
+            callback();
+        };
+    };
+    region_conn_ = tm.region_changed.connect(observe([this] { translate_controls(); }));
     if (mode_ == Mode::Interactive) {
         add_menu_action("Open selection  Ctrl+Shift+E", [this] { open_selection(false); });
         add_menu_action("Show in folder  Ctrl+Shift+G", [this] { open_selection(true); });
@@ -1086,7 +1108,6 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         builtin_menu_count_ = menu_items_.size();
         replace_dialog_ = std::make_shared<DialogPanel>();
         add_child(replace_dialog_);
-        region_conn_ = tm.region_changed.connect([this](auto) { translate_controls(); });
         replace_dialog_->on_dismissed.connect([this] {
             refresh_dialog_ = {};
             if (is_visible()) focus_input();
@@ -1100,23 +1121,24 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         });
         auto &profiles = TerminalProfiles::instance();
         profile_ = profiles.current();
-        term_conn_ = profiles.changed.connect([this] { apply_profile(TerminalProfiles::instance().current()); });
+        term_conn_ = profiles.changed.connect(observe([this] { apply_profile(TerminalProfiles::instance().current()); }));
     }
     sync_profile_defaults();
     update_font_metrics();
-    theme_conn_ = tm.changed.connect([this] { apply_profile(profile_); });
+    theme_conn_ = tm.changed.connect(observe([this] { apply_profile(profile_); }));
 }
 
 TerminalWidget::~TerminalWidget() {
+    observer_lifetime_.reset();
+    ThemeManager::instance().region_changed.disconnect(region_conn_);
+    ThemeManager::instance().changed.disconnect(theme_conn_);
+    if (term_conn_) TerminalProfiles::instance().changed.disconnect(term_conn_);
     cancel_export();
     if (starting_ && start_timer_ && Application::instance()) {
         Application::instance()->unwatch_fd(starting_->ready_fd_);
         Application::instance()->cancel_timer(start_timer_);
     }
     if (export_timer_ && Application::instance()) Application::instance()->cancel_timer(export_timer_);
-    if (region_conn_) ThemeManager::instance().region_changed.disconnect(region_conn_);
-    ThemeManager::instance().changed.disconnect(theme_conn_);
-    if (term_conn_) TerminalProfiles::instance().changed.disconnect(term_conn_);
     stop_events();
 }
 
@@ -1351,16 +1373,16 @@ void TerminalWidget::arrange(Rect bounds) {
 std::string TerminalWidget::exit_label() const {
     auto status = state_.session->exit_status();
     if (!status) return {};
-    if (*status >= 0 && WIFEXITED(*status)) return "Exit " + std::to_string(WEXITSTATUS(*status));
-    if (*status >= 0 && WIFSIGNALED(*status)) return "Signal " + std::to_string(WTERMSIG(*status));
-    return "Exited";
+    if (*status >= 0 && WIFEXITED(*status)) return tr("Exit ") + std::to_string(WEXITSTATUS(*status));
+    if (*status >= 0 && WIFSIGNALED(*status)) return tr("Signal ") + std::to_string(WTERMSIG(*status));
+    return tr("Exited");
 }
 
 void TerminalWidget::restart() {
     if (!finished() || closing() || starting_) return;
     if (export_needs_review()) return review_export();
     start_async(command_, custom_title_, {}, [this](bool ok) {
-        if (!ok) show_toast(Message("Restart failed: ") + start_error_);
+        if (!ok) show_toast(Message("Restart failed: ") + start_failure_);
     });
 }
 
@@ -1382,7 +1404,8 @@ bool TerminalWidget::launch(const std::vector<std::string> &exec_args, const std
     if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive() || starting_ || export_pending()) {
         int code = state_.session->alive() || starting_ || export_pending() ? EBUSY : EINVAL;
         if (export_needs_review()) review_export();
-        start_error_ = std::strerror(code);
+        start_failure_ = std::strerror(code);
+        start_error_ = start_failure_.text();
         error(code);
         errno = code;
         return false;
@@ -1422,13 +1445,15 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
         const auto &program = exec_args.empty() ? profile_.shell : exec_args.front();
         const char *reason = code == ETIMEDOUT ? "Timed out" : code == EPROTO ? "Incomplete startup report" :
                              code == ENOEXEC ? "Invalid executable" : std::strerror(code);
-        start_error_ = std::string(session->spawn_stage()) + ": " + reason + " (" + program + ")";
+        start_failure_ = Message(session->spawn_stage()) + ": " + reason + " (" + program + ")";
+        start_error_ = start_failure_.text();
         error(code);
         start_failed(start_error_);
         errno = code;
         return false;
     }
     auto *app = Application::instance();
+    start_failure_.clear();
     start_error_.clear();
     start_notice_.clear();
     cancel_paste();
@@ -1638,7 +1663,7 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
     }
     if (key == XK_F5 && panel.action == Action::Browse && !panel.transfer) return open_bookmarks();
     if (!panel.writable) return;
-    auto message = [&](std::string text) { panel.message = std::move(text); };
+    auto message = [&](Message text) { panel.message = std::move(text); };
     if (panel.action == Action::Browse && !panel.transfer) {
         if ((key == XK_e || key == XK_E) && !entries.empty()) {
             panel.transfer = std::make_unique<Transfer>(entries, false, index);
@@ -1687,7 +1712,7 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
             panel.action = Action::Rename;
         } else if (key == XK_n || key == XK_N || ((key == XK_u || key == XK_U) && !entries.empty())) {
             if (!valid(search_box_->text(), query_limit)) return message("Enter a query of 1–4096 UTF-8 bytes first.");
-            if (state_.search && !state_.search->error.empty()) return message(state_.search->error);
+            if (state_.search && !state_.search->error.empty()) return message(state_.search->error.c_str());
             if (key == XK_n || key == XK_N) {
                 panel.name.clear();
                 panel.action = Action::Add;
@@ -1834,7 +1859,7 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
                 panel.action = Action::Browse;
                 return message("Bookmarks saved");
             }
-            if (result != ProfileSave::Conflict) return message(error);
+            if (result != ProfileSave::Conflict) return message(error.c_str());
         }
         ProfileRead status;
         auto latest = ProfileIO::read_profile(profile, Catalog{}, SearchBookmarks::load, &status);
@@ -1905,7 +1930,7 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
                 line(6, tr("← → preview   Esc back to edit"), theme.text_secondary());
             }
         }
-        return line(7, tr(panel.message.c_str()), theme.warning());
+        return line(7, panel.message.text(), theme.warning());
     }
     if (panel.transfer) {
         using namespace SearchBookmarks;
@@ -1915,7 +1940,7 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
         auto existing = t.importing ? named(entries, entry.name) : nullptr;
         std::string decision = !choice.selected ? (existing ? tr("Keep existing") : tr("Skip")) :
             !choice.rename.empty() ? tr("As: ") + choice.rename : existing ? tr("Replace") : tr("Selected");
-        line(0, std::string(t.importing ? "Import " : tr("Export ")) + std::to_string(t.row + 1) + "/" +
+        line(0, std::string(t.importing ? tr("Import ") : tr("Export ")) + std::to_string(t.row + 1) + "/" +
              std::to_string(t.source.size()) + "   ·   " + std::to_string(t.count()) + tr(" selected   ·   ") + decision,
              existing && choice.selected && choice.rename.empty() ? theme.warning() : theme.accent());
         auto preview = [&](int row, const std::string &label, const Entry &e, size_t offset) {
@@ -1932,7 +1957,7 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
             line(6, t.importing ? tr("↑ ↓ move   ← → preview   Enter import   Esc cancel") :
                                   tr("↑ ↓ move   ← → preview   Enter export   Esc cancel"), theme.text_secondary());
         }
-        return line(7, tr(panel.message.c_str()), theme.warning());
+        return line(7, panel.message.text(), theme.warning());
     }
     line(0, tr("Search bookmarks   ·   ") + std::to_string(entries.size()) + "/32" +
             (panel.action == Action::Browse ? tr("     F5 reload") : "") + tr("   Esc back"), theme.accent());
@@ -1954,7 +1979,7 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
         if (panel.action == Action::Add) name_line(6, tr("Enter saves · Name: "), panel.name);
         else line(6, tr("Enter: replace selected search"), theme.accent());
     }
-    line(7, tr(panel.message.c_str()), theme.warning());
+    line(7, panel.message.text(), theme.warning());
 }
 
 void TerminalWidget::toggle_search() {
@@ -2140,15 +2165,15 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) {
 const char *TerminalWidget::append_transcript(std::string &document, bool history) const {
     const auto &session = *state_.session;
     // A selected pane keeps its final screen and scrollback after PTY exit.
-    if (closing() || starting_) return "Terminal changed; select the panes again";
-    if (session.frame_) return "Screen updating; retry export";
-    if (document.size() > max_text_bytes) return "Transcript exceeds 2 MiB";
+    if (closing() || starting_) return tr("Terminal changed; select the panes again");
+    if (session.frame_) return tr("Screen updating; retry export");
+    if (document.size() > max_text_bytes) return tr("Transcript exceeds 2 MiB");
     const int first = session.visible_first_line();
     const int last = first + session.rows() - 1;
     const auto remaining = max_text_bytes - document.size();
     auto text = history ? session.export_snapshot(TerminalSession::ExportRange::History) :
         session.extract_range({{first, 0}, {last, session.cols() - 1}}, remaining);
-    if (!text || text->size() > remaining) return "Transcript exceeds 2 MiB; select fewer panes or visible rows";
+    if (!text || text->size() > remaining) return tr("Transcript exceeds 2 MiB; select fewer panes or visible rows");
     document += *text;
     return nullptr;
 }
@@ -2334,7 +2359,7 @@ void TerminalWidget::paint_search_review(Painter &p) {
         if (pos.byte == line.text.size()) pos = {pos.line + 1, 0};
     }
     r.next = pos;
-    label(height() - 2*h, !r.message.empty() ? tr(r.message.c_str()) : tr("Snapshot  ·  Page ") + std::to_string(r.pages.size()) +
+    label(height() - 2*h, !r.message.empty() ? r.message.text() : tr("Snapshot  ·  Page ") + std::to_string(r.pages.size()) +
           (pos.line <= group.last ? tr("  ·  More below") : tr("  ·  End")));
     button(height()-h, 0, 5, XK_Page_Up, "PgUp");
     button(height()-h, 1, 5, XK_Page_Down, "PgDn");
@@ -2376,8 +2401,9 @@ void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job, std::strin
     const bool select_prefix = job->append && !job->encoded;
     const std::string initial = select_prefix ? "" : job->append ? job->target.path :
                                 suggestion.empty() ? name : suggestion;
+    // FilePicker owns live translation of its standard title and filter IDs.
     export_picker_ = std::make_shared<FilePicker>(job->searches ? "Export search bookmarks" : job->positions ? "Export diagnostic positions" :
-        select_prefix ? "Append to one text document" : job->append ? "Save appended document or new copy" :
+        select_prefix ? "Append to one text document" : job->append ? "Save as document" :
         job->copy_only ? "Save a new copy" : "Export text", !select_prefix, initial, window(),
         std::vector<FilePicker::Filter>{std::move(filter)});
     if (job->searches) export_picker_->set_save_extension(".szb");
@@ -2877,7 +2903,10 @@ void TerminalWidget::present_recent(std::shared_ptr<ExportJob> job) try {
     auto history_label = [](const ExportHistory::Entry &entry) {
         auto label = entry.label();
         auto sep = label.find(" · ");
-        return Message(label.substr(0, sep).c_str()) + label.substr(sep);
+        if (sep == std::string::npos) return Message(label.c_str());
+        auto date = label.substr(sep + std::strlen(" · "));
+        return Message(label.substr(0, sep).c_str()) + " · " +
+               (date == "Unknown time" ? Message("Unknown time") : Message::literal(std::move(date)));
     };
     auto &rows = job->rows;
     rows.clear();
@@ -3496,7 +3525,7 @@ void TerminalWidget::on_paint(Painter &painter) {
             bar = {0, pointer_.y >= height() / 2 ? 0 : height() - h, width(), h};
         }
         const bool tracking = state_.session->mouse_tracking();
-        std::string hint = !link->path.empty() ? (tracking ? "Ctrl+Shift+click" : "Ctrl+click")
+        std::string hint = !link->path.empty() ? (tracking ? tr("Ctrl+Shift+click") : tr("Ctrl+click"))
                                                 : (tracking ? tr("Shift+right-click to copy") : tr("Right-click to copy"));
         if (!toast_text_.empty() && std::chrono::steady_clock::now() < toast_until_) hint = toast_text_.text();
         painter.fill_rect(bar, pal.chrome_bg);
@@ -3507,7 +3536,7 @@ void TerminalWidget::on_paint(Painter &painter) {
         const auto &theme = current_theme();
         Rect bar{0, height() - ui_px(28), width(), ui_px(28)};
         painter.fill_rect(bar, theme.surface());
-        auto message = !state_.notice_message.empty() ? state_.notice_message.text().c_str() :
+        auto message = !state_.notice_message.empty() ? state_.notice_message.text() :
             failed_export_ ? tr("Unsaved export — Ctrl+Shift+H to retry") : tr("Unresolved export — Ctrl+Shift+H to review");
         painter.draw_text(bar, message, theme.caption_font(), theme.text_primary(),
                           TextAlignment::Center, VerticalAlignment::Center);
@@ -3730,7 +3759,7 @@ void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
 
     std::string left_msg = finished() ? exit_label() : sess.title();
     if (sess.scroll_offset() > 0) {
-        left_msg += "  ·  SCROLL -" + std::to_string(sess.scroll_offset());
+        left_msg += tr("  ·  SCROLL -") + std::to_string(sess.scroll_offset());
     }
     if (!toast_text_.empty() && std::chrono::steady_clock::now() < toast_until_) {
         left_msg += "  ·  " + toast_text_.text();
@@ -3742,7 +3771,7 @@ void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
     int pt = font_size_override_ > 0 ? font_size_override_ : profile_.font_size;
     std::string right_msg = std::to_string(sess.cols()) + "x" + std::to_string(sess.rows()) +
                             "  ·  " + std::to_string(pt) + "pt  ·  UTF-8";
-    if (finished()) right_msg = "Ctrl+Shift+R: Restart";
+    if (finished()) right_msg = tr("Ctrl+Shift+R: Restart");
     painter.draw_text({width() / 2, status_rect_.y, width() / 2 - ui_px(10), status_rect_.height},
                       right_msg, theme.caption_font(), theme.text_muted(),
                       TextAlignment::Right, VerticalAlignment::Center);
@@ -4183,7 +4212,7 @@ void TerminalWidget::export_selection(uint32_t key, const FilePicker::OpenFile *
         return update();
     }
     if (key == XK_l && !located) {
-        r.picker = std::make_shared<FilePicker>("Locate unchanged export", false, "", window());
+        r.picker = std::make_shared<FilePicker>("Locate original export", false, "", window());
         r.picker->set_multiple(true);
         r.picker->on_paths.connect([weak = weak_from_this(), review = std::weak_ptr(links_), row = r.current,
                                     session = std::weak_ptr(state_.session)](const std::vector<FilePicker::OpenFile> &files) {
@@ -4600,8 +4629,8 @@ void TerminalWidget::paint_documents(Painter &p) {
     if (r.exports) {
         label(0, std::string(tr("Exports ")) + std::to_string(r.current + 1) + "/" + std::to_string(r.rows.size()) +
               tr(" · Selected ") + std::to_string(selected) + " · OK " + std::to_string(opened) +
-              (WidgetLocale::polish() ? " · Zmiany " : " · Changed ") + std::to_string(skipped - missing) +
-              (WidgetLocale::polish() ? " · Brak " : " · Missing ") + std::to_string(missing) +
+              tr(" · Changed ") + std::to_string(skipped - missing) +
+              tr(" · Missing ") + std::to_string(missing) +
               tr(" · Failed ") + std::to_string(failed));
     } else if (r.preview()) {
         size_t ready = r.diagnostics ? r.diagnostics->eligible : 0;
@@ -4639,10 +4668,11 @@ void TerminalWidget::paint_documents(Painter &p) {
     }
     auto &entry = *r.rows[r.current];
     const auto &link = entry.link;
-    auto path = r.display_path(link);
-    r.path_offset = std::min(r.path_offset, path.size() - 1);
+    // Keep the scroll position in path bytes, independent of the translated prefix.
+    auto path = r.path(link);
+    r.path_offset = path.empty() ? 0 : std::min(r.path_offset, path.size() - 1);
     while (r.path_offset && (path[r.path_offset] & 0xc0) == 0x80) --r.path_offset;
-    label(height() - 4*h, r.path_offset ? "…" + path.substr(r.path_offset) : path);
+    label(height() - 4*h, r.path_offset ? "…" + path.substr(r.path_offset) : r.display_path(link));
     if (r.preview()) {
         if (r.pending) return label(height() - 3*h, r.pending->cancelled.load() ? tr("Cancelling…") :
                                   r.pending->checking ? tr("Checking documents…") : tr("Opening in SzpontEdit…"));
