@@ -4113,14 +4113,27 @@ void TerminalTabs::next_project_folder() {
     } else if (project_retry_ == done) project_retry_.reset();
 }
 
+DocumentTarget TerminalTabs::document_target() {
+    if (tabs_.empty()) return {};
+    sync_pane_focus();
+    const auto &group = tabs_[active_tab_];
+    auto activity = group.selected->activity();
+    if (activity.leader <= 1 || activity.foreground <= 1 || group.selected->closing()) return {};
+    for (size_t i = 0; i < group.panes.size(); ++i) {
+        if (group.panes[i].view != group.selected) continue;
+        return {group.panes.front().view, group.selected, active_tab_, i, activity.leader, activity.foreground};
+    }
+    return {};
+}
+
 void TerminalTabs::choose_documents(bool positions) {
     hide_sessions();
     if (session_busy()) return session_notice(tr("Finish the pending session operation first."));
     auto cwd = current()->working_directory();
-    document_picker_ = std::make_shared<FilePicker>(positions ? tr("Open positions0 in nano") : tr("Open files0 in nano"),
+    document_picker_ = std::make_shared<FilePicker>(positions ? tr("Open positions0") : tr("Open files0"),
         false, cwd.empty() ? home_directory() : cwd, &window_);
     document_picker_->set_multiple(true);
-    document_picker_->on_paths.connect([weak = weak_from_this(), positions](const auto &files) {
+    document_picker_->on_paths.connect([weak = weak_from_this(), positions, target = document_target()](const auto &files) {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || self->closing_window_ || self->dialog_->is_visible() || self->session_busy()) return;
         if (files.size() != 1) return self->session_notice(tr("Select one document list."));
@@ -4129,8 +4142,8 @@ void TerminalTabs::choose_documents(bool positions) {
         self->name_input_->set_placeholder(tr("Blank for absolute paths or terminal directory"));
         self->name_input_->set_text(parent);
         self->name_input_->set_visible(true);
-        self->submit_input_ = [owner = self.get(), file, positions](std::string base) {
-            owner->open_documents(file.path, positions, base, {}, file.version);
+        self->submit_input_ = [owner = self.get(), file, positions, target](std::string base) {
+            owner->load_documents(target, file.path, positions, base, {}, file.version);
         };
         self->dialog_->present(tr("Base folder for relative paths (blank for absolute)"), "", tr("Review"),
             [owner = self.get(), submit = self->submit_input_] { submit(owner->name_input_->text()); });
@@ -4149,8 +4162,14 @@ size_t TerminalTabs::document_capacity() const {
 
 void TerminalTabs::open_documents(const std::string &path, bool positions, const std::string &base,
                                   const std::string &title, file_version_t expected) {
+    load_documents(document_target(), path, positions, base, title, expected);
+}
+
+void TerminalTabs::load_documents(DocumentTarget target, const std::string &path, bool positions,
+                                  const std::string &base, const std::string &title, file_version_t expected) {
     if (closing_window_ || dialog_->is_visible() || session_busy()) return;
     auto draft = std::make_shared<DocumentSetImport>();
+    draft->target = std::move(target);
     draft->list = path;
     draft->title = title;
     draft->base.path = base.empty() ? (tabs_.empty() ? "." : current()->working_directory()) : base;
@@ -4166,31 +4185,90 @@ void TerminalTabs::open_documents(const std::string &path, bool positions, const
     review_documents();
 }
 
+static std::string document_list_error(const DocumentSetImport &draft) {
+    file_version_t token{};
+    if (!DocumentSetImport::inspect(draft.list, token) || !same_version(token, draft.version))
+        return "Document list changed";
+    auto base = draft.base;
+    if (check_directory(base) != Location::Ready) return "Base folder changed";
+    return {};
+}
+
+static bool current_document(const DocumentSetImport::Row &row) {
+    file_version_t token{};
+    char resolved[PATH_MAX];
+    return realpath(row.source.c_str(), resolved) && row.path == resolved &&
+           DocumentSetImport::inspect(row.path, token) && same_version(token, row.version);
+}
+
+void TerminalTabs::insert_documents(const DocumentSetImport &draft) {
+    std::vector<std::string> paths;
+    for (size_t i = 0; i < draft.rows.size(); ++i) {
+        const auto &row = draft.rows[i];
+        if (!row.selected) continue;
+        if (!row.selectable(false) || !current_document(row))
+            return session_notice("#" + std::to_string(i + 1) + ": " + tr("File changed or unavailable"));
+        paths.push_back(row.path);
+    }
+    auto error = document_list_error(draft);
+    if (!error.empty()) return session_notice(reason_text(error));
+    const auto &target = draft.target;
+    auto view = target.view.lock();
+    sync_pane_focus();
+    if (!view || view->parent() != this || view->closing() || view->finished() || tabs_.empty() ||
+        active_tab_ != target.tab || current() != view || tabs_[active_tab_].panes.front().view != target.first.lock() ||
+        target.pane >= tabs_[active_tab_].panes.size() || tabs_[active_tab_].panes[target.pane].view != view)
+        return session_notice(tr("Pane closed or moved; select again"));
+    view->restore_input_focus();
+    auto activity = view->activity();
+    if (activity.leader != target.leader || activity.foreground != target.foreground)
+        return session_notice(tr("Target changed"));
+    if (!view->paste_paths(paths)) session_notice(tr("Path insertion failed"));
+}
+
 void TerminalTabs::review_documents(int index) {
+    auto &draft = *preview_;
     if (!dialog_->is_visible()) {
         add_child(dialog_);
         dialog_->arrange({0, 0, width(), height()});
-        dialog_->present(tr("Open documents in nano"), "", tr("Cancel"), {});
+        dialog_->present(draft.report ? tr("Nano launch report") : tr("Document list"), "", tr("Cancel"), {});
     }
-    auto &draft = *preview_;
-    size_t selected = 0, unavailable = 0;
+    using Result = DocumentSetImport::Result;
+    size_t selected = 0, unavailable = 0, opened = 0, failed = 0;
     for (auto &row : draft.rows) {
         selected += row.selected;
         unavailable += !row.error.empty();
+        opened += row.result == Result::Opened;
+        failed += row.result == Result::Failed;
     }
     auto capacity = document_capacity();
     std::vector<ListEntry> entries;
-    entries.push_back({tr("Open ") + std::to_string(selected) + tr(" in nano"), (selected > capacity ? tr("Tab limit · ") : "") +
+    entries.push_back({(draft.report ? tr("Retry ") : tr("Open ")) + std::to_string(selected) + tr(" in nano"), (selected > capacity ? tr("Tab limit · ") : "") +
                        std::to_string(capacity) + tr(" free"), {}});
+    const auto &target = draft.target;
+    if (draft.report)
+        entries.push_back({tr("Opened ") + std::to_string(opened) + tr(", failed ") + std::to_string(failed), draft.list, {}});
+    else if (target.tab >= 0)
+        entries.push_back({tr("Insert paths without Enter"), tr("Tab ") + std::to_string(target.tab + 1) +
+                           tr(" / Pane ") + std::to_string(target.pane + 1), {}});
+    else entries.push_back({draft.list, {}, {}});
     entries.push_back({tr("Clear selection"), tr("Select a row to toggle"), {}});
-    entries.push_back({tr("Select first position per file"), std::to_string(unavailable) + tr(" unavailable"), {}});
+    entries.push_back({draft.report ? tr("Select failed up to limit") : tr("Select first position per file"),
+                       draft.report ? "" : std::to_string(unavailable) + tr(" unavailable"), {}});
     entries.push_back({tr("Base: ") + draft.base.path, {}, {}});
     entries.push_back({tr("Cancel"), {}, {}});
     size_t n = 0;
     for (const auto &row : draft.rows) {
-        auto label = std::to_string(++n) + (row.selected ? " [x] " : " [ ] ");
+        auto label = std::to_string(++n) + (!row.selectable(draft.report) ? "  " : row.selected ? " [x] " : " [ ] ");
         if (!row.position.empty()) label += row.position + "  ";
-        entries.push_back({label + row.source, row.error.empty() && row.duplicate ? tr("Same file") : reason_text(row.error), {}});
+        auto status = reason_text(row.error);
+        if (row.result == Result::Opened) status = tr("Opened");
+        else if (row.result == Result::Failed) status = tr("Retry: ") + status;
+        else if (status.empty() && draft.report) status = tr("Skipped");
+        else if (status.empty() && row.duplicate) status = tr("Same file");
+        label += folder_label(row.source);
+        if (row.version.filesystem && row.source != row.path) label += " → " + row.path;
+        entries.push_back({std::move(label), status, {}});
     }
     repairs_->arrange({0, 0, width(), height()});
     repairs_->set_entries(std::move(entries), index != 0);
@@ -4201,21 +4279,27 @@ void TerminalTabs::review_documents(int index) {
 
 void TerminalTabs::select_document(int index) {
     auto draft = preview_;
-    if (index < 0 || index == 3) return;
-    if (index == 4) return dialog_->dismiss();
-    if (index == 0) {
+    if (index < 0 || index == 4 || (index == 1 && (draft->report || draft->target.tab < 0))) return;
+    if (index == 5) return dialog_->dismiss();
+    if (index <= 1) {
         size_t count = std::count_if(draft->rows.begin(), draft->rows.end(), [](auto &r) { return r.selected; });
-        if (!count || count > document_capacity() || session_busy()) return review_documents();
+        if (!count || (!index && count > document_capacity()) || session_busy()) return review_documents();
         dialog_->dismiss();
+        if (index == 1) return insert_documents(*draft);
+        draft->cursor = 0;
         launching_ = std::move(draft);
         return next_document();
     }
-    if (index <= 2) {
-        for (auto &row : draft->rows) row.selected = index == 2 && !row.duplicate && row.error.empty();
+    if (index <= 3) {
+        size_t remaining = draft->report ? document_capacity() : draft->rows.size();
+        for (auto &row : draft->rows) {
+            row.selected = index == 3 && remaining && row.selectable(draft->report) && (draft->report || !row.duplicate);
+            if (row.selected) --remaining;
+        }
     } else {
-        if (size_t(index - 5) >= draft->rows.size()) return;
-        auto &row = draft->rows[index - 5];
-        if (!row.error.empty()) return;
+        if (size_t(index - 6) >= draft->rows.size()) return;
+        auto &row = draft->rows[index - 6];
+        if (!row.selectable(draft->report)) return;
         row.selected = !row.selected;
         if (row.selected) for (auto &other : draft->rows)
             if (&other != &row && other.key() == row.key()) other.selected = false;
@@ -4227,18 +4311,12 @@ void TerminalTabs::next_document() {
     auto &batch = *launching_;
     while (!close_after_spawn_ && batch.cursor < batch.rows.size()) {
         auto &row = batch.rows[batch.cursor++];
-        if (!row.selected) continue;
-        file_version_t token{};
-        char resolved[PATH_MAX];
-        if (!document_capacity()) row.error = tr("Tab limit reached");
-        else if (!DocumentSetImport::inspect(batch.list, token) || !same_version(token, batch.version))
-            row.error = tr("Document list changed");
-        else if (check_directory(batch.base) != Location::Ready) row.error = tr("Base folder changed");
-        else if (!realpath(row.source.c_str(), resolved) || row.path != resolved ||
-                 !DocumentSetImport::inspect(row.path, token) || !same_version(token, row.version))
-            row.error = tr("File changed or unavailable");
+        if (!row.selected || !row.selectable(batch.report)) continue;
+        row.selected = false;
+        row.error = document_capacity() ? document_list_error(batch) : "Tab limit reached";
+        if (row.error.empty() && !current_document(row)) row.error = "File changed or unavailable";
         if (!row.error.empty()) {
-            if (!batch.failed++) batch.failure = "#" + std::to_string(batch.cursor) + ": " + row.error;
+            row.result = DocumentSetImport::Result::Failed;
             std::fprintf(stderr, "szponterm: record %zu: %s\n", batch.cursor, row.error.c_str());
             continue;
         }
@@ -4253,8 +4331,16 @@ void TerminalTabs::next_document() {
         close_after_spawn_ = false;
         return close_window();
     }
-    if (done->failed) launch_error(tr("Opened ") + std::to_string(done->opened) + tr(", failed ") +
-        std::to_string(done->failed) + tr(". First failure: ") + done->failure);
+    if (std::any_of(done->rows.begin(), done->rows.end(), [](const auto &row) {
+            return row.result == DocumentSetImport::Result::Failed;
+        })) {
+        done->report = true;
+        document_report_ = done;
+        if (!dialog_->is_visible()) {
+            preview_ = done;
+            review_documents();
+        }
+    }
 }
 
 void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title, int completion) {
@@ -4737,14 +4823,15 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
             return;
         }
         if (auto batch = self->launching_) {
+            auto &row = batch->rows[batch->cursor - 1];
             if (ok) {
-                ++batch->opened;
+                row.result = DocumentSetImport::Result::Opened;
                 self->attach_tab(std::move(tab), false);
                 return self->next_document();
             }
-            auto error = tab->start_error().empty() ? tr("Nano launch failed") : tab->start_error();
-            if (!batch->failed++) batch->failure = "#" + std::to_string(batch->cursor) + ": " + error;
-            std::fprintf(stderr, "szponterm: record %zu: %s\n", batch->cursor, error.c_str());
+            row.result = DocumentSetImport::Result::Failed;
+            row.error = tab->start_error().empty() ? "Nano launch failed" : tab->start_error();
+            std::fprintf(stderr, "szponterm: record %zu: %s\n", batch->cursor, row.error.c_str());
             // Immediate PTY failures must not recurse through the entire list.
             self->pending_ = std::move(tab);
             Application::instance()->set_timeout(0, [weak] {
@@ -4878,6 +4965,11 @@ void TerminalTabs::show_actions(Tab tab) {
     action(tr("Choose Session Folders…"), [](TerminalTabs &t) { t.browse_folders(FolderScope::Selection); });
     action(tr("Open Copied Locations in Tabs…"), [](TerminalTabs &t) { t.choose_project(true); });
     action(tr("Open Project Folders (.files0)…"), [](TerminalTabs &t) { t.choose_project(false); });
+    if (document_report_) action(tr("Nano launch report"), [](TerminalTabs &t) {
+        if (t.closing_window_ || t.dialog_->is_visible() || t.session_busy()) return;
+        t.preview_ = t.document_report_;
+        t.review_documents();
+    });
     action(tr("Retry Project Folders…"), [](TerminalTabs &t) {
         if (t.closing_window_ || t.dialog_->is_visible() || t.session_busy()) return;
         if (!t.project_retry_) return t.session_notice(tr("No failed project folders to retry."));
@@ -5466,8 +5558,8 @@ void TerminalTabs::refresh_sessions() {
     }
     entries.push_back({tr("Reopen Closed Tab  Ctrl+Shift+T"), {}, {}});
     entries.push_back({tr("Closed Tab History…"), {}, {}});
-    entries.push_back({tr("Open files0 in nano…"), {}, {}});
-    entries.push_back({tr("Open positions0 in nano…"), {}, {}});
+    entries.push_back({tr("Open files0…"), {}, {}});
+    entries.push_back({tr("Open positions0…"), {}, {}});
     entries.push_back({tr("Open copied locations in tabs…"), {}, {}});
     entries.push_back({tr("Open project folders (.files0)…"), {}, {}});
     entries.push_back({tr("Window and tab actions…"), {}, {}});

@@ -11,19 +11,34 @@
 
 namespace SzponTerm {
 
+struct DocumentTarget {
+    // Anchor the tab by its first pane, as in saved layouts, and pin the selected PTY separately.
+    std::weak_ptr<SzpontTerminal::TerminalWidget> first, view;
+    int tab{-1};
+    size_t pane{};
+    pid_t leader{}, foreground{};
+};
+
 struct DocumentSetImport {
     static constexpr size_t byte_limit = 512 * 1024, record_limit = 1024;
+    enum class Result { Unattempted, Opened, Failed };
     struct Row {
         std::string source, path, position, error;
         file_version_t version{};
         bool selected{}, duplicate{};
+        Result result{Result::Unattempted};
+        bool selectable(bool report) const {
+            return report ? result == Result::Failed : error.empty() && result == Result::Unattempted;
+        }
         auto key() const { return std::make_tuple(version.filesystem, version.inode, version.generation); }
     };
-    std::string list, title, failure;
+    DocumentTarget target;
+    std::string list, title;
     file_version_t version{};
     SessionDirectory base;
     std::vector<Row> rows;
-    size_t cursor{}, opened{}, failed{};
+    size_t cursor{};
+    bool report{};
 
     static bool coordinate(std::string_view field, long &value) {
         value = 0;
@@ -85,7 +100,10 @@ struct DocumentSetImport {
                 continue;
             }
             row.path = resolved;
-            if (rooted && base.path != "/" && row.path.find(base.path + "/") != 0)
+            // A symlink can introduce controls even when the record itself is clean.
+            if (!SzpontUI::Utf8::valid(row.path) || std::any_of(row.path.begin(), row.path.end(),
+                    [](unsigned char c) { return c < 32 || c == 127; })) row.error = "Invalid path";
+            else if (rooted && base.path != "/" && row.path.find(base.path + "/") != 0)
                 row.error = "Outside base directory";
             else if (!inspect(row.path, row.version)) row.error = "Not a readable file";
             else {

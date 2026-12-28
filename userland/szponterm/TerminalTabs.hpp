@@ -36,6 +36,7 @@ struct ClosedProblem {
 };
 struct RestoreOperation;
 struct DocumentSetImport;
+struct DocumentTarget;
 enum class HistoryEdit;
 struct LayoutIds {
     uint64_t next_id{};
@@ -120,12 +121,16 @@ private:
                    SessionDirectory directory, HistoryEntry reopening = {}, int completion = -1);
     void restore_next();
     void choose_documents(bool positions);
+    DocumentTarget document_target();
+    void load_documents(DocumentTarget target, const std::string &path, bool positions,
+                        const std::string &base, const std::string &title, file_version_t expected);
+    void insert_documents(const DocumentSetImport &draft);
     void review_documents(int index = 0);
     void select_document(int index);
     void next_document();
     size_t document_capacity() const;
     std::shared_ptr<SzpontUI::FilePicker> document_picker_;
-    std::shared_ptr<DocumentSetImport> preview_, launching_;
+    std::shared_ptr<DocumentSetImport> preview_, launching_, document_report_;
     void retry_tab(Tab tab);
     void choose_directory(Tab retry = {});
     void launch_saved(Tab tab, std::string error = {});
