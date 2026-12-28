@@ -6,11 +6,14 @@
 #include "szpontcalc_merge.hpp"
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <cerrno>
+#include <cstdlib>
 #include <fcntl.h>
 #include <functional>
+#include <spawn.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace CalcDocument {
@@ -64,6 +67,56 @@ inline std::string folder(const std::string &path) {
 inline bool same(const file_version_t &a, const file_version_t &b) {
     return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
 }
+
+// Resolve the account setting on the I/O worker. The desktop helper also
+// handles first login, XDG_CONFIG_HOME and disabled ($HOME) assignments.
+struct TemplateFolder {
+    std::string path;
+    file_version_t version{};
+
+    bool resolve() {
+        const char *home = std::getenv("HOME");
+        if (!home || *home != '/') return false;
+        int pipes[2];
+        if (pipe2(pipes, O_CLOEXEC)) return false;
+        Descriptor input(pipes[0]), output(pipes[1]);
+        posix_spawn_file_actions_t actions;
+        if (posix_spawn_file_actions_init(&actions)) return false;
+        char program[] = "/usr/bin/xdg-user-dir", key[] = "TEMPLATES";
+        char *args[]{program, key, nullptr};
+        pid_t pid;
+        int error = posix_spawn_file_actions_adddup2(&actions, output.fd, STDOUT_FILENO);
+        if (!error) error = posix_spawn(&pid, program, &actions, nullptr, args, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        if (error) return false;
+        output = Descriptor(-1);
+        char line[257];
+        size_t used = 0;
+        while (used < sizeof(line)) {
+            auto count = read(input.fd, line + used, sizeof(line) - used);
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) used = 0;
+            if (count <= 0) break;
+            used += count;
+        }
+        input = Descriptor(-1);
+        int status;
+        while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return false;
+        if (!WIFEXITED(status) || WEXITSTATUS(status) || used < 3 || used == sizeof(line)) return false;
+        path.assign(line, used);
+        if (path.front() != '/' || path.back() != '\n' || path.find_first_of("\r\n\0", 0, 3) != used - 1) return false;
+        path.pop_back();
+        struct stat st{};
+        file_version_t root{};
+        Descriptor dir(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        return dir.fd >= 0 && !fstat(dir.fd, &st) && st.st_uid == geteuid() &&
+               !fversion(dir.fd, &version) && !szpont_lversion(home, &root) && !same(root, version);
+    }
+
+    bool contains(const Target &file) const {
+        return folder(file.path) == path && same(file.parent, version);
+    }
+};
 
 inline bool current(const Target &target) {
     file_version_t parent{}, file{};

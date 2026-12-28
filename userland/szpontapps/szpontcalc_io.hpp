@@ -98,6 +98,25 @@ inline BindingResult commit_import(Draft &draft, const Snapshot &next, const std
     return store_snapshot(draft, next);
 }
 
+// Parse only the native rows into a fresh snapshot. The picker approval is
+// kept outside the snapshot until the user explicitly chooses Edit.
+template<class Sheet>
+std::string parse_template(const std::string &bytes, Sheet &next) {
+    if (bytes.size() > max_bytes) return "Template exceeds the worksheet limit.";
+    size_t changed = 0;
+    auto error = next.parse(bytes, changed);
+    if (!error.empty()) return error;
+    if (changed) return "Saved result differs on line " + std::to_string(changed) + ". Use Open to review it.";
+    next.base.reset();
+    next.history.reset(true);
+    return {};
+}
+
+inline bool current_template(const Target &target) {
+    TemplateFolder location;
+    return location.resolve() && location.contains(target) && current(target);
+}
+
 // Called on the ordered worker. Resolve against the immutable plan so the
 // user can revisit decisions without realigning or re-reading the file.
 template<class Calculate>

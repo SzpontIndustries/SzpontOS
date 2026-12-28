@@ -439,7 +439,7 @@ public:
             if (review_->transfer && !review_->transfer->rows.empty()) transfer_heading();
             if (recent_ && !recent_source_ && project_roots_.empty()) recent_buttons(row);
         });
-        for (auto label : {"Edit", "Insert", "Delete", "Up", "Down", "Undo", "Redo"}) {
+        for (auto label : {"Edit", "Insert", "Delete", "Up", "Down", "Undo", "Redo", "Templates…"}) {
             row_tools_.push_back(std::make_shared<Button>(label));
             add_child(row_tools_.back());
         }
@@ -450,6 +450,7 @@ public:
         row_tools_[4]->on_click.connect([this] { change_row(-1); });
         row_tools_[5]->on_click.connect([this] { replay(false); });
         row_tools_[6]->on_click.connect([this] { replay(true); });
+        row_tools_[7]->on_click.connect([this] { templates(); });
         refresh_controls();
         add_child(review_);
         review_->set_visible(false);
@@ -570,9 +571,11 @@ public:
         int history_width = width() >= ui_px(490) ? width() / 3 : 0;
         int left_width = width() - 2 * pad - (history_width ? history_width + gap : 0);
         int cell = (left_width - gap * 3) / 4;
-        int tool_cell = (width() - 2 * pad - 6 * gap) / 7;
+        int template_width = ui_px(112);
+        int tool_cell = (width() - 2 * pad - 7 * gap - template_width) / 7;
         for (int i = 0; i < 7; ++i)
             row_tools_[i]->set_bounds({pad + i * (tool_cell + gap), pad + row + gap, tool_cell, row});
+        row_tools_[7]->set_bounds({width() - pad - template_width, pad + row + gap, template_width, row});
         input_->set_bounds({pad, pad + (history_width ? 2 : 1) * (row + gap), width() - 2 * pad, row});
         int start = input_->bounds().bottom() + ui_px(37);
         int copy_height = row;
@@ -627,6 +630,7 @@ protected:
         case XK_z: case XK_Z: replay(event.modifiers().shift); break;
         case XK_y: case XK_Y: replay(true); break;
         case XK_n: case XK_N: replace(false); break;
+        case XK_t: case XK_T: templates(); break;
         case XK_o: case XK_O: replace(true, event.modifiers().shift); break;
         case XK_r: case XK_R: recent(); break;
         case XK_h: case XK_H: versions(); break;
@@ -2185,7 +2189,7 @@ private:
         }, true);
     }
 
-    enum class Output { Save, SaveCopy, Review, Version, Work, Rows, Text, Tsv };
+    enum class Output { Save, SaveCopy, Review, Version, Work, Rows, Text, Tsv, Template };
     enum class Approval { Binding, Picker, SyncOnly };
     struct Publication {
         Output mode;
@@ -2206,12 +2210,82 @@ private:
         return false;
     }
 
-    void choose_output(Image image) {
+    void templates() {
+        if (busy() || review_->is_visible()) return;
+        dialog_->present("Worksheet templates", "Browse account templates or save completed rows.\nUnfinished input stays in this worksheet.",
+            "Browse…", [this] { pick_template(); }, "Save as template…", [this] {
+                if (sheet_.records.empty()) return report("Calculate a row before saving a template.");
+                pick_template(prepare(Output::Template, sheet_.serialize()));
+            });
+    }
+
+    void pick_template(Image image = {}) {
+        command([this, image](CalcDocument::Draft &) -> Action {
+            CalcDocument::TemplateFolder location;
+            if (!location.resolve()) return [this] { report("Account Templates folder disabled or unavailable."); };
+            if (image) {
+                Worksheet verified;
+                auto error = CalcDocument::parse_template(image->bytes, verified);
+                if (!error.empty()) return [this, error] { report(error); };
+            }
+            return [this, image, location] {
+                if (image) return choose_output(image, location);
+                picker_ = std::make_shared<FilePicker>("Browse worksheet templates", false, location.path, window(),
+                    std::vector<FilePicker::Filter>{{"SzpontCalc worksheets", {"txt"}}});
+                picker_->set_multiple(true);
+                picker_->on_paths.connect([this, location](const auto &files) {
+                    if (files.size() != 1) return report("Choose one template.");
+                    const auto &file = files.front();
+                    CalcDocument::Target source{file.path, file.parent, file.version};
+                    if (!location.contains(source)) return report("Choose a file in the account Templates folder.");
+                    dialog_->present("Use template", "New creates an untitled copy. Edit opens the original.\n" + source.path,
+                        "New from template", [this, source] { use_template(source, false); },
+                        "Edit original", [this, source] { use_template(source, true); });
+                });
+                picker_->show();
+            };
+        });
+    }
+
+    void use_template(CalcDocument::Target source, bool edit) {
+        confirm([this, source, edit] {
+            command([this, source, edit](CalcDocument::Draft &draft) mutable -> Action {
+                Worksheet next;
+                std::string bytes;
+                auto error = CalcDocument::read_sheet(source, bytes);
+                if (error.empty()) error = CalcDocument::parse_template(bytes, next);
+                if (!error.empty()) return [this, error] { report(error); };
+                if (!CalcDocument::current_template(source)) return [this] { report("Template changed. Choose it again."); };
+                if (edit) {
+                    next.target = source;
+                    next.base = next.expressions();
+                    next.history.reset(false);
+                }
+                using CalcDocument::BindingResult;
+                auto result = edit ? CalcDocument::commit_binding(draft, next, source)
+                                   : CalcDocument::commit_import(draft, next, {source});
+                if (result == BindingResult::Stale) return [this] { report("Template changed. Choose it again."); };
+                if (result == BindingResult::Failed) return [this] { report("Cannot update recovery draft. Worksheet kept."); };
+                bool recorded = !edit || Recent::remember(source);
+                return [this, next = std::move(next), recorded, result]() mutable {
+                    recent_failed_ = !recorded;
+                    display_sheet(std::move(next));
+                    draft_failed_ = result == BindingResult::RetrySync;
+                    refresh_title();
+                };
+            }, true);
+        });
+    }
+
+    void choose_output(Image image, CalcDocument::TemplateFolder location = {}) {
         if (!valid_image(image)) return;
         auto mode = image->mode;
         std::string title = "Save worksheet as", filter = "SzpontCalc worksheet", extension = "txt";
         std::string initial;
-        if (mode == Output::Work) {
+        if (mode == Output::Template) {
+            title = "Save as template · choose a new name";
+            initial = location.path;
+        } else if (mode == Output::Work) {
             title = "Export working copy · includes history";
             filter = "SzpontCalc working copy";
             extension = "szwork";
@@ -2225,9 +2299,11 @@ private:
             std::vector<FilePicker::Filter>{{filter, {extension}}});
         picker_->set_save_extension(extension);
         picker_->set_save_requirements({image->bytes.size()});
-        picker_->on_save().connect([this, image](const auto &dest) {
+        picker_->on_save().connect([this, image, location](const auto &dest) {
             if (!valid_image(image)) return;
             auto mode = image->mode;
+            if (mode == Output::Template && !location.contains(dest))
+                return retry_output(image, "Choose a name in the account Templates folder.");
             if (mode == Output::Save && dest.path == sheet_.target.path) {
                 // Both the open baseline and the picker approval must agree.
                 const auto &open = sheet_.target;
@@ -2256,6 +2332,7 @@ private:
             // A failed approval is spent. Prepare a new attempt from the
             // retained review, including its row marks and encoding choice.
             switch (image->mode) {
+            case Output::Template: return pick_template(image);
             case Output::Rows: return export_worksheet();
             case Output::Text: return transfer_action(0);
             case Output::Tsv: return transfer_action(1);
@@ -2306,6 +2383,8 @@ private:
             return dialog_->present("Export not confirmed", "File published, but durability or identity is uncertain.\n" + dest.path,
                 "Retry sync", [this, dest, image] { write_export(dest, image, true); });
         }
+        if (image->mode == Output::Template)
+            return dialog_->present("Template saved", "Use Templates to create a new worksheet.\n" + dest.path, "OK", {});
         if (image->mode == Output::Work)
             return dialog_->present("Working copy exported", "Open the copy as an independent worksheet.", "OK", {});
         if (image->mode == Output::Review || image->mode == Output::Version) {
@@ -2327,6 +2406,11 @@ private:
         command([this, dest, source = sheet_.target, image, sync_only](CalcDocument::Draft &) mutable {
             bool published = sync_only;
             auto error = sync_only ? CalcDocument::confirm_sync(dest) : CalcDocument::check_picked_target(dest);
+            if (!sync_only && error.empty() && image->mode == Output::Template) {
+                CalcDocument::TemplateFolder location;
+                if (dest.version || !location.resolve() || !location.contains(dest))
+                    error = "Templates folder changed. Choose the name again.";
+            }
             if (!sync_only && error.empty()) error = CalcDocument::check_export_target(dest, source);
             if (!sync_only && error.empty()) error = CalcDocument::save_sheet(dest, image->bytes, published);
             bool recorded = error.empty() && (image->mode == Output::Review || image->mode == Output::Version) &&
@@ -2650,6 +2734,7 @@ private:
         for (int i = 1; i <= 4; ++i) row_tools_[i]->set_enabled(rows);
         row_tools_[5]->set_enabled(!working_ && !sheet_.row_input && sheet_.history.can_undo());
         row_tools_[6]->set_enabled(!working_ && !sheet_.row_input && sheet_.history.can_redo());
+        row_tools_[7]->set_enabled(!working_);
     }
 
     std::optional<size_t> selected_row() const {
