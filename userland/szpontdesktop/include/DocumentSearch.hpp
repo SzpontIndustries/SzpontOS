@@ -4,6 +4,7 @@
 #include "DocumentContentSearch.hpp"
 #include "XdgApp.hpp"
 #include <SzpontUI/Theme/ProfileIO.hpp>
+#include <SzpontUI/DirectoryBookmarks.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -302,23 +303,14 @@ private:
     using Paths = std::set<std::string>;
 
     static bool load_bookmarks(int fd, Paths &paths) {
-        constexpr size_t limit = 128;
-        struct stat st{};
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-            st.st_size < 0 || size_t(st.st_size) > limit * 256) return false;
-        std::string data(st.st_size, '\0');
-        for (size_t pos = 0; pos < data.size();) {
-            auto n = read(fd, data.data() + pos, data.size() - pos);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return false;
-            pos += n;
-        }
-        if (data.find_first_of("\r\0", 0, 2) != data.npos) return false;
-        for (size_t pos = 0, rows = 0; pos < data.size(); ++rows) {
-            auto end = data.find('\n', pos);
-            if (end == data.npos || end - pos >= 256 || data[pos] != '/' || rows == limit) return false;
-            paths.emplace(data, pos, end - pos);
-            pos = end + 1;
+        namespace DB = SzpontUI::DirectoryBookmarks;
+        DB::Bookmarks entries;
+        if (!DB::load(fd, entries)) return false;
+        for (const auto &entry : entries) {
+            // Legacy bookmarks have no stored identity. Never follow a
+            // replacement at a path already bound by the file picker.
+            if (!entry.identity.filesystem || DB::inspect(entry.path, entry.identity) == DB::State::Available)
+                paths.insert(entry.path);
         }
         return true;
     }

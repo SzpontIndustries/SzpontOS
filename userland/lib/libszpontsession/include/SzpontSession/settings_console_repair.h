@@ -22,7 +22,7 @@ static inline int settings_answer(const char *prompt, const char *choices) {
 
 static inline int settings_review(const settings_plan_t *p, settings_repair_t *repair) {
     memset(repair, 0, sizeof(*repair));
-    memcpy(repair->magic, "SZPREP03", 8);
+    memcpy(repair->magic, "SZPREP04", 8);
     repair->count = p->count;
     fputs(p->repairing ? "Interrupted repair: review changed versions again.\n" :
                          "Interrupted save: review the account files.\n", stderr);

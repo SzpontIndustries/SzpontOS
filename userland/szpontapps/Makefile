@@ -20,10 +20,12 @@ all: $(BINARIES)
 include $(ROOT_DIR)/userland/lib/frameworks.mk
 $(OBJECT_DIR)/szpontsettings.o: | $(SESSION_HEADERS) $(TERMINAL_HEADERS)
 
+vpath SearchCriteria.cpp $(ROOT_DIR)/userland/szpontdesktop/src
+$(OBJECT_DIR)/SearchCriteria.o: CXXFLAGS_APPS += -isystem $(SYSROOT_DIR)/usr/include/harfbuzz
 vpath XdgApp.cpp $(ROOT_DIR)/userland/szpontdesktop/src
 vpath Config.cpp $(ROOT_DIR)/userland/szpontdesktop/src
-$(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/XdgApp.o $(OBJECT_DIR)/Config.o $(ROOTFS_DIR)/usr/lib/libszpontterminal.so
-$(ROOTFS_DIR)/usr/bin/szpontsettings: APP_LIBS := -lszpontterminal -lz
+$(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/SearchCriteria.o $(OBJECT_DIR)/XdgApp.o $(OBJECT_DIR)/Config.o $(ROOTFS_DIR)/usr/lib/libszpontterminal.so
+$(ROOTFS_DIR)/usr/bin/szpontsettings: APP_LIBS := -lszpontterminal -lharfbuzz -lz
 
 $(OBJECT_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(UI_HEADERS)
 	@mkdir -p $(dir $@)

@@ -9,6 +9,7 @@ namespace SzpontDesktop {
 
 class SavedDocumentSearches {
 public:
+    using Translate = const char *(*)(const char *, const char *);
     struct Entry {
         std::string name, query;
         DocumentScope scope{};
@@ -19,7 +20,8 @@ public:
         std::string minimum, maximum, from, to;
         unsigned long revision{};
 
-        const char *parse_ranges(DocumentFilters &filters) const;
+        const char *parse_ranges(DocumentFilters &filters, Translate translate =
+            [](const char *en, const char *) { return en; }) const;
         bool location_current() const {
             if (location.empty()) return true;
             char resolved[PATH_MAX];
@@ -169,6 +171,7 @@ private:
                std::none_of(s.begin(), s.end(), [](unsigned char c) { return c < 32 || c == 127; });
     }
 
+public:
     static std::string encode(const List &entries) {
         std::string data = "v1\n";
         for (const auto &e : entries) {
@@ -224,6 +227,7 @@ private:
         return true;
     }
 
+private:
     Save transact(bool discard, const std::function<Save(List &, Journal::Intent &)> &edit,
                   const file_version_t *preview = nullptr) {
         using namespace SzpontUI;

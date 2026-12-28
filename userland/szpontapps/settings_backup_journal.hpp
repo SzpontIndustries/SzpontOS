@@ -143,6 +143,16 @@ class Journal {
     }
 
 public:
+    static bool capture_searches(const SettingsTransfer::Launcher::Snapshot *reviewed,
+                                 const std::vector<bool> &marks, bool scope, SettingsTransfer::Launcher::Section &out) {
+        if (reviewed && !reviewed->export_to(out, &marks)) return false;
+        if (!scope) return true;
+        SettingsTransfer::Launcher::Snapshot current;
+        if (!current.capture(false, true)) return false;
+        out.scope = current.scope;
+        return !reviewed || reviewed->matches();
+    }
+
     static bool capture_snippets(const SettingsTransfer::Snippets::Snapshot &reviewed,
                                  const std::vector<bool> &selected, SettingsTransfer::Snippets::Section &out) {
         SettingsTransfer::Snippets::Snapshot current;

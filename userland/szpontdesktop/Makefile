@@ -12,7 +12,7 @@ XDG_UTILS := $(ROOT_DIR)/third_party/xdg-utils
 SYMLINK_BIN := $(ROOTFS_DIR)/bin/szpontdesktop
 BUILD_OBJ_DIR := $(BUILD_DIR)/userland/szpontdesktop
 
-SRCS := src/main.cpp src/ClipboardManager.cpp src/Config.cpp src/Shell.cpp \
+SRCS := src/main.cpp src/ClipboardManager.cpp src/Config.cpp src/Shell.cpp src/SearchCriteria.cpp \
 	src/Wallpaper.cpp src/WindowManager.cpp src/XdgApp.cpp
 OBJS := $(patsubst src/%.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 OPEN_OBJS := $(addprefix $(BUILD_OBJ_DIR)/,xdg-open.o Config.o XdgApp.o)

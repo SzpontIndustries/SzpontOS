@@ -76,8 +76,7 @@ public:
         return !rows.empty();
     }
 
-    Save write_file(const std::string &path) const {
-        if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX || path.back() == '/') return Save::Failed;
+    std::string encode() const {
         std::string body;
         for (const auto &row : rows) {
             if (!row.selected) continue;
@@ -87,9 +86,16 @@ public:
                 body += *field + '\t';
             body += e.to + '\n';
         }
-        if (body.empty()) return Save::Failed;
+        if (body.empty()) return {};
         auto bytes = std::string(magic) + std::to_string(checksum(body)) + '\n' + body;
-        if (bytes.size() > max_bytes) return Save::Failed;
+        if (bytes.size() > max_bytes) return {};
+        return bytes;
+    }
+
+    Save write_file(const std::string &path) const {
+        if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX || path.back() == '/') return Save::Failed;
+        auto bytes = encode();
+        if (bytes.empty()) return Save::Failed;
         auto temp = path.substr(0, path.rfind('/') + 1) + ".searches-XXXXXX";
         int fd = mkstemp(temp.data());
         if (fd < 0) return Save::Failed;
@@ -124,7 +130,12 @@ public:
                  SearchProfileJournal::same(before, after);
         }
         if (close(fd) || !ok) return false;
-        std::string_view data(bytes);
+        return decode(bytes, version);
+    }
+
+    bool decode(std::string_view data, file_version_t version = {}) {
+        if (data.size() > max_bytes) return false;
+        folders_.clear();
         auto end = data.find('\n');
         if (end == data.npos || data.substr(0, end) != std::string(magic) + std::to_string(checksum(data.substr(end + 1))))
             return false;
