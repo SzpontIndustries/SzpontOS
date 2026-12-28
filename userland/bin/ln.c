@@ -9,6 +9,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define RETRY(call) ({ __typeof__(call) rc_; do { rc_ = (call); } while (rc_ < 0 && errno == EINTR); rc_; })
+#include "sparse_ranges.h"
+
 enum path_mode { EXISTING, MISSING, LEXICAL };
 
 static int path_error(int error) {
@@ -197,10 +200,13 @@ static void discard(const char *dir, file_version_t parent, const char *tmp, fil
         fprintf(stderr, "ln: %s: cannot confirm staging cleanup\n", tmp);
 }
 
+enum publication { UNCONFIRMED, PUBLISHED, SYNC_FAILED };
+
 /* Never retry a rename after a late error. A missing stage alone does not
  * establish publication; check the exact version at the intended name. */
 static int publish(const char *dir, file_version_t parent, const char *tmp, file_version_t staged,
-                   const char *dest, const file_version_t *old, unsigned long epoch, int fd) {
+                   const char *dest, const file_version_t *old, unsigned long epoch, int fd,
+                   enum publication *result) {
     int error = 0;
     if (szpont_publish_link(tmp, dest, &staged, old, &parent, epoch)) {
         error = errno;
@@ -215,12 +221,51 @@ static int publish(const char *dir, file_version_t parent, const char *tmp, file
             return path_error(error);
         }
     }
-    if (fd >= 0 && fsync(fd)) {
+    if (result) *result = PUBLISHED;
+    if (fd >= 0 && RETRY(fsync(fd))) {
         int sync_error = errno;
+        if (result) *result = SYNC_FAILED;
         fprintf(stderr, "ln: %s: published; cannot sync %s: %s\n", dest, dir, strerror(sync_error));
         return path_error(sync_error);
     }
     return error ? path_error(error) : 0;
+}
+
+/* Windows may include holes at either boundary. Probe at the smallest
+ * Ext2 block size and batch adjacent data, also on sequential fallback. */
+static int copy_ranges(int in, int out, off_t size, file_version_t *copy) {
+    static const char zeros[1024];
+    char buf[16384];
+    SparseRange range = {.fd = in};
+    off_t written = 0;
+    for (off_t pos = 0; pos < size;) {
+        size_t count;
+        int error = sparse_window(&range, &pos, size, buf, sizeof(buf), &count);
+        if (error) return error;
+        if (!count) break;
+        size_t start = 0;
+        for (size_t i = 0; i < count;) {
+            size_t n = count - i < sizeof(zeros) ? count - i : sizeof(zeros);
+            bool hole = !memcmp(buf + i, zeros, n);
+            i += n;
+            if (!hole && i < count) continue;
+            size_t end = hole ? i - n : i;
+            while (start < end) {
+                ssize_t w = RETRY(pwrite(out, buf + start, end - start, pos + (off_t)start));
+                if (w <= 0) return w ? errno : EIO;
+                ++copy->changes;
+                start += w;
+                written = pos + (off_t)start;
+            }
+            start = i;
+        }
+        pos += count;
+    }
+    if (written < size) {
+        if (RETRY(ftruncate(out, size))) return errno;
+        ++copy->changes;
+    }
+    return 0;
 }
 
 /* Copy to a private, independent inode: an open writer or another hard
@@ -228,24 +273,15 @@ static int publish(const char *dir, file_version_t parent, const char *tmp, file
 static int copy_document(const char *dest, file_version_t old, off_t size, int out, file_version_t *copy) {
     int in = open(dest, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (in < 0) return -1;
-    int error = check_version(NULL, in, old) ? errno : 0;
-    char buf[16384];
-    while (!error && size > 0) {
-        size_t count = size < (off_t)sizeof(buf) ? (size_t)size : sizeof(buf);
-        ssize_t n = read(in, buf, count);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { error = n ? errno : EIO; break; }
-        size -= n;
-        for (ssize_t done = 0; done < n;) {
-            ssize_t w = write(out, buf + done, n - done);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) { error = w ? errno : EIO; break; }
-            done += w;
-            ++copy->changes;
-        }
-    }
-    if (!error && (check_version(NULL, in, old) || fsync(out) || check_version(NULL, out, *copy)))
-        error = errno;
+    struct stat current;
+    int error = 0;
+    if (check_version(NULL, in, old) || RETRY(fstat(in, &current))) error = errno;
+    else if (!S_ISREG(current.st_mode) || size < 0 || current.st_size != size) error = EAGAIN;
+    else error = copy_ranges(in, out, size, copy);
+    if (!error && (check_version(NULL, in, old) || RETRY(fsync(out)) ||
+                   check_version(NULL, out, *copy))) error = errno;
+    if (!error) error = sparse_compare(in, out, size);
+    if (!error && (check_version(NULL, in, old) || check_version(NULL, out, *copy))) error = errno;
     if (close(in) && !error) error = errno;
     return error ? path_error(error) : 0;
 }
@@ -254,6 +290,8 @@ static int save_backup(const char *dir, file_version_t *parent, int fd, const ch
                        file_version_t old, const struct stat *st, const char *saved, file_version_t *copy) {
     char tmp[PATH_MAX], text[PATH_MAX];
     bool symlink = S_ISLNK(st->st_mode);
+    if (check_version(NULL, fd, *parent) || check_version(dir, -1, *parent) ||
+        check_version(dest, -1, old)) return -1;
     if (symlink && link_text(dest, st, text)) return -1;
     int out = -1;
     for (unsigned i = 0;; ++i) {
@@ -265,7 +303,7 @@ static int save_backup(const char *dir, file_version_t *parent, int fd, const ch
         if (symlink) {
             if (!szpont_stage(tmp, text, copy)) break;
         } else {
-            out = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+            out = openat(fd, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
             if (out >= 0) break;
         }
         if (errno != EEXIST) return -1;
@@ -282,16 +320,18 @@ static int save_backup(const char *dir, file_version_t *parent, int fd, const ch
         if (close(out) && !error) error = errno;
     }
     unsigned long epoch = szpont_tree_epoch();
-    if (!error && check_version(dest, -1, old)) error = errno;
+    if (!error && (check_version(NULL, fd, *parent) || check_version(dir, -1, *parent) ||
+                   check_version(dest, -1, old) || check_version(tmp, -1, *copy))) error = errno;
+    if (!error && (!epoch || epoch != szpont_tree_epoch())) error = EAGAIN;
     if (error) {
         if (copy->filesystem) discard(dir, *parent, tmp, *copy);
         else fprintf(stderr, "ln: %s: cannot verify staging file\n", tmp);
         return path_error(error);
     }
     /* NULL destination version enforces no-replace even after the name scan. */
-    if (publish(dir, *parent, tmp, *copy, saved, NULL, epoch, fd)) return -1;
+    if (publish(dir, *parent, tmp, *copy, saved, NULL, epoch, fd, NULL)) return -1;
     ++parent->changes;
-    return 0;
+    return check_version(NULL, fd, *parent);
 }
 
 static int backed_replace(const char *dir, file_version_t parent, const char *dest, file_version_t old,
@@ -306,7 +346,7 @@ static int backed_replace(const char *dir, file_version_t parent, const char *de
     unsigned long epoch = szpont_tree_epoch();
     if (!error && check_version(saved, -1, copy)) error = errno;
     if (error) discard(dir, parent, tmp, staged);
-    else if (publish(dir, parent, tmp, staged, dest, &old, epoch, fd)) error = errno;
+    else if (publish(dir, parent, tmp, staged, dest, &old, epoch, fd, NULL)) error = errno;
     if (fd >= 0 && close(fd) && !error) error = errno;
     if (!error) return 0;
     bool retained = copy.filesystem && !check_version(saved, -1, copy);
@@ -578,8 +618,9 @@ static int apply_link(int i, LinkItem *item, const char *dir, file_version_t *pa
     if (repair && same(expected, *parent)) expected = *parent;
     if (!error && (verify_source(i, item, dir, expected) ||
                    (saved && check_version(saved, -1, copy)))) error = errno;
+    enum publication result = UNCONFIRMED;
     if (error) discard(dir, *parent, tmp, staged);
-    else if (publish(dir, *parent, tmp, staged, item->dest, old, epoch, fd)) error = errno;
+    else if (publish(dir, *parent, tmp, staged, item->dest, old, epoch, fd, &result)) error = errno;
     else {
         ++parent->changes;
         return 0;
@@ -587,11 +628,12 @@ static int apply_link(int i, LinkItem *item, const char *dir, file_version_t *pa
 
     epoch = szpont_tree_epoch();
     file_version_t now;
-    if (old && !check_version(item->dest, -1, *old)) *state = "original intact";
+    if (result == SYNC_FAILED) *state = "published, directory sync failed";
+    else if (old && !check_version(item->dest, -1, *old)) *state = "original intact";
     else if (!check_version(item->dest, -1, staged)) {
-        *state = "published despite error";
+        *state = result == PUBLISHED ? "published despite error" : "destination unconfirmed";
         /* Only undo our own publication, never a subsequent user's edit. */
-        if (saved && copy.filesystem && !szpont_lversion(dir, &now) && same(now, *parent) &&
+        if (result == PUBLISHED && saved && copy.filesystem && !szpont_lversion(dir, &now) && same(now, *parent) &&
             !szpont_publish_link(saved, item->dest, &copy, &staged, &now, epoch)) {
             *state = fsync(fd) ? "restored, sync failed" : "restored from backup";
             return path_error(error);
@@ -770,7 +812,7 @@ static int replace(const char *source, const char *dest, const char *dir,
      * found by looking up the temporary name after creation. */
     ++parent.changes;
     if (backup) return backed_replace(dir, parent, dest, old, st, saved, tmp, staged);
-    return publish(dir, parent, tmp, staged, dest, &old, szpont_tree_epoch(), -1);
+    return publish(dir, parent, tmp, staged, dest, &old, szpont_tree_epoch(), -1, NULL);
 }
 
 static int make_link(const char *source, const char *dest, unsigned long epoch, file_version_t *folder) {
