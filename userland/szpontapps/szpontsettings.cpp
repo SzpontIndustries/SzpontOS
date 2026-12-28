@@ -1689,6 +1689,10 @@ public:
             load_appearance(latest);
             sync_appearance();
         });
+        if (backup_worker_.fd() >= 0) Application::instance()->watch_fd(backup_worker_.fd(), [this] { backup_ready(); });
+        // Choose the initial tab without reading a potentially large journal on the UI thread.
+        if (auto home = getenv("HOME"))
+            session_probe_name((std::string(home) + "/.config/szpontos/exports/.backup.journal").c_str(), &backup_log_);
         refresh_backup();
         // A viewer proposal is an isolated, volatile Appearance draft. Never
         // acquire, replace or discard the regular Settings recovery slot.
@@ -1721,7 +1725,7 @@ public:
         if (recovery) set_status(tr(recovery), true);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
-            if (shortcut_timer_ || trial_launching_) return false;
+            if (shortcut_timer_ || trial_launching_ || backup_busy_) return false;
             if (clipboard_job_ && clipboard_job_->save) return false;
             if (keyboard_trial_) {
                 finish_keyboard(false);
@@ -1758,6 +1762,7 @@ public:
     }
 
     ~SettingsCenter() override {
+        if (backup_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(backup_worker_.fd());
         X11Backend::instance().set_raw_event_filter({});
         if (shortcut_timer_ && Application::instance()) Application::instance()->cancel_timer(shortcut_timer_);
         if (clipboard_timer_ && Application::instance()) Application::instance()->cancel_timer(clipboard_timer_);
@@ -2075,6 +2080,7 @@ private:
         replace_pin_->set_text(polish_ui ? "Zastąp" : "Replace");
         skip_pin_->set_text(polish_ui ? "Pomiń" : "Skip");
         if (backup_state_) backup_state_->set_text(tr(backup_message_));
+        if (export_backup_ && (prepared_ || relocatable_bytes_)) export_backup_->set_text(tr("Choose destination"));
         if (point_export_) show_point_parts(point_parts_->selected());
         update_actions(active_tab_);
         accent_seg_->set_options({"Auto", tr("Turq"), tr("Emerald"), tr("Cyan"), tr("Teal")});
@@ -5855,7 +5861,7 @@ private:
         point_parts_->set_entries(std::move(rows));
         point_parts_->set_selected(selected, false);
         select_point_part(selected);
-        save_point_->set_enabled(point_export_ && export_backup_->is_enabled());
+        save_point_->set_enabled(point_export_ && export_backup_->is_enabled() && !prepared_ && !backup_log_.filesystem);
     }
 
     void prepare_point_export() {
@@ -6086,72 +6092,68 @@ private:
         }
     }
 
-    void refresh_backup() {
-        SettingsBackup::Journal journal;
-        auto state = journal.load();
-        backup_log_ = journal.version;
-        backup_message_ = backup_message(state);
-        backup_state_->set_text(tr(backup_message_));
-        backup_path_->set_text(backup_log_.filesystem ? journal.path : "");
-        export_backup_->set_enabled(state == BackupState::Empty);
-        save_point_->set_enabled(point_export_ && state == BackupState::Empty);
-        finish_backup_->set_enabled(state == BackupState::Pending || state == BackupState::Unsynced);
-        discard_backup_->set_enabled(backup_log_.filesystem != 0);
+    static constexpr auto capture_changed = "Saved settings changed or could not be read. Prepare the backup again.";
+    static const char *validate_backup(const std::string &bytes, const std::set<std::string> &themes) {
+        SettingsPresets::Draft core;
+        if (auto error = SettingsTransfer::decode(bytes, {}, core)) return error;
+        auto pins = core.look;
+        pins.has_pinned_apps = true;
+        SzpontDesktop::DesktopConfig parsed;
+        parsed.apply(pins);
+        if (pins.pinned_apps.size() > 1024 || join_csv(parsed.pinned_apps) != pins.pinned_apps)
+            return SettingsTransfer::invalid;
+        return themes.count(core.look.theme) ? nullptr : "This theme could not be loaded.";
     }
 
-    void resolve_backup(bool discard, const FilePicker::SaveTarget *target = nullptr, PointExport *point = nullptr) {
-        const char *validation_error = nullptr;
-        auto result = [&] {
-            SettingsBackup::Journal journal;
-            auto state = journal.load(target != nullptr);
-            auto publish = [&](const std::string &bytes) {
-                SettingsPresets::Draft check;
-                validation_error = decode_preset(bytes, check, true);
-                if (validation_error) return BackupState::Invalid;
-                if (!target) return journal.finish();
-                if (!point && export_documents_->is_checked() && !document_export_.matches()) {
-                    validation_error = DocPins::changed;
-                    return BackupState::Failed;
-                }
-                if (!point && export_named_->is_checked() && !named_export_.matches()) {
-                    validation_error = Named::changed;
-                    return BackupState::Failed;
-                }
-                if (!point && export_regions_->is_checked() && !region_export_.matches()) {
-                    validation_error = Regions::changed;
-                    return BackupState::Failed;
-                }
-                if (!point && export_sets_->is_checked() && !set_export_.matches()) {
-                    validation_error = Sets::changed;
-                    return BackupState::Failed;
-                }
-                return journal.begin(target->path, bytes, target->version.value_or(file_version_t{}), target->parent,
-                                     point ? &point->point : nullptr);
-            };
-            if (target) {
-                if (state != BackupState::Empty) return state;
-                if (point) {
-                    std::string bytes;
-                    validation_error = point->read(&bytes);
-                    return validation_error ? BackupState::Invalid : publish(bytes);
-                }
-            } else {
-                if (!backup_log_.filesystem || !session_same_version(&backup_log_, &journal.version))
-                    return BackupState::Unavailable;
-                if (discard) return journal.discard();
-                if (state != BackupState::Pending && state != BackupState::Unsynced) return state;
-                return publish(journal.bytes);
+    struct Capture {
+        std::vector<DisplayMode> modes;
+        Clips::Snapshot export_clips_;
+        Launcher::Snapshot export_queries_;
+        Searches::FileExport file_export_;
+        Sets::Snapshot set_export_;
+        Regions::Snapshot region_export_;
+        Named::Snapshot named_export_;
+        DocPins::Snapshot document_export_;
+
+        const char *run(SettingsBackup::Snapshot &out, const std::set<std::string> &themes) const {
+            const auto &s = out.selected;
+            SettingsPresets::Draft core;
+            ProfileRead status;
+            const auto root = ProfileIO::profile_directory();
+            if (root.empty() || !out.observe(root + "/terminal.conf") || !out.observe(root + "/appearance.conf") ||
+                !out.observe(root.substr(0, root.rfind('/')) + "/szpontdesktop.conf") ||
+                !out.observe("/etc/szpontdesktop.conf")) return capture_changed;
+            // Both readers acquire a shared settings lock. Pin their revisions
+            // first and recheck under the exclusive coordinator below.
+            core.term = TerminalProfiles::instance().read(&status);
+            if (status != ProfileRead::Loaded && status != ProfileRead::Missing) return capture_changed;
+            core.look = ThemeManager::snapshot_appearance(status);
+            if (status != ProfileRead::Loaded && status != ProfileRead::Missing) return capture_changed;
+            SzpontDesktop::DesktopConfig desktop;
+            if (!core.look.has_pinned_apps && !SzpontDesktop::ConfigSources().read(desktop)) return capture_changed;
+            load_desktop_defaults(core.look, &desktop);
+            normalize_appearance(core.look);
+            SettingsJournal lock;
+            if (!lock.begin(false, root, XdgRegistry::defaults_path()) ||
+                !out.observe_profiles(lock)) return capture_changed;
+            const auto &dirs_path_ = lock.path(SETTINGS_DIRS);
+            const auto &selector_path_ = lock.path(SETTINGS_XDG);
+            core.session = session_settings(1);
+            if (session_read_profile(getenv("HOME"), &core.session) && errno != ENOENT) return capture_changed;
+            if (!s.wallpaper) core.look.wallpaper = "/-";
+            SzpontDesktop::DisplayProfile profile;
+            WallpaperSource source;
+            if (s.wallpaper && !SettingsTransfer::artwork(core.look.wallpaper)) {
+                source.path = core.look.wallpaper;
+                if (!source.inspect()) return "Wallpaper invalid or changed. Select a readable PNG or JPEG.";
+                out.wallpaper_version = source.version;
             }
-            // Only a new export of saved settings may capture live resources.
             XdgRegistry::Choices choices;
-            if (export_mime_->is_checked() && !SettingsTransfer::Mime::capture(choices)) {
-                validation_error = "Cannot read saved associations. Check Default apps or exclude them from export.";
-                return BackupState::Failed;
+            if (s.mime && !SettingsTransfer::Mime::capture(choices)) {
+                return "Cannot read saved associations. Check Default apps or exclude them from export.";
             }
             std::optional<SettingsTransfer::Screen::Mode> screen;
-            if (export_screen_->is_checked()) {
-                SzpontDesktop::DisplayProfile profile;
-                auto modes = X11Backend::instance().display_modes();
+            if (s.screen) {
                 if (profile.capture() == DisplayReply::Kept) {
                     for (const auto &active : modes) {
                         if (!active.current) continue;
@@ -6162,19 +6164,14 @@ private:
                     }
                 }
                 if (!screen || screen->encode().empty() || !profile.unchanged()) {
-                    validation_error = "No confirmed display mode. Save a mode or exclude it from export.";
-                    return BackupState::Failed;
+                    return "No confirmed display mode. Save a mode or exclude it from export.";
                 }
             }
             std::optional<FoldersTransfer::Locations> dirs;
-            if (export_dirs_->is_checked()) {
-                auto &base = config_base_[DirsFile];
-                FileSnapshot selector;
-                if (dirs_loading_ || !base.readable || !selector.capture(selector_path_, 220) ||
-                    selector.data != selector_base_ || !settings_matches(dirs_path_.c_str(), &base.version)) {
-                    validation_error = "Cannot read folder settings";
-                    return BackupState::Failed;
-                }
+            if (s.dirs) {
+                auto saved = DirectoryRequest{0, dirs_path_, selector_path_}.run();
+                if (!saved.ok) return "Cannot read folder settings";
+                const auto &base = saved.profile;
                 dirs.emplace();
                 for (int i = 0; i < DirCount; ++i) {
                     auto path = home_location(expand_dir(base.displayed(DocumentsDir + i)));
@@ -6182,119 +6179,289 @@ private:
                 }
             }
             std::string image;
-            if (export_wallpaper_->is_checked() && !SettingsTransfer::artwork(displayed_app_.wallpaper)) {
-                WallpaperSource source;
-                source.path = displayed_app_.wallpaper;
-                if (!source.inspect() || !source.matches(&image)) {
-                    validation_error = "Wallpaper invalid or changed. Select a readable PNG or JPEG.";
-                    return BackupState::Failed;
-                }
-            }
+            if (!source.path.empty() && !source.matches(&image))
+                return "Wallpaper invalid or changed. Select a readable PNG or JPEG.";
             SettingsTransfer::Startup::Choices startup;
-            if (export_startup_->is_checked()) {
-                SettingsJournal lock;
-                if (!lock.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path()) ||
-                    !SettingsTransfer::Startup::capture(startup)) {
-                    validation_error = "Cannot read saved startup apps. Retry or exclude them from export.";
-                    return BackupState::Failed;
+            if (s.startup) {
+                if (!SettingsTransfer::Startup::capture(startup)) {
+                    return "Cannot read saved startup apps. Retry or exclude them from export.";
                 }
             }
             ViewerTransfer::Section viewer;
             EditorTransfer::Section editor;
-            if (export_editor_->is_checked() && !SettingsBackup::Journal::capture_editor(editor)) {
-                validation_error = editor_error;
-                return BackupState::Failed;
-            }
-            if (export_viewer_->is_checked() && !SettingsBackup::Journal::capture_viewer(viewer)) {
-                validation_error = viewer_error;
-                return BackupState::Failed;
-            }
+            EditorTransfer::Snapshot saved_editor;
+            ViewerTransfer::Profile saved_viewer;
+            if (s.editor && !EditorTransfer::capture(saved_editor)) return editor_error;
+            if (s.viewer && !ViewerTransfer::capture(saved_viewer)) return viewer_error;
+            if (s.editor && saved_editor.file.base.filesystem) editor = saved_editor.values;
+            if (s.viewer && saved_viewer.version.filesystem) viewer = saved_viewer.values;
             Desks::Section workspaces;
-            if (export_workspaces_->is_checked() && !SettingsBackup::Journal::capture_workspaces(workspaces)) {
-                validation_error = workspace_error;
-                return BackupState::Failed;
+            if (s.workspaces && !SettingsBackup::Snapshot::capture_workspaces(workspaces)) {
+                return workspace_error;
             }
             Places::Section bookmarks;
-            if (export_bookmarks_->is_checked() && !SettingsBackup::Journal::capture_bookmarks(
+            if (s.bookmarks && !SettingsBackup::Snapshot::capture_bookmarks(
                     bookmark_mapping(dirs_path_, selector_path_), bookmarks)) {
-                validation_error = "Cannot read bookmarks. Retry or exclude them from export.";
-                return BackupState::Failed;
+                return "Cannot read bookmarks. Retry or exclude them from export.";
             }
             RuleSection rules;
-            if (export_rules_->is_checked()) {
+            if (s.rules) {
                 PlacementStore::RuleSnapshot saved;
                 if (!PlacementStore::read_rules(saved)) {
-                    validation_error = rule_error;
-                    return BackupState::Failed;
+                    return rule_error;
                 }
-                for (const auto &[id, skip] : skipped_rules_) saved.values.erase(id);
+                for (const auto &[id, skip] : s.skipped_rules) saved.values.erase(id);
                 rules = std::move(saved.values);
             }
             Clips::Section snippets;
-            if (export_text_->is_checked() && !SettingsBackup::Journal::capture_snippets(export_clips_, export_marks_, snippets)) {
-                validation_error = "Select snippets for export. If pins changed, toggle export off and on.";
-                return BackupState::Failed;
+            if (s.snippets && !SettingsBackup::Snapshot::capture_snippets(export_clips_, s.snippet_marks, snippets)) {
+                return "Select snippets for export. If pins changed, toggle export off and on.";
             }
             Launcher::Section queries;
-            if (!SettingsBackup::Journal::capture_searches(export_queries_toggle_->is_checked() ? &export_queries_ : nullptr,
-                                                         query_marks_, export_scope_->is_checked(), queries)) {
-                validation_error = "Select searches for export. If changed, toggle export off and on.";
-                return BackupState::Failed;
+            if (!SettingsBackup::Snapshot::capture_searches(s.queries ? &export_queries_ : nullptr,
+                                                         s.query_marks, s.scope, queries)) {
+                return "Select searches for export. If changed, toggle export off and on.";
             }
             Searches::Sections catalogs;
-            auto files = catalogs_[Searches::Files].include->is_checked() ? &file_export_ : nullptr;
-            if (!SettingsBackup::Journal::capture_catalogs(files, catalogs_[Searches::Terminal].include->is_checked(), catalogs)) {
-                validation_error = files && files->selected.empty() ? "Select searches for export. If changed, toggle export off and on." :
+            auto files = s.files ? &file_export_ : nullptr;
+            if (!SettingsBackup::Snapshot::capture_catalogs(files, s.terminal, catalogs)) {
+                return files && files->selected.empty() ? "Select searches for export. If changed, toggle export off and on." :
                                    "Searches changed or unreadable. Toggle export off and on.";
-                return BackupState::Failed;
             }
             Bindings::Section keys;
-            if (export_keys_->is_checked() && !SettingsBackup::Journal::capture_shortcuts(keys)) {
-                validation_error = "Cannot read shortcuts. Retry or exclude them from export.";
-                return BackupState::Failed;
+            if (s.keys && !SettingsBackup::Snapshot::capture_shortcuts(keys)) {
+                return "Cannot read shortcuts. Retry or exclude them from export.";
             }
             Sets::Section sets;
-            if (export_sets_->is_checked() && !SettingsBackup::Journal::capture_sets(set_export_, set_marks_, sets)) {
-                validation_error = set_marks_.empty() ? "Select document sets first." : Sets::changed;
-                return BackupState::Failed;
+            if (s.sets && !SettingsBackup::Snapshot::capture_sets(set_export_, s.set_marks, sets)) {
+                return s.set_marks.empty() ? "Select document sets first." : Sets::changed;
             }
             Regions::Section regions;
-            if (export_regions_->is_checked() && !SettingsBackup::Journal::capture_regions(region_export_, region_marks_, regions)) {
-                validation_error = region_marks_.empty() ? "Select regional profiles first." : Regions::changed;
-                return BackupState::Failed;
+            if (s.regions && !SettingsBackup::Snapshot::capture_regions(region_export_, s.region_marks, regions)) {
+                return s.region_marks.empty() ? "Select regional profiles first." : Regions::changed;
             }
             Named::Section named;
-            if (export_named_->is_checked() && !SettingsBackup::Journal::capture_presets(named_export_, named_marks_, named)) {
-                validation_error = named_marks_.empty() ? "Select session presets first." : Named::changed;
-                return BackupState::Failed;
+            if (s.named && !SettingsBackup::Snapshot::capture_presets(named_export_, s.named_marks, named)) {
+                return s.named_marks.empty() ? "Select session presets first." : Named::changed;
             }
             DocPins::Section documents;
-            if (export_documents_->is_checked() && !SettingsBackup::Journal::capture_documents(document_export_, document_marks_, documents)) {
-                validation_error = document_export_.matches() ? "Select launcher pins first." : DocPins::changed;
-                return BackupState::Failed;
+            if (s.documents && !out.capture_documents(document_export_, documents)) {
+                return document_export_.matches() ? "Select launcher pins first." : DocPins::changed;
             }
-            auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named, documents);
+            out.bytes = SettingsTransfer::encode(core, choices, screen, dirs, image, startup, s.shell, viewer,
+                workspaces, editor, bookmarks, rules, snippets, queries, catalogs, keys, sets, regions, named, documents);
             std::string().swap(image);
-            auto result = publish(bytes);
-            if (result == BackupState::Complete || journal.version.filesystem) {
-                reset_file_export(false);
-                reset_set_export(false);
-                reset_region_export(false);
-                reset_named_export(false);
-                reset_document_export(false);
-                catalogs_[Searches::Terminal].include->set_checked(false, false);
+            if (auto error = validate_backup(out.bytes, themes)) return error;
+
+            // Fence after the expensive decode too. Reviewed subsets also depend
+            // on their store identity and any outstanding recovery intent.
+            if (!source.path.empty() && !source.matches()) return capture_changed;
+            auto library = [&](const auto &reviewed, const auto &marks) {
+                if (!reviewed.matches()) return false;
+                out.versions[reviewed.root] = reviewed.directory;
+                for (const auto &name : marks) {
+                    const auto &file = reviewed.files.at(name);
+                    out.versions[file.path] = file.base;
+                }
+                return true;
+            };
+            if ((s.screen && !profile.unchanged()) || (s.editor && !saved_editor.matches()) ||
+                (s.viewer && !ViewerTransfer::matches(saved_viewer)) || (s.snippets && !export_clips_.matches()) ||
+                (s.queries && !export_queries_.matches()) || (s.files && !file_export_.reviewed.matches()) ||
+                (s.sets && !set_export_.matches()) || (s.documents && !document_export_.matches()) ||
+                (s.regions && !library(region_export_, s.region_marks)) ||
+                (s.named && !library(named_export_, s.named_marks))) return capture_changed;
+            if (s.sets) out.versions[set_export_.owner.path()] = set_export_.profile.version;
+            if (s.documents) out.versions[document_export_.path] = document_export_.version;
+            if (!out.stable()) return capture_changed;
+            // The staged sibling becomes the destination by rename. The
+            // account journal is on a potentially different filesystem.
+            out.requirements = {out.bytes.size(), 0};
+            return nullptr;
+        }
+    };
+
+    using Prepared = std::shared_ptr<const SettingsBackup::Snapshot>;
+    struct BackupJob {
+        uint64_t id{};
+        std::set<std::string> themes;
+        std::shared_ptr<Capture> capture;
+        SettingsBackup::Selection selection;
+        Prepared image;
+        std::optional<PointExport> point;
+        std::optional<FilePicker::SaveTarget> target;
+        file_version_t expected{};
+        bool resolve{}, discard{};
+
+        struct Result {
+            Prepared image;
+            const char *error{};
+            BackupState state{}, outcome{};
+            file_version_t version{};
+            std::string path;
+            size_t relocatable_bytes{};
+            bool resolved{}, handed_off{};
+        };
+
+        BackupState publish(Result &r) {
+            SettingsBackup::Journal journal;
+            auto state = journal.load(target.has_value());
+            if (expected.filesystem) {
+                if (!session_same_version(&expected, &journal.version)) return BackupState::Unavailable;
+                if (discard) return journal.discard();
+                if (state != BackupState::Pending && state != BackupState::Unsynced) return state;
+                if ((r.error = validate_backup(journal.bytes, themes))) return BackupState::Invalid;
+                if (!target) return journal.finish();
+                return state == BackupState::Pending ? journal.relocate(*target) : state;
             }
-            if (queries.catalog && (result == BackupState::Complete || journal.version.filesystem)) reset_query_export(false);
-            if (!snippets.empty() && (result == BackupState::Complete || journal.version.filesystem)) reset_export_text(false);
-            return result;
-        }();
-        refresh_backup();
-        if (validation_error) return set_status(tr(validation_error), true);
-        set_status(tr(backup_message(result)), result != BackupState::Complete && result != BackupState::Discarded);
+            if (!target || state != BackupState::Empty) return state;
+            if (point) {
+                std::string bytes;
+                if ((r.error = point->read(&bytes)) || (r.error = validate_backup(bytes, themes))) return BackupState::Invalid;
+                return journal.begin(target->path, bytes, target->version.value_or(file_version_t{}), target->parent, &point->point);
+            }
+            if (!image) return BackupState::Failed;
+            state = journal.begin(*target, *image);
+            r.handed_off = journal.version.filesystem != 0;
+            return state;
+        }
+
+        Result run() {
+            Result r;
+            if (capture) {
+                auto prepared = std::make_shared<SettingsBackup::Snapshot>();
+                prepared->selected = std::move(selection);
+                r.error = capture->run(*prepared, themes);
+                if (!r.error) r.image = std::move(prepared);
+            } else if (resolve) {
+                r.resolved = true;
+                r.outcome = publish(r);
+            }
+            SettingsBackup::Journal journal;
+            r.state = journal.load();
+            r.version = journal.version;
+            r.path = journal.path;
+            if (r.state == BackupState::Pending && journal.relocatable()) r.relocatable_bytes = journal.bytes.size();
+            return r;
+        }
+    };
+    LatestWorker<BackupJob> backup_worker_;
+    bool backup_busy_{};
+    Prepared prepared_;
+    size_t relocatable_bytes_{};
+    static constexpr auto preparing = "Preparing saved settings backup…";
+    static constexpr auto retry_backup = "Backup ready. Choose a destination or discard the prepared copy.";
+    static constexpr auto relocate_backup = "Backup not published. Finish, choose another destination or discard.";
+
+    void submit_backup(BackupJob job) {
+        if (backup_busy_ || saving_) return;
+        if (backup_worker_.fd() < 0) return set_status(tr("Cannot start settings worker. Retry Apply."), true);
+        backup_busy_ = true;
+        for (auto &button : {export_backup_, save_point_, finish_backup_, discard_backup_}) button->set_enabled(false);
+        job.id = 1;
+        for (const auto &theme : themes_list_) job.themes.insert(theme.id);
+        if (job.capture) set_status(tr(preparing));
+        backup_worker_.submit(std::move(job));
+    }
+
+    void refresh_backup() {
+        if (!picker_ || !picker_->is_visible()) submit_backup({});
+    }
+
+    void backup_ready() {
+        auto result = backup_worker_.take();
+        backup_busy_ = false;
+        backup_log_ = result.version;
+        relocatable_bytes_ = result.relocatable_bytes;
+        if (result.handed_off) {
+            prepared_.reset();
+            reset_file_export(false);
+            reset_set_export(false);
+            reset_region_export(false);
+            reset_named_export(false);
+            reset_document_export(false);
+            catalogs_[Searches::Terminal].include->set_checked(false, false);
+            reset_query_export(false);
+            reset_export_text(false);
+        }
+        bool empty = result.state == BackupState::Empty;
+        if (result.image) prepared_ = result.image;
+        backup_message_ = relocatable_bytes_ ? relocate_backup : empty && prepared_ ? retry_backup : backup_message(result.state);
+        backup_state_->set_text(tr(backup_message_));
+        backup_path_->set_text(result.path);
+        export_backup_->set_enabled(empty || relocatable_bytes_);
+        export_backup_->set_text(tr(relocatable_bytes_ || prepared_ ? "Choose destination" : "Export backup"));
+        save_point_->set_enabled(point_export_ && empty && !prepared_);
+        finish_backup_->set_enabled(result.state == BackupState::Pending || result.state == BackupState::Unsynced);
+        discard_backup_->set_enabled(backup_log_.filesystem || prepared_);
+        if (result.error) return set_status(tr(result.error), true);
+        if (result.resolved) {
+            set_status(tr(backup_message(result.outcome)), result.outcome != BackupState::Complete && result.outcome != BackupState::Discarded);
+        } else if (result.image) {
+            set_status(tr(backup_message_), !empty);
+            if (empty && prepared_) show_backup_picker(true);
+        }
+    }
+
+    void resolve_backup(bool discard, const FilePicker::SaveTarget *target = nullptr, PointExport *point = nullptr,
+                        file_version_t relocation = {}) {
+        if (backup_busy_ || saving_ || (!target && picker_ && picker_->is_visible())) return;
+        if (discard && !backup_log_.filesystem && prepared_) {
+            prepared_.reset();
+            refresh_backup();
+            return set_status(tr(backup_message(BackupState::Discarded)));
+        }
+        BackupJob job;
+        job.resolve = true;
+        job.discard = discard;
+        job.expected = target ? relocation : backup_log_;
+        if (target) job.target = *target;
+        if (point) job.point = *point;
+        else if (target && !relocation.filesystem) job.image = prepared_;
+        submit_backup(std::move(job));
     }
 
     void pick_backup(bool save, std::optional<PointExport> point = {}) {
+        if (backup_busy_ || saving_ || (picker_ && picker_->is_visible())) return;
+        if (!save || point || prepared_ || relocatable_bytes_) return show_backup_picker(save, std::move(point));
+        BackupJob job;
+        auto &s = job.selection;
+        s.mime = export_mime_->is_checked();
+        s.screen = export_screen_->is_checked();
+        s.dirs = export_dirs_->is_checked();
+        s.wallpaper = export_wallpaper_->is_checked();
+        s.startup = export_startup_->is_checked();
+        s.shell = export_shell_->is_checked();
+        s.viewer = export_viewer_->is_checked();
+        s.editor = export_editor_->is_checked();
+        s.workspaces = export_workspaces_->is_checked();
+        s.bookmarks = export_bookmarks_->is_checked();
+        s.rules = export_rules_->is_checked();
+        s.snippets = export_text_->is_checked();
+        s.queries = export_queries_toggle_->is_checked();
+        s.scope = export_scope_->is_checked();
+        s.files = catalogs_[Searches::Files].include->is_checked();
+        s.terminal = catalogs_[Searches::Terminal].include->is_checked();
+        s.keys = export_keys_->is_checked();
+        s.sets = export_sets_->is_checked();
+        s.regions = export_regions_->is_checked();
+        s.named = export_named_->is_checked();
+        s.documents = export_documents_->is_checked();
+        job.capture = std::make_shared<Capture>();
+        auto &c = *job.capture;
+        if (s.screen) c.modes = X11Backend::instance().display_modes();
+        if (s.rules) s.skipped_rules = skipped_rules_;
+        if (s.snippets) { c.export_clips_ = export_clips_; s.snippet_marks = export_marks_; }
+        if (s.queries) { c.export_queries_ = export_queries_; s.query_marks = query_marks_; }
+        if (s.files) { c.file_export_ = file_export_; s.file_marks = file_export_.selected; }
+        if (s.sets) { c.set_export_ = set_export_; s.set_marks = set_marks_; }
+        if (s.regions) { c.region_export_ = region_export_; s.region_marks = region_marks_; }
+        if (s.named) { c.named_export_ = named_export_; s.named_marks = named_marks_; }
+        if (s.documents) { c.document_export_ = document_export_; s.document_marks = document_marks_; }
+        submit_backup(std::move(job));
+    }
+
+    void show_backup_picker(bool save, std::optional<PointExport> point = {}) {
         const char *home = getenv("HOME");
         std::string initial = home && *home == '/' ? home : "/";
         if (save) {
@@ -6305,8 +6472,13 @@ private:
             std::vector<FilePicker::Filter>{{tr("Settings backup"), {"szsettings"}}});
         if (save) {
             picker_->set_save_extension(".szsettings");
-            picker_->on_save().connect([this, point = std::move(point)](const FilePicker::SaveTarget &target) mutable {
-                resolve_backup(false, &target, point ? &*point : nullptr);
+            file_version_t relocation{};
+            if (!point && relocatable_bytes_) {
+                relocation = backup_log_;
+                picker_->set_save_requirements({relocatable_bytes_, 0});
+            } else if (!point && prepared_) picker_->set_save_requirements(prepared_->requirements);
+            picker_->on_save().connect([this, relocation, point = std::move(point)](const FilePicker::SaveTarget &target) mutable {
+                resolve_backup(false, &target, point ? &*point : nullptr, relocation);
             });
         } else {
             picker_->on_path.connect([this](const std::string &path) { open_backup(path); });
@@ -12177,6 +12349,7 @@ private:
     }
 
     void start_transaction(Transaction::Draft draft, bool close_after) {
+        if (backup_busy_) return set_status(tr(preparing), true);
         transaction_ = std::make_unique<Transaction>(std::move(draft));
         transaction_->session_choices_ = session_choices_;
         transaction_->terminal_merge_ = terminal_merge_;
@@ -12230,8 +12403,9 @@ private:
         return draft;
     }
 
-    static void load_desktop_defaults(Appearance &out) {
-        if (!out.has_pinned_apps) out.pinned_apps = join_csv(SzpontDesktop::DesktopConfig::load().pinned_apps);
+    static void load_desktop_defaults(Appearance &out, const SzpontDesktop::DesktopConfig *desktop = nullptr) {
+        if (!out.has_pinned_apps) out.pinned_apps = desktop ? join_csv(desktop->pinned_apps) :
+            join_csv(SzpontDesktop::DesktopConfig::load().pinned_apps);
         FILE *file = fopen("/etc/szpontdesktop.conf", "r");
         if (!file) return;
         char line[256];

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "settings_restore_points.hpp"
+#include "settings_backup_snapshot.hpp"
 
 namespace SettingsBackup {
 enum class State { Empty, Pending, Unsynced, Conflict, PointChanged, Unavailable, Invalid, Complete, Discarded, Failed };
@@ -8,7 +9,7 @@ enum class State { Empty, Pending, Unsynced, Conflict, PointChanged, Unavailable
 // One outstanding export per account. The picker and the recovery buttons
 // never hold this lock across user interaction; buttons carry the log version.
 class Journal {
-    using Snapshot = SzpontSession::FileSnapshot;
+    using FileSnapshot = SzpontSession::FileSnapshot;
     int lock = -1, dir = -1;
     std::string root, log, parent, sibling;
     file_version_t owner{}, directory{}, expected{}, staged{};
@@ -96,12 +97,12 @@ class Journal {
         return dir >= 0 && !fversion(dir, &current) && session_same_object(&current, &directory);
     }
 
-    static bool private_file(const Snapshot &file) {
+    static bool private_file(const FileSnapshot &file) {
         return file.original.st_uid == geteuid() && !(file.original.st_mode & 0077) && file.original.st_nlink == 1;
     }
 
     bool verified(const std::string &name) const {
-        Snapshot file;
+        FileSnapshot file;
         return staged.filesystem && file.capture(name, SettingsTransfer::limit) && private_file(file) &&
                session_same_version(&file.base, &staged) && file.data == bytes;
     }
@@ -143,113 +144,6 @@ class Journal {
     }
 
 public:
-    static bool capture_documents(const SettingsTransfer::DocumentPins::Snapshot &reviewed,
-                                  const std::vector<bool> &marks, SettingsTransfer::DocumentPins::Section &out) {
-        if (marks.size() != reviewed.pins.entries.size() || !reviewed.matches()) return false;
-        out = reviewed.portable(&marks);
-        return !out->empty() && reviewed.matches();
-    }
-
-    static bool capture_catalogs(const SettingsTransfer::AppSearch::FileExport *files, bool terminal,
-                                 SettingsTransfer::AppSearch::Sections &out) {
-        namespace Search = SettingsTransfer::AppSearch;
-        Search::Snapshot current;
-        if (terminal && (!current.capture(Search::Terminal) || !current.export_to(Search::Terminal, out))) return false;
-        return !files || files->export_to(out);
-    }
-
-    static bool capture_searches(const SettingsTransfer::Launcher::Snapshot *reviewed,
-                                 const std::vector<bool> &marks, bool scope, SettingsTransfer::Launcher::Section &out) {
-        if (reviewed && !reviewed->export_to(out, &marks)) return false;
-        if (!scope) return true;
-        SettingsTransfer::Launcher::Snapshot current;
-        if (!current.capture(false, true)) return false;
-        out.scope = current.scope;
-        return !reviewed || reviewed->matches();
-    }
-
-    static bool capture_snippets(const SettingsTransfer::Snippets::Snapshot &reviewed,
-                                 const std::vector<bool> &selected, SettingsTransfer::Snippets::Section &out) {
-        SettingsTransfer::Snippets::Snapshot current;
-        if (selected.size() != reviewed.entries.size() || !current.capture() || !reviewed.matches() ||
-            current.entries != reviewed.entries) return false;
-        out.clear();
-        for (size_t i = 0; i < selected.size(); ++i)
-            if (selected[i]) out.push_back(std::move(current.entries[i]));
-        return !out.empty();
-    }
-
-    static bool capture_bookmarks(const SettingsTransfer::Bookmarks::Mapping &map,
-                                  SettingsTransfer::Bookmarks::Section &section) {
-        SettingsTransfer::Bookmarks::Snapshot saved;
-        return saved.capture() && saved.export_to(map, section);
-    }
-
-    template<class Policy>
-    static bool capture_library(const typename SettingsTransfer::Regions::LibraryTransfer<Policy>::Snapshot &reviewed,
-                                const std::set<std::string> &selected,
-                                typename SettingsTransfer::Regions::LibraryTransfer<Policy>::Section &section) {
-        using Transfer = SettingsTransfer::Regions::LibraryTransfer<Policy>;
-        SettingsPresets::Store store;
-        if (selected.empty() || !Transfer::open_store(store, false) ||
-            !store.current(reviewed.directory)) return false;
-        typename Transfer::Library captured;
-        for (const auto &name : selected) {
-            auto it = reviewed.files.find(name);
-            Snapshot file;
-            if (it == reviewed.files.end() || !store.read(name, file) || !file.matches(it->second.base) ||
-                file.data != it->second.data || !Policy::decode(file.data, captured[name])) return false;
-        }
-        if (!reviewed.matches()) return false;
-        section = std::move(captured);
-        return true;
-    }
-
-    static constexpr auto capture_regions = capture_library<SettingsTransfer::Regions::RegionalPolicy>;
-    static constexpr auto capture_presets = capture_library<SettingsTransfer::Named::Policy>;
-
-    static bool capture_sets(const SettingsTransfer::Picker::Snapshot &reviewed, const std::set<std::string> &selected,
-                             SettingsTransfer::Picker::Section &section) {
-        if (selected.empty() || !reviewed.matches()) return false;
-        section.emplace();
-        for (const auto &name : selected) {
-            auto it = reviewed.profile.sets.find(name);
-            if (it == reviewed.profile.sets.end()) return false;
-            section->sets.insert(*it);
-        }
-        return true;
-    }
-
-    static bool capture_shortcuts(SettingsTransfer::Bindings::Section &section) {
-        SettingsTransfer::Bindings::Snapshot saved;
-        if (!saved.capture()) return false;
-        section = std::move(saved.profile);
-        return true;
-    }
-
-    static bool capture_workspaces(SettingsTransfer::Workspaces::Section &section) {
-        SettingsTransfer::Workspaces::Snapshot saved;
-        if (!saved.capture()) return false;
-        section = saved.values();
-        return true;
-    }
-
-    static bool capture_editor(SettingsTransfer::Editor::Section &section) {
-        SettingsTransfer::Editor::Snapshot saved;
-        if (!SettingsTransfer::Editor::capture(saved)) return false;
-        section.reset();
-        if (saved.file.base.filesystem) section = saved.values;
-        return true;
-    }
-
-    static bool capture_viewer(SettingsTransfer::Viewer::Section &section) {
-        SettingsTransfer::Viewer::Profile saved;
-        if (!SettingsTransfer::Viewer::capture(saved)) return false;
-        section.reset();
-        if (saved.version.filesystem) section = saved.values;
-        return true;
-    }
-
     std::string path, bytes;
     file_version_t version{};
     Journal() = default;
@@ -271,7 +165,7 @@ public:
         log = root + "/.backup.journal";
         lock = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (!create && lock < 0 && errno == ENOENT) return State::Empty;
-        Snapshot file;
+        FileSnapshot file;
         if (lock < 0 || fstat(lock, &st) || st.st_uid != geteuid() || (st.st_mode & 0077) ||
             flock(lock, LOCK_EX | LOCK_NB) || fversion(lock, &owner) || !settings_matches(root.c_str(), &owner) ||
             !file.capture(log, SettingsTransfer::limit + 512)) return State::Unavailable;
@@ -290,6 +184,38 @@ public:
             if (!history.current(slot, source)) return State::PointChanged;
         }
         return state;
+    }
+
+    State begin(const SzpontUI::FilePicker::SaveTarget &target, const Snapshot &image) {
+        return begin(target.path, image.bytes, target.version.value_or(file_version_t{}), target.parent);
+    }
+
+    bool relocatable() const { return valid_record && !source.filesystem; }
+
+    // Keep the old log recoverable until its atomic replacement. An uncertain
+    // rename (including an already visible but unsynced file) cannot be moved.
+    State relocate(const SzpontUI::FilePicker::SaveTarget &target) {
+        if (!relocatable() || !attached()) return State::Unavailable;
+        auto state = inspect();
+        if (state != State::Pending) return state;
+        if (ready) {
+            ready = false;
+            if (!persist()) return State::Failed;
+        }
+        file_version_t absent{};
+        if (!settings_matches(sibling.c_str(), &absent) &&
+            (!verified(sibling) || !move_stage(false) || fsync(dir))) return State::Failed;
+        if (inspect() != State::Pending || !settings_matches(sibling.c_str(), &absent)) return State::Unavailable;
+        close(dir);
+        dir = -1;
+        staged = {};
+        path = target.path;
+        expected = target.version.value_or(file_version_t{});
+        directory = target.parent;
+        if (!paths()) return State::Failed;
+        state = inspect();
+        if (state != State::Pending) return state;
+        return persist() ? finish() : State::Failed;
     }
 
     State begin(const std::string &name, const std::string &data, file_version_t base, file_version_t folder,
