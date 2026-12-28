@@ -230,17 +230,22 @@ static std::string probe_document(const std::string &path, bool text_name, int &
     else if (!S_ISREG(opened.st_mode) || opened.st_size != before.st_size ||
              opened.st_dev != before.st_dev || opened.st_ino != before.st_ino) error = EAGAIN;
     else if (opened.st_size < 0) error = EIO;
-    unsigned char buf[probe_limit + 3];
+    // Allow a full NUL-terminated path after the binary positions header.
+    constexpr auto header = DocumentLaunch::position_header;
+    constexpr size_t positions_limit = header.size() + PATH_MAX;
+    const bool positions = manifest && std::string_view(manifest) == positions_mime;
+    unsigned char buf[std::max(probe_limit + 3, positions_limit)];
+    const size_t limit = positions ? positions_limit : probe_limit + 3;
     size_t n = 0, size = static_cast<size_t>(opened.st_size);
-    while (!error && n < sizeof(buf)) {
-        ssize_t count = read(fd, buf + n, sizeof(buf) - n);
+    while (!error && n < limit) {
+        ssize_t count = read(fd, buf + n, limit - n);
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) { error = errno; break; }
         if (!count) break;
         n += count;
     }
     if (!error) error = verify_read(fd, path, opened, version);
-    if (!error && n != std::min(size, sizeof(buf))) error = EIO;
+    if (!error && n != std::min(size, limit)) error = EIO;
     if (close(fd) && !error) error = errno;
     if (error) return {};
     std::string_view sample(reinterpret_cast<const char *>(buf), n);
@@ -250,7 +255,14 @@ static std::string probe_document(const std::string &path, bool text_name, int &
                    ? manifest : std::string{};
     // The first path fits in the probe. Leave record and coordinate validation
     // to the importer; never dispatch a broken list as a plain text document.
-    if (manifest) return n && buf[0] && memchr(buf, 0, n) ? manifest : std::string{};
+    if (manifest) {
+        if (positions && !sample.empty() && sample.front() == '\0') {
+            if (sample.substr(0, header.size()) != header) return {};
+            sample.remove_prefix(header.size());
+        }
+        const auto end = sample.find('\0');
+        return end != sample.npos && end != 0 ? manifest : std::string{};
+    }
     if (png_header(buf, n)) return "image/png";
     if (jpeg_header(buf, n, size)) return "image/jpeg";
     if (bmp_header(buf, n, size)) return "image/bmp";
