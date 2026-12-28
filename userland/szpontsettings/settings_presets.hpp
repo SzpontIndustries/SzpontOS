@@ -73,6 +73,7 @@ struct Draft {
     SzpontTerminal::TerminalProfile term;
     std::optional<PresetDisplay> display{};
     SettingsTransfer::Mime::Registry::Choices mime{};
+    SettingsTransfer::Bindings::Section shortcuts{};
 
     // The ordered v1 schema also drives the preview. No system settings,
     // environment blocks or application commands are copied from disk.
@@ -100,12 +101,18 @@ struct Draft {
 
     std::string encode() const {
         // Keep the fixed v1 field indices for recovery and portable backups.
-        std::string bytes = !mime.empty() ? "SzpontPreset/3\n" : display ? "SzpontPreset/2\n" : "SzpontPreset/1\n";
+        std::string bytes = shortcuts ? "SzpontPreset/4\n" : !mime.empty() ? "SzpontPreset/3\n" :
+                            display ? "SzpontPreset/2\n" : "SzpontPreset/1\n";
         for (const auto &f : fields()) bytes += f.value + '\n';
         if (display) {
             const auto &m = display->mode;
             bytes += m.connector + '\n' + std::to_string(m.width) + '\n' + std::to_string(m.height) + '\n' +
                      std::to_string(m.millihertz) + '\n' + display->monitor + '\n' + display->topology + '\n' + display->key + '\n';
+        }
+        if (shortcuts) {
+            auto section = SettingsTransfer::Bindings::encode(*shortcuts);
+            if (section.empty()) return {};
+            bytes += section;
         }
         if (!mime.empty()) {
             auto section = SettingsTransfer::Mime::encode(mime);
@@ -127,7 +134,7 @@ struct Draft {
     const char *decode_record(const std::string &bytes) {
         using SzpontUI::ProfileIO::integer;
         std::vector<std::string> lines;
-        if (!parse_fields(bytes, lines, &mime)) return invalid;
+        if (!parse_fields(bytes, lines, &mime, &shortcuts)) return invalid;
         display.reset();
         if (lines.size() == 37 && !display.emplace().decode(lines)) return invalid;
         const auto &zone = lines[3];

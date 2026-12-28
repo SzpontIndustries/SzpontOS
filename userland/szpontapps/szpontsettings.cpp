@@ -4939,7 +4939,8 @@ private:
     bool keys_readable_{};
     std::shared_ptr<ListBox> key_compare_{std::make_shared<ListBox>()};
     std::shared_ptr<Switch> export_keys_{std::make_shared<Switch>("", true)}, include_key_{std::make_shared<Switch>("", false)};
-    std::shared_ptr<Button> restore_keys_;
+    std::shared_ptr<Switch> save_keys_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Button> restore_keys_, select_all_keys_;
     std::unique_ptr<SettingsHistory::Store> key_history_;
     static constexpr auto keys_changed = "Shortcuts changed elsewhere. Review and retry.";
 
@@ -4999,7 +5000,7 @@ private:
 
     void select_key_import(int row) {
         bool valid = keys_readable_ && row >= 0 && size_t(row) < key_marks_.size();
-        include_key_->set_enabled(valid && !shortcut_timer_ && changed_key(row) && !missing_key_app(row));
+        include_key_->set_enabled(valid && !shortcut_timer_ && changed_key(row) && (key_marks_[row] || !missing_key_app(row)));
         include_key_->set_checked(valid && key_marks_[row], false);
     }
 
@@ -5016,18 +5017,13 @@ private:
     void show_key_preview() {
         int row = key_compare_->selected();
         std::vector<ListEntry> rows;
-        bool selected = false, blocked = false;
+        bool selected = false, blocked = false, differences = false;
         if (!keys_readable_) rows.push_back({tr(backup_keys_ ? "Shortcut profile unreadable. Restore defaults to repair it." :
-                                                "No keyboard shortcuts in backup."), {}, {}});
+                                                "No keyboard shortcuts in this selection."), {}, {}});
         else {
             auto merged = merged_keys();
             for (size_t i = 0; i < key_marks_.size(); ++i) {
                 auto &def = Keys::definitions[i];
-                auto describe = [&](const Keys::Profile &profile) {
-                    auto label = profile.keys[i];
-                    if (def.action == Keys::Action::Launch) label += " · " + profile.apps[def.index];
-                    return label;
-                };
                 auto label = tr(def.label);
                 if (key_marks_[i]) { selected = true; label = "✓ " + label; }
                 bool relevant = !recovery_other_ || Bindings::differs(*backup_keys_, *recovery_other_, i);
@@ -5035,14 +5031,18 @@ private:
                 if (relevant && missing_key_app(i)) label += " — " + tr("Unavailable");
                 else if (other >= 0) label += " — " + tr("Shortcut already used by") + ": " + tr(Keys::definitions[other].label);
                 if (key_marks_[i] && (other >= 0 || missing_key_app(i))) blocked = true;
-                auto detail = describe(key_base_.profile);
-                if (changed_key(i)) detail += " → " + describe(*backup_keys_);
+                auto detail = SettingsDraft::Shortcuts::field(key_base_.profile, i);
+                if (changed_key(i)) {
+                    differences = true;
+                    detail += " → " + SettingsDraft::Shortcuts::field(*backup_keys_, i);
+                }
                 rows.push_back({label, detail, {}});
             }
         }
         key_compare_->set_entries(std::move(rows), true);
         key_compare_->set_selected(row, false);
         select_key_import(row);
+        select_all_keys_->set_enabled(differences && !shortcut_timer_);
         restore_keys_->set_enabled(selected && !blocked && !shortcut_timer_);
     }
 
@@ -5054,11 +5054,14 @@ private:
     }
 
     void import_keys() {
-        if (saving_ || recovering() || shortcut_timer_ || (!portable_ && !recovery_other_) || !keys_readable_) return;
+        if (saving_ || recovering() || shortcut_timer_ || !keys_readable_) return;
         if (shortcut_draft_) return set_status(tr("Apply or revert shortcut edits first."), true);
         if (!recovery_other_ && import_log_.base.filesystem)
             return set_status(tr("Interrupted shortcut import. Review keyboard shortcuts below."), true);
         const auto &source = recovery_other_ ? reviewed_import_ : preset_file_;
+        SettingsPresets::Store store;
+        if (!portable_ && !recovery_other_ && (!Named::open_store(store, false) || !store.current(preset_generation_) ||
+            store.path(selected_preset()) != source.path)) return set_status(tr(Named::changed), true);
         if (!source.matches(source.base)) return set_status(tr(backup_changed), true);
         auto next = merged_keys();
         SettingsPins::Guard apps;
@@ -5080,7 +5083,7 @@ private:
             reset_key_preview();
             return set_status(tr(keys_changed), true);
         }
-        if (auto id = apps.changed(); !id.empty()) return set_status(tr("Application changed. Reopen the backup.") + " " + id, true);
+        if (auto id = apps.changed(); !id.empty()) return set_status(tr("Shortcut or application changed. Review and retry.") + " " + id, true);
         submit_keys(std::move(next), key_base_, false, &apps);
     }
     std::shared_ptr<ListBox> shortcut_list_{std::make_shared<ListBox>()}, shortcut_apps_{std::make_shared<ListBox>()};
@@ -5242,7 +5245,7 @@ private:
                     history->finish(false);
                     refresh_history();
                     reset_key_preview();
-                    return set_status(!changed.empty() ? tr("Application changed. Reopen the backup.") + " " + changed :
+                    return set_status(!changed.empty() ? tr("Shortcut or application changed. Review and retry.") + " " + changed :
                                       tr(base.matches() ? backup_changed : keys_changed), true);
                 }
             }
@@ -7578,6 +7581,7 @@ private:
         comparison_ = {};
         clear_import_review();
         backup_keys_.reset();
+        key_apps_.entries.clear();
         reset_sets({});
         backup_regions_.reset();
         backup_named_.reset();
@@ -7585,7 +7589,6 @@ private:
         refresh_document_import();
         refresh_named_import();
         refresh_region_import();
-        reset_key_preview();
         backup_catalogs_ = {};
         for (auto app : Searches::apps) read_catalog(app);
         read_queries({});
@@ -7617,6 +7620,14 @@ private:
         if (!ready) preset_file_ = {};
         SettingsPresets::Draft source;
         bool decoded = ready && !source.decode(preset_file_.data);
+        // A missing shell or time zone must not prevent shortcut-only activation.
+        if (source.shortcuts && (decoded || !source.decode_record(preset_file_.data))) {
+            backup_keys_ = std::move(source.shortcuts);
+            SettingsPins::Preview apps;
+            apps.scan();
+            key_apps_.entries = std::move(apps.available);
+        }
+        reset_key_preview();
         set_screen_source({}, decoded ? source.display : std::nullopt);
         reviewed_handlers_.clear();
         mime_comparison_->set_selected(-1, false);
@@ -7626,7 +7637,7 @@ private:
             if (!mime_preview_.read(preset_mime_.values)) {
                 mime_preview_ = {};
                 set_status(tr("Cannot read account associations."), true);
-            } else if (!decoded) set_status(tr("Only document associations can be restored from this preset."), true);
+            } else if (!decoded && !backup_keys_) set_status(tr("Only document associations can be restored from this preset."), true);
         }
         show_save_types(0);
         update_types_->set_enabled(decoded);
@@ -7819,6 +7830,18 @@ private:
                 auto draft = current_preset();
                 if (!preset_mime_.current(app_drafts_)) return set_status(tr(Trial::conflict), true);
                 draft.mime = preset_mime_.values;
+                Bindings::Snapshot keys;
+                if (save_keys_->is_checked()) {
+                    if (shortcut_timer_) return set_status(tr(keys_changed), true);
+                    if (shortcut_draft_) {
+                        if (!shortcut_draft_->current()) return set_status(tr("Shortcut or application changed. Review and retry."), true);
+                        keys = shortcut_draft_->base;
+                        draft.shortcuts = shortcut_draft_->desired;
+                    } else {
+                        if (!keys.capture()) return set_status(tr("Shortcut profile unreadable. Restore defaults to repair it."), true);
+                        draft.shortcuts = keys.profile;
+                    }
+                }
                 if (save_screen_->is_checked()) {
                     if (!preset_capture_ || !capture_current(*preset_capture_))
                         return set_status(tr("Display changed. Select the mode again or exclude it."), true);
@@ -7830,6 +7853,7 @@ private:
                 if (wallpaper_edited_ && !wall_preview_->valid()) return set_status(tr("Invalid or changed image"), true);
                 if (check.look.wallpaper.find(wallpaper_directory() + "/import-") == 0 &&
                     access(check.look.wallpaper.c_str(), R_OK)) return set_status(tr("Invalid or changed image"), true);
+                if (draft.shortcuts && !keys.matches()) return set_status(tr(keys_changed), true);
                 result = store.create(name, bytes, preset_generation_);
             }
         }
@@ -8200,14 +8224,18 @@ private:
             if (row.name != row.target) named_target_->set_text(row.target);
             std::vector<std::string> before, after;
             XdgRegistry::Choices old_apps, new_apps;
-            if (collision) SettingsPresets::parse_fields(local.at(row.name), before, &old_apps);
-            if (!remove) SettingsPresets::parse_fields(backup_named_->at(row.name), after, &new_apps);
+            Bindings::Section old_keys, new_keys;
+            if (collision) SettingsPresets::parse_fields(local.at(row.name), before, &old_apps, &old_keys);
+            if (!remove) SettingsPresets::parse_fields(backup_named_->at(row.name), after, &new_apps, &new_keys);
             auto compare = [&](std::string label, std::string a, std::string b) {
                 if (a.empty()) a = "—";
                 if (b.empty()) b = "—";
                 details.push_back({label, a == b ? a : a + " → " + b, {}});
             };
             auto labels = current_preset().fields();
+            if (old_keys || new_keys) for (size_t i = 0; i < std::size(Keys::definitions); ++i)
+                compare(tr(Keys::definitions[i].label), old_keys ? SettingsDraft::Shortcuts::field(*old_keys, i) : "",
+                        new_keys ? SettingsDraft::Shortcuts::field(*new_keys, i) : "");
             for (size_t i = 0; i < labels.size(); ++i)
                 compare(tr(labels[i].label), collision ? before[i + 1] : "", remove ? "" : after[i + 1]);
             if (before.size() == 37 || after.size() == 37) {
@@ -8820,7 +8848,10 @@ private:
         apply_sets_button->on_click.connect([this] { apply_sets(false); });
         sets->add_full_widget(apply_sets_button, 38);
         page->add_card(sets);
-        auto keys = std::make_shared<SectionCard>("Keyboard shortcuts", "Current → backup. Apply selected shortcuts separately through the desktop.");
+        auto keys = std::make_shared<SectionCard>("Keyboard shortcuts", "Current → preset or backup. Apply shortcuts separately through the desktop.");
+        keys->add_dynamic_row([this] {
+            return std::make_pair(tr("Preset name"), !portable_ && !recovery_other_ && backup_keys_ ? selected_preset() : "—");
+        });
         keys->add_full_widget(import_state_, 26);
         review_before_ = button("Review previous");
         review_proposed_ = button("Review proposed");
@@ -8842,6 +8873,13 @@ private:
             show_key_preview();
         });
         restore_keys_ = button("Apply selected shortcuts");
+        select_all_keys_ = button("Select all shortcut changes");
+        select_all_keys_->on_click.connect([this] {
+            if (!keys_readable_ || shortcut_timer_) return;
+            for (size_t i = 0; i < key_marks_.size(); ++i) key_marks_[i] = changed_key(i);
+            show_key_preview();
+        });
+        keys->add_full_widget(select_all_keys_, 38);
         restore_keys_->on_click.connect([this] { import_keys(); });
         keys->add_full_widget(restore_keys_, 38);
         page->add_card(keys);
@@ -8950,6 +8988,7 @@ private:
                                   tr("Replace"), [this] { update_preset_types(); });
         });
         files->add_full_widget(update_types_, 38);
+        files->add_row("Save keyboard shortcuts", "Use staged shortcuts or current account bindings", save_keys_);
         files->add_row("Save display mode", "Selected draft or current mode", save_screen_);
         files->add_dynamic_row([this] {
             return std::make_pair(tr("Mode in preset"), preset_capture_ ? mode_label(*preset_capture_) : "—");

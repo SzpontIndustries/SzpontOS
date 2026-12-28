@@ -7,9 +7,9 @@ namespace SettingsTransfer::Named {
 inline constexpr std::string_view marker = "ContainsSessionPresets/1\n";
 inline constexpr auto changed = "Session presets changed or unavailable. Refresh the preview.";
 
-// Keep the canonical native record intact, including v2 monitor identity
-// and v3 MIME choices. Recovery must not require a connected display or
-// probe executables named by an untrusted backup.
+// Preserve monitor identity, MIME choices and shortcuts in the native record.
+// Recovery must not require a connected display or probe executables named
+// by an untrusted backup.
 struct Policy {
     using Record = std::string;
     static constexpr auto bound = SettingsPresets::named_limit;

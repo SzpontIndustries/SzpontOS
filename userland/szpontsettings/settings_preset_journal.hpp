@@ -2,11 +2,12 @@
 
 #include <SzpontSession/SettingsJournal.hpp>
 #include "settings_mime_transfer.hpp"
+#include "settings_shortcuts_transfer.hpp"
 
 namespace SettingsPresets {
 using SzpontSession::FileSnapshot;
 inline constexpr size_t limit = 8192;
-inline constexpr size_t named_limit = limit + SettingsTransfer::Mime::limit;
+inline constexpr size_t named_limit = limit + SettingsTransfer::Mime::limit + SettingsTransfer::Bindings::limit;
 inline bool valid_name(const std::string &name) {
     if (name.empty() || name.size() > 64 || name.front() == '.' || name.front() == ' ' || name.back() == ' ') return false;
     for (unsigned char c : name) if (c < 32 || c == 127 || c == '/') return false;
@@ -16,18 +17,22 @@ inline bool valid_name(const std::string &name) {
 // Reference checks need the wire format even if a shell, theme or zone
 // named by a saved draft is no longer installed.
 inline bool parse_fields(const std::string &bytes, std::vector<std::string> &lines,
-                         SettingsTransfer::Mime::Registry::Choices *mime = nullptr) {
+                         SettingsTransfer::Mime::Registry::Choices *mime = nullptr,
+                         SettingsTransfer::Bindings::Section *shortcuts = nullptr) {
     namespace Mime = SettingsTransfer::Mime;
+    namespace Bindings = SettingsTransfer::Bindings;
     lines.clear();
     if (mime) mime->clear();
+    if (shortcuts) shortcuts->reset();
     if (bytes.size() > named_limit || bytes.size() < 2 || bytes.back() != '\n') return false;
     size_t payload = bytes.rfind('\n', bytes.size() - 2) + 1;
     if (!payload || bytes.substr(payload) != std::to_string(settings_hash(bytes.data(), payload)) + '\n') return false;
-    // v3 keeps the v1 indices and optional seven display fields. The
-    // nested SzpontMime record has its own checksum and size budget.
+    // Preserve the v1 indices and optional display fields. In v4 the
+    // self-delimiting shortcut record precedes an optional MIME record.
     size_t fields_end = payload;
-    if (bytes.rfind("SzpontPreset/3\n", 0) == 0) {
-        fields_end = bytes.rfind(Mime::header, payload);
+    bool v4 = bytes.rfind("SzpontPreset/4\n", 0) == 0;
+    if (v4 || bytes.rfind("SzpontPreset/3\n", 0) == 0) {
+        fields_end = bytes.rfind(v4 ? Bindings::header : Mime::header, payload);
         if (fields_end == bytes.npos || !fields_end || bytes[fields_end - 1] != '\n') return false;
     }
     if (fields_end + bytes.size() - payload > limit) return false;
@@ -44,9 +49,12 @@ inline bool parse_fields(const std::string &bytes, std::vector<std::string> &lin
                                       (lines.size() == 37 && lines.front() == "SzpontPreset/2");
     if (lines.size() != 30 && lines.size() != 37) return false;
     auto data = std::string_view(bytes).substr(fields_end, payload - fields_end);
+    Bindings::Section keys;
+    if (v4 && !Bindings::consume(data, keys)) return false;
     Mime::Registry::Choices choices;
     if (!Mime::decode(data, choices) || Mime::encode(choices) != data) return false;
     if (mime) *mime = std::move(choices);
+    if (shortcuts) *shortcuts = std::move(keys);
     return true;
 }
 
