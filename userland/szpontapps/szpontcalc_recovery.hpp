@@ -23,7 +23,7 @@ struct RowInput {
 struct Snapshot {
     Target target{};
     std::vector<Record> records;
-    std::optional<Expressions> base; // absent for untitled and legacy drafts
+    std::optional<Expressions> base; // untitled sheets retain a base only during offline review
     std::optional<MergeReview> review;
     size_t size = sizeof(header); // header plus LF
     std::string input;
@@ -167,8 +167,11 @@ struct Snapshot {
             Record r;
             if (!read_row(r) || !append(std::move(r.expression), std::move(r.result), r.corrected_line)) return false;
         }
+        // Portable reviews can also be checkpointed locally. Both operands
+        // are embedded; neither file version may be used for publication.
+        bool offline = !target.version && modern && (flags & 8);
         auto rows = [&](Expressions &out) {
-            if (!target.version || !get(count) || count > max_rows) return false;
+            if ((!target.version && !offline) || !get(count) || count > max_rows) return false;
             size_t remaining = max_bytes;
             for (size_t i = 0; i < count; ++i) {
                 std::string expression;
@@ -184,7 +187,8 @@ struct Snapshot {
         if (flags & 8) {
             auto &state = review.emplace();
             if (!base || !version(state.parent) || !version(state.version) ||
-                !state.parent.filesystem || !state.version.filesystem || !rows(state.disk)) return false;
+                (offline ? (state.parent.filesystem || state.version.filesystem) :
+                           (!state.parent.filesystem || !state.version.filesystem)) || !rows(state.disk)) return false;
             if (modern) {
                 size_t decisions;
                 auto expressions = [&](Expressions &out) {

@@ -6,6 +6,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include "szpontcalc_io.hpp"
+#include "szpontcalc_portable.hpp"
 #include "szpontcalc_relocation_journal.hpp"
 #include "szpontcalc_import.hpp"
 #include "szpontcalc_clipboard.hpp"
@@ -135,6 +136,13 @@ private:
 };
 
 struct Worksheet : CalcDocument::Snapshot {
+    static bool valid_result(const CalcDocument::Record &row) {
+        double value;
+        if (!Expression(row.expression).evaluate(value)) return false;
+        if (format_result(value) == row.result) return true;
+        return Expression(row.expression, true).evaluate(value) && legacy_result(value) == row.result;
+    }
+
     std::string serialize() const {
         std::string bytes = CalcDocument::header;
         bytes.reserve(size);
@@ -352,8 +360,15 @@ public:
         tools_[2]->on_click.connect([this] { save(false); });
         tools_[3]->on_click.connect([this] { save(true); });
         tools_[4]->on_click.connect([this] { drafts(false); });
-        tools_[5]->on_click.connect([this] { import_text(); });
-        tools_[6]->on_click.connect([this] { select_export(); });
+        tools_[5]->on_click.connect([this] {
+            dialog_->present("Import", "Add text calculations or open an independent working copy?",
+                "Working copy…", [this] { replace(true, true); }, "Text…", [this] { import_text(); });
+        });
+        tools_[6]->on_click.connect([this] {
+            if (review_->is_visible()) return export_work();
+            dialog_->present("Export", "Working copies include unfinished input and undo/redo history.",
+                "Working copy…", [this] { export_work(); }, "Text…", [this] { select_export(); });
+        });
         tools_[7]->on_click.connect([this] { import_sheets(); });
         tools_[8]->on_click.connect([this] { recent(); });
         tools_[9]->on_click.connect([this] { versions(); });
@@ -442,12 +457,18 @@ public:
         for (auto &button : actions_) button->set_visible(reviewing);
         if (reviewing) {
             history_->set_visible(false);
+            if (sheet_.review || stale_ || locating_ || comparing_) {
+                tools_[6]->set_visible(true);
+                tools_[6]->set_bounds({width() - pad - ui_px(145), pad, ui_px(145), row});
+                tools_[6]->set_text("Working copy…");
+            }
             int cell = (width() - 2 * pad - 3 * gap) / 4;
             for (int i = 0; i < 4; ++i)
                 actions_[i]->set_bounds({pad + i * (cell + gap), height() - pad - row, cell, row});
             review_->set_bounds({pad, pad + row, width() - 2 * pad, height() - 2 * (pad + row) - gap});
             return;
         }
+        tools_[6]->set_text("Export…");
         int count = static_cast<int>(tools_.size());
         int tool_width = (width() - 2 * pad - (count - 1) * gap) / count;
         int column = 0;
@@ -515,11 +536,11 @@ protected:
         case XK_z: case XK_Z: replay(event.modifiers().shift); break;
         case XK_y: case XK_Y: replay(true); break;
         case XK_n: case XK_N: replace(false); break;
-        case XK_o: case XK_O: replace(true); break;
+        case XK_o: case XK_O: replace(true, event.modifiers().shift); break;
         case XK_r: case XK_R: recent(); break;
         case XK_h: case XK_H: versions(); break;
         case XK_i: case XK_I: event.modifiers().shift ? import_sheets() : import_text(); break;
-        case XK_e: case XK_E: select_export(); break;
+        case XK_e: case XK_E: event.modifiers().shift ? export_work() : select_export(); break;
         case XK_s: case XK_S: save(event.modifiers().shift); break;
         default: return;
         }
@@ -530,7 +551,8 @@ protected:
         auto &theme = current_theme();
         int pad = ui_px(13);
         if (review_->is_visible()) {
-            painter.draw_text({pad, pad, width() - 2 * pad, ThemeManager::instance().control_height()},
+            painter.draw_text({pad, pad, width() - 2 * pad - (tools_[6]->is_visible() ? ui_px(150) : 0),
+                               ThemeManager::instance().control_height()},
                               heading_, theme.title_font(), theme.text_primary());
             return;
         }
@@ -751,17 +773,50 @@ private:
         }, true);
     }
 
-    void open_sheet(CalcDocument::Target target, bool inspect = false, CalcDocument::Target from = {}) {
-        command([this, target = std::move(target), generation = generation_, inspect, from](CalcDocument::Draft &) mutable -> Action {
+    void install_work(Worksheet next, CalcDocument::Target source, CalcDocument::Merge plan) {
+        command([this, next = std::move(next), source, plan = std::move(plan)](CalcDocument::Draft &draft) mutable -> Action {
+            using CalcDocument::BindingResult;
+            auto result = CalcDocument::commit_import(draft, next, {source});
+            if (result == BindingResult::Stale) return [this] { report("Working copy changed. Open again."); };
+            if (result == BindingResult::Failed) return [this] { report("Cannot store imported draft. Worksheet kept."); };
+            return [this, next = std::move(next), plan = std::move(plan), result]() mutable {
+                display_sheet(std::move(next));
+                draft_failed_ = result == BindingResult::RetrySync;
+                refresh_title();
+                if (sheet_.review) {
+                    plan_ = std::move(plan);
+                    part_ = 0;
+                    next_conflict();
+                }
+            };
+        }, true);
+    }
+
+    void open_sheet(CalcDocument::Target target, bool inspect = false, CalcDocument::Target from = {},
+                    bool work_only = false) {
+        command([this, target = std::move(target), generation = generation_, inspect, from, work_only](CalcDocument::Draft &) mutable -> Action {
             if (target.path.empty() || target.path.front() != '/') {
                 char cwd[4096];
                 if (!getcwd(cwd, sizeof(cwd))) return [this] { report("Cannot locate working folder."); };
                 target.path = std::string(cwd) + "/" + target.path;
             }
             Worksheet next;
-            next.target = std::move(target);
             size_t line = 0;
-            auto error = next.load(line);
+            std::string bytes;
+            auto error = CalcDocument::read_sheet(target, bytes, CalcDocument::Portable::limit);
+            if (error.empty() && (work_only || !bytes.compare(0, 6, "SZWORK"))) {
+                CalcDocument::Merge plan;
+                if (!CalcDocument::Portable::decode(bytes, next, plan, Worksheet::valid_result, [](const auto &text) {
+                    double value;
+                    return Expression(text).evaluate(value);
+                })) return [this] { report("Invalid, incomplete or unsupported working copy."); };
+                return [this, generation, target, next = std::move(next), plan = std::move(plan)]() mutable {
+                    if (generation != generation_) return report("Local edits kept. Open again.");
+                    install_work(std::move(next), target, std::move(plan));
+                };
+            }
+            next.target = std::move(target);
+            if (error.empty()) error = bytes.size() > CalcDocument::max_bytes ? "Worksheet exceeds size limit." : next.parse(bytes, line);
             Action conflict;
             if (next.target.version && !CalcDocument::current(next.target))
                 conflict = open_conflict(next.target.path);
@@ -821,6 +876,7 @@ private:
         review_->clipboard = false;
         batch_.reset();
         locating_ = false;
+        comparing_ = false;
         locations_.clear();
         stale_ = false;
         review_->set_visible(false);
@@ -830,6 +886,7 @@ private:
         preview_.reset();
         if (sheet_.review) {
             sheet_.review.reset();
+            if (!sheet_.target.version) sheet_.base.reset();
             checkpoint();
         }
         external_ = {};
@@ -1159,18 +1216,15 @@ private:
             CalcDocument::Draft lease;
             Worksheet snapshot;
             if (!lease.acquire(file, snapshot)) return [this] { report("Draft changed or in use. Refresh Drafts."); };
-            auto valid = [](const CalcDocument::Record &row) {
-                double value;
-                if (!Expression(row.expression).evaluate(value)) return false;
-                if (format_result(value) == row.result) return true;
-                return Expression(row.expression, true).evaluate(value) && legacy_result(value) == row.result;
-            };
-            if (!std::all_of(snapshot.records.begin(), snapshot.records.end(), valid))
+            if (!std::all_of(snapshot.records.begin(), snapshot.records.end(), Worksheet::valid_result))
                 return [this] { report("Invalid draft calculation. Draft kept."); };
-            if (!CalcDocument::HistoryCodec::valid_results(snapshot.history, valid))
+            if (!CalcDocument::HistoryCodec::valid_results(snapshot.history, Worksheet::valid_result))
                 snapshot.drop_history(snapshot.history.dirty());
             CalcDocument::Merge plan;
-            if (copy) snapshot.review.reset();
+            if (copy) {
+                snapshot.review.reset();
+                if (!snapshot.target.version) snapshot.base.reset();
+            }
             if (snapshot.review) {
                 plan = CalcDocument::merge(*snapshot.base, snapshot.expressions(), snapshot.review->disk);
                 if (!snapshot.review->legacy_decisions.empty()) {
@@ -1195,7 +1249,7 @@ private:
                 display_sheet(std::move(snapshot));
                 if (sheet_.history_lost) report("Recovered worksheet rows and input; undo history was damaged.");
                 if (sheet_.review) {
-                    changed_ = true;
+                    changed_ = sheet_.target.version.has_value();
                     plan_ = std::move(plan);
                     part_ = 0;
                     while (part_ < plan_.size() && (!plan_[part_].conflict ||
@@ -1371,6 +1425,7 @@ private:
     }
 
     void show_comparison(const std::vector<std::string> &disk, const std::string &error, unsigned links) {
+        comparing_ = true;
         std::vector<ListEntry> entries;
         if (external_.target.path != sheet_.target.path)
             entries.push_back({"Different file · reload or merge to use this location", external_.target.path, {}});
@@ -1472,10 +1527,10 @@ private:
             }
         };
         add("Local", part.local, part.disk);
-        add("Disk", part.disk, part.local);
+        add(sheet_.target.version ? "Disk" : "Imported disk rows", part.disk, part.local);
         bool gap = part.first == part.end;
         show_review(std::move(entries), std::string(gap ? "Insert at row " : "Conflict at row ") +
-                    std::to_string(part.first + 1), "Use local", "Use disk", "Keep both");
+                    std::to_string(part.first + 1), "Use local", sheet_.target.version ? "Use disk" : "Use imported", "Keep both");
         actions_[2]->set_enabled(!part.local.empty() && !part.disk.empty());
         actions_[3]->set_text("Cancel");
     }
@@ -1483,8 +1538,10 @@ private:
     void preview_merge() {
         const auto &state = *sheet_.review;
         Worksheet next;
-        next.target = {sheet_.target.path, state.parent, state.version};
-        next.base = state.disk;
+        if (sheet_.target.version) {
+            next.target = {sheet_.target.path, state.parent, state.version};
+            next.base = state.disk;
+        }
         next.edited = sheet_.edited;
         next.input = sheet_.input;
         command([this, next = std::move(next), plan = plan_, decisions = state.decisions]
@@ -1526,7 +1583,7 @@ private:
                 // Recovered reviews contain expressions only. Check the actual
                 // saved results before marking an all-disk merge clean.
                 clean = false;
-                if (next.expressions() == *next.base) {
+                if (next.base && next.expressions() == *next.base) {
                     Worksheet disk;
                     disk.target = next.target;
                     size_t line = 0;
@@ -1541,12 +1598,13 @@ private:
             if (!local.history.exchange(local, next, clean)) return [this] {
                 dialog_->present("Worksheet limit", "Cannot apply the new worksheet rows.", "OK", {});
             };
-            auto result = CalcDocument::commit_binding(draft, next, next.target);
+            auto result = next.target.version ? CalcDocument::commit_binding(draft, next, next.target) :
+                                               CalcDocument::store_snapshot(draft, next);
             if (result == BindingResult::Stale) return [this] { invalidate_review(); };
             if (result == BindingResult::Failed) return [this] {
                 dialog_->present("Worksheet not changed", "Cannot update the recovery draft. Retry.", "OK", {});
             };
-            bool recorded = result != BindingResult::Ready || Recent::remember(next.target, from);
+            bool recorded = !next.target.version || result != BindingResult::Ready || Recent::remember(next.target, from);
             return [this, next = std::move(next), result, recorded]() mutable {
                 recent_failed_ = !recorded;
                 sheet_.review.reset();
@@ -1877,6 +1935,25 @@ private:
         }, true);
     }
 
+    void export_work() {
+        if (busy()) return;
+        picker_ = std::make_shared<FilePicker>("Export working copy · includes history", true, "", window(),
+            std::vector<FilePicker::Filter>{{"SzpontCalc working copy", {"szwork"}}});
+        picker_->set_save_extension("szwork");
+        picker_->on_save().connect([this](const auto &target) {
+            command([this, target, snapshot = sheet_](CalcDocument::Draft &) {
+                bool published;
+                auto error = CalcDocument::Portable::save(target, snapshot, published);
+                return [this, error, published] {
+                    if (!error.empty()) return dialog_->present("Export not confirmed", published ?
+                        "File published. Check the destination before retrying export." : error, "OK", {});
+                    dialog_->present("Working copy exported", "Open the copy as an independent worksheet.", "OK", {});
+                };
+            }, true);
+        });
+        picker_->show();
+    }
+
     void select_export() {
         if (busy() || review_->is_visible()) return;
         if (sheet_.records.empty()) return report("No calculations to export.");
@@ -2016,17 +2093,20 @@ private:
                          [this, proceed] { save(false, proceed); }, "Discard", proceed);
     }
 
-    void replace(bool open) {
+    void replace(bool open, bool work_only = false) {
         if (busy()) return;
-        confirm([this, open] {
+        confirm([this, open, work_only] {
             if (!open) return install({}, false);
-            picker_ = std::make_shared<FilePicker>("Open worksheet", false, sheet_.target.path, window());
+            if (work_only)
+                picker_ = std::make_shared<FilePicker>("Import working copy", false, "", window(),
+                    std::vector<FilePicker::Filter>{{"SzpontCalc working copy", {"szwork"}}});
+            else picker_ = std::make_shared<FilePicker>("Open worksheet", false, sheet_.target.path, window());
             picker_->set_multiple(true); // receive the picker-approved file and parent versions
-            picker_->on_paths.connect([this, generation = generation_](const auto &files) {
+            picker_->on_paths.connect([this, generation = generation_, work_only](const auto &files) {
                 if (generation != generation_) return report("Local edits kept. Open again.");
                 if (files.size() != 1) return report("Choose one worksheet.");
                 const auto &file = files.front();
-                open_sheet({file.path, file.parent, file.version});
+                open_sheet({file.path, file.parent, file.version}, false, {}, work_only);
             });
             picker_->show();
         });
@@ -2299,7 +2379,7 @@ private:
     std::vector<std::shared_ptr<Button>> actions_;
     std::vector<CalcDocument::Target> candidates_;
     std::vector<CalcDocument::Target> locations_;
-    bool locating_{};
+    bool locating_{}, comparing_{};
     std::string heading_;
     Worksheet external_;
     CalcDocument::Merge plan_;
