@@ -5534,9 +5534,16 @@ private:
     session_settings_t observed_settings_{};
     EffectiveSession::Desktop desktop_;
     std::optional<SzpontSession::ActiveProfile> observed_activation_;
+    file_version_t observed_directory_{};
+    std::shared_ptr<SectionCard> restore_active_card_;
+    std::array<std::shared_ptr<Switch>, PROFILE_POWER> restore_active_fields_;
+    static constexpr unsigned active_bits_[PROFILE_POWER] = {
+        SESSION_LANG, SESSION_LAYOUT, SESSION_ZONE, SESSION_REPEAT, SESSION_DELAY, SESSION_RATE,
+        SESSION_ACCEL, SESSION_THRESHOLD
+    };
     struct PendingActivation {
         file_version_t parent, version;
-        uint32_t sequence;
+        std::optional<SzpontSession::ActiveProfile> prior;
         std::string message;
         int polls{5};
     };
@@ -5554,32 +5561,41 @@ private:
         return tr("Unavailable");
     }
 
-    void await_activation(file_version_t parent, file_version_t version, uint32_t sequence = 0) {
-        activation_wait_ = PendingActivation{parent, version, sequence, tr("Saved. Waiting for desktop confirmation…")};
+    void await_activation(file_version_t parent, file_version_t version,
+                          std::optional<SzpontSession::ActiveProfile> prior = {}) {
+        activation_wait_ = PendingActivation{parent, version, prior, tr("Saved. Waiting for desktop confirmation…")};
         set_status(activation_wait_->message);
     }
 
     void check_activation() {
         if (!activation_wait_) return;
         auto &wait = *activation_wait_;
-        if (status_ != wait.message) return activation_wait_.reset(); // preserve newer warnings
+        const bool show_result = status_ == wait.message; // preserve newer warnings while still checking the desktop
         EffectiveSession::Profile profile;
         if (profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), false)) {
             if (!session_same_object(&wait.parent, &profile.file.parent) ||
                 !session_same_version(&wait.version, &profile.file.base)) {
                 activation_wait_.reset();
-                return set_status(tr(profile_changed), true);
+                if (show_result) set_status(tr("Settings changed. Refresh and try again."), true);
+                return;
             }
             auto report = desktop_.read(wait.parent);
-            if (report && report->sequence > wait.sequence && report->matches(wait.parent, wait.version) &&
+            if (report && wait.prior && !EffectiveSession::same_desktop(*report, *wait.prior)) {
+                activation_wait_.reset();
+                if (show_result) set_status(tr("Saved. Desktop activation unconfirmed. Check Active session."), true);
+                return;
+            }
+            if (report && (!wait.prior || report->sequence > wait.prior->sequence) && report->matches(wait.parent, wait.version) &&
                 (!report->applied() || !session_difference(&report->values, &profile.values))) {
                 activation_wait_.reset();
-                return set_status(activation_status(report->result), !report->applied());
+                if (report->applied()) apply_language(report->values);
+                if (show_result) set_status(activation_status(report->result), !report->applied());
+                return;
             }
         }
         if (!--wait.polls) {
             activation_wait_.reset();
-            set_status(tr("Saved. Desktop activation unconfirmed. Check Active session."), true);
+            if (show_result) set_status(tr("Saved. Desktop activation unconfirmed. Check Active session."), true);
         }
     }
 
@@ -5589,8 +5605,67 @@ private:
         effective_card_ = std::make_shared<SectionCard>("Active session", "Reapply uses the saved value only. Review opens the draft.");
         effective_list_->on_selected.connect([this](int i) { select_effective(i); });
         effective_card_->add_full_widget(effective_list_, 246);
+        restore_active_card_ = std::make_shared<SectionCard>("Restore active settings", "Saved → Desktop. Pending edits stay in the draft.");
+        auto fields = SettingsPresets::Draft{pending_region_, displayed_app_, saved_terminal_}.fields();
+        for (int i = 0; i < PROFILE_POWER; ++i) {
+            auto &toggle = restore_active_fields_[i];
+            toggle = std::make_shared<Switch>("", false);
+            restore_active_card_->add_row(fields[i].label, {}, toggle, 64);
+        }
+        auto restore = button("Restore selected active values");
+        restore->on_click.connect([this] { restore_active(); });
+        restore_active_card_->add_full_widget(restore, 38);
+        restore_active_card_->set_visible(false);
+        page->add_card(restore_active_card_);
         page->add_card(effective_card_);
         pages_.push_back(page);
+    }
+
+    void show_active_restore(bool eligible, bool reset) {
+        unsigned differences = eligible ? session_difference(&observed_settings_, &observed_activation_->values) & ~SESSION_DPMS : 0;
+        restore_active_card_->set_visible(differences != 0);
+        if (!differences) return;
+        auto fields = [&](const session_settings_t &s) {
+            return SettingsPresets::Draft{s, displayed_app_, saved_terminal_}.fields();
+        };
+        auto disk = fields(observed_settings_), active = fields(observed_activation_->values), draft = fields(pending_region_);
+        unsigned edits = session_difference(&saved_region_, &pending_region_);
+        for (int i = 0; i < PROFILE_POWER; ++i) {
+            auto &toggle = restore_active_fields_[i];
+            bool changed = differences & active_bits_[i];
+            if (reset || !changed) toggle->set_checked(false, false);
+            toggle->set_enabled(changed);
+            auto unit = i == PROFILE_DELAY ? " ms" : i == PROFILE_RATE ? " Hz" : i == PROFILE_THRESHOLD ? " px" : "";
+            restore_active_card_->set_detail(toggle.get(), disk[i].value + unit + " → " + active[i].value + unit,
+                edits & active_bits_[i] ? tr("Draft") + ": " + draft[i].value + unit : "");
+        }
+    }
+
+    void restore_active() {
+        if (saving_ || recovering() || pending_mode_ || activation_wait_ || !observed_activation_ ||
+            !observed_activation_->known || observed_activation_->applied() || mode_dialog_->is_visible()) return;
+        EffectiveSession::Recovery review{*observed_activation_, observed_directory_, 0};
+        auto differences = session_difference(&observed_settings_, &review.source.values);
+        for (int i = 0; i < PROFILE_POWER; ++i)
+            if (restore_active_fields_[i]->is_checked()) review.fields |= differences & active_bits_[i];
+        if (!review.fields) return set_status(tr("Select at least one changed field."), true);
+        mode_dialog_->present(tr("Restore selected active values"), tr("Saved → Desktop. Pending edits stay in the draft."), tr("Apply"),
+            [this, review, base = observed_settings_, form = pending_region_, account = effective_account_] {
+                if (saving_ || recovering() || pending_mode_ || migration_busy_ || trial_launching_ || shortcut_timer_ || activation_wait_) return;
+                if (account != SettingsCatalog::environment() || session_difference(&form, &pending_region_) ||
+                    !desktop_.current(review.source)) return set_status(tr("Settings changed. Refresh and try again."), true);
+                if (!flush_draft()) return;
+                invalidate_catalog();
+                Transaction::Draft draft{};
+                draft.generation = ++generation_;
+                draft.session = true;
+                draft.active_restore = review;
+                draft.saved_region_ = draft.pending_region_ = base;
+                EffectiveSession::copy_fields(draft.pending_region_, review.source.values, review.fields);
+                draft.form_region = form;
+                draft.displays = X11Backend::instance().display_modes();
+                start_transaction(std::move(draft), false);
+            });
     }
 
     void select_effective(int i) {
@@ -5675,14 +5750,20 @@ private:
         effective_account_ = identity;
         rows.clear();
         auto unavailable = tr("Unavailable"), active = tr("Active"), mismatch = tr("Not applied");
-        bool readable, saved;
+        bool readable, saved, reset_restore;
         {
             EffectiveSession::Profile profile;
             readable = profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), false);
+            auto report = readable ? desktop_.read(profile.file.parent) : std::nullopt;
+            reset_restore = !polling || !report || !observed_activation_ || !restore_active_card_->is_visible() ||
+                !EffectiveSession::same_report(*report, *observed_activation_) ||
+                !session_same_version(&observed_directory_, &profile.file.parent) ||
+                !session_same_version(&observed_region_, &profile.file.base);
+            observed_directory_ = profile.file.parent;
             observed_region_ = profile.file.base;
             observed_settings_ = profile.values;
             saved = readable && observed_region_.filesystem;
-            observed_activation_ = desktop_.read(profile.file.parent);
+            observed_activation_ = report;
         }
         const auto &report = observed_activation_;
         bool confirmed = report && session_same_version(&report->attempted, &observed_region_) &&
@@ -5690,6 +5771,7 @@ private:
         bool retry = saved && confirmed && !activation_wait_;
         auto outcome = confirmed ? activation_status(report->result) : tr("Desktop activation unconfirmed");
         bool known_desktop = report && report->known;
+        show_active_restore(retry && known_desktop && !report->applied(), reset_restore);
         auto account = [&](const std::string &value) {
             return !readable ? unavailable : saved ? value : tr("Inherited") + ": " + value;
         };
@@ -5814,13 +5896,13 @@ private:
             if (activation_wait_ || !observed_activation_) return;
             EffectiveSession::Profile profile;
             if (!profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), false) ||
+                !session_same_version(&observed_directory_, &profile.file.parent) ||
                 !observed_activation_->matches(profile.file.parent, profile.file.base) ||
                 session_difference(&observed_settings_, &profile.values)) return set_status(tr(profile_changed), true);
-            auto current = desktop_.read(profile.file.parent);
-            if (!current || current->sequence != observed_activation_->sequence || !desktop_.retry(*current))
+            if (!desktop_.current(*observed_activation_) || !desktop_.retry(*observed_activation_))
                 return set_status(tr(profile_changed), true);
             apply_btn_->set_enabled(false);
-            return await_activation(profile.file.parent, profile.file.base, current->sequence);
+            return await_activation(profile.file.parent, profile.file.base, observed_activation_);
         }
         if (row.action == LiveAction::Display && row.screen) {
             // A mode-only transaction must not include a pending DPMS edit.
@@ -10673,6 +10755,7 @@ private:
             std::map<std::string, Trial::Approval> tested_handlers{};
             std::optional<RegionalProfiles::Selection> regional{};
             std::optional<SettingsDraft::Shortcuts> shortcuts{};
+            std::optional<EffectiveSession::Recovery> active_restore{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -11330,6 +11413,11 @@ private:
             }
             if (!reviewed_profile(session_update_.path, session_update_.base)) return false;
             if (!session_update_.base.filesystem) profile = session_settings(1);
+            if (draft.active_restore && (!draft.active_restore->matches(session_update_) ||
+                session_difference(&draft.saved_region_, &profile))) {
+                save_error_ = tr("Settings changed. Refresh and try again.");
+                return false;
+            }
             if (draft.regional && (!session_same_object(&draft.regional->parent, &session_update_.parent) ||
                 !session_same_version(&draft.regional->version, &session_update_.base) ||
                 session_difference(&draft.saved_region_, &profile))) {
@@ -11834,12 +11922,22 @@ private:
                 save_error_ = tr("Conflict: display profile changed elsewhere.");
                 return false;
             }
+            // Recheck X11 on its owning thread while the worker holds the
+            // exclusive profile lock, immediately before staging session.conf.
+            if (draft.active_restore) {
+                if (!handoff(Phase::CheckDesktop)) return false;
+                file_version_t parent{};
+                if (fversion(session_update_.dir, &parent) || !session_same_version(&parent, &draft.active_restore->directory)) {
+                    save_error_ = tr("Settings changed. Refresh and try again.");
+                    return false;
+                }
+            }
             return !cancelled && (!draft.session || save_session()) && verify();
         }
 
         // Only the worker touches the journal. At each handoff it parks without
         // holding the mailbox mutex, so a WM timeout can always cancel promptly.
-        enum class Phase { Checking, Keyboard, Preview, Writing, Published, Committing, Shortcuts, RestoreKeys, Undoing, Done };
+        enum class Phase { Checking, Keyboard, Preview, Writing, CheckDesktop, Published, Committing, Shortcuts, RestoreKeys, Undoing, Done };
         Keys::Reply keys_reply{Keys::Reply::Failed};
         uint64_t keys_token{};
         Bindings::Snapshot published_keys, restored_keys;
@@ -11863,7 +11961,7 @@ private:
         void resume(Phase next) {
             pthread_mutex_lock(&mutex);
             if (next == Phase::Undoing) cancelled = true;
-            else if (!cancelled && (((phase == Phase::Keyboard || phase == Phase::Preview) && next == Phase::Writing) ||
+            else if (!cancelled && (((phase == Phase::Keyboard || phase == Phase::Preview || phase == Phase::CheckDesktop) && next == Phase::Writing) ||
                                     ((phase == Phase::Published || phase == Phase::Shortcuts || phase == Phase::RestoreKeys) &&
                                      next == Phase::Committing))) phase = next;
             pthread_cond_signal(&wake);
@@ -11960,7 +12058,7 @@ private:
             }
             if (read_terminal() && journal.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path()) &&
                 prepare() && stage_history() &&
-                (!draft.session || !(session_difference(&session_choices_.reviewed, &merged_region_) & RegionalProfiles::keyboard) ||
+                (!draft.session || draft.active_restore || !(session_difference(&session_choices_.reviewed, &merged_region_) & RegionalProfiles::keyboard) ||
                  handoff(Phase::Keyboard)) && (draft.mode.empty() || handoff(Phase::Preview))) {
                 phase = Phase::Writing;
                 SettingsPresets::Store regions;
@@ -12267,6 +12365,15 @@ private:
         auto &tx = *transaction_;
         auto phase = tx.phase.load();
         const bool stale = generation != generation_ || session_difference(&pending_region_, &tx.draft.form_region);
+        if (tx.draft.active_restore && (phase == Phase::CheckDesktop || phase == Phase::Published)) {
+            // Only the desktop activates the published profile. Never install
+            // the unselected (possibly rejected) keyboard settings here.
+            if (stale || !desktop_.current(tx.draft.active_restore->source)) {
+                save_error_ = tr("Settings changed. Refresh and try again.");
+                return tx.resume(Phase::Undoing);
+            }
+            return tx.resume(phase == Phase::Published ? Phase::Committing : Phase::Writing);
+        }
         if (phase == Phase::Shortcuts || phase == Phase::RestoreKeys) {
             if (shortcut_timer_ || tx.cancelled) return;
             const auto &edit = *tx.draft.shortcuts;
@@ -12321,7 +12428,7 @@ private:
                 read_shortcuts();
                 reset_key_preview();
             }
-            if (tx.committed && tx.draft.session && (!tx.draft.regional || (tx.draft.regional->rows & (1u << PROFILE_LANGUAGE))))
+            if (tx.committed && tx.draft.session && !tx.draft.active_restore && (!tx.draft.regional || (tx.draft.regional->rows & (1u << PROFILE_LANGUAGE))))
                 apply_language(tx.merged_region_);
             if (tx.committed && !stale) finish_save(tx);
             else if (tx.committed) {
@@ -12363,7 +12470,7 @@ private:
             }
             refresh_modes();
         }
-        if (tx.external_region) {
+        if (tx.external_region && !tx.draft.active_restore) {
             const auto &r = *tx.external_region;
             apply_language(r);
             restored = activate_session(r, session_layout(&r), profile_controls(r.input)) && restored;
@@ -12520,6 +12627,15 @@ private:
             }
             copy_sections(saved_region_, tx.merged_region_, mask);
             copy_sections(pending_region_, tx.merged_region_, mask);
+            if (tx.draft.active_restore) {
+                const unsigned selected = tx.draft.active_restore->fields;
+                const unsigned edited = session_difference(&saved_region_, &pending_region_);
+                EffectiveSession::copy_fields(saved_region_, tx.merged_region_, selected);
+                EffectiveSession::copy_fields(pending_region_, tx.merged_region_, selected & ~edited);
+                sync_display_input();
+                sync_region();
+                region_changed();
+            }
             if (mask & (Input | Screen)) sync_display_input();
             if (mask & Region) sync_region();
             X11Backend::instance().notify_session_settings();
@@ -12615,7 +12731,8 @@ private:
             refresh_history();
             preview_preset();
         }
-        if (tx.draft.session) await_activation(tx.session_update_.parent, tx.session_update_.published);
+        if (tx.draft.active_restore) await_activation(tx.session_update_.parent, tx.session_update_.published, tx.draft.active_restore->source);
+        else if (tx.draft.session) await_activation(tx.session_update_.parent, tx.session_update_.published);
         else set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         if (!flush_draft()) close_after_save_ = false;
         update();

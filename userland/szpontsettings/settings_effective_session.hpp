@@ -10,6 +10,39 @@ using Backend = SzpontUI::X11Backend;
 using Controls = Backend::InputControls;
 using SzpontSession::ActiveProfile;
 
+inline bool same_desktop(const ActiveProfile &a, const ActiveProfile &b) {
+    return a.owner == b.owner && a.session == b.session && a.uid == b.uid;
+}
+
+inline bool same_report(const ActiveProfile &a, const ActiveProfile &b) {
+    return same_desktop(a, b) && a.sequence == b.sequence && a.result == b.result && a.known == b.known &&
+           session_same_version(&a.parent, &b.parent) && session_same_version(&a.attempted, &b.attempted) &&
+           session_same_version(&a.active, &b.active) && (!a.known || !session_difference(&a.values, &b.values));
+}
+
+// The desktop reports the directory at activation time. Freeze its current
+// revision separately: unrelated account writes can advance it before review.
+struct Recovery {
+    ActiveProfile source;
+    file_version_t directory;
+    unsigned fields;
+
+    bool matches(const session_update_t &file) const {
+        return session_same_version(&directory, &file.parent) && source.matches(file.parent, file.base);
+    }
+};
+
+inline void copy_fields(session_settings_t &to, const session_settings_t &from, unsigned fields) {
+    if (fields & SESSION_LANG) strcpy(to.lang, from.lang);
+    if (fields & SESSION_ZONE) strcpy(to.zone, from.zone);
+    if (fields & SESSION_LAYOUT) strcpy(to.layout, from.layout);
+    if (fields & SESSION_REPEAT) to.input.repeat = from.input.repeat;
+    if (fields & SESSION_DELAY) to.input.delay_ms = from.input.delay_ms;
+    if (fields & SESSION_RATE) to.input.rate_hz = from.input.rate_hz;
+    if (fields & SESSION_ACCEL) to.input.acceleration = from.input.acceleration;
+    if (fields & SESSION_THRESHOLD) to.input.threshold = from.input.threshold;
+}
+
 class Desktop {
     std::optional<ActiveProfile> last_;
 public:
@@ -27,14 +60,16 @@ public:
         if (ok) memcpy(&a, data, sizeof(a));
         if (data) XFree(data);
         auto owner = XGetSelectionOwner(d, atom);
-        if (ok && a.owner == owner && session_same_object(&parent, &a.parent) &&
-            (!last_ || a.sequence > last_->sequence) && a.valid()) {
-            last_ = a;
-            return last_;
-        }
-        if (!last_ || !owner || owner != last_->owner || !session_same_object(&parent, &last_->parent) ||
-            !last_->valid()) return {};
+        // A cached report is a sequence guard, never evidence of current state.
+        if (!ok || a.owner != owner || !session_same_object(&parent, &a.parent) || !a.valid()) return {};
+        if (last_ && same_desktop(a, *last_) && a.sequence <= last_->sequence && !same_report(a, *last_)) return {};
+        last_ = a;
         return last_;
+    }
+
+    bool current(const ActiveProfile &expected) {
+        auto now = read(expected.parent);
+        return now && same_report(*now, expected);
     }
 
     bool retry(const ActiveProfile &a) {
