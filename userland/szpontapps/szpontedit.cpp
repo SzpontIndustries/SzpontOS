@@ -891,8 +891,8 @@ public:
         closed_tabs.clear();
         ids.clear();
         items.clear();
+        if (readable) closed_tabs = std::move(job.closed);
         if (readable && closed_mode) {
-            closed_tabs = std::move(job.closed);
             for (const auto &tab : closed_tabs) {
                 const auto &v = tab.view;
                 items.push_back({v.path, v.base.version, v.base.parent, v.base.hash, v.line, v.column});
@@ -2126,6 +2126,12 @@ public:
             for (auto &item : recents_->items) {
                 auto &row = panel.state.rows.emplace_back();
                 row.item = item;
+                if (auto *view = tabs_.recent_view(item)) row.encoding = view->interpretation;
+                else for (const auto &closed : recents_->closed_tabs) {
+                    if (!item.matches_view(closed.view)) continue;
+                    row.encoding = closed.view.interpretation;
+                    break;
+                }
                 row.location = item.path;
                 row.selected = int(panel.state.rows.size() - 1) == recents_->list->selected();
             }
@@ -2137,7 +2143,25 @@ public:
         export_panel.check->on_click.connect([this]() { tabs_.export_history(*this); });
         export_panel.format->on_click.connect([this]() {
             auto &state = recents_->export_panel->state;
-            state.positions = !state.positions;
+            if (state.positions && !state.plan.versioned) state.plan.versioned = true;
+            else {
+                state.positions = !state.positions;
+                state.plan.versioned = false;
+            }
+            tabs_.export_history(*this);
+        });
+        export_panel.encoding->on_click.connect([this]() {
+            auto &panel = *recents_->export_panel;
+            size_t i = panel.list->selected();
+            if (panel.state.plan.progress || i >= panel.state.rows.size()) return;
+            auto &row = panel.state.rows[i];
+            if (!row.override_encoding) row.override_encoding = Encoding::Windows1250;
+            else if (*row.override_encoding == Encoding::Windows1250) row.override_encoding = Encoding::Iso88592;
+            else if (*row.override_encoding == Encoding::Iso88592) row.override_encoding = Encoding::Utf16LE;
+            else if (*row.override_encoding == Encoding::Utf16LE) row.override_encoding = Encoding::Utf16BE;
+            else if (*row.override_encoding == Encoding::Utf16BE) row.override_encoding = Encoding::Utf8;
+            else row.override_encoding.reset();
+            row.approved = false;
             tabs_.export_history(*this);
         });
         export_panel.absolute->on_click.connect([this]() {
@@ -3141,13 +3165,14 @@ private:
                 auto &row = panel.state.rows.at(index);
                 row.picked = files.front();
                 row.location = files.front().path;
+                row.override_encoding.reset();
                 row.approved = false;
                 row.selected = true;
                 tabs_.export_history(*this);
             });
         } else {
             uint64_t bytes = 0;
-            PositionsSize size;
+            PositionsSize size(plan.versioned);
             for (auto id : plan.order) {
                 auto &entry = plan.tabs.at(id - 1);
                 if (state.positions) {
@@ -6399,6 +6424,12 @@ EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budge
         check_collection();
     });
     collection_->check->on_click.connect([this]() { check_collection(); });
+    collection_->format->on_click.connect([this]() {
+        auto &plan = collection_->plan;
+        if (plan.progress || plan.positions.empty()) return;
+        plan.versioned = !plan.versioned;
+        check_collection();
+    });
     collection_->reveal->on_click.connect([this]() {
         if (!collecting() || collection_->source || collection_->plan.progress || collection_->confirm->is_visible() ||
             (collection_->picker && collection_->picker->is_visible())) return;
@@ -6728,6 +6759,17 @@ void EditorTabs::export_history(Editor &owner, std::optional<FilePicker::SaveTar
     if (!target) {
         plan.tabs.clear();
         plan.positions.clear();
+        for (auto &row : state.rows) {
+            for (const auto &tab : tabs_) {
+                // The worker checks the parent and content fingerprint before decoding.
+                if (row.item.path == tab->document_->path &&
+                    SzpontDesktop::DocumentLaunch::same_object(row.item.version, tab->document_->version) &&
+                    row.item.version.changes == tab->document_->version.changes) {
+                    row.encoding = tab->document_->baseline.encoding;
+                    break;
+                }
+            }
+        }
         state.error.clear();
     }
     // A blocked profile write must not leave the modal review waiting for F10.
@@ -7942,7 +7984,7 @@ void EditorTabs::pick_collection(bool save) {
         });
     } else {
         uint64_t bytes = 0;
-        PositionsSize size;
+        PositionsSize size(panel.plan.versioned);
         for (auto owner : panel.plan.order) {
             auto &tabs = panel.plan.tabs;
             auto it = std::find_if(tabs.begin(), tabs.end(), [owner](const auto &entry) { return entry.owner == owner; });

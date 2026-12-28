@@ -518,6 +518,7 @@ struct CollectionEntry {
     bool unsaved;
     std::string record{}, problem{};
     std::vector<std::string> coordinates{};
+    std::string metadata{};
 };
 
 struct CollectionExport {
@@ -527,6 +528,7 @@ struct CollectionExport {
         std::vector<size_t> offsets;
     };
     std::map<unsigned long, Positions> positions;
+    bool versioned{};
     std::vector<CollectionEntry> tabs;
     std::vector<unsigned long> order;
     std::string folder;

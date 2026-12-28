@@ -10,6 +10,7 @@ namespace SzpontEdit {
 struct RecentExport final : SearchTask {
     struct Row {
         RecentEntry item;
+        std::optional<Encoding> encoding, override_encoding;
         std::string location;
         bool selected{}, changed{}, approved{};
         SessionBase reviewed;
@@ -46,6 +47,12 @@ struct RecentExport final : SearchTask {
             FileJob read(Operation::Open, 0, 0);
             read.workspace_open = read.skip_position = true; // No recovery lease or history lookup.
             read.path = row.location;
+            if (positions) {
+                read.entry = row.item;
+                read.recent_encoding = row.encoding;
+                read.interpretation = row.override_encoding;
+                read.verified_position = row.override_encoding.has_value();
+            }
             read.picked = std::move(row.picked);
             row.picked.reset();
             read.run();
@@ -62,7 +69,7 @@ struct RecentExport final : SearchTask {
             row.reviewed = SessionBase::capture(*doc);
             if (!positions) continue;
             if (read.preview_encoding || doc->preview) {
-                row.problem = "Use files0 for this document";
+                row.problem = doc->preview ? "Use files0 for this document" : "Choose an encoding or use files0";
                 continue;
             }
             auto at = offset(row.item, doc->baseline.text);
@@ -88,6 +95,7 @@ public:
     RecentExport state;
     std::shared_ptr<EditorList> list{std::make_shared<EditorList>()};
     std::shared_ptr<Button> format{std::make_shared<Button>()};
+    std::shared_ptr<Button> encoding{std::make_shared<Button>("Cycle encoding")};
     std::shared_ptr<Button> locate{std::make_shared<Button>("Locate (F4)…")};
     std::shared_ptr<Button> base{std::make_shared<Button>("Relative to…")};
     std::shared_ptr<Button> absolute{std::make_shared<Button>("Absolute")};
@@ -99,6 +107,7 @@ public:
 
     RecentExportPanel() : Widget("RecentExportPanel") {
         add_child(list);
+        add_child(encoding);
         for (auto b : {toggle, all, accept, format, locate, base, absolute, check, write, back}) add_child(b);
         add_child(confirm);
         confirm->on_dismissed.connect([this]() { focus(); });
@@ -133,6 +142,9 @@ public:
         auto &plan = state.plan;
         bool busy = bool(plan.progress), valid = state.error.empty() && plan.tabs.size() == state.rows.size();
         plan.order.clear();
+        PositionsSize size(plan.versioned);
+        bool measured = true;
+        size_t bytes = 0;
         std::vector<SzpontUI::ListEntry> entries;
         for (size_t i = 0; i < state.rows.size(); ++i) {
             auto &row = state.rows[i];
@@ -141,8 +153,16 @@ public:
             if (row.selected) {
                 plan.order.push_back(i + 1);
                 valid &= !pending && row.problem.empty();
+                if (valid && !busy) {
+                    if (state.positions && measured) measured = size.add(plan.tabs[i]);
+                    else if (!state.positions) bytes += plan.tabs[i].record.size() + 1;
+                }
             }
             std::string title = row.selected ? "[x] " : "[ ] ";
+            if (state.positions && !busy && i < plan.tabs.size() && (row.override_encoding || row.problem.empty())) {
+                auto kind = row.problem.empty() ? plan.tabs[i].document->baseline.encoding : *row.override_encoding;
+                title += std::string(encoding_name(kind)) + " · ";
+            }
             if (!row.problem.empty()) title += message_part(row.problem) + " · ";
             else if (row.changed) title += msg_id(pending ? "Changed" : "Approved version") + " · ";
             title += display_path(row.location.substr(row.location.rfind('/') + 1)) + "  " +
@@ -154,7 +174,15 @@ public:
         if (!state.rows.empty()) list->restore_selection(size_t(index) < state.rows.size() ? index : 0);
         for (auto b : {toggle, all, accept, format, locate, base, absolute, check}) b->set_enabled(!busy);
         all->set_text(plan.order.size() == state.rows.size() ? "Clear all" : "Select all");
-        format->set_text(state.positions ? "positions0 → files0" : "files0 → positions0");
+        encoding->set_visible(state.positions);
+        encoding->set_enabled(!busy);
+        format->set_text(plan.versioned ? "SZPOS1 → files0" : state.positions ? "Portable → SZPOS1" : "files0 → Portable");
+        if (!busy && valid && !plan.order.empty()) {
+            valid = measured;
+            if (note.empty() && !valid) note = "Select at most 4096 positions and 512 KiB. Remove documents or narrow the selection.";
+            else if (note.empty()) note = std::to_string(state.positions ? size.bytes : bytes) + " B · " +
+                msg_id("Enter selects documents · Review changed versions before export");
+        }
         write->set_enabled(!busy && valid && !plan.order.empty());
         write->set_text(msg_id("Export (") + std::to_string(plan.order.size()) + ")…");
         message = note.empty() ? state.error : std::move(note);
@@ -166,6 +194,7 @@ public:
         Widget::arrange(bounds);
         int gap = ui_px(6), h = ThemeManager::instance().control_height(), w = (width() - 6 * gap) / 5;
         int y = height() - 2 * (h + gap), i = 0;
+        encoding->set_bounds({width() - w - gap, h, w, h});
         list->set_bounds({gap, 2 * h, width() - 2 * gap, std::max(1, y - gap - 2 * h)});
         for (auto b : {toggle, all, locate, accept, check, format, base, absolute, write, back}) {
             b->set_bounds({gap + (i % 5) * (w + gap), y + (i / 5) * (h + gap), w, h});
@@ -181,7 +210,9 @@ public:
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         painter.draw_text({gap, 0, width() - 2 * gap, h}, message.empty() ? ui_text("Enter selects documents · Review changed versions before export") : render(message),
                           theme.default_font(), theme.text_primary());
-        painter.draw_text({gap, h, width() - 2 * gap, h}, std::string(state.positions ? "positions0 · " : "files0 · ") +
+        painter.draw_text({gap, h, width() - 3 * gap - encoding->width(), h},
+                          std::string(state.plan.versioned ? ui_text("SZPOS1 · Encoding and disk version") :
+                           state.positions ? ui_text("Portable · Path, line and column") : "files0") + " · " +
                           (state.plan.folder.empty() ? ui_text("Absolute paths") : display_path(state.plan.folder)),
                           theme.default_font(), theme.text_primary());
     }

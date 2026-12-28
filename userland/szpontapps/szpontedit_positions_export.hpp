@@ -1,6 +1,7 @@
 #pragma once
 
 #include "szpontedit_document.hpp"
+#include "../szpontdesktop/include/DocumentLaunch.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
 
 namespace SzpontEdit {
@@ -29,15 +30,42 @@ inline std::string resolve_positions(CollectionEntry &entry, const CollectionExp
     return {};
 }
 
-// Plain triples deliberately omit machine-local inode/version metadata so
-// copying a project to another filesystem does not invalidate its manifest.
+// The reader distinguishes signed and unsigned Unicode by inspecting the BOM.
+inline std::string position_metadata(Encoding encoding, const file_version_t &version) {
+    if (encoding == Encoding::Utf8Bom) encoding = Encoding::Utf8;
+    if (raw_utf16(encoding)) encoding = little_utf16(encoding) ? Encoding::Utf16LE : Encoding::Utf16BE;
+    std::string field = encoding_name(encoding);
+    if (!version.filesystem || !SzpontDesktop::DocumentLaunch::position_encoding(field)) return {};
+    field += ':';
+    for (auto word : {version.filesystem, version.inode, version.generation, version.changes})
+        SzpontDesktop::DocumentLaunch::append_word(field, word);
+    field += '\0';
+    return field;
+}
+
+// Measure and serialize with the same framing, including every trailing NUL.
 struct PositionsSize {
+    bool versioned;
     size_t records{}, bytes{};
+    std::string *output;
+    explicit PositionsSize(bool verified, std::string *destination = nullptr)
+        : versioned(verified), output(destination) {
+        if (versioned) {
+            constexpr auto header = SzpontDesktop::DocumentLaunch::position_header;
+            bytes = header.size();
+            if (output) output->append(header);
+        }
+    }
     bool add(const CollectionEntry &entry) {
-        if (entry.coordinates.empty()) return false;
+        if (entry.coordinates.empty() || entry.record.empty() || entry.unsaved || !entry.problem.empty() ||
+            versioned != !entry.metadata.empty()) return false;
         for (const auto &fields : entry.coordinates) {
-            bytes += entry.record.size() + 1 + fields.size();
+            bytes += entry.record.size() + 1 + fields.size() + entry.metadata.size();
             if (++records > 4096 || bytes > 512 * 1024) return false;
+            if (output) {
+                output->append(entry.record).push_back('\0');
+                output->append(fields).append(entry.metadata);
+            }
         }
         return true;
     }

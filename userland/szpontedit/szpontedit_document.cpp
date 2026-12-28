@@ -237,7 +237,7 @@ Inspection Document::inspect() const {
     if (current.st_size != identity.st_size) return {DiskChange::Contents, observed};
     if (!same_metadata(identity, current)) return {DiskChange::Metadata, observed};
     if (version.changes != observed.changes) return {DiskChange::Contents, observed};
-    return {};
+    return {DiskChange::Unchanged, observed};
 }
 
 void ParentInfo::capture(int fd) {
@@ -5037,16 +5037,28 @@ StoreResult publish_export(FileJob &job, ExportProgress &progress, const Directo
 // Keep the original bytes for files0. Only the UI escapes control characters.
 std::string collection_problem(CollectionEntry &entry, const CollectionExport &plan) {
     const auto &doc = *entry.document;
+    entry.metadata.clear();
     entry.record = doc.path;
     if (doc.path.empty()) return "Needs a file name";
     if (doc.path.front() != '/' || doc.path.size() >= PATH_MAX || doc.path.find('\0') != std::string::npos)
         return "Invalid path";
-    switch (doc.inspect().change) {
+    const auto inspection = doc.inspect();
+    switch (inspection.change) {
     case DiskChange::Unchanged: break;
     case DiskChange::Deleted: return "Deleted";
     case DiskChange::Folder: return "Folder changed or unavailable";
     case DiskChange::Unavailable: return "Unavailable";
     default: return "Changed on disk";
+    }
+    if (plan.versioned) {
+        if (entry.unsaved || doc.preview || doc.dirty(doc.baseline)) return "Save and recalculate, or remove this document";
+        // SZPOS1 identifies the byte order, but the reader consumes a leading
+        // signature. An unsigned document starting with that scalar would shift.
+        if ((raw_utf16(doc.baseline.encoding) && Utf16::has_bom(doc.saved)) ||
+            (doc.baseline.encoding == Encoding::Utf8 && doc.saved.compare(0, 3, "\xef\xbb\xbf") == 0))
+            return "Encoding differs from the reviewed match.";
+        entry.metadata = position_metadata(doc.baseline.encoding, inspection.version);
+        if (entry.metadata.empty()) return "Invalid position encoding or file version";
     }
     if (!plan.folder.empty()) {
         auto prefix = plan.folder;
@@ -5134,6 +5146,7 @@ StoreResult export_collection(FileJob &job) {
         return StoreResult::NotPublished;
     }
     const auto &picked = *job.selection;
+    if (plan.versioned && plan.positions.empty()) return reject("Position list changed. Review again.");
     if (plan.order.empty() || plan.order.size() > session_limit) return reject("Invalid collection size.");
     const auto leaf = picked.path.substr(picked.path.rfind('/') + 1);
     for (const auto &entry : plan.tabs) {
@@ -5145,7 +5158,7 @@ StoreResult export_collection(FileJob &job) {
     }
     std::vector<CollectionEntry *> selected;
     std::string bytes;
-    PositionsSize size;
+    PositionsSize size(plan.versioned, &bytes);
     for (auto owner : plan.order) {
         auto it = std::find_if(plan.tabs.begin(), plan.tabs.end(), [owner](auto &e) { return e.owner == owner; });
         if (it == plan.tabs.end() || it->unsaved || it->record.empty() || !it->problem.empty())
@@ -5160,11 +5173,6 @@ StoreResult export_collection(FileJob &job) {
             if (selection == plan.positions.end() || selection->second.base != it->document ||
                 selection->second.revision != it->revision || !size.add(*it))
                 return reject("Invalid or oversized position selection. Review again.");
-            for (const auto &fields : it->coordinates) {
-                bytes += it->record;
-                bytes += '\0';
-                bytes += fields;
-            }
         }
         selected.push_back(&*it);
     }
@@ -5175,8 +5183,9 @@ StoreResult export_collection(FileJob &job) {
         for (auto *entry : selected) {
             if (progress.state == ExportProgress::Cancelled) { job.error = "Export cancelled."; return false; }
             auto previous = entry->record;
+            auto metadata = entry->metadata;
             entry->problem = collection_problem(*entry, plan);
-            if (!entry->problem.empty() || previous != entry->record) {
+            if (!entry->problem.empty() || previous != entry->record || metadata != entry->metadata) {
                 job.error = "Document changed. Refresh the preview.";
                 return false;
             }
@@ -7477,6 +7486,7 @@ void FileJob::run() {
                 if (!confirm && recent_encoding) input = *recent_encoding;
             }
             if (interpretation) input = *interpretation;
+            else if (op == Operation::Open && recent_encoding && entry.matches(document)) input = *recent_encoding;
             else if (view && view->base.compare(document) == DiskChange::Unchanged) input = view->interpretation;
             else if (reopen && reopen->matches(document)) input = reopen->view.interpretation;
             else if (reviewed && !view) input = reviewed->baseline.encoding;

@@ -3,6 +3,7 @@
 #include "szpontedit_controls.hpp"
 
 #include "szpontedit_file_list.hpp"
+#include "szpontedit_positions_export.hpp"
 #include <SzpontUI/SzpontUI.hpp>
 #include <algorithm>
 #include <map>
@@ -135,6 +136,7 @@ public:
     }
     std::vector<std::string> notes;
     std::shared_ptr<Button> load{std::make_shared<Button>("Import list…")};
+    std::shared_ptr<Button> format{std::make_shared<Button>()};
     std::shared_ptr<Button> reveal{std::make_shared<Button>("Show selected in folder")};
     bool revealing{};
     std::string reveal_message;
@@ -151,6 +153,7 @@ public:
 
     CollectionPanel() : Widget("CollectionPanel") {
         add_child(list);
+        add_child(format);
         for (auto button : {toggle, all, base, absolute, save, check, write, back, load, reveal, scan, recurse, retry}) add_child(button);
         recurse->on_click.connect([this]() { depth = depth == 1 ? 8 : 1; refresh(); });
         add_child(confirm);
@@ -226,6 +229,9 @@ public:
         const bool busy = bool(plan.progress);
         const bool positions = !plan.positions.empty();
         load->set_visible(!positions);
+        format->set_visible(positions && !source);
+        format->set_enabled(!busy);
+        format->set_text(plan.versioned ? "SZPOS1 → Portable" : "Portable → SZPOS1");
         retry->set_visible(!source && !positions && can_retry);
         retry->set_enabled(!busy);
         scan->set_visible(false);
@@ -248,6 +254,8 @@ public:
         std::vector<SzpontUI::ListEntry> rows;
         indices.clear();
         size_t count = 0;
+        PositionsSize size(plan.versioned);
+        bool measured = true;
         for (size_t i = 0; i < plan.tabs.size(); ++i) {
             const auto &entry = plan.tabs[i];
             if (positions && !plan.positions.count(entry.owner)) continue;
@@ -258,7 +266,11 @@ public:
             if (positions) {
                 auto n = plan.positions.at(entry.owner).offsets.size();
                 title += std::to_string(n) + msg_id(" positions · ");
-                if (selected) count += n;
+                if (selected) {
+                    count += n;
+                    if (measured) measured = size.add(entry);
+                }
+                if (plan.versioned && !entry.metadata.empty()) title += std::string(encoding_name(entry.document->baseline.encoding)) + " · ";
             }
             if (entry.unsaved) title += msg_id("Unsaved · ");
             auto failure = reveal_problems.find(entry.owner);
@@ -276,10 +288,20 @@ public:
         for (auto button : {toggle, all, base, absolute, check}) button->set_enabled(!busy);
         all->set_text(plan.order.size() == indices.size() ? "Clear all" : "Select all");
         save->set_enabled(!busy && unsaved);
+        if (positions && !busy && !invalid && !unsaved) {
+            invalid = !measured;
+            if (note.empty()) {
+                if (!measured) note = "Select at most 4096 positions and 512 KiB. Remove documents or narrow the selection.";
+                else note = msg_id(plan.versioned ? "SZPOS1 · Encoding and disk version" : "Portable · Path, line and column") +
+                            " · " + std::to_string(size.bytes) + " B";
+            }
+        }
         write->set_enabled(!busy && !invalid && !unsaved);
         write->set_text(msg_id("Export (") + std::to_string(positions ? count : plan.order.size()) + ")…");
-        message = !note.empty() ? std::move(note) : positions ? "Positions0 · Enter skips or includes a document · Save to recalculate positions" :
-            "Files0 collection · Enter adds in order or removes · Only saved, current files can be exported";
+        if (!note.empty()) message = std::move(note);
+        else if (positions) message = msg_id(plan.versioned ? "SZPOS1 · Encoding and disk version" : "Portable · Path, line and column") +
+                                      " · " + msg_id("Enter toggles documents · Save to recalculate positions");
+        else message = "Files0 collection · Enter adds in order or removes · Only saved, current files can be exported";
         update();
     }
 
@@ -289,6 +311,7 @@ public:
         int gap = ui_px(6), row = ThemeManager::instance().control_height();
         int w = (width() - 5 * gap) / 4, y = height() - 2 * (row + gap);
         load->set_bounds({width() - gap - w, 0, w, row});
+        format->set_bounds(load->bounds());
         retry->set_bounds({width() - gap - w, row, w, row});
         int list_y = 3 * row;
         reveal->set_bounds({width() - gap - w, 2 * row, w, row});
