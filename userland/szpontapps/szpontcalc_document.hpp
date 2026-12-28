@@ -15,6 +15,20 @@
 namespace CalcDocument {
 using Target = SzpontUI::FilePicker::SaveTarget;
 constexpr size_t max_bytes = 1024 * 1024;
+// Quoting may double a TSV field; UTF-16 adds two bytes per ASCII character.
+constexpr size_t max_transfer_bytes = 4 * max_bytes + 2;
+enum class TextEncoding { Auto, Utf8, Utf16LE, Utf16BE, Windows1250, Iso88592 };
+inline const char *encoding_name(TextEncoding encoding) {
+    switch (encoding) {
+    case TextEncoding::Auto: return "Auto (BOM or UTF-8)";
+    case TextEncoding::Utf8: return "UTF-8";
+    case TextEncoding::Utf16LE: return "UTF-16LE";
+    case TextEncoding::Utf16BE: return "UTF-16BE";
+    case TextEncoding::Windows1250: return "Windows-1250";
+    case TextEncoding::Iso88592: return "ISO-8859-2";
+    }
+    return "Unknown encoding";
+}
 constexpr size_t max_rows = 4096;
 constexpr char header[] = "SzpontCalc 1";
 

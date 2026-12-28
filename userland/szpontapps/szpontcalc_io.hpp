@@ -31,7 +31,7 @@ std::string save_document(Target &target, const Sheet &sheet, bool &published, L
 
 // Export never adopts the published version as a worksheet or draft binding.
 inline std::string export_text(Target &dest, const Target &sheet, const std::vector<Record> &rows,
-                               bool tsv, bool &published) {
+                               bool tsv, bool &published, TextEncoding encoding = TextEncoding::Utf8) {
     published = false;
     if (rows.empty()) return "Select calculations first.";
     if (auto home = std::getenv("HOME"); home && *home == '/') {
@@ -44,7 +44,10 @@ inline std::string export_text(Target &dest, const Target &sheet, const std::vec
         (same(dest.parent, sheet.parent) && dest.path.substr(dest.path.rfind('/') + 1) ==
                                            sheet.path.substr(sheet.path.rfind('/') + 1))))
         return "Choose a destination other than the current worksheet.";
-    auto error = save_sheet(dest, encode_text(rows, tsv), published);
+    std::string bytes;
+    auto error = encode_transfer(encode_text(rows, tsv), encoding, bytes);
+    if (!error.empty()) return error;
+    error = save_sheet(dest, bytes, published);
     if (published && !error.empty()) error = confirm_sync(dest);
     return error;
 }
