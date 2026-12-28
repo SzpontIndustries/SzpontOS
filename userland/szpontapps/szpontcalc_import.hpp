@@ -38,13 +38,20 @@ struct SheetImport {
     // overlapping sheets may fit only after duplicate removal.
     template<class Worksheet>
     std::string load(const std::vector<SzpontUI::FilePicker::OpenFile> &files) {
-        size_t bytes = 0, count = 0;
+        size_t input_bytes = 0, bytes = 0, count = 0;
         for (const auto &file : files) {
             Worksheet sheet;
             sheet.target = {file.path, file.parent, file.version};
             size_t corrected = 0;
             RowErrors errors;
-            auto error = sheet.load(corrected, nullptr, &errors);
+            // Blank lines and invalid rows don't contribute to sheet.size.
+            // Bound the source batch as well as the recalculated records.
+            std::string input;
+            auto error = read_sheet(sheet.target, input);
+            if (!error.empty()) return error + "\n" + file.path;
+            input_bytes += input.size();
+            if (input_bytes > 4 * max_bytes) return "Source files exceed 4 MiB. Choose fewer sheets.";
+            error = sheet.parse(input, corrected, nullptr, &errors);
             if (!error.empty()) return error + "\n" + file.path;
             bytes += sheet.size;
             count += sheet.records.size() + errors.count;

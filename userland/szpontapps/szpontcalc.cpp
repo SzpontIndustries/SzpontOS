@@ -8,6 +8,7 @@
 #include "szpontcalc_io.hpp"
 #include "szpontcalc_relocation_journal.hpp"
 #include "szpontcalc_import.hpp"
+#include "szpontcalc_clipboard.hpp"
 #include "DocumentLaunch.hpp"
 #include <cerrno>
 #include <cmath>
@@ -1622,6 +1623,19 @@ private:
         if (sheet_.edited) return report("Finish or cancel the current input first.");
         pasting_ = true;
         paste_rows_->set_text("Cancel");
+        X11Backend::instance().paste_data(window()->backend_handle(),
+            {FileSelection::search_cut, FileSelection::native, FileSelection::gnome, FileSelection::uris},
+            [this](std::optional<X11Backend::SelectionData> data) {
+                if (!pasting_ || closed_) return;
+                if (busy() || review_->is_visible() || sheet_.edited) return cancel_paste();
+                if (!data) return paste_calculations();
+                cancel_paste();
+                if (!X11Backend::instance().selection_current(data->owner)) return report("Clipboard changed. Paste again.");
+                load_sheets({}, std::move(data));
+            }, this);
+    }
+
+    void paste_calculations() {
         X11Backend::instance().paste_text(window()->backend_handle(),
             [this](X11Backend::PasteResult text) {
                 if (!pasting_ || closed_) return;
@@ -1668,20 +1682,32 @@ private:
         picker_ = std::make_shared<FilePicker>("Import worksheets", false, "", window());
         picker_->set_multiple(true);
         picker_->on_paths.connect([this](const auto &files) {
-            if (files.empty()) return;
-            command([this, files](CalcDocument::Draft &) -> Action {
-                auto batch = std::make_shared<CalcDocument::SheetImport>();
-                auto error = batch->load<Worksheet>(files);
-                if (!error.empty()) return [this, error] {
-                    dialog_->present("Import cancelled", error, "OK", {});
-                };
-                return [this, batch] {
-                    batch_ = batch;
-                    show_sources(0);
-                };
-            }, true);
+            if (!files.empty()) load_sheets(files);
         });
         picker_->show();
+    }
+
+    void load_sheets(std::vector<FilePicker::OpenFile> files,
+                     std::optional<X11Backend::SelectionData> data = {}) {
+        command([this, files = std::move(files), data = std::move(data)](CalcDocument::Draft &) mutable -> Action {
+            auto batch = std::make_shared<CalcDocument::SheetImport>();
+            std::string error;
+            auto owner = data ? data->owner : 0;
+            if (data) {
+                error = CalcDocument::clipboard_sheets(*data, files);
+                data.reset();
+            }
+            if (error.empty()) error = batch->load<Worksheet>(files);
+            if (!error.empty()) return [this, error] {
+                dialog_->present("Import cancelled", error, "OK", {});
+            };
+            return [this, batch, owner] {
+                if (owner && !X11Backend::instance().selection_current(owner))
+                    return report("Clipboard changed. Paste again.");
+                batch_ = batch;
+                show_sources(0);
+            };
+        }, true);
     }
 
     void show_sources(int selected) {
@@ -1695,11 +1721,12 @@ private:
                      source.target.path.substr(source.target.path.rfind('/') + 1);
             entries.push_back({std::move(label), source.target.path, {}});
         }
+        bool single = batch_->sources.size() == 1;
         show_review(std::move(entries), "Import order · " + std::to_string(included) + " sheets selected",
-                    "Preview…", "Include / exclude", "Move up");
+                    "Preview…", "Include / exclude", single ? "Open…" : "Move up");
         review_->set_selected(selected);
         actions_[0]->set_enabled(included != 0);
-        actions_[2]->set_enabled(batch_->sources.size() > 1);
+        actions_[2]->set_enabled(!single || (included && !batch_->sources.front().errors.count));
     }
 
     void preview_sheets() {
@@ -1735,7 +1762,12 @@ private:
         int row = review_->selected();
         if (row < 0 || static_cast<size_t>(row) >= sources.size()) return;
         if (action == 1) sources[row].included = !sources[row].included;
-        else if (row > 0) {
+        else if (sources.size() == 1) {
+            if (!sources.front().included || sources.front().errors.count) return;
+            auto target = sources.front().target;
+            end_review();
+            return confirm([this, target] { open_sheet(target, true); });
+        } else if (row > 0) {
             std::swap(sources[row], sources[row - 1]);
             --row;
         }
