@@ -238,15 +238,20 @@ private:
     Tab current() const { return tabs_[active_tab_].selected; }
     void sync_pane_focus();
     void split_pane(bool columns);
-    enum class FolderScope { Pane, ActiveTab, Selection };
+    enum class FolderScope { Pane, ActiveTab, Selection, Project };
     struct FolderSource {
         std::weak_ptr<SzpontTerminal::TerminalWidget> view;
         pid_t leader;
         std::string label;
         SessionDirectory directory;
         bool selected{};
+        std::string problem{};
     };
     std::vector<FolderSource> folder_sources_;
+    bool exporting_folders_{};
+    std::shared_ptr<SzpontUI::FilePicker> project_picker_;
+    void export_folders(std::vector<FolderSource> sources);
+    bool current_folder(const FolderSource &source) const;
     void browse_folders(FolderScope scope, Tab origin = {});
     void show_folders(int index);
     void select_folder(int index);

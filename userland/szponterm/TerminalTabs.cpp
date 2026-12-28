@@ -1621,7 +1621,8 @@ void TerminalTabs::browse_folders(FolderScope scope, Tab origin) {
     if (tabs_.empty() || closing_window_ || dialog_->is_visible()) return;
     cancel_drag();
     hide_sessions();
-    const bool choosing = scope == FolderScope::Selection;
+    exporting_folders_ = scope == FolderScope::Project;
+    const bool choosing = scope == FolderScope::Selection || exporting_folders_;
     for (size_t i = 0; i < tabs_.size(); ++i) {
         if (!choosing && int(i) != active_tab_) continue;
         const auto &panes = tabs_[i].panes;
@@ -1637,9 +1638,18 @@ void TerminalTabs::browse_folders(FolderScope scope, Tab origin) {
             auto saved = shell_dirs_.find(view.get());
             if (saved != shell_dirs_.end() && saved->second.path == dir.path)
                 dir.identity = saved->second.identity;
-            if (clean_path(dir.path) && !dir.identity.filesystem) check_directory(dir);
             auto label = "Tab " + std::to_string(i + 1) + " / Pane " + std::to_string(j + 1);
-            folder_sources_.push_back({view, leader, std::move(label), std::move(dir), !choosing});
+            std::string problem;
+            if (exporting_folders_) {
+                auto title = tab_title(*tabs_[i].selected);
+                if (!title.empty() && valid_name(title)) label += " · " + title;
+                if (saved != shell_dirs_.end()) dir.id = saved->second.id;
+                if (!clean_path(dir.path)) problem = "Folder unavailable";
+                else if (check_directory(dir) != Location::Ready || access(dir.path.c_str(), R_OK | X_OK))
+                    problem = "Unavailable or replaced";
+            } else if (clean_path(dir.path) && !dir.identity.filesystem) check_directory(dir);
+            bool selected = !choosing || (exporting_folders_ && problem.empty());
+            folder_sources_.push_back({view, leader, std::move(label), std::move(dir), selected, std::move(problem)});
         }
     }
     if (folder_sources_.empty()) return session_notice("No running panes available.");
@@ -1649,14 +1659,26 @@ void TerminalTabs::browse_folders(FolderScope scope, Tab origin) {
 
 void TerminalTabs::show_folders(int index) {
     std::vector<ListEntry> rows(1);
+    ProjectFolders project;
     size_t count = 0;
     for (const auto &source : folder_sources_) {
         count += source.selected;
         const auto &path = source.directory.path;
+        if (exporting_folders_) {
+            std::string status = source.problem;
+            if (status.empty()) status = !source.selected ? "Available" :
+                project.add(source.directory) ? "Ready" : "Duplicate · saved once";
+            rows.push_back({(source.selected ? "[x] " : "[ ] ") + source.label +
+                            (clean_path(path) ? " — " + path : ""), status, {}});
+            continue;
+        }
         rows.push_back({(source.selected ? "[x] " : "[ ] ") + source.label + " — " +
                         (clean_path(path) ? path : "Folder unavailable"), {}, {}});
     }
-    rows.front() = {"Open selected folders in Szponter", std::to_string(count) + " selected", {}};
+    if (exporting_folders_)
+        rows.front() = {"Save project folders (.files0)…", std::to_string(count) + " selected · " +
+                        std::to_string(project.identities.size()) + " unique", {}};
+    else rows.front() = {"Open selected folders in Szponter", std::to_string(count) + " selected", {}};
     layout_tabs(false);
     sessions_->set_entries(std::move(rows), sessions_->is_visible());
     sessions_->set_selected(index);
@@ -1668,12 +1690,52 @@ void TerminalTabs::select_folder(int index) {
     if (size_t(index) > folder_sources_.size()) return;
     if (index) {
         auto &source = folder_sources_[index - 1];
-        source.selected = !source.selected;
+        if (source.problem.empty()) source.selected = !source.selected;
         return show_folders(index);
     }
     if (std::none_of(folder_sources_.begin(), folder_sources_.end(), [](const auto &s) { return s.selected; }))
         return show_folders(1);
+    if (exporting_folders_) return export_folders(std::move(folder_sources_));
     open_folders(std::move(folder_sources_));
+}
+
+bool TerminalTabs::current_folder(const FolderSource &source) const {
+    auto view = source.view.lock();
+    if (!view || view->parent() != this || view->closing() || view->finished() ||
+        source.leader <= 1 || view->activity().leader != source.leader) return false;
+    auto saved = shell_dirs_.find(view.get());
+    auto dir = source.directory;
+    if (dir.id && (saved == shell_dirs_.end() || saved->second.id != dir.id)) return false;
+    // working_directory also checks the live child, parent and session IDs.
+    return dir.identity.filesystem && check_directory(dir) == Location::Ready &&
+           !access(dir.path.c_str(), R_OK | X_OK) && view->working_directory() == dir.path;
+}
+
+void TerminalTabs::export_folders(std::vector<FolderSource> sources) {
+    hide_sessions();
+    project_picker_ = std::make_shared<FilePicker>("Save project folders", true, home_directory(), &window_,
+        std::vector<FilePicker::Filter>{{"Project folders", {"files0"}}});
+    project_picker_->set_save_extension(".files0");
+    project_picker_->on_save().connect([weak = weak_from_this(), sources = std::move(sources)](const FilePicker::SaveTarget &target) {
+        auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+        if (!self || self->closing_window_ || self->retired_) return;
+        ProjectFolders project;
+        for (const auto &source : sources) if (source.selected) project.add(source.directory);
+        auto result = export_project(target, project, [&] {
+            // Even duplicates represent approved live panes. Fail the whole
+            // selection rather than silently changing the reviewed collection.
+            for (const auto &source : sources)
+                if (source.selected && !self->current_folder(source)) return false;
+            return true;
+        });
+        if (result == Publication::Conflict)
+            return self->session_notice("A session, folder or destination changed. Review project folders again.");
+        if (result == Publication::Unsynced)
+            return self->session_notice("Project saved, but directory sync failed.");
+        if (result != Publication::Saved) return self->session_notice("Cannot save project folders.");
+        self->session_notice("Saved " + std::to_string(project.identities.size()) + " unique folders to\n" + target.path);
+    });
+    project_picker_->show();
 }
 
 void TerminalTabs::open_folders(std::vector<FolderSource> sources) {
@@ -4043,6 +4105,7 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
     });
     action("Open Folders of This Tab in Szponter", [](TerminalTabs &t) { t.browse_folders(FolderScope::ActiveTab); });
     action("Choose Session Folders…", [](TerminalTabs &t) { t.browse_folders(FolderScope::Selection); });
+    action("Export Project Folders (.files0)…", [](TerminalTabs &t) { t.browse_folders(FolderScope::Project); });
     action("Retry Failed Tab…  Ctrl+Shift+R", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         if (auto target = weak.lock()) t.retry_tab(target);
     });

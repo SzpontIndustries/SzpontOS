@@ -54,6 +54,47 @@ Publication export_set(const std::string &path, const std::string &name, const L
     return sync_parent_directory(path) ? Publication::Saved : Publication::Unsynced;
 }
 
+// Keep only the first selected spelling of each directory in pane order.
+struct ProjectFolders {
+    std::vector<file_version_t> identities;
+    std::string files0;
+
+    bool add(const SessionDirectory &dir) {
+        for (const auto &id : identities)
+            if (SzpontDesktop::DocumentLaunch::same_object(id, dir.identity)) return false;
+        identities.push_back(dir.identity);
+        files0.append(dir.path).push_back('\0');
+        return true;
+    }
+};
+
+Publication export_project(const FilePicker::SaveTarget &target, const ProjectFolders &project,
+                           const std::function<bool()> &still_current) {
+    if (project.files0.empty() || !clean_path(target.path) || target.path == "/") return Publication::Failed;
+    Profile output(ProfileKind::Sets, target.path);
+    if (!output.pin() || !SzpontDesktop::DocumentLaunch::same_object(output.directory, target.parent))
+        return Publication::Conflict;
+    std::string temp = output.parent + (output.parent == "/" ? "" : "/") + ".files0-XXXXXX";
+    file_version_t staged{};
+    if (!stage_file(output, temp, project.files0, staged)) return Publication::Failed;
+
+    // Include the source checks in the namespace epoch guarded by publication.
+    // A retry must repeat them, even if only the destination directory changed.
+    auto result = Publication::Conflict;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        auto epoch = szpont_tree_epoch();
+        file_version_t parent{};
+        if (!epoch || szpont_lversion(output.parent.c_str(), &parent) ||
+            !SzpontDesktop::DocumentLaunch::same_object(parent, target.parent) || !still_current()) break;
+        if (!szpont_publish_sibling(temp.c_str(), target.path.c_str(), &staged,
+                                    target.version ? &*target.version : nullptr, &parent, epoch))
+            return sync_parent_directory(target.path) ? Publication::Saved : Publication::Unsynced;
+        if (errno != EAGAIN) { result = Publication::Failed; break; }
+    }
+    output.change(temp, nullptr, staged);
+    return result;
+}
+
 bool preview_set(const std::string &path, std::string &name, RestorePlan &plan) {
     std::string data;
     file_version_t version{};
