@@ -4379,10 +4379,19 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
             choices_->set_selected(0);
             return on_read_files();
         }
-        if (document_row_ >= 0 && index >= document_row_) {
+        if (index >= 0 && index == cancel_row_) {
             dismiss();
-            if (saving_document_ && on_cancel_document) on_cancel_document();
-            else if (!saved_document_.empty() && on_open_document) on_open_document(index != document_row_);
+            if (on_cancel_document) on_cancel_document();
+            return;
+        }
+        if (index > files_row_) {
+            bool png = image_row_ >= 0 && index >= image_row_;
+            int first = png ? image_row_ : document_row_;
+            if (first < 0 || index - first > 2) return;
+            auto action = index == first ? PublicationAction::Open :
+                          index == first + 1 ? PublicationAction::Reveal : PublicationAction::CopyPath;
+            dismiss();
+            if (on_publication) on_publication(png ? image_ : document_, action);
             return;
         }
         if (index == 4) {
@@ -4400,9 +4409,14 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
     });
 }
 
-void SessionMenu::document_status(bool saving, std::string path) {
+void SessionMenu::document_status(bool saving, Publication published) {
     saving_document_ = saving;
-    saved_document_ = std::move(path);
+    if (!published.file.path.empty()) (published.png ? image_ : document_) = std::move(published);
+    if (is_visible()) open(area_, right_x_);
+}
+
+void SessionMenu::clear_publications() {
+    document_ = image_ = {};
     if (is_visible()) open(area_, right_x_);
 }
 
@@ -5137,12 +5151,23 @@ void SessionMenu::open(Rect area, int right_x) {
         if (clipboard_.available()) rows.push_back({history, *detail ? detail : status, {}});
         files_row_ = static_cast<int>(rows.size());
         rows.push_back({files, {}, {}});
-        document_row_ = static_cast<int>(rows.size());
+        auto append = [&](const Publication &result) -> int {
+            if (result.file.path.empty()) return -1;
+            int first = static_cast<int>(rows.size());
+            std::string detail = result.unsynced ? shell_text("Sync unconfirmed · ", "Niepotwierdzona synchronizacja · ") : "";
+            detail += clipboard_preview(result.file.path);
+            rows.push_back({result.png ? shell_text("Open PNG in SzpontView", "Otwórz PNG w SzpontView") :
+                                         shell_text("Open in SzpontEdit", "Otwórz w SzpontEdit"), detail, {}});
+            rows.push_back({result.png ? shell_text("Show PNG in Szponter", "Pokaż PNG w Szponterze") :
+                                         shell_text("Show document in Szponter", "Pokaż dokument w Szponterze"), {}, {}});
+            rows.push_back({result.png ? shell_text("Copy PNG path", "Kopiuj ścieżkę PNG") :
+                                         shell_text("Copy document path", "Kopiuj ścieżkę dokumentu"), {}, {}});
+            return first;
+        };
+        document_row_ = append(document_);
+        image_row_ = append(image_);
+        cancel_row_ = saving_document_ ? static_cast<int>(rows.size()) : -1;
         if (saving_document_) rows.push_back({shell_text("Cancel document save", "Anuluj zapis dokumentu"), {}, {}});
-        else if (!saved_document_.empty()) {
-            rows.push_back({shell_text("Open in SzpontEdit", "Otwórz w SzpontEdit"), clipboard_preview(saved_document_), {}});
-            rows.push_back({shell_text("Show in Szponter", "Pokaż w Szponterze"), {}, {}});
-        }
     }
     int count = std::min(12, static_cast<int>(rows.size()));
     choices_->set_entries(std::move(rows), is_visible());
@@ -5157,7 +5182,8 @@ void SessionMenu::open(Rect area, int right_x) {
     auto font = current_theme().default_font();
     int labels = std::max({text_width(files, font), text_width(settings, font), text_width(logout, font),
                            text_width(restart, font), text_width(off, font), text_width(history, font)});
-    int w = std::min(std::max(ui_px(reviewing_files_ ? 700 : browsing_ || saving_document_ || !saved_document_.empty() ? 510 : 213), labels + ui_px(88)), area.width - ui_px(24));
+    bool wide = browsing_ || saving_document_ || document_row_ >= 0 || image_row_ >= 0;
+    int w = std::min(std::max(ui_px(reviewing_files_ ? 700 : wide ? 510 : 213), labels + ui_px(88)), area.width - ui_px(24));
     if (filter_->is_visible()) ++count;
     int h = std::min(area.height - ui_px(10), count * (ThemeManager::instance().control_height() + ui_px(4)) + ui_px(16));
     if (w <= 0 || h <= 0) return;

@@ -631,6 +631,7 @@ public:
                 panel_.set_session_active(false);
                 restore_focus();
             } else {
+                publication_session_current();
                 session_.open(workarea_, panel_.panel_right_x());
                 panel_.set_session_active(true);
                 if (autostarted_ && !startup_failures_.empty())
@@ -758,25 +759,44 @@ public:
             if (export_job_) export_job_->cancel = true;
             restore_focus();
         };
-        session_.on_open_document = [this](bool folder) {
+        session_.on_publication = [this](SessionMenu::Publication result, SessionMenu::PublicationAction action) {
             panel_.set_session_active(false);
             restore_focus();
-            if (logout_ != Logout::Idle || saved_document_.path.empty()) return;
-            if (folder) {
+            if (logout_ != Logout::Idle || !publication_session_current()) return;
+            const auto &file = result.file;
+            auto slash = file.path.rfind('/');
+            auto folder = file.path.substr(0, slash ? slash : 1);
+            file_version_t now{};
+            // Sibling saves change the directory counter, not its identity.
+            if (szpont_lversion(folder.c_str(), &now) || !DocumentLaunch::same_object(now, file.parent))
+                return panel_.report("Save folder replaced or unavailable", "Folder zapisu podmieniony lub niedostępny");
+            char resolved[PATH_MAX];
+            if (!realpath(file.path.c_str(), resolved) || file.path != resolved || access(resolved, R_OK) ||
+                szpont_lversion(resolved, &now) || !ClipboardFilesJob::same_version(now, file.version) ||
+                szpont_lversion(folder.c_str(), &now) || !DocumentLaunch::same_object(now, file.parent))
+                return panel_.report("Saved file changed or unavailable", "Zapisany plik zmieniony lub niedostępny");
+            if (action == SessionMenu::PublicationAction::CopyPath) {
+                if (!backend_.copy_text(panel_.backend_handle(), file.path))
+                    return panel_.report("Cannot copy file path", "Nie można skopiować ścieżki pliku");
+                return panel_.report("File path copied", "Skopiowano ścieżkę pliku");
+            }
+            if (action == SessionMenu::PublicationAction::Reveal) {
                 DocumentRequest request;
-                request.selection.files.push_back(saved_document_);
+                request.selection.files.push_back(file);
                 request.parent = true;
                 documents_.push_back(std::move(request));
                 return open_next_document();
             }
-            std::vector<std::string> args{"/usr/bin/szpontedit", DocumentLaunch::document_separator, saved_document_.path};
-            if (!DocumentLaunch::attach(args, {saved_document_})) return report_stale_result();
+            std::vector<std::string> args{result.png ? "/usr/bin/szpontview" : "/usr/bin/szpontedit"};
+            if (!result.png) args.push_back(DocumentLaunch::document_separator);
+            args.push_back(file.path);
+            if (!DocumentLaunch::attach(args, {file})) return report_stale_result();
             auto startup = wm_.startup_context(true);
             auto pid = XdgApp::launch_command(std::move(args), {}, XdgApp::LaunchMode::Inherit, &startup);
             if (pid <= 0) return panel_.report("Cannot open document", "Nie można otworzyć dokumentu");
             children_.push_back(pid);
             openers_.push_back(pid);
-            wm_.expect_launch(startup, pid, "szpontedit");
+            wm_.expect_launch(startup, pid, result.png ? "szpontview" : "szpontedit");
         };
         clipboard_.on_history_changed = [this] {
             session_.refresh_history();
@@ -940,6 +960,7 @@ public:
         history_.finish();
         if (clipboard_.preference_pending())
             fputs("[szpontdesktop] Clipboard history preference unconfirmed at exit.\n", stderr);
+        session_.clear_publications();
         clipboard_.shutdown();
         end_trial(false);
         reap();
@@ -2022,9 +2043,19 @@ private:
                                workarea_.y + (workarea_.height - size.height) / 2});
     }
 
+    bool publication_session_current() {
+        const char *home = getenv("HOME");
+        if (geteuid() == publication_uid_ && getsid(0) == publication_sid_ &&
+            publication_home_ == (home ? home : "")) return true;
+        if (export_job_) export_job_->cancel = true;
+        session_.clear_publications();
+        panel_.report("Session changed. Sign in again.", "Sesja zmieniona. Zaloguj się ponownie.");
+        return false;
+    }
+
     void save_clipboard_document(std::string text, size_t image_id = 0) {
         panel_.set_session_active(false);
-        if (logout_ != Logout::Idle || export_job_) return;
+        if (logout_ != Logout::Idle || export_job_ || !publication_session_current()) return;
         if (picker_ && picker_->is_visible()) return focus_popup(*picker_);
         auto *image = clipboard_.image(image_id);
         if (image_id && !image) return;
@@ -2043,7 +2074,8 @@ private:
         // leaving the picker with no clipboard data after approval.
         auto snapshot = std::make_shared<std::string>(std::move(text));
         picker_->on_save().connect([this, snapshot, image_id](const FilePicker::SaveTarget &target) {
-            if (logout_ != Logout::Idle || export_job_ || (!image_id && snapshot->empty())) return;
+            if (logout_ != Logout::Idle || export_job_ || (!image_id && snapshot->empty()) ||
+                !publication_session_current()) return;
             auto job = std::make_unique<ClipboardDocumentExport>();
             // The picker holds only a session ID. Clearing history or evicting
             // the image while it is open invalidates the pending operation.
@@ -2058,7 +2090,7 @@ private:
             if (pthread_create(&job->thread, nullptr, ClipboardDocumentExport::run, job.get()))
                 return panel_.report("Cannot start document save", "Nie można rozpocząć zapisu dokumentu");
             export_job_ = std::move(job);
-            session_.document_status(true);
+            session_.document_status(true, {});
             export_timer_ = app_.set_interval(40, [this] { poll_clipboard_document(); });
         });
         layout_picker();
@@ -2073,9 +2105,11 @@ private:
         auto job = std::move(export_job_);
         pthread_join(job->thread, nullptr);
         using Result = ClipboardDocumentExport::Result;
-        if (!job->png && (job->result == Result::Saved || job->result == Result::Unsynced))
-            saved_document_ = {job->target.path, job->published, job->parent};
-        session_.document_status(false, saved_document_.path);
+        SessionMenu::Publication published{};
+        bool current = publication_session_current();
+        if (current && (job->result == Result::Saved || job->result == Result::Unsynced))
+            published = {{job->target.path, job->published, job->parent}, job->png, job->result == Result::Unsynced};
+        session_.document_status(false, std::move(published));
         if (logout_ != Logout::Idle) {
             if (job->result == Result::Saved) {
                 wait_for_clients();
@@ -2083,11 +2117,14 @@ private:
             }
             cancel_logout();
         }
+        if (!current) return;
         switch (job->result) {
         case Result::Saved:
-            if (job->png) return panel_.report("PNG saved", "Zapisano PNG");
+            if (job->png) return panel_.report("PNG saved — open from Session", "Zapisano PNG — otwórz z menu Sesja");
             return panel_.report("Document saved — open from Session", "Zapisano dokument — otwórz z menu Sesja");
-        case Result::Unsynced: return panel_.report("Document published; sync unconfirmed", "Zapisano dokument bez potwierdzenia synchronizacji");
+        case Result::Unsynced:
+            if (job->png) return panel_.report("PNG published; sync unconfirmed", "Zapisano PNG bez potwierdzenia synchronizacji");
+            return panel_.report("Document published; sync unconfirmed", "Zapisano dokument bez potwierdzenia synchronizacji");
         case Result::Cancelled: return panel_.report("Document save cancelled", "Anulowano zapis dokumentu");
         case Result::Conflict: return panel_.report("Destination changed; save again", "Cel zmieniony — zapisz ponownie");
         case Result::NoSpace: return panel_.report("Document not saved: disk full", "Nie zapisano dokumentu: brak miejsca");
@@ -3081,7 +3118,9 @@ private:
     size_t export_bytes_{}, export_image_{};
     std::unique_ptr<ClipboardDocumentExport> export_job_;
     TimerId export_timer_{};
-    DocumentLaunch::File saved_document_;
+    const uid_t publication_uid_{geteuid()};
+    const pid_t publication_sid_{getsid(0)};
+    const std::string publication_home_{getenv("HOME") ? getenv("HOME") : ""};
     struct DocumentRequest {
         DocumentSearch::Selection selection;
         bool parent{};
