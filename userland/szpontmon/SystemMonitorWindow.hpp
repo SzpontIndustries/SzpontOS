@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontUI/SzpontUI.hpp>
+#include "MonitorProfile.hpp"
 #include <string>
 #include <vector>
 #include <deque>
@@ -99,6 +100,18 @@ private:
         int signal{};
         uint64_t deadline_ms{}; // Zero until confirmed and sent.
     } operation_;
+    MonitorProfile saved_profile_, active_profile_;
+    std::string profile_notice_;
+    SzpontUI::TimerId timer_{};
+    bool paused_{}, profile_unreadable_{};
+    int remaining_ms_{}, profile_check_ms_{};
+    void reload_profile();
+    void apply_profile(const MonitorProfile &profile);
+    void save_profile(const MonitorProfile &profile);
+    void tick();
+    std::shared_ptr<SzpontUI::SegmentedControl> interval_{std::make_shared<SzpontUI::SegmentedControl>()};
+    std::shared_ptr<SzpontUI::Button> pause_{std::make_shared<SzpontUI::Button>("Pause auto")};
+    std::shared_ptr<SzpontUI::Button> defaults_{std::make_shared<SzpontUI::Button>("Defaults")};
     std::shared_ptr<SzpontUI::SegmentedControl> view_{std::make_shared<SzpontUI::SegmentedControl>()};
     std::shared_ptr<SzpontUI::SegmentedControl> sort_{std::make_shared<SzpontUI::SegmentedControl>()};
     std::shared_ptr<SzpontUI::ListBox> processes_{std::make_shared<SzpontUI::ListBox>()};

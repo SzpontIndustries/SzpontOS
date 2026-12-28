@@ -28,10 +28,9 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
     : Window(Size{ui_px(width), ui_px(height)}, "System Monitor") {
     set_app_id("szpontmon");
     for (auto &item : std::vector<std::shared_ptr<Widget>>{search_, view_, sort_, refresh_, processes_, parent_, branch_, stop_, resume_,
-                                                         terminate_, force_, dialog_})
+                                                         terminate_, force_, interval_, pause_, defaults_, dialog_})
         add_child(item);
     view_->set_options({"List", "Tree", "Sessions"});
-    view_->on_selected.connect([this](int) { update_filter(); });
     processes_->on_activated.connect([this](int) { navigate_tree(0); });
     parent_->on_click.connect([this] {
         if (view_->selected() != 2) return select_parent();
@@ -48,7 +47,26 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
         processes_->set_focus();
     });
     sort_->set_options({"PID", "Name", "Memory", "Threads", "CPU"});
-    sort_->on_selected.connect([this](int) { update_filter(); });
+    interval_->set_options({"0.5 s", "1 s", "2 s", "5 s"});
+    auto changed = [this](int) {
+        save_profile({view_->selected(), sort_->selected(), MonitorProfile::intervals[interval_->selected()]});
+    };
+    view_->on_selected.connect(changed);
+    sort_->on_selected.connect(changed);
+    interval_->on_selected.connect(changed);
+    pause_->on_click.connect([this] {
+        paused_ = !paused_;
+        pause_->set_text(paused_ ? "Resume auto" : "Pause auto");
+        if (!paused_) refresh_data();
+    });
+    defaults_->on_click.connect([this] {
+        save_profile({});
+        if (paused_) {
+            paused_ = false;
+            pause_->set_text("Pause auto");
+            refresh_data();
+        }
+    });
     search_->set_placeholder("Name, PID, sid:42, PGID");
     search_->on_text_changed.connect([this](const std::string &) { update_filter(); });
     refresh_->on_click.connect([this]() { refresh_data(); });
@@ -79,6 +97,8 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
         if (!selected_start_.empty()) refresh_data();
     });
     cpu_history_.assign(30, 0.0f);
+    apply_profile({});
+    reload_profile();
     refresh_style();
     on_close.connect([this] { stop_worker(); });
     ready_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -94,6 +114,71 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
     }
     Application::instance()->watch_fd(ready_fd_, [this] { publish_snapshot(); });
     refresh_data();
+    timer_ = Application::instance()->set_interval(MonitorProfile::intervals.front(), [this] { tick(); });
+}
+
+void SystemMonitorWindow::apply_profile(const MonitorProfile &profile) {
+    if (profile.interval_ms != active_profile_.interval_ms) remaining_ms_ = profile.interval_ms;
+    active_profile_ = profile;
+    view_->set_selected(profile.view);
+    sort_->set_selected(profile.sort);
+    interval_->set_selected(profile.interval_index());
+    update_filter();
+}
+
+void SystemMonitorWindow::reload_profile() {
+    ProfileRead state;
+    auto profile = ProfileIO::read_profile(MonitorProfile::name, saved_profile_, MonitorProfile::load, &state);
+    if (state == ProfileRead::Conflict) return; // Retry the stable snapshot on the next tick.
+    if (state == ProfileRead::Unreadable) {
+        if (!profile_unreadable_) {
+            profile_unreadable_ = true;
+            profile_notice_ = "Cannot read monitor settings. Keeping current preferences.";
+            update();
+        }
+        return;
+    }
+    if (profile_unreadable_ || !(profile == saved_profile_)) {
+        profile_unreadable_ = false;
+        saved_profile_ = profile;
+        profile_notice_.clear();
+        apply_profile(profile);
+    }
+}
+
+void SystemMonitorWindow::save_profile(const MonitorProfile &profile) {
+    MonitorProfile published;
+    std::string error;
+    auto result = ProfileIO::publish_profile(MonitorProfile::name, saved_profile_, published, MonitorProfile::load,
+        [&](FILE *file) { return profile.write(file); }, error, "Monitor settings changed elsewhere.");
+    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+        profile_unreadable_ = false;
+        saved_profile_ = published;
+        profile_notice_ = result == ProfileSave::Saved ? "" : "Monitor settings published but not synced.";
+        apply_profile(published);
+    } else if (result == ProfileSave::Failed) {
+        // Keep controls usable even with a damaged or read-only account profile.
+        profile_notice_ = "Monitor settings not saved. Changes apply to this window only.";
+        apply_profile(profile);
+    } else {
+        reload_profile();
+        profile_notice_ = result == ProfileSave::Conflict ? "Monitor settings changed elsewhere. Retry your change."
+                                                         : "Could not confirm monitor settings. Check before retrying.";
+        apply_profile(saved_profile_);
+    }
+}
+
+void SystemMonitorWindow::tick() {
+    // One clock for all supported periods. Never replay missed scans after a slow frame.
+    constexpr int step = MonitorProfile::intervals.front();
+    profile_check_ms_ += step;
+    if (profile_check_ms_ >= 2000) {
+        profile_check_ms_ = 0;
+        reload_profile();
+    }
+    // A sent signal still needs a bounded follow-up even while auto refresh is paused.
+    if (!paused_) remaining_ms_ -= step;
+    if (operation_.deadline_ms || (!paused_ && remaining_ms_ <= 0)) refresh_data();
 }
 
 SystemMonitorWindow::~SystemMonitorWindow() {
@@ -104,7 +189,10 @@ SystemMonitorWindow::~SystemMonitorWindow() {
 
 void SystemMonitorWindow::stop_worker() {
     if (ready_fd_ < 0) return;
-    if (auto *app = Application::instance()) app->unwatch_fd(ready_fd_);
+    if (auto *app = Application::instance()) {
+        app->cancel_timer(timer_);
+        app->unwatch_fd(ready_fd_);
+    }
     pthread_mutex_lock(&lock_);
     stopping_ = true;
     pthread_cond_signal(&wake_);
@@ -117,6 +205,7 @@ void SystemMonitorWindow::stop_worker() {
 
 void SystemMonitorWindow::refresh_data() {
     if (ready_fd_ < 0) return;
+    remaining_ms_ = active_profile_.interval_ms;
     pthread_mutex_lock(&lock_);
     requested_ = true;
     pthread_cond_signal(&wake_);
@@ -956,6 +1045,14 @@ void SystemMonitorWindow::on_resize(ResizeEvent &event) {
     sort_->set_bounds({stacked ? pad : pad + search_width + view_width + 2 * gap,
                        stacked ? y + row + gap : y, sort_width, row});
     y += (row + gap) * (stacked ? 2 : 1);
+    int auto_width = ui_px(122), reset_width = ui_px(96);
+    int interval_width = narrow ? available : std::min(ui_px(280), available - auto_width - reset_width - 2 * gap);
+    interval_->set_bounds({pad, y, interval_width, row});
+    if (narrow) y += row + gap;
+    int pause_x = narrow ? pad : pad + interval_width + gap;
+    pause_->set_bounds({pause_x, y, auto_width, row});
+    defaults_->set_bounds({width() - pad - reset_width, y, reset_width, row});
+    y += row + gap;
     status_rect_ = {pad, height() - ui_px(28), width() - 2 * pad, ui_px(24)};
     bool wrap = available < ui_px(440);
     int columns = wrap ? 2 : 4;
@@ -1087,7 +1184,7 @@ void SystemMonitorWindow::on_paint(Painter &painter) {
         }
         painter.pop_clip();
     }
-    auto message = status_;
+    auto message = status_.empty() ? profile_notice_ : status_;
     if (scan_failed_) message = "Cannot read /proc. Retrying… " + message;
     if (message.empty() && selection()) {
         if (auto reason = restriction(*selection())) message = reason;
