@@ -70,7 +70,12 @@ using BeforePublish = std::function<bool(const std::string &, int)>;
 struct PinIntent {
     std::string id;
     bool pin;
+    // An unpin with a replacement transfers the original slot atomically.
+    std::string replacement{};
     static bool valid_id(const std::string &id);
+    bool valid() const {
+        return valid_id(id) && (replacement.empty() || (!pin && replacement != id && valid_id(replacement)));
+    }
 };
 
 class AppearanceMerge {

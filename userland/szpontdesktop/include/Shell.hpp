@@ -54,7 +54,7 @@ private:
 class PanelWindow final : public SzpontUI::Window {
 public:
     explicit PanelWindow(WindowManager &wm);
-    void refresh(SzpontUI::Size screen, const DesktopConfig &config, AppCatalog apps);
+    void refresh(SzpontUI::Size screen, const DesktopConfig &config, AppCatalog apps, bool catalog_ready);
     void update_time();
     void report(std::string english, std::string polish);
     void report_document_error(const std::string &path, bool stale);
@@ -68,7 +68,8 @@ public:
     std::function<void()> on_session;
     std::function<void(const XdgApp &)> on_launch;
     LaunchAction on_action;
-    std::function<void(const std::string &, bool)> on_pin;
+    std::function<void(const std::string &, bool, const std::string &)> on_pin;
+    std::function<void()> on_rescan;
 
 protected:
     void on_resize(SzpontUI::ResizeEvent &event) override;
@@ -91,6 +92,7 @@ private:
         bool pinned{false};
         std::vector<WindowId> windows;
         bool attention{false};
+        bool unavailable{false};
     };
 
     class WorkspaceMenu final : public SzpontUI::Window {
@@ -136,13 +138,15 @@ private:
         void launch();
         WindowId selection() const;
         std::string selected_action() const;
+        std::string selected_replacement() const;
         void update_actions();
         PanelWindow &panel_;
         std::string id_, heading_;
         int anchor_{};
         std::vector<WindowId> rows_;
         std::vector<std::string> action_ids_;
-        int pin_row_{-1};
+        std::vector<std::string> replacements_;
+        int pin_row_{-1}, retry_row_{-1};
         bool pinned_{};
         std::shared_ptr<SzpontUI::ListBox> list_;
         std::shared_ptr<SzpontUI::Button> activate_, minimize_, close_, launch_, all_desktops_;
@@ -156,6 +160,7 @@ private:
     void shape();
 
     AppCatalog apps_;
+    bool catalog_ready_{};
     WindowManager &wm_;
     RecoveryWindow recovery_;
     GroupMenu group_;

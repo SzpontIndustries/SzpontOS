@@ -1050,10 +1050,16 @@ struct PinJournal {
         if (header.magic != Header{}.magic || bool(header.prepared) != bool(header.staged.filesystem)) return false;
         for (size_t pos = sizeof(header); pos < data.size();) {
             auto end = data.find('\n', pos);
-            if (end == std::string::npos || (data[pos] != '+' && data[pos] != '-')) return false;
-            auto id = data.substr(pos + 1, end - pos - 1);
-            if (!PinIntent::valid_id(id)) return false;
-            queue.push_back({std::move(id), data[pos] == '+'});
+            if (end == std::string::npos || end == pos) return false;
+            PinIntent edit{data.substr(pos + 1, end - pos - 1), data[pos] == '+'};
+            if (data[pos] == '=') {
+                auto comma = edit.id.find(',');
+                if (comma == std::string::npos || comma + 1 == edit.id.size()) return false;
+                edit.replacement = edit.id.substr(comma + 1);
+                edit.id.resize(comma);
+            } else if (!edit.pin && data[pos] != '-') return false;
+            if (!edit.valid()) return false;
+            queue.push_back(std::move(edit));
             pos = end + 1;
         }
         return header.prepared <= queue.size();
@@ -1062,8 +1068,10 @@ struct PinJournal {
     ProfileSave store(std::string &error, std::vector<PinIntent> *incoming = nullptr) {
         std::string bytes(reinterpret_cast<const char *>(&header), sizeof(header));
         for (const auto &edit : queue) {
-            bytes += edit.pin ? '+' : '-';
-            bytes += edit.id + "\n";
+            bytes += !edit.replacement.empty() ? '=' : edit.pin ? '+' : '-';
+            bytes += edit.id;
+            if (!edit.replacement.empty()) bytes += ',' + edit.replacement;
+            bytes += '\n';
         }
         if (bytes.size() > limit) return ProfileSave::Failed;
         auto result = file.publish([&](FILE *out) {
@@ -1093,7 +1101,7 @@ ProfileSave ThemeManager::publish_pins(std::vector<PinIntent> &edits,
     auto &proof = journal.header;
     const auto path = profile_directory() + "/appearance.conf";
     if (!edits.empty()) {
-        for (const auto &edit : edits) if (!PinIntent::valid_id(edit.id)) {
+        for (const auto &edit : edits) if (!edit.valid()) {
             error = "Invalid application identifier.";
             return ProfileSave::Conflict;
         }
@@ -1142,7 +1150,10 @@ ProfileSave ThemeManager::publish_pins(std::vector<PinIntent> &edits,
         if (result != ProfileSave::Saved) return result;
         if (!same_version(version, proof.staged)) {
             std::map<std::string, bool> wanted;
-            for (size_t i = 0; i < proof.prepared; ++i) wanted[queue[i].id] = queue[i].pin;
+            for (size_t i = 0; i < proof.prepared; ++i) {
+                wanted[queue[i].id] = queue[i].pin;
+                if (!queue[i].replacement.empty()) wanted[queue[i].replacement] = true;
+            }
             for (const auto &[id, pin] : wanted)
                 if ((std::find(ids.begin(), ids.end(), id) != ids.end()) != pin) rejected = true;
         }
@@ -1153,7 +1164,18 @@ ProfileSave ThemeManager::publish_pins(std::vector<PinIntent> &edits,
     for (const auto &id : ids) length += id.size();
     for (const auto &edit : queue) {
         auto it = std::find(ids.begin(), ids.end(), edit.id);
-        if (edit.pin && it == ids.end()) {
+        if (!edit.replacement.empty()) {
+            // Rebase by ID under the appearance lock. Never resurrect a slot
+            // removed by another writer or drop the source on overflow.
+            if (it == ids.end()) { rejected = true; continue; }
+            auto duplicate = std::find(ids.begin(), ids.end(), edit.replacement);
+            auto next_length = length - it->size() + edit.replacement.size();
+            if (duplicate != ids.end()) next_length -= duplicate->size() + 1;
+            if (next_length > 1024) { rejected = true; continue; }
+            *it = edit.replacement;
+            if (duplicate != ids.end()) ids.erase(duplicate);
+            length = next_length;
+        } else if (edit.pin && it == ids.end()) {
             auto extra = edit.id.size() + !ids.empty();
             if (length + extra > 1024) { rejected = true; continue; }
             length += extra;

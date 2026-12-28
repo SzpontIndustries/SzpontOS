@@ -255,7 +255,8 @@ static const XdgApp *catalog_entry(const AppCatalog &apps, const std::string &id
     return it == apps->end() ? nullptr : &*it;
 }
 
-void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog apps) {
+void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog apps, bool catalog_ready) {
+    catalog_ready_ = catalog_ready;
     if (workspace_ != wm_.workspace()) {
         workspace_ = wm_.workspace();
         first_ = 0;
@@ -270,6 +271,7 @@ void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog a
     for (const auto &id : config.pinned_apps) {
         const auto *app = catalog_entry(apps_, id);
         if (app) items_.push_back({app->id, app->name, app->icon, true, {}});
+        else items_.push_back({id, id, {}, true, {}, false, true});
     }
     for (const auto &entry : wm_.clients()) {
         if (!entry->on_taskbar() || !entry->on_workspace(workspace_)) continue;
@@ -457,6 +459,14 @@ void PanelWindow::on_paint(Painter &painter) {
 
         int iy = cell.y + (cell.height - side) / 2 - ui_px(1);
         painter.draw_bitmap({cell.x + (cell.width - side) / 2, iy}, app_icon(item.icon, item.id, side));
+        if (item.unavailable) {
+            int badge = ui_px(16);
+            Rect mark{cell.x, cell.y, badge, badge};
+            painter.fill_rounded_rect(mark, badge / 2, theme.surface());
+            painter.draw_rounded_rect(mark, badge / 2, theme.warning(), 1);
+            painter.draw_text(mark, catalog_ready_ ? "!" : "?", theme.caption_font().with_weight(FontWeight::Bold),
+                              theme.warning(), TextAlignment::Center, VerticalAlignment::Center);
+        }
         if (item.attention) {
             int dot = ui_px(8);
             painter.fill_rounded_rect({cell.right() - dot - ui_px(2), cell.y + ui_px(2), dot, dot},
@@ -573,7 +583,8 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
 
     const auto &item = items_[index];
     const auto *app = catalog_entry(apps_, item.id);
-    if (event.button() == MouseButton::Right && (app || !item.windows.empty())) {
+    if (event.button() == MouseButton::Right ||
+        (event.button() == MouseButton::Left && item.unavailable && item.windows.empty())) {
         const auto &cell = item_rects_[index - first_];
         group_.open(item, pos().x + cell.x + cell.width / 2);
         return;
@@ -771,7 +782,7 @@ void PanelWindow::GroupMenu::open(const Item &item, int anchor) {
     id_ = item.id;
     anchor_ = anchor;
     populate(item, true);
-    if (rows_.empty() && action_ids_.empty() && pin_row_ < 0) return;
+    if (rows_.empty() && action_ids_.empty() && pin_row_ < 0 && retry_row_ < 0) return;
     show();
     list_->set_focus();
     focus_popup(*this);
@@ -800,6 +811,11 @@ std::string PanelWindow::GroupMenu::selected_action() const {
     return index >= 0 && size_t(index) < action_ids_.size() ? action_ids_[index] : std::string{};
 }
 
+std::string PanelWindow::GroupMenu::selected_replacement() const {
+    int index = list_->selected() - pin_row_ - 1;
+    return index >= 0 && size_t(index) < replacements_.size() ? replacements_[index] : std::string{};
+}
+
 static int append_actions(const XdgApp &app, std::vector<ListEntry> &entries,
                           std::vector<std::string> &ids, const std::string &restore) {
     int selected = -1;
@@ -814,9 +830,13 @@ static int append_actions(const XdgApp &app, std::vector<ListEntry> &entries,
 void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
     auto previous = selection();
     auto previous_action = selected_action();
-    bool keep_pin = pin_row_ >= 0 && list_->selected() == pin_row_ && pinned_ == item.pinned;
+    auto previous_replacement = selected_replacement();
+    bool keep_retry = retry_row_ >= 0 && list_->selected() == retry_row_;
+    bool keep_pin = pin_row_ >= 0 && list_->selected() == pin_row_ && pinned_ == item.pinned &&
+                    (retry_row_ >= 0) == item.unavailable;
     pinned_ = item.pinned;
-    pin_row_ = -1;
+    pin_row_ = retry_row_ = -1;
+    replacements_.clear();
     action_ids_.clear();
     auto &wm = panel_.wm_;
     auto *active = wm.family_root(wm.focused_client());
@@ -838,7 +858,25 @@ void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
         }
         entries.push_back({root->title.empty() ? heading_ : root->title, status, item.icon});
     }
-    if (auto *app = catalog_entry(panel_.apps_, id_)) {
+    if (item.unavailable) {
+        heading_ = std::string(panel_.catalog_ready_ ? shell_text("Missing app: ", "Brak aplikacji: ") :
+                               shell_text("Catalog unavailable: ", "Katalog niedostępny: ")) + id_;
+        retry_row_ = static_cast<int>(entries.size());
+        if (!opening && keep_retry) selected = retry_row_;
+        entries.push_back({shell_text("Scan for applications again", "Wykryj aplikacje ponownie"), id_, {}});
+        if (panel_.catalog_ready_ && panel_.on_pin) {
+            pin_row_ = static_cast<int>(entries.size());
+            if (!opening && keep_pin) selected = pin_row_;
+            entries.push_back({shell_text("Unpin from taskbar", "Odepnij od paska zadań"), id_, {}});
+            for (const auto &candidate : *panel_.apps_) {
+                if (!PinIntent::valid_id(candidate.id)) continue;
+                if (!opening && previous_replacement == candidate.id) selected = static_cast<int>(entries.size());
+                replacements_.push_back(candidate.id);
+                entries.push_back({std::string(shell_text("Replace with: ", "Zastąp przez: ")) + candidate.name,
+                                   candidate.id, candidate.icon});
+            }
+        }
+    } else if (auto *app = catalog_entry(panel_.apps_, id_)) {
         int restored = append_actions(*app, entries, action_ids_, previous_action);
         if (!opening && !previous_action.empty()) selected = restored;
         if (panel_.on_pin) {
@@ -872,9 +910,12 @@ void PanelWindow::GroupMenu::update_actions() {
     auto *root = panel_.resolve(selection());
     bool pin = pin_row_ >= 0 && list_->selected() == pin_row_;
     bool run = !selected_action().empty();
-    activate_->set_text(pin ? (pinned_ ? shell_text("Unpin", "Odepnij") : shell_text("Pin", "Przypnij")) :
+    bool retry = retry_row_ >= 0 && list_->selected() == retry_row_;
+    bool replace = !selected_replacement().empty();
+    activate_->set_text(retry ? shell_text("Scan", "Wykryj") : replace ? shell_text("Replace", "Zastąp") :
+                        pin ? (pinned_ ? shell_text("Unpin", "Odepnij") : shell_text("Pin", "Przypnij")) :
                         run ? shell_text("Run", "Uruchom") : shell_text("Show", "Pokaż"));
-    activate_->set_enabled(root || pin || run);
+    activate_->set_enabled(root || pin || run || retry || replace);
     minimize_->set_enabled(root && root->allows(CanMinimize));
     bool movable = root && root->allows(CanChangeDesktop);
     all_desktops_->set_enabled(movable && root->workspace.has_value());
@@ -896,14 +937,19 @@ void PanelWindow::GroupMenu::update_actions() {
 void PanelWindow::GroupMenu::activate() {
     if (!is_visible()) return;
     if (selection().client) return perform(Action::Show);
+    if (retry_row_ >= 0 && list_->selected() == retry_row_) {
+        if (panel_.on_rescan) panel_.on_rescan();
+        return;
+    }
     auto action = selected_action();
+    auto replacement = selected_replacement();
     bool pin = pin_row_ >= 0 && list_->selected() == pin_row_;
-    if (!pin && action.empty()) return;
+    if (!pin && action.empty() && replacement.empty()) return;
     auto id = id_;
     bool desired = !pinned_;
     dismiss();
-    if (pin) {
-        if (panel_.on_pin && catalog_entry(panel_.apps_, id)) panel_.on_pin(id, desired);
+    if (pin || !replacement.empty()) {
+        if (panel_.on_pin) panel_.on_pin(id, desired, replacement);
     } else if (panel_.on_action) panel_.on_action(id, action);
 }
 

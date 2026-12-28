@@ -1554,6 +1554,10 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
 
 std::vector<XdgApp> XdgRegistry::scan_menu(const DirectoryObserver &observe) {
     int error;
+    return scan_menu(observe, error);
+}
+
+std::vector<XdgApp> XdgRegistry::scan_menu(const DirectoryObserver &observe, int &error) {
     return installed_apps(application_dirs(), EntryMode::Menu, error, observe);
 }
 

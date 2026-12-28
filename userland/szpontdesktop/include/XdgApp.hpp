@@ -207,6 +207,7 @@ public:
     // Called before reading each directory so concurrent edits are observable.
     using DirectoryObserver = std::function<bool(const std::string &)>; // false cancels the scan
     static std::vector<XdgApp> scan_menu(const DirectoryObserver &observe);
+    static std::vector<XdgApp> scan_menu(const DirectoryObserver &observe, int &error);
     static std::vector<XdgApp> scan_applications(const std::string &mime_type = {});
     static std::vector<XdgApp> scan_applications(const std::string &mime_type, Version &version, int &error);
     struct AutostartVersion;

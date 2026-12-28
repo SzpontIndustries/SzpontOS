@@ -478,6 +478,7 @@ struct CatalogScan {
     std::atomic<bool> cancelled{false}, done{false};
     AppCatalog result;
     bool include_menu{}, include_autostart{};
+    int menu_error{};
     int startup_notify{-1}, startup_error{};
     std::vector<XdgRegistry::AutostartEntry> autostart;
 
@@ -531,8 +532,9 @@ struct CatalogScan {
         try {
             if (job.include_menu && !job.cancelled) {
                 job.notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-                auto apps = XdgRegistry::scan_menu([&job](const auto &path) { return job.observe(path); });
-                if (!job.cancelled) job.result = std::make_shared<const std::vector<XdgApp>>(std::move(apps));
+                auto apps = XdgRegistry::scan_menu([&job](const auto &path) { return job.observe(path); }, job.menu_error);
+                if (!job.cancelled && !job.menu_error)
+                    job.result = std::make_shared<const std::vector<XdgApp>>(std::move(apps));
             }
             if (job.include_autostart && !job.cancelled) {
                 job.startup_notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -766,7 +768,12 @@ public:
         launcher_.on_action = panel_.on_action = [this](std::string id, std::string action) {
             launch_action(id, action);
         };
-        panel_.on_pin = [this](const std::string &id, bool pin) { pin_app(id, pin); };
+        panel_.on_pin = [this](const std::string &id, bool pin, const std::string &replacement) {
+            pin_app(id, pin, replacement);
+        };
+        panel_.on_rescan = [this] {
+            if (logout_ == Logout::Idle) invalidate_catalog();
+        };
         session_.on_settings = [this]() { launch(resolve_command("szpontsettings")); };
         session_.on_read_files = [this] { read_clipboard_files(); };
         session_.on_cancel_files = [this] { cancel_clipboard_files(); };
@@ -1117,6 +1124,10 @@ private:
 
     void invalidate_catalog() {
         // At most one scan plus one coalesced follow-up, even during bulk installs.
+        if (catalog_ready_) {
+            catalog_ready_ = false;
+            refresh_panel();
+        }
         stop_startup();
         if (scan_) scan_->cancelled = true;
         else if (!scan_timer_) scan_timer_ = app_.set_timeout(150, [this] {
@@ -1366,10 +1377,17 @@ private:
         }
         if (job->include_menu && !job->result) {
             retry_scan_ = true;
-            if (job->include_autostart && startup_due()) retry_startup(ENOMEM);
+            catalog_ready_ = false;
+            if (!apps_->empty()) {
+                apps_ = std::make_shared<const std::vector<XdgApp>>();
+                launcher_.set_apps(apps_);
+            }
+            refresh_panel();
+            if (job->include_autostart && startup_due()) retry_startup(job->menu_error ? job->menu_error : ENOMEM);
             return;
         }
         if (job->result) {
+            catalog_ready_ = true;
             apps_ = std::move(job->result);
             launcher_.set_apps(apps_);
             refresh_panel();
@@ -2200,7 +2218,7 @@ private:
     }
 
     void refresh_panel() {
-        panel_.refresh(size_, config_, apps_);
+        panel_.refresh(size_, config_, apps_, catalog_ready_);
     }
 
     void report_stale_result() {
@@ -2817,17 +2835,26 @@ private:
         else panel_.report("Application unavailable", "Aplikacja niedostępna");
     }
 
-    void pin_app(const std::string &id, bool pin) {
+    void pin_app(const std::string &id, bool pin, const std::string &replacement) {
         if (logout_ != Logout::Idle) return;
         if (session_system_only()) {
             panel_.report("Profile protected", "Profil jest chroniony");
             return;
         }
-        if (!PinIntent::valid_id(id)) {
+        PinIntent edit{id, pin, replacement};
+        if (!edit.valid()) {
             panel_.report("Invalid application identifier", "Nieprawidłowy identyfikator aplikacji");
             return;
         }
-        pin_edits_.push_back({id, pin});
+        auto available = [&](const std::string &key) {
+            return std::any_of(apps_->begin(), apps_->end(), [&](const auto &app) { return app.id == key; });
+        };
+        if (!catalog_ready_ || (pin && !available(id)) ||
+            (!replacement.empty() && (available(id) || !available(replacement)))) {
+            panel_.report("Check the application catalog again", "Sprawdź ponownie katalog aplikacji");
+            return;
+        }
+        pin_edits_.push_back(std::move(edit));
         if (!pins_pending_) pin_conflict_ = false;
         last_pin_ = pin_edits_.back();
         pins_pending_ = true;
@@ -2859,8 +2886,12 @@ private:
                     if (last_pin_) {
                         const auto &ids = config_.pinned_apps;
                         bool present = std::find(ids.begin(), ids.end(), last_pin_->id) != ids.end();
-                        if (pin_conflict_ || present != last_pin_->pin)
+                        const auto &replacement = last_pin_->replacement;
+                        if (pin_conflict_ || present != last_pin_->pin ||
+                            (!replacement.empty() && std::find(ids.begin(), ids.end(), replacement) == ids.end()))
                             panel_.report("Taskbar change not confirmed", "Nie potwierdzono zmiany paska zadań");
+                        else if (!replacement.empty())
+                            panel_.report("Taskbar pin replaced", "Zastąpiono przypięcie na pasku");
                         else panel_.report(present ? "Pinned to taskbar" : "Unpinned from taskbar",
                                            present ? "Przypięto do paska zadań" : "Odpięto od paska zadań");
                         last_pin_.reset();
@@ -3453,7 +3484,7 @@ private:
     unsigned fallback_ticks_{};
     int notify_fd_{-1};
     TimerId maintenance_{}, scan_timer_{};
-    bool retry_scan_{}, menu_ready_{}, autostarted_{}, manual_startup_{};
+    bool retry_scan_{}, menu_ready_{}, catalog_ready_{}, autostarted_{}, manual_startup_{};
     std::shared_ptr<CatalogScan> pending_startup_;
     std::set<std::string> started_ids_, skipped_ids_, requested_ids_, attempted_ids_;
     bool discover_pending_{true};
