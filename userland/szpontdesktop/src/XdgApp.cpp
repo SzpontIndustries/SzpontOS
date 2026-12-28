@@ -27,6 +27,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <SzpontSession/active_profile.h>
+#undef Status // Xlib macro conflicts with the association journal's Status alias.
 
 namespace SzpontDesktop {
 
@@ -2509,12 +2511,57 @@ static int read_launch_profile(const char *home, int dir, session_settings_t &se
     return 0;
 }
 
-static int launch_settings(session_settings_t &settings) {
+static int desktop_launch_settings(Display *display, session_settings_t &settings) {
+    using SzpontSession::ActiveProfile;
+    // Only the WM supplies its own startup connection. Other callers may be
+    // workers or standalone xdg-open; never borrow the UI singleton's display.
+    std::unique_ptr<Display, decltype(&XCloseDisplay)> connection(
+        display ? nullptr : XOpenDisplay(nullptr), XCloseDisplay);
+    if (!display) display = connection.get();
+    if (!display) return ENOTCONN;
+
+    Atom atom = XInternAtom(display, SzpontSession::activation_atom, True);
+    if (!atom) return ENOTCONN;
+    const auto owner = XGetSelectionOwner(display, atom);
+    if (!owner) return ENOTCONN;
+    ActiveProfile report{};
+    Atom type{};
+    int format{};
+    unsigned long count{}, tail{};
+    unsigned char *data{};
+    bool ok = XGetWindowProperty(display, DefaultRootWindow(display), atom, 0, (sizeof(report) + 3) / 4,
+                                 False, atom, &type, &format, &count, &tail, &data) == Success &&
+              type == atom && format == 8 && count == sizeof(report) && !tail && data;
+    if (ok) memcpy(&report, data, sizeof(report));
+    if (data) XFree(data);
+    if (!ok || !report.valid() || report.owner != owner) return EPROTO;
+    if (XGetSelectionOwner(display, atom) != owner) return EAGAIN;
+
+    // A property read is atomic. Remember its revision only to reject rollback
+    // or conflicting reports, never as a fallback if the desktop disappears.
+    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    static ActiveProfile last{};
+    pthread_mutex_lock(&mutex);
+    bool stale = last.session == report.session && last.uid == report.uid &&
+                 (last.owner != report.owner || report.sequence < last.sequence ||
+                  (report.sequence == last.sequence && memcmp(&last, &report, sizeof(report))));
+    if (!stale) memcpy(&last, &report, sizeof(report));
+    pthread_mutex_unlock(&mutex);
+    if (stale) return EAGAIN;
+    // Rejected and Restored still describe the previous active values when
+    // known. valid() excludes RestoreFailed with a purported known profile.
+    if (!report.known) return EIO;
+    settings = report.values;
+    return 0;
+}
+
+static int launch_settings(Display *display, session_settings_t &settings) {
     if (session_system_only()) {
         settings = session_system_settings();
         return 0;
     }
     if (getuid() != geteuid() || getgid() != getegid()) return EACCES;
+    if (getenv(SzpontSession::activation_env)) return desktop_launch_settings(display, settings);
     const char *path = getenv("HOME");
     const std::string home = path ? path : "";
     // Bound the wait on interactive launchers and never sleep holding the lock.
@@ -2571,7 +2618,7 @@ static pid_t launch_checked(std::vector<std::string> args, const std::string &di
     startup->id.clear();
     if (startup->wm_class.empty()) startup->wm_class = args.front().substr(args.front().find_last_of('/') + 1);
     session_settings_t settings{};
-    if (int error = launch_settings(settings)) { errno = error; return -1; }
+    if (int error = launch_settings(startup->display, settings)) { errno = error; return -1; }
     session_apply_overrides(&settings);
     // Finish owning all strings before taking pointers, including short strings
     // stored inline. Only the PID-dependent startup ID is filled after fork.
