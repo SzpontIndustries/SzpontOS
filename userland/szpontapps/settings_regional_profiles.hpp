@@ -8,6 +8,46 @@ inline constexpr int count = PROFILE_RATE + 1;
 inline constexpr unsigned keyboard = SESSION_LAYOUT | SESSION_REPEAT | SESSION_DELAY | SESSION_RATE;
 using Values = std::array<std::string, count>;
 
+// Profile rows and session_difference bits have different orders. Keep the
+// selection in profile order throughout preview, publication and undo.
+inline void copy(session_settings_t &to, const session_settings_t &from, unsigned rows) {
+    if (rows & (1u << PROFILE_LANGUAGE)) strcpy(to.lang, from.lang);
+    if (rows & (1u << PROFILE_LAYOUT)) strcpy(to.layout, from.layout);
+    if (rows & (1u << PROFILE_ZONE)) strcpy(to.zone, from.zone);
+    if (rows & (1u << PROFILE_REPEAT)) to.input.repeat = from.input.repeat;
+    if (rows & (1u << PROFILE_DELAY)) to.input.delay_ms = from.input.delay_ms;
+    if (rows & (1u << PROFILE_RATE)) to.input.rate_hz = from.input.rate_hz;
+}
+
+struct Undo {
+    Values before, after;
+    file_version_t parent;
+    unsigned rows;
+
+    unsigned available(const Values &disk, const Values &base, const Values &draft, const Values &live) const {
+        unsigned safe = rows;
+        for (int i = 0; i < count; ++i)
+            if (disk[i] != after[i] || base[i] != after[i] || draft[i] != after[i] || live[i] != after[i])
+                safe &= ~(1u << i);
+        return safe;
+    }
+};
+
+struct Selection {
+    unsigned rows{};
+    bool undo{};
+    file_version_t parent{}, version{}, collection{};
+    std::string name;
+    SzpontSession::FileSnapshot source;
+
+    bool verify(SettingsPresets::Store &store) const {
+        if (undo) return true;
+        SzpontSession::FileSnapshot fresh;
+        return store.open(false, SettingsPresets::Store::Collection::Regional) && store.current(collection) &&
+               store.read(name, fresh) && fresh.path == source.path && fresh.matches(source.base) && fresh.data == source.data;
+    }
+};
+
 inline Values values(const session_settings_t &session) {
     char fields[PROFILE_COUNT][52];
     profile_values(fields, session);

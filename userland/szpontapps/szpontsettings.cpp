@@ -757,10 +757,11 @@ public:
         update();
     }
 
-    void set_detail(const Widget *control, std::string detail) {
+    void set_detail(const Widget *control, std::string detail, std::string extra = {}) {
         for (auto &row : rows_) {
             if (row.control.get() != control) continue;
             row.detail = std::move(detail);
+            row.extra = std::move(extra);
             update();
             return;
         }
@@ -7612,30 +7613,89 @@ private:
     file_version_t regions_generation_{};
     FileSnapshot region_file_;
     RegionalProfiles::Values region_values_{};
-    std::optional<RegionalProfiles::Values> previous_region_;
+    std::optional<RegionalProfiles::Undo> previous_region_;
+    std::shared_ptr<Switch> region_undo_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Button> region_apply_;
+    session_settings_t region_disk_{};
+    file_version_t region_parent_{}, region_version_{};
+    RegionalProfiles::Values region_live_{};
+    bool region_readable_{};
+    unsigned region_rows_{};
+
+    static RegionalProfiles::Values live_region(const session_settings_t &disk) {
+        auto live = RegionalProfiles::values(session_settings(1));
+        EffectiveSession::Keyboard keyboard;
+        if (!keyboard.read()) {
+            for (int i : {PROFILE_LAYOUT, PROFILE_REPEAT, PROFILE_DELAY, PROFILE_RATE}) live[i] = "?";
+            return live;
+        }
+        const auto &c = keyboard.controls;
+        live[PROFILE_LAYOUT] = keyboard.layout;
+        live[PROFILE_REPEAT] = c.repeat ? "1" : "0";
+        live[PROFILE_DELAY] = std::to_string(c.delay_ms);
+        // Multiple rates can map to one X11 interval. Prefer the exact
+        // account rate when it produces the observed interval.
+        live[PROFILE_RATE] = c.interval_ms == session_repeat_interval(disk.input) ? std::to_string(disk.input.rate_hz) :
+            c.interval_ms > 0 ? std::to_string((1000 + c.interval_ms / 2) / c.interval_ms) : "?";
+        return live;
+    }
+
+    void read_region_state() {
+        auto home = getenv("HOME");
+        int fd = session_lock_profile(home, LOCK_SH);
+        session_update_t file{};
+        region_disk_ = session_settings(1);
+        region_readable_ = fd >= 0 && !session_begin_profile(home, fd, &file, &region_disk_) && session_matches(&file, &file.base);
+        if (fd >= 0) close(fd);
+        region_parent_ = file.parent;
+        region_version_ = file.base;
+        region_live_ = live_region(region_disk_);
+        if (!region_readable_) set_status(tr("Settings changed. Refresh and try again."), true);
+    }
 
     void region_details() {
         if (!regions_card_ || active_tab_ != region_tab_) return;
         auto saved = RegionalProfiles::values(saved_region_), draft = RegionalProfiles::values(pending_region_);
-        bool valid = !region_values_[0].empty(), selected = false;
+        auto disk = RegionalProfiles::values(region_disk_);
+        bool undo = region_undo_->is_checked() && previous_region_;
+        bool valid = !region_values_[0].empty();
+        const auto &target = undo ? previous_region_->before : region_values_;
+        unsigned available = valid ? ~0u : 0;
+        if (undo) available = region_readable_ && session_same_object(&previous_region_->parent, &region_parent_)
+            ? previous_region_->available(disk, saved, draft, region_live_) : 0;
+        region_rows_ = 0;
+        bool selected = false;
         for (int i = 0; i < RegionalProfiles::count; ++i) {
             auto &toggle = region_fields_[i];
-            toggle->set_enabled(valid);
-            selected |= toggle->is_checked();
-            auto text = region_compare_->is_checked() ? region_reference_[i] : saved[i];
-            if (!region_compare_->is_checked() && saved[i] != draft[i]) text += " (" + draft[i] + ")";
-            if (valid) text += " → " + region_values_[i];
-            if (i == PROFILE_DELAY) text += " ms";
-            if (i == PROFILE_RATE) text += " Hz";
-            regions_card_->set_detail(toggle.get(), text);
+            bool enabled = available & (1u << i);
+            toggle->set_enabled(enabled);
+            bool take = enabled && toggle->is_checked();
+            selected |= take;
+            if (take && target[i] != disk[i]) region_rows_ |= 1u << i;
+            auto text = tr("Live: ") + region_live_[i] + tr("  ·  Saved: ") + (region_readable_ ? disk[i] : "?");
+            auto extra = tr("Draft: ") + draft[i];
+            if (!undo && region_compare_->is_checked()) extra += "  ·  " + region_reference_[i];
+            if (enabled) extra += " → " + target[i];
+            if (i == PROFILE_DELAY) extra += " ms";
+            if (i == PROFILE_RATE) extra += " Hz";
+            if (undo && !enabled) extra += tr("  ·  Protected");
+            else if (take && target[i] != disk[i]) {
+                extra += tr(i == PROFILE_LANGUAGE || i == PROFILE_ZONE ? "  ·  Now + next login" : "  ·  15 s trial");
+            }
+            regions_card_->set_detail(toggle.get(), text, extra);
         }
-        region_compare_->set_enabled(valid || region_compare_->is_checked());
-        region_stage_->set_enabled(valid && selected);
-        region_replace_->set_enabled(region_file_.base.filesystem);
-        region_delete_->set_enabled(region_file_.base.filesystem);
+        region_undo_->set_enabled(previous_region_.has_value());
+        region_compare_->set_enabled(!undo && (valid || region_compare_->is_checked()));
+        region_stage_->set_enabled(!undo && valid && selected);
+        region_apply_->set_enabled(region_readable_ && region_rows_);
+        region_apply_->set_text(tr(undo ? "Undo selected changes" : "Switch selected fields now"));
+        region_replace_->set_enabled(!undo && region_file_.base.filesystem);
+        region_delete_->set_enabled(!undo && region_file_.base.filesystem);
     }
 
     void select_region(int index) {
+        region_undo_->set_checked(false, false);
+        read_region_state();
         region_file_ = {};
         region_values_ = {};
         region_name_.clear();
@@ -7682,15 +7742,28 @@ private:
         if (!SettingsPresets::valid_name(name)) return set_status(tr("Enter a valid preset name (1–64 bytes)."), true);
         if (edit == RegionEdit::Create && std::find(region_names_.begin(), region_names_.end(), name) != region_names_.end())
             return set_status(tr("Preset name already in use."), true);
-        auto bytes = RegionalProfiles::encode(RegionalProfiles::values(region_from_draft_->is_checked() ? pending_region_ : saved_region_));
+        bool from_disk = edit != RegionEdit::Delete && !region_from_draft_->is_checked();
+        if (from_disk && !region_readable_) return set_status(tr("Settings changed. Refresh and try again."), true);
+        auto bytes = RegionalProfiles::encode(RegionalProfiles::values(from_disk ? region_disk_ : pending_region_));
         RegionalProfiles::Values checked;
         if (edit != RegionEdit::Delete && !RegionalProfiles::decode(bytes, checked))
             return set_status(tr("Invalid or unavailable"), true);
-        auto perform = [this, edit, name, bytes, source = region_file_, generation = regions_generation_] {
+        auto perform = [this, edit, name, bytes, from_disk, source = region_file_, generation = regions_generation_] {
             using SettingsPresets::Result;
             if (saving_ || recovering()) return;
             Result result = Result::Rejected;
             {
+                ProfileLock lock;
+                if (from_disk) {
+                    auto home = getenv("HOME");
+                    lock.fd = session_lock_profile(home, LOCK_SH);
+                    session_update_t file{};
+                    auto now = session_settings(1);
+                    if (lock.fd < 0 || session_begin_profile(home, lock.fd, &file, &now) ||
+                        !session_same_object(&file.parent, &region_parent_) || !session_same_version(&file.base, &region_version_) ||
+                        RegionalProfiles::encode(RegionalProfiles::values(now)) != bytes)
+                        return set_status(tr("Settings changed. Refresh and try again."), true);
+                }
                 SettingsPresets::Store store;
                 if (store.open(true, SettingsPresets::Store::Collection::Regional)) {
                     if (edit == RegionEdit::Create) result = store.create(name, bytes, generation);
@@ -7725,8 +7798,49 @@ private:
         set_status(tr("Fields copied to draft. Review changes before applying."));
     }
 
+    void switch_region() {
+        if (saving_ || recovering() || pending_mode_ || trial_launching_ || !region_readable_ || !region_rows_) return;
+        bool undo = region_undo_->is_checked() && previous_region_;
+        RegionalProfiles::Selection selection{region_rows_, undo, region_parent_, region_version_, regions_generation_,
+                                               region_name_, region_file_};
+        auto next = region_disk_;
+        if (!RegionalProfiles::merge(undo ? previous_region_->before : region_values_, selection.rows, next))
+            return set_status(tr("Invalid or unavailable"), true);
+        auto fields = SettingsPresets::Draft{next, displayed_app_, saved_terminal_}.fields();
+        std::string summary;
+        for (int i = 0; i < RegionalProfiles::count; ++i) if (selection.rows & (1u << i)) {
+            if (!summary.empty()) summary += " · ";
+            summary += fields[i].value;
+            if (i == PROFILE_DELAY) summary += " ms";
+            if (i == PROFILE_RATE) summary += " Hz";
+        }
+        mode_dialog_->present(tr(undo ? "Undo selected changes" : "Switch selected fields now"),
+            summary + tr("\nOnly changed rows replace draft values."), tr("Apply"),
+            [this, selection, next, base = region_disk_, form = pending_region_] {
+                if (saving_ || recovering() || pending_mode_ || migration_busy_ || trial_launching_ || shortcut_timer_) return;
+                if (session_difference(&form, &pending_region_) || region_live_ != live_region(base))
+                    return set_status(tr("Settings changed. Refresh and try again."), true);
+                if (!flush_draft()) return;
+                invalidate_catalog();
+                // A separate frozen transaction never stages the selection into
+                // the form. Cancellation leaves every local field and guard intact.
+                Transaction::Draft draft{};
+                draft.generation = ++generation_;
+                draft.session = true;
+                draft.regional = selection;
+                draft.saved_region_ = base;
+                draft.pending_region_ = next;
+                draft.form_region = form;
+                draft.displays = X11Backend::instance().display_modes();
+                session_choices_ = {};
+                terminal_merge_ = {};
+                appearance_merge_ = {};
+                start_transaction(std::move(draft), false);
+            });
+    }
+
     void build_regions(const std::shared_ptr<TabPage> &page) {
-        regions_card_ = std::make_shared<SectionCard>("Regional profiles", "Saved (draft) → Profile. Keyboard: 15 s trial. Open apps: sign in again.");
+        regions_card_ = std::make_shared<SectionCard>("Regional profiles", "Settings and clock change now. Sign in again for open apps.");
         auto action = [this](const char *label, auto callback) {
             auto control = button(label);
             control->on_click.connect(callback);
@@ -7742,13 +7856,16 @@ private:
             region_details();
         });
         regions_card_->add_row("Compare two profiles", "Pin this profile, then select another", region_compare_);
+        region_undo_->on_toggled.connect([this](bool) { read_region_state(); region_details(); });
+        regions_card_->add_row("Preview undo of last switch", "Later disk and draft edits are protected.", region_undo_);
         auto fields = SettingsPresets::Draft{pending_region_, pending_app_, saved_terminal_}.fields();
         for (int i = 0; i < RegionalProfiles::count; ++i) {
             auto &toggle = region_fields_[i];
             toggle = std::make_shared<Switch>("", true);
             toggle->on_toggled.connect([this](bool) { region_details(); });
-            regions_card_->add_row(fields[i].label, fields[i].value, toggle);
+            regions_card_->add_row(fields[i].label, fields[i].value, toggle, 64);
         }
+        region_apply_ = action("Switch selected fields now", [this] { switch_region(); });
         region_stage_ = action("Copy selected fields to draft", [this] {
             SettingsPresets::Store store;
             FileSnapshot fresh;
@@ -7760,10 +7877,6 @@ private:
             stage_region(region_values_, mask);
         });
         action("Reset regional draft to saved settings", [this] { stage_region(RegionalProfiles::values(saved_region_), ~0u); });
-        action("Undo last regional save", [this] {
-            if (previous_region_) stage_region(*previous_region_, ~0u);
-            else set_status(tr("No earlier save in this window. Check restore points."));
-        });
         regions_card_->add_row("New profile name", "1–64 bytes", region_new_name_);
         regions_card_->add_row("Save from draft", "Off: use saved account settings", region_from_draft_);
         action("Create regional profile", [this] { edit_region(RegionEdit::Create); });
@@ -9092,6 +9205,7 @@ private:
             file_version_t input_version{};
             std::string input_prompt{};
             std::vector<Trial::Approval> tested_handlers{};
+            std::optional<RegionalProfiles::Selection> regional{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -9722,6 +9836,12 @@ private:
             }
             if (!reviewed_profile(session_update_.path, session_update_.base)) return false;
             if (!session_update_.base.filesystem) profile = session_settings(1);
+            if (draft.regional && (!session_same_object(&draft.regional->parent, &session_update_.parent) ||
+                !session_same_version(&draft.regional->version, &session_update_.base) ||
+                session_difference(&draft.saved_region_, &profile))) {
+                save_error_ = tr("Settings changed. Refresh and try again.");
+                return false;
+            }
             session_conflicts_ = session_merge_profile(&draft.saved_region_, &draft.pending_region_, &profile,
                                                        &session_choices_, &merged_region_);
             if (session_conflicts_) {
@@ -10006,6 +10126,10 @@ private:
         }
 
         bool check_imports(bool published) {
+            if (draft.regional && !draft.regional->undo && !draft.regional->source.matches(draft.regional->source.base)) {
+                save_error_ = tr(SettingsPresets::io_error);
+                return false;
+            }
             for (const auto &edit : draft.catalogs) if (edit && ((!published && !edit->base.matches()) || !edit->current())) {
                 save_error_ = tr(Searches::changed);
                 return false;
@@ -10178,10 +10302,15 @@ private:
             return save_configs(save_error_, true);
         }
 
-        bool publish() {
+        bool publish(SettingsPresets::Store &regions) {
             if (!check_imports(false) || !stable_history()) return false;
             auto previewed = merged_region_;
             if (cancelled || !prepare_session()) return false;
+            // Acquire after the keyboard prompt, in profile → collection order.
+            if (draft.regional && !draft.regional->verify(regions)) {
+                save_error_ = tr(SettingsPresets::io_error);
+                return false;
+            }
             if (draft.session && (session_difference(&previewed, &merged_region_) & RegionalProfiles::keyboard)) {
                 save_error_ = tr("Settings changed. Refresh and try again.");
                 return false;
@@ -10298,7 +10427,8 @@ private:
                 (!draft.session || !(session_difference(&session_choices_.reviewed, &merged_region_) & RegionalProfiles::keyboard) ||
                  handoff(Phase::Keyboard)) && (draft.mode.empty() || handoff(Phase::Preview))) {
                 phase = Phase::Writing;
-                committed = publish() && handoff(Phase::Published) && track_display() && verify() && !cancelled && commit_account();
+                SettingsPresets::Store regions;
+                committed = publish(regions) && handoff(Phase::Published) && track_display() && verify() && !cancelled && commit_account();
             }
             if (!committed) {
                 if (cancelled && importing()) save_error_ = tr("Wallpaper import cancelled.");
@@ -10492,6 +10622,18 @@ private:
         return mapped && applied && activated;
     }
 
+    // Preview and publication must install the same subset. In particular a
+    // language-only switch must not reset a live keyboard or pointer adjustment.
+    static EffectiveSession::Keyboard keyboard_target(const Transaction &tx, EffectiveSession::Keyboard current) {
+        unsigned rows = tx.draft.regional ? tx.draft.regional->rows : ~0u;
+        auto controls = profile_controls(tx.merged_region_.input);
+        if (rows & (1u << PROFILE_LAYOUT)) current.layout = session_layout(&tx.merged_region_);
+        if (rows & (1u << PROFILE_REPEAT)) current.controls.repeat = controls.repeat;
+        if (rows & (1u << PROFILE_DELAY)) current.controls.delay_ms = controls.delay_ms;
+        if (rows & (1u << PROFILE_RATE)) current.controls.interval_ms = controls.interval_ms;
+        return current;
+    }
+
     void accept_publication(Transaction &tx) {
         const bool trial = !tx.draft.mode.empty();
         if (trial && (transaction_serial_ != serial_ || tx.draft.mode != requested_.key || !trial_current()))
@@ -10501,10 +10643,15 @@ private:
             auto layout = backend.keyboard_layout();
             if (layout.empty() || !backend.input_controls(old_controls_)) {
                 save_error_ = tr("Cannot read current input settings.");
+            } else if (tx.draft.regional && region_live_ != live_region(tx.draft.saved_region_)) {
+                save_error_ = tr("Settings changed. Refresh and try again.");
             } else {
                 old_layout_ = layout;
-                const auto &region = tx.merged_region_;
-                if (!activate_session(region, session_layout(&region), profile_controls(region.input)))
+                auto target = keyboard_target(tx, {layout, old_controls_});
+                auto region = tx.merged_region_;
+                if (tx.draft.regional) RegionalProfiles::copy(region, tx.old_region_, ~tx.draft.regional->rows);
+                else target.controls = profile_controls(region.input);
+                if (!activate_session(region, target.layout, target.controls))
                     save_error_ = tr("Cannot activate session settings.");
             }
         }
@@ -10528,12 +10675,7 @@ private:
             return tx.resume(Phase::Undoing);
         }
         effective_account_ = SettingsCatalog::environment();
-        auto target = observed_keyboard_;
-        target.layout = session_layout(&tx.merged_region_);
-        auto controls = profile_controls(tx.merged_region_.input);
-        target.controls.repeat = controls.repeat;
-        target.controls.delay_ms = controls.delay_ms;
-        target.controls.interval_ms = controls.interval_ms;
+        auto target = keyboard_target(tx, observed_keyboard_);
         trial_action_ = LiveAction::Regional;
         keyboard_trial_ = target;
         if (!target.install()) {
@@ -10542,7 +10684,7 @@ private:
             return;
         }
         keyboard_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-        mode_dialog_->present(tr("Keep these input settings?"), target.layout + " · " + repeat_text(controls) +
+        mode_dialog_->present(tr("Keep these input settings?"), target.layout + " · " + repeat_text(target.controls) +
             tr("\nReverts automatically after 15 seconds."), tr("Keep changes"), [this] { finish_keyboard(true); });
     }
 
@@ -10617,7 +10759,8 @@ private:
             mode_wait_->set_visible(false);
             window_.set_focus_scope(nullptr);
             if (tx.committed && (tx.journal.error || tx.history_warning || tx.workspace_unsynced || tx.rules_unsynced || tx.editor_unsynced)) draft_store_.preserve();
-            if (tx.committed && tx.draft.session) apply_language(tx.merged_region_);
+            if (tx.committed && tx.draft.session && (!tx.draft.regional || (tx.draft.regional->rows & (1u << PROFILE_LANGUAGE))))
+                apply_language(tx.merged_region_);
             if (tx.committed && !stale) finish_save(tx);
             else if (tx.committed) {
                 saving_ = close_after_save_ = false;
@@ -10765,7 +10908,8 @@ private:
         if (!imported_fields_.empty()) {
             auto fields = current_preset().fields();
             for (auto it = imported_fields_.begin(); it != imported_fields_.end();) {
-                if (mask & field_section(fields[it->first])) {
+                if ((mask & field_section(fields[it->first])) || (tx.draft.regional && it->first < RegionalProfiles::count &&
+                    (tx.draft.regional->rows & (1u << it->first)))) {
                     it = imported_fields_.erase(it);
                     continue;
                 }
@@ -10785,10 +10929,30 @@ private:
             }
             refresh_modes();
         }
-        bool regional = ((mask & Region) && region_dirty_) || !tx.draft.dirs_path.empty();
+        bool regional = tx.draft.regional || ((mask & Region) && region_dirty_) || !tx.draft.dirs_path.empty();
         if (tx.draft.session) {
-            auto previous = RegionalProfiles::values(tx.session_choices_.reviewed);
-            if (previous != RegionalProfiles::values(tx.merged_region_)) previous_region_ = std::move(previous);
+            auto before = RegionalProfiles::values(tx.session_choices_.reviewed);
+            auto after = RegionalProfiles::values(tx.merged_region_);
+            if (tx.draft.regional) {
+                unsigned rows = tx.draft.regional->rows;
+                if (!tx.draft.regional->undo) {
+                    previous_region_ = RegionalProfiles::Undo{before, after, tx.session_update_.parent, rows};
+                } else if (previous_region_) {
+                    previous_region_->rows &= ~rows;
+                    if (!previous_region_->rows) previous_region_.reset();
+                }
+                RegionalProfiles::copy(saved_region_, tx.merged_region_, rows);
+                RegionalProfiles::copy(pending_region_, tx.merged_region_, rows);
+                region_undo_->set_checked(false, false);
+                sync_display_input();
+                sync_region();
+                region_changed();
+            } else if (previous_region_) {
+                // Later ordinary saves must never become part of this undo.
+                for (int i = 0; i < RegionalProfiles::count; ++i)
+                    if (before[i] != after[i]) previous_region_->rows &= ~(1u << i);
+                if (!previous_region_->rows) previous_region_.reset();
+            }
             copy_sections(saved_region_, tx.merged_region_, mask);
             copy_sections(pending_region_, tx.merged_region_, mask);
             if (mask & (Input | Screen)) sync_display_input();
@@ -10877,6 +11041,10 @@ private:
             if (portable_) refresh_startup_preview(preset_file_);
         }
         saving_ = false;
+        if (active_tab_ == region_tab_ && tx.draft.session) {
+            refresh_regions(region_name_);
+            refresh_recovery();
+        }
         refresh_review();
         if (active_tab_ == presets_tab_) {
             refresh_history();
