@@ -1545,6 +1545,7 @@ private:
         });
         refresh_pending_ = job->busy;
         if (refresh_pending_) return;
+        session_apply_overrides(&job->settings);
 
         // A missing account record is not a committed reset. At login the
         // baseline environment still needs its first X11 activation.
@@ -3584,6 +3585,7 @@ int main(int argc, char **argv) {
             SessionProfile profile(0);
             profile.load();
             if (!profile.busy) {
+                session_apply_overrides(&profile.settings);
                 if (activate_session_settings(&profile.settings)) return 1;
                 break;
             }
@@ -3601,6 +3603,7 @@ int main(int argc, char **argv) {
     // Start from a known account-independent environment. The desktop applies
     // the account profile through refresh_session once X11 is available.
     auto baseline = session_system_settings();
+    session_apply_overrides(&baseline);
     if (activate_session_settings(&baseline)) return 1;
     SzpontDesktop::set_shell_language(getenv("LANG"));
     setpgid(0, 0);

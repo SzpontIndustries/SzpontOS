@@ -537,7 +537,10 @@ struct ThemeManager::ProfileMonitor {
                 if (close(dir)) return;
                 // A malformed session must not reset the last good region or
                 // prevent independent appearance updates.
-                if (loaded) session = settings;
+                if (loaded) {
+                    session_apply_overrides(&settings);
+                    session = settings;
+                }
             }
             ProfileRead status;
             next = snapshot_appearance(status);

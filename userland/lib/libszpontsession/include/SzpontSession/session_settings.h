@@ -115,6 +115,15 @@ static inline int session_setting(session_settings_t *s, const char *key, const 
     return 1;
 }
 
+/* Overlay only runtime snapshots. Profile readers, editors and recovery must
+ * always see the actual stored values, including during a temporary login. */
+#define SESSION_LANG_ENV "SZPONT_SESSION_LANG"
+#define SESSION_LAYOUT_ENV "SZPONT_SESSION_LAYOUT"
+static inline void session_apply_overrides(session_settings_t *s) {
+    session_setting(s, "LANG", getenv(SESSION_LANG_ENV));
+    session_setting(s, "XKB_DEFAULT_LAYOUT", getenv(SESSION_LAYOUT_ENV));
+}
+
 static inline session_settings_t session_system_settings(void) {
     session_settings_t defaults = {"LANG=C.UTF-8", "TZ=:/etc/localtime", "XKB_DEFAULT_LAYOUT=us",
                                    session_input_defaults(), SESSION_DPMS_DEFAULT};

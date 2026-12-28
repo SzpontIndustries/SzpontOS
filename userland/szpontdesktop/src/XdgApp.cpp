@@ -2572,6 +2572,7 @@ static pid_t launch_checked(std::vector<std::string> args, const std::string &di
     if (startup->wm_class.empty()) startup->wm_class = args.front().substr(args.front().find_last_of('/') + 1);
     session_settings_t settings{};
     if (int error = launch_settings(settings)) { errno = error; return -1; }
+    session_apply_overrides(&settings);
     // Finish owning all strings before taking pointers, including short strings
     // stored inline. Only the PID-dependent startup ID is filled after fork.
     std::vector<std::string> inherited;

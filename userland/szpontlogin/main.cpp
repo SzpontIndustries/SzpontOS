@@ -209,15 +209,114 @@ enum { RetryProfile = 10, SystemProfile = 11, RepairedProfile = 12, ProfileLangu
 
 #include "ProfileRepair.hpp"
 
+// The helper returns only a validated pair of indices, never arbitrary environment text.
+static constexpr std::array<const char *, 3> languages{"en_US.UTF-8", "pl_PL.UTF-8", "C.UTF-8"};
+static constexpr std::array<const char *, 2> layouts{"us", "pl"};
+static constexpr int RegionChoice = 64;
+
+class RegionPanel final : public Widget {
+    LoginLanguage tr;
+    int &choice;
+    size_t language{}, layout{};
+    std::string defaults;
+    bool failed{};
+    Rect card{};
+    std::shared_ptr<Button> lang = std::make_shared<Button>(), keys = std::make_shared<Button>(),
+                            cancel = std::make_shared<Button>(), start = std::make_shared<Button>();
+
+    void refresh() {
+        lang->set_text(std::string(tr("Language (F5): ", "Język (F5): ")) + languages[language]);
+        keys->set_text(std::string(tr("Keyboard (F6): ", "Klawiatura (F6): ")) +
+                       (layout ? tr("Polish (PL)", "Polska (PL)") : tr("US", "Amerykańska (US)")));
+        cancel->set_text(tr("Cancel", "Anuluj"));
+        start->set_text(tr("Start session", "Uruchom sesję"));
+        update();
+    }
+
+    void accept() {
+        auto &backend = X11Backend::instance();
+        if (backend.keyboard_layout() != layouts[layout] && !backend.set_keyboard_layout(layouts[layout])) {
+            failed = true;
+            return update();
+        }
+        choice = RegionChoice + language * layouts.size() + layout;
+        Application::instance()->quit();
+    }
+
+public:
+    RegionPanel(LoginLanguage language_ui, int &result) : tr(language_ui), choice(result) {
+        auto active = session_settings(1);
+        for (size_t i = 0; i < languages.size(); ++i)
+            if (!strcmp(active.lang + 5, languages[i])) language = i;
+        layout = !strcmp(session_layout(&active), "pl");
+        defaults = std::string(languages[language]) + " / " + layouts[layout];
+        for (auto button : {lang, keys, cancel, start}) add_child(button);
+        lang->on_click.connect([this] {
+            language = (language + 1) % languages.size();
+            tr.polish = !strcmp(languages[language], "pl_PL.UTF-8");
+            refresh();
+        });
+        keys->on_click.connect([this] {
+            layout = (layout + 1) % layouts.size();
+            failed = false;
+            refresh();
+        });
+        cancel->on_click.connect([] { Application::instance()->quit(); });
+        start->set_style(ButtonStyle::Primary);
+        start->on_click.connect([this] { accept(); });
+        refresh();
+    }
+
+    void focus_start() { start->set_focus(); }
+
+    bool shortcut(const XKeyEvent &key) {
+        if (key.send_event) return true;
+        auto *display = X11Backend::instance().display();
+        if (key.keycode == XKeysymToKeycode(display, XK_F5)) lang->on_click();
+        else if (key.keycode == XKeysymToKeycode(display, XK_F6)) keys->on_click();
+        else if (key.keycode == XKeysymToKeycode(display, XK_Escape)) cancel->on_click();
+        else return false;
+        return true;
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int w = std::min(440, width() - 20);
+        card = {(width() - w) / 2, (height() - 272) / 2, w, 272};
+        lang->set_bounds({card.x + 20, card.y + 80, w - 40, 40});
+        keys->set_bounds({card.x + 20, card.y + 128, w - 40, 40});
+        cancel->set_bounds({card.x + 20, card.y + 212, w / 2 - 24, 40});
+        start->set_bounds({card.x + w / 2 + 4, card.y + 212, w / 2 - 24, 40});
+    }
+
+    void on_paint(Painter &p) override {
+        const auto &theme = current_theme();
+        p.fill_rect({0, 0, width(), height()}, theme.background());
+        p.fill_rounded_rect(card, 14, theme.surface());
+        p.draw_text({card.x + 20, card.y + 10, card.width - 40, 32}, tr("This session only", "Tylko na tę sesję"),
+                    theme.title_font(), theme.text_primary());
+        p.draw_text({card.x + 20, card.y + 44, card.width - 40, 24}, tr("Defaults: ", "Domyślne: ") + defaults,
+                    theme.default_font(), theme.text_secondary());
+        p.draw_text({card.x + 20, card.y + 175, card.width - 40, 26},
+                    failed ? tr("Cannot apply keyboard layout.", "Błąd zmiany układu klawiatury.") :
+                    layout ? tr("Right Alt + A → ą", "Prawy Alt + A → ą") : tr("US keyboard layout", "Układ amerykański"),
+                    theme.caption_font(), failed ? theme.danger() : theme.text_secondary());
+    }
+};
+
 // The privileged greeter stays hidden after Xauthority handoff. Start a fresh
 // X client with the account's credentials and no inherited UI/profile state.
 static int profile_choice(int argc, char **argv) {
-    if ((argc != 3 && argc != 4) || !getenv("XAUTHORITY") || load_system_session_settings()) return 1;
-    LoginLanguage tr{argc == 4 ? !strcmp(argv[3], "pl") : !strcmp(getenv("LANG"), "pl_PL.UTF-8")};
+    const bool regional = !strcmp(argv[1], "--session-region");
+    if ((argc != 3 && argc != 4) || !getenv("XAUTHORITY") ||
+        (regional ? load_session_settings() : load_system_session_settings())) return 1;
+    LoginLanguage tr{regional ? !strcmp(argv[2], "pl") : argc == 4 ? !strcmp(argv[3], "pl") :
+                     !strcmp(getenv("LANG"), "pl_PL.UTF-8")};
     const bool initial_polish = tr.polish;
     LoginText reason;
-    const int failure = atoi(argv[2]);
-    switch (failure) {
+    const int failure = regional ? 0 : atoi(argv[2]);
+    if (regional) reason = {"This session only", "Tylko na tę sesję"};
+    else switch (failure) {
     case SETTINGS_BAD_PROFILE:
         reason = {"Invalid regional settings", "Błędne ustawienia regionalne"};
         break;
@@ -235,7 +334,12 @@ static int profile_choice(int argc, char **argv) {
     std::shared_ptr<SzpontUI::Window> window;
     std::shared_ptr<ProfileRepairWindow> repair;
     std::shared_ptr<DialogPanel> dialog;
-    if (failure == SETTINGS_BAD_PROFILE) {
+    std::shared_ptr<RegionPanel> region;
+    if (regional) {
+        window = std::make_shared<SzpontUI::Window>(backend.screen_size(), tr(reason));
+        region = std::make_shared<RegionPanel>(tr, choice);
+        window->set_root_widget(region);
+    } else if (failure == SETTINGS_BAD_PROFILE) {
         repair = std::make_shared<ProfileRepairWindow>(backend.screen_size(), tr(reason), tr, choice);
         window = repair;
     } else {
@@ -258,12 +362,15 @@ static int profile_choice(int argc, char **argv) {
     window->set_override_redirect(true);
     window->set_position({0, 0});
     window->show();
+    if (region) region->focus_start();
     auto *handle = static_cast<X11WindowData *>(window->backend_handle());
     if (!handle) return 1;
     XSetInputFocus(backend.display(), handle->x_win, RevertToPointerRoot, CurrentTime);
     XFlush(backend.display());
     backend.set_raw_event_filter([&](const void *native) {
-        if (!language_key(*static_cast<const XEvent *>(native))) return false;
+        const auto &event = *static_cast<const XEvent *>(native);
+        if (region) return event.type == KeyPress && region->shortcut(event.xkey);
+        if (!language_key(event)) return false;
         tr.polish = !tr.polish;
         translate();
         return true;
@@ -277,23 +384,45 @@ static int profile_choice(int argc, char **argv) {
     return choice;
 }
 
-static int recover_profile(const std::string &home, session_update_t &activated, LoginLanguage language) {
+static int ask_profile(LoginLanguage language, const char *reason = nullptr) {
+    pid_t pid = fork();
+    if (!pid) {
+        const char *locale = language.polish ? "pl" : "en";
+        if (reason) execl("/usr/bin/szpontlogin", "szpontlogin", "--profile-choice", reason, locale, (char *)nullptr);
+        else execl("/usr/bin/szpontlogin", "szpontlogin", "--session-region", locale, (char *)nullptr);
+        _exit(1);
+    }
+    if (pid < 0) return -1;
+    int status;
+    while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static bool choose_region(LoginLanguage language, session_update_t &activated) {
+    int result = ask_profile(language);
+    if (result < RegionChoice) return false;
+    size_t index = result - RegionChoice;
+    if (index >= languages.size() * layouts.size()) return false;
+    auto region = session_settings(1);
+    const char *lang = languages[index / layouts.size()], *layout = layouts[index % layouts.size()];
+    // Leave unchanged fields live for subsequent Settings updates.
+    if (strcmp(region.lang + 5, lang) && setenv(SESSION_LANG_ENV, lang, 1)) return false;
+    if (strcmp(session_layout(&region), layout) && setenv(SESSION_LAYOUT_ENV, layout, 1)) return false;
+    auto original = region;
+    session_apply_overrides(&region);
+    // A temporary activation cannot certify the saved profile as last good.
+    if (session_difference(&original, &region)) activated = {};
+    return !activate_session_settings(&region);
+}
+
+static int recover_profile(const std::string &home, session_update_t &activated, LoginLanguage &language) {
     for (;;) {
         int result = settings_login_capture(home.c_str(), SETTINGS_GRAPHICAL, &activated);
         if (result <= 0) return result;
         char reason[16];
         snprintf(reason, sizeof(reason), "%d", result);
-        pid_t pid = fork();
-        if (!pid) {
-            execl("/usr/bin/szpontlogin", "szpontlogin", "--profile-choice", reason,
-                  language.polish ? "pl" : "en", (char *)nullptr);
-            _exit(1);
-        }
-        if (pid < 0) return -1;
-        int status;
-        while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
-        if (!WIFEXITED(status)) return -1;
-        int choice = WEXITSTATUS(status);
+        int choice = ask_profile(language, reason);
+        if (choice < 0) return -1;
         if (choice == SystemProfile) return settings_system_session();
         if (choice & ProfileLanguageChanged) {
             language.polish = !language.polish;
@@ -316,7 +445,7 @@ public:
           system_layout_(system_layout) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  language_, theme_, power_, installer_, accounts_, password_, layout_, system_only_, safe_display_, skip_autostart_,
-                 sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
+                 sign_in_, region_, restart_, power_off_, leave_, console_, dialog_}) {
             add_child(item);
         }
 
@@ -355,6 +484,7 @@ public:
         accounts_->on_activated.connect([this](int index) { choose_user(index); password_->set_focus(); });
         password_->on_return_pressed.connect([this](const std::string &) { sign_in(); });
         sign_in_->on_click.connect([this]() { sign_in(); });
+        region_->on_click.connect([this] { sign_in(true); });
         theme_->on_click.connect([this]() {
             auto &theme = ThemeManager::instance();
             theme.select(theme.is_dark() ? "light" : "dark", 100, true);
@@ -408,7 +538,10 @@ public:
         system_only_->set_bounds({inner_x, form_y + input_height + 10, inner_width, 24});
         safe_display_->set_bounds({inner_x, form_y + input_height + 36, inner_width, 24});
         skip_autostart_->set_bounds({inner_x, form_y + input_height + 62, inner_width, 24});
-        sign_in_->set_bounds({inner_x, form_y + input_height + 44 + extra, inner_width, input_height});
+        int button_y = form_y + input_height + 44 + extra;
+        int region_width = std::min(160, inner_width / 2);
+        sign_in_->set_bounds({inner_x, button_y, inner_width - region_width - 8, input_height});
+        region_->set_bounds({inner_x + inner_width - region_width, button_y, region_width, input_height});
         console_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
         language_->set_bounds({width() - gutter - 150, 16, 150, 35});
         theme_->set_bounds({gutter, height() - 55, 140, 35});
@@ -476,6 +609,7 @@ public:
     }
 
     bool console_requested() const { return console_requested_; }
+    void regional_login() { sign_in(true); }
     bool busy() const { return phase_ != Phase::Idle; }
 
     void resume_power(int request) {
@@ -607,6 +741,7 @@ private:
         safe_display_->set_text(tr("Skip saved display modes this session", "Pomiń zapisane tryby ekranów w tej sesji"));
         skip_autostart_->set_text(tr("Skip startup apps this session", "Pomiń autostart w tej sesji"));
         sign_in_->set_text(tr("Sign in", "Zaloguj się"));
+        region_->set_text(tr("Region… (F7)", "Wybierz region… (F7)"));
         restart_->set_text(tr("Restart", "Uruchom ponownie"));
         power_off_->set_text(tr("Power off", "Wyłącz"));
         leave_->set_text(tr("Text console", "Konsola tekstowa"));
@@ -693,6 +828,7 @@ private:
         skip_autostart_->set_visible(safe_display_->is_visible());
         password_->set_visible(!users_.empty());
         sign_in_->set_visible(!users_.empty());
+        region_->set_visible(!users_.empty());
         console_->set_visible(users_.empty());
         if (had_user && (users_.empty() || users_[selected_].username != previous || users_[selected_].uid != previous_uid))
             reset_greeter();
@@ -725,7 +861,7 @@ private:
 
     enum class SessionMode { Personal, System, SafeDisplay };
 
-    void sign_in() {
+    void sign_in(bool regional = false) {
         if (busy() || users_.empty() || console_requested_ || dialog_->is_visible() || restart_->is_visible()) return;
         // A server-side map change can race the periodic indicator refresh.
         if (refresh_layout()) {
@@ -745,7 +881,7 @@ private:
         if (session_ == 0) {
             close(reply[0]);
             close(connection);
-            start_session(reply[1], mode, skip_autostart);
+            start_session(reply[1], mode, skip_autostart, regional);
         }
         close(reply[1]);
         if (session_ < 0) {
@@ -757,6 +893,7 @@ private:
         cancelled_ = false;
         password_->clear();
         sign_in_->set_enabled(false);
+        region_->set_enabled(false);
         set_status({"Signing in… (Esc to cancel)", "Logowanie… (Esc, aby anulować)"});
     }
 
@@ -766,7 +903,7 @@ private:
         if (n != sizeof(message)) _exit(125);
     }
 
-    [[noreturn]] void start_session(int reply, SessionMode mode, bool skip_autostart) {
+    [[noreturn]] void start_session(int reply, SessionMode mode, bool skip_autostart, bool regional) {
         auto fail = [reply](Reply reason) {
             send_reply(reply, reason);
             _exit(125);
@@ -797,6 +934,7 @@ private:
         session_update_t activated{};
         if (!home || *home != '/' || (mode == SessionMode::System ? settings_system_session() : recover_profile(home, activated, tr)))
             fail(Reply::Failed);
+        if (regional && !choose_region(tr, activated)) fail(Reply::Failed);
 
         const bool desktop = desktop_native_client(session_args_.front().c_str());
         if (desktop && mode == SessionMode::SafeDisplay) session_args_.push_back("--safe-display");
@@ -821,6 +959,7 @@ private:
         phase_ = Phase::Idle;
         reset_session_options();
         sign_in_->set_enabled(true);
+        region_->set_enabled(true);
         password_->clear();
         if (reason == Phase::Failed) {
             load_accounts();
@@ -946,6 +1085,7 @@ private:
     std::shared_ptr<CheckBox> safe_display_{std::make_shared<CheckBox>()};
     std::shared_ptr<CheckBox> skip_autostart_{std::make_shared<CheckBox>()};
     std::shared_ptr<Button> sign_in_{std::make_shared<Button>()};
+    std::shared_ptr<Button> region_{std::make_shared<Button>()};
     std::shared_ptr<Button> restart_{std::make_shared<Button>()};
     std::shared_ptr<Button> power_off_{std::make_shared<Button>()};
     std::shared_ptr<Button> leave_{std::make_shared<Button>()};
@@ -982,7 +1122,8 @@ protected:
 };
 
 int main(int argc, char **argv) {
-    if (argc > 1 && !strcmp(argv[1], "--profile-choice")) return profile_choice(argc, argv);
+    if (argc > 1 && (!strcmp(argv[1], "--profile-choice") || !strcmp(argv[1], "--session-region")))
+        return profile_choice(argc, argv);
     session_parent_t parent;
     auto system_region = session_settings(0);
     if (geteuid() || !getenv("XAUTHORITY") || session_parent(&parent) ||
@@ -1025,6 +1166,11 @@ int main(int argc, char **argv) {
         if (event.type == KeyPress && !event.xkey.send_event &&
             event.xkey.keycode == XKeysymToKeycode(backend.display(), XK_F6)) {
             view->switch_layout();
+            return true;
+        }
+        if (event.type == KeyPress && !event.xkey.send_event &&
+            event.xkey.keycode == XKeysymToKeycode(backend.display(), XK_F7)) {
+            view->regional_login();
             return true;
         }
         if (event.type == KeyPress && !event.xkey.send_event &&
