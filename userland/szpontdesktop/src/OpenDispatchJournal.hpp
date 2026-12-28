@@ -74,6 +74,11 @@ public:
     static constexpr unsigned long reveal_positions_v2 = 8, reveal_matches_v2 = 9;
     // Literal files0 records, optional named manifest guard, atomic window receipts.
     static constexpr unsigned long reveal_files = 10;
+    // Wrap document plans with a named input guard and per-run Exec snapshots.
+    static constexpr unsigned long associations = 11;
+    // A chained edit refers to immutable source/position indices, never paths
+    // supplied by a subsequent invocation.
+    static constexpr unsigned long renewal = 5, renewal_version = 1;
 
     // Outside the v1 delivery result range. One frame commits the entire edit.
     static constexpr unsigned long correction = 4, correction_version = 1;
@@ -193,7 +198,7 @@ public:
         return write_all(bytes) && attached();
     }
 
-    // Terminal operation for a review edit. Copy only complete frames, then
+    // Copy only complete frames, then
     // compare both file versions in the rename, including against non-locking writers.
     template<class Prepare, class Validate>
     bool publish_edit(Prepare prepare, Validate validate) {
@@ -202,7 +207,8 @@ public:
         staged.fd = mkstemp(temp.data());
         if (staged.fd < 0) return false;
         auto stage = [&]() {
-            if (flock(staged.fd, LOCK_EX | LOCK_NB) || lseek(fd, 0, SEEK_SET) != 0) return false;
+            if (fcntl(staged.fd, F_SETFD, FD_CLOEXEC) || flock(staged.fd, LOCK_EX | LOCK_NB) ||
+                lseek(fd, 0, SEEK_SET) != 0) return false;
             char buffer[16384];
             for (size_t at = 0; at < end;) {
                 ssize_t n = read(fd, buffer, end - at < sizeof(buffer) ? end - at : sizeof(buffer));
@@ -214,6 +220,7 @@ public:
             Writer edit;
             if (!attached() || !prepare(edit)) return false;
             auto bytes = frame(edit);
+            staged.end = end + bytes.size();
             return bytes.size() <= capacity - end && staged.write_all(bytes) && validate() && attached() &&
                    !szpont_publish_file(temp.c_str(), path.c_str(), 0, &staged.held, &held);
         };
@@ -222,8 +229,12 @@ public:
                 szpont_publish_file(temp.c_str(), nullptr, 0, &staged.held, nullptr);
             return false;
         }
-        staged.path = path;
-        return sync(dir) && staged.attached();
+        // Continue appending intents to the locked replacement without a
+        // close/reopen gap. frame() already advanced this journal's chain.
+        std::swap(fd, staged.fd);
+        held = staged.held;
+        end = staged.end;
+        return sync(dir) && attached();
     }
 
     bool discard() const {

@@ -113,6 +113,9 @@ constexpr const char *usage =
     "  --resume=FILE [--index=N[,N...]] [--review] [--retry-unknown]\n"
     "               Resume pending records in journal order. Review narrows the indexed selection;\n"
     "               use i for individual positions. Unselected records remain pending.\n"
+    "               Changes are shown before launch. With --review, k pins the saved application,\n"
+    "               u approves its updated entry, d accepts the current default, n defers the group.\n"
+    "               Review also confirms changed same-type documents at the saved location.\n"
     "  --review-state=FILE Show every journal record, saved text position and result\n"
     "    --relocate-base=DIR  Preview pending records beneath a new base (rooted journals only)\n"
     "    --index=N --replace-with=PATH  Preview one literal replacement (except files0 window groups)\n"
@@ -429,7 +432,7 @@ struct Options {
     }
 
     bool read_paths(int fd) {
-        if (export_selected || expansion || folder_project) {
+        if (export_selected || expansion || folder_project || (state && !folder)) {
             struct stat st{};
             if (fstat(fd, &st) || (S_ISREG(st.st_mode) && fversion(fd, &manifest_version.emplace()))) {
                 perror("xdg-open: cannot check input manifest");
@@ -470,7 +473,7 @@ struct Options {
         }
         size_t total = 0;
         const bool preserve = positioned_list && ((mode == Mode::Print0 && !export_selected) || filtering() || remaining0);
-        const bool save_fields = export_selected || (reveal_positions() && (state || failures.name));
+        const bool save_fields = export_selected || state || (reveal_positions() && failures.name);
         char buffer[8192];
         std::string path, field;
         Position location;
@@ -790,6 +793,7 @@ struct OpenDocument : Document {
 
 struct Handler {
     XdgApp app;
+    bool pinned{};
     static bool reveals(const XdgApp &app) {
         return !app.terminal && app.id == "szponter" && app.exec == "/usr/bin/szponter %F";
     }
@@ -1066,7 +1070,7 @@ struct Batch {
             std::vector<XdgApp> apps;
             XdgRegistry::Version version;
             const bool reveal = documents[start].project_entry || (documents[start].folder && documents[start].position.line);
-            if (int error = resolve("xdg-open", mime, apps, mode == Mode::Open && !reveal, version)) return error;
+            if (int error = resolve("xdg-open", mime, apps, mode == Mode::Open && !reveal && !handler->pinned, version)) return error;
             if (std::none_of(apps.begin(), apps.end(), [&](const auto &app) {
                 return Handler::key(app) == Handler::key(handler->app);
             })) {
@@ -1113,6 +1117,7 @@ bool fit_position(OpenPositionBatch &budget, const OpenDocument &doc, bool &spli
 
 #include "OpenEncodingReview.hpp"
 #include "OpenDispatchReview.hpp"
+#include "OpenDispatchAssociationReview.hpp"
 #include "OpenDispatchRelocation.hpp"
 #include "OpenPendingExport.hpp"
 
@@ -1651,7 +1656,7 @@ int main(int argc, char **argv) {
         if (int error = validate_selection(batches, mode)) return finish(options, batches, 0, error);
         if (!options.project_current()) return finish(options, batches, 0, Conflict);
     }
-    if (options.state && options.review && options.positioned_list && !options.folder) {
+    if (options.state && options.review && options.grep && !options.folder) {
         // Compact only after review, so skipped records cannot be resumed.
         std::vector<std::string> selected;
         for (auto &batch : batches) for (auto &doc : batch.documents) {
@@ -1673,7 +1678,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
     const auto mode = options.mode;
     auto &report = options.failures;
     if (batches.empty()) return finish(options, batches, 0, review.failure);
-    if (options.folder_project && !options.manifest_current()) return finish(options, batches, 0, Conflict);
+    if (!options.manifest_current()) return finish(options, batches, 0, Conflict);
     if (!report.checkpoint(options.operands)) return DocumentError;
     // Check every selected nano operand before publishing any defaults or
     // starting the first group. Keep rejected groups pending for --remaining0.
@@ -1760,7 +1765,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                 fprintf(stderr, "xdg-open: application changed: %s\n", app.id.c_str());
                 error = Conflict;
             }
-            if (options.folder_project && !options.manifest_current())
+            if (options.manifest_version && !options.manifest_current())
                 return finish(options, batches, launched, launched ? PartialLaunch : Conflict);
             if (!error && !dispatch.record(batch, start, count, Dispatch::Unknown))
                 return launched ? PartialLaunch : DocumentError;
@@ -1790,7 +1795,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                     fputs("xdg-open: collection report changed; dispatch stopped\n", stderr);
                     return launched ? PartialLaunch : Conflict;
                 }
-                if (!error && options.folder_project && !options.manifest_current()) error = Conflict;
+                if (!error && !options.manifest_current()) error = Conflict;
                 if (error && !dispatch.record(batch, start, count, Dispatch::Failed, ECANCELED))
                     return launched ? PartialLaunch : DocumentError;
             }
