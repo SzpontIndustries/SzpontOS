@@ -250,6 +250,59 @@ struct Worksheet : CalcDocument::Snapshot {
     }
 };
 
+struct VersionRestore {
+    struct Change {
+        size_t first, end; // half-open local range; insertions share a gap
+        std::optional<size_t> saved;
+    };
+    CalcDocument::Target target;
+    uint64_t generation;
+    std::vector<CalcDocument::Record> local, saved;
+    std::vector<Change> changes;
+    std::vector<size_t> selected;
+    std::optional<std::vector<CalcDocument::Record>> result;
+
+    void align(const CalcDocument::Expressions &original) {
+        CalcDocument::Expressions now;
+        for (const auto &r : local) now.push_back(r.expression + " = " + r.result);
+        // Advance both cursors over unchanged runs. Looking up a saved row by
+        // value would lose its occurrence (and any recalculation marker).
+        size_t cursor = 0, source = 0;
+        for (const auto &edit : CalcDocument::edits(now, original)) {
+            source += edit.first - cursor;
+            cursor = edit.first;
+            for (size_t i = 0; i < edit.replacement.size(); ++i) {
+                size_t end = cursor < edit.end ? cursor + 1 : cursor;
+                changes.push_back({cursor, end, source++});
+                cursor = end;
+            }
+            for (; cursor < edit.end; ++cursor) changes.push_back({cursor, cursor + 1, std::nullopt});
+        }
+    }
+
+    bool compose() {
+        std::vector<CalcDocument::Record> rows;
+        size_t cursor = 0, bytes = sizeof(CalcDocument::header);
+        auto append = [&](const auto &row) {
+            if (rows.size() >= CalcDocument::max_rows || row.bytes() > CalcDocument::max_bytes - bytes) return false;
+            bytes += row.bytes();
+            rows.push_back(row);
+            return true;
+        };
+        // Always splice in original coordinates, never into a shifted result.
+        std::sort(selected.begin(), selected.end());
+        for (size_t index : selected) {
+            const auto &change = changes[index];
+            while (cursor < change.first) if (!append(local[cursor++])) return false;
+            if (change.saved && !append(saved[*change.saved])) return false;
+            cursor = change.end;
+        }
+        while (cursor < local.size()) if (!append(local[cursor++])) return false;
+        result = std::move(rows);
+        return true;
+    }
+};
+
 class ExpressionBox final : public TextBox {
 public:
     bool editing{};
@@ -377,6 +430,7 @@ public:
         tools_[8]->on_click.connect([this] { recent(); });
         tools_[9]->on_click.connect([this] { versions(); });
         review_->on_selected.connect([this](int row) {
+            if (restore_ && !restore_->result) restore_heading();
             if (review_->transfer && !review_->transfer->rows.empty()) transfer_heading();
             if (recent_ && !recent_source_ && project_roots_.empty()) recent_buttons(row);
         });
@@ -886,6 +940,7 @@ private:
     void end_review() {
         tools_[6]->set_enabled(!working_);
         versions_.clear();
+        restore_.reset();
         version_index_.reset();
         recent_.reset();
         recent_source_.reset();
@@ -934,6 +989,8 @@ private:
     }
 
     void version_list() {
+        restore_.reset();
+        review_->set_multiple(false);
         std::vector<ListEntry> rows;
         for (const auto &entry : versions_) {
             time_t when = entry.saved;
@@ -950,51 +1007,93 @@ private:
         preview_.reset();
     }
 
-    void version_action(int action) {
-        if (version_index_) {
-            if (action == 2) return version_list();
-            if (action == 1) return save(true, {}, true);
-            if (sheet_.edited) return dialog_->present("Unfinished input", "Finish or cancel input before restoring.", "OK", {});
-            return apply_import(preview_->records, true);
+    void restore_heading() {
+        auto count = review_->selected_indices().size();
+        heading_ = std::to_string(count) + " of " + std::to_string(restore_->changes.size()) +
+                   " changes selected · Ctrl+click to toggle · Ctrl+A all";
+        actions_[0]->set_enabled(count && !restore_->changes.empty());
+        update();
+    }
+
+    static std::string version_row(size_t index, const CalcDocument::Record &row) {
+        return std::to_string(index + 1) + ": " + display(row.expression + " = " + row.result);
+    }
+
+    void restore_choices() {
+        auto &plan = *restore_;
+        plan.result.reset();
+        std::vector<ListEntry> entries;
+        for (const auto &change : plan.changes) {
+            bool add = change.first == change.end;
+            std::string label = !change.saved ? "Delete" : add ? "Add" : "Replace";
+            if (change.saved) {
+                const auto &row = plan.saved[*change.saved];
+                if (row.corrected_line) label += " · recalculated";
+                label += " · Saved " + version_row(*change.saved, row);
+            }
+            auto detail = add ? (change.first == plan.local.size() ? "Append at end" :
+                                 "Before local row " + std::to_string(change.first + 1)) :
+                                "Local " + version_row(change.first, plan.local[change.first]);
+            entries.push_back({label, detail, {}});
         }
+        review_->set_multiple(true);
+        show_review(std::move(entries), {}, "Preview", "Save version…", "Versions");
+        if (!plan.selected.empty()) {
+            review_->set_selected(static_cast<int>(plan.selected.front()));
+            if (plan.selected.size() > 1) review_->restore_marks(plan.selected);
+        }
+        restore_heading();
+    }
+
+    void restore_action(int action) {
+        auto &plan = *restore_;
+        if (action == 2) return version_list();
+        if (action == 1) return plan.result ? restore_choices() : save(true, {}, true);
+        if (sheet_.edited || sheet_.row_input)
+            return dialog_->present("Unfinished input", "Finish or cancel input before restoring.", "OK", {});
+        if (changed_ || generation_ != plan.generation || sheet_.records != plan.local ||
+            !CalcDocument::same_binding(sheet_.target, plan.target)) {
+            end_review();
+            return dialog_->present("Review out of date", "Worksheet changed. Compare again.", "OK", {});
+        }
+        if (plan.result) {
+            if (*plan.result != plan.local) apply_import(*plan.result, true);
+            return;
+        }
+        const auto &marks = review_->selected_indices();
+        if (marks.empty() || plan.changes.empty()) return;
+        plan.selected.assign(marks.begin(), marks.end());
+        if (!plan.compose()) return dialog_->present("Worksheet limit", "Select fewer rows or include deletions (4096 rows, 1 MiB maximum).", "OK", {});
+        std::vector<ListEntry> rows;
+        for (const auto &row : *plan.result)
+            rows.push_back({version_row(rows.size(), row), row.corrected_line ? "Recalculated" : "", {}});
+        bool changed = *plan.result != plan.local;
+        auto title = std::to_string(rows.size()) + " rows · " + (changed ? "Local preview · one Undo" : "No change");
+        if (rows.empty()) rows.push_back({"Empty worksheet", "All local rows will be removed.", {}});
+        review_->set_multiple(false);
+        show_review(std::move(rows), title, "Restore locally", "Selection", "Versions");
+        actions_[0]->set_enabled(changed);
+    }
+
+    void version_action(int action) {
+        if (restore_) return restore_action(action);
         size_t index = review_->selected();
         if (index >= versions_.size()) return;
-        command([this, index, bytes = versions_[index].bytes, local = sheet_.records](CalcDocument::Draft &) -> Action {
+        command([this, index, bytes = versions_[index].bytes, target = sheet_.target, generation = generation_,
+                 local = sheet_.records](CalcDocument::Draft &) mutable -> Action {
             Worksheet old;
             size_t corrected = 0;
-            CalcDocument::Expressions saved, now;
+            CalcDocument::Expressions saved;
             auto error = old.parse(bytes, corrected, &saved);
             if (!error.empty()) return [this, error] { dialog_->present("Invalid version", error, "OK", {}); };
-            for (const auto &r : local) now.push_back(r.expression + " = " + r.result);
-            std::vector<ListEntry> rows;
-            size_t cursor = 0, changes = 0;
-            auto unchanged = [&](size_t end) {
-                while (cursor < end) {
-                    rows.push_back({"Unchanged · " + display(now[cursor]), {}, {}});
-                    ++cursor;
-                }
-            };
-            for (const auto &edit : CalcDocument::edits(now, saved)) {
-                unchanged(edit.first);
-                auto current = edit.first == edit.end ? "(absent)" : display(now[edit.first]);
-                if (edit.replacement.empty()) {
-                    rows.push_back({"Saved: (absent)", "Local: " + current, {}});
-                    ++changes;
-                }
-                for (const auto &value : edit.replacement) {
-                    rows.push_back({"Saved: " + display(value), "Local: " + current, {}});
-                    ++changes;
-                }
-                cursor = edit.end;
-            }
-            unchanged(now.size());
-            auto title = std::to_string(changes) + " differences · restore as undoable edit";
-            if (corrected) title += " · results will be recalculated";
-            return [this, index, old = std::move(old), rows = std::move(rows), title]() mutable {
+            // parse() recalculates every saved result; retain original text only for alignment.
+            VersionRestore plan{target, generation, std::move(local), std::move(old.records), {}, {}, {}};
+            plan.align(saved);
+            if (!CalcDocument::current(target)) return [this] { end_review(); compare(); };
+            return [this, index, plan = std::move(plan)]() mutable {
                 version_index_ = index;
-                preview_ = std::move(old);
-                show_review(std::move(rows), title, "Restore locally", "Save copy…", "Versions");
-                actions_[0]->set_enabled(preview_->records != sheet_.records);
+                restore_ = std::move(plan);
+                restore_choices();
             };
         }, true);
     }
@@ -2484,6 +2583,7 @@ private:
     std::optional<Worksheet> preview_;
     std::vector<CalcDocument::Versions::Entry> versions_;
     std::optional<size_t> version_index_;
+    std::optional<VersionRestore> restore_;
     size_t external_change_{};
     CalcDocument::WorksheetWatch watch_;
     std::optional<CalcDocument::Observation> observed_;
