@@ -3002,6 +3002,137 @@ void Recovery::detach() {
     document.recovered = true;
 }
 
+namespace {
+// The first recovery slot is the exact launch revision. Bind the writable
+// companion to that session without putting a user-controlled path on disk.
+struct NanoLease {
+    unsigned long folder, owner, boot, line, column;
+    file_version_t file;
+    unsigned long checksum;
+};
+
+unsigned long nano_checksum(const NanoLease &h) {
+    return fingerprint({reinterpret_cast<const char *>(&h), offsetof(NanoLease, checksum)});
+}
+
+bool nano_text(Buffer &buffer, std::string_view bytes);
+}
+
+bool RecoveryStore::stage_nano(FileJob &job) {
+    auto &error = job.error;
+    if (!prepare(error)) return false;
+    if (fd_ >= 0 || !job.base || job.base->inspect().change != DiskChange::Unchanged ||
+        job.buffer.text.find('\0') != job.buffer.text.npos || !job.buffer.valid_edit(error)) {
+        if (error.empty()) error = "Document changed or cannot be represented in nano.";
+        return false;
+    }
+    if (!SzpontUI::sync_parent_directory(directory_->path)) return recovery_error(error, "home sync");
+    fd_ = directory_->temporary(file_, "nanojob-");
+    if (fd_ < 0 || !private_file(fd_) || flock(fd_, LOCK_EX | LOCK_NB) || fversion(fd_, &lease_))
+        return recovery_error(error, "nano lease");
+    auto &work = job.document;
+    work.path = file_ + ".txt";
+    work.parent = directory_->id;
+    int out = openat(directory_->fd, (session_name() + ".txt").c_str(),
+                     O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out < 0) {
+        recovery_error(error, "nano creation");
+        directory_->publish(file_, nullptr, lease_);
+        return false;
+    }
+    auto append = [](int fd, std::string_view data) {
+        while (!data.empty()) {
+            auto n = write(fd, data.data(), data.size());
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            data.remove_prefix(n);
+        }
+        return true;
+    };
+    // nano normally creates a magic empty last line for unterminated
+    // documents. Supply that separator ourselves so Save without edits
+    // round-trips the absence of a final newline as well.
+    const auto &text = job.buffer.text;
+    const bool pad = !text.empty() && text.back() != '\n' && text.size() < SzpontUI::max_text_bytes;
+    bool ok = private_file(out) && append(out, text) && (!pad || append(out, "\n")) && !fsync(out);
+    if (fversion(out, &nano_file_) || !private_file(out)) ok = false;
+    if (close(out)) ok = false;
+    work.version = nano_file_;
+    NanoLease binding{directory_->id.inode, lease_.inode, boot_token(), job.start_line,
+                      job.start_column, nano_file_, 0};
+    binding.checksum = nano_checksum(binding);
+    if (ok) ok = append(fd_, {reinterpret_cast<const char *>(&binding), sizeof(binding)});
+    if (fversion(fd_, &lease_)) ok = false;
+    barrier_ = LeaseBarrier::File;
+    if (ok && publish(*job.base, job.buffer, error) && nano_current()) return true;
+    if (error.empty()) recovery_error(error, "nano staging");
+    std::string ignored;
+    remove(ignored);
+    return false;
+}
+
+bool RecoveryStore::nano_current() const {
+    file_version_t file{}, lease{}, emergency{};
+    if (!szpont_lversion((file_ + ".txt.save").c_str(), &emergency)) {
+        if (!same_version(emergency_, emergency)) return false;
+    } else if (errno != ENOENT || nano_emergency()) return false;
+    return nano_file_.filesystem && directory_->valid() && directory_->private_folder() &&
+           !szpont_lversion(file_.c_str(), &lease) && same_version(lease, lease_) &&
+           !szpont_lversion((file_ + ".txt").c_str(), &file) && same_version(file, nano_file_);
+}
+
+bool RecoveryStore::read_nano(Buffer &buffer, size_t &line, size_t &column, std::string &error) {
+    NanoLease h{};
+    char extra;
+    std::string data;
+    struct stat st{};
+    file_version_t parent{}, version{};
+    if (!prepare(error) || lseek(fd_, 0, SEEK_SET) != 0 ||
+        !read_exact(fd_, reinterpret_cast<char *>(&h), sizeof(h)) || read(fd_, &extra, 1) != 0 ||
+        h.folder != directory_->id.inode || h.owner != lease_.inode || h.checksum != nano_checksum(h) ||
+        load_file(file_ + ".txt", data, st, version, parent) != FileResult::Ok ||
+        !same_generation(parent, directory_->id) || st.st_uid != geteuid() || (st.st_mode & 077) || st.st_nlink != 1 ||
+        version.inode != h.file.inode || ((!h.boot || !boot_token() || h.boot == boot_token()) &&
+                                         !same_generation(version, h.file))) {
+        error = "Cannot verify nano result. Recovery files kept: " + file_ + ".txt";
+        return false;
+    }
+    nano_file_ = version;
+    // SIGHUP/SIGTERM can leave newer text in nano's exclusive emergency
+    // save. It is a rescue source only: never unlink a file we didn't create.
+    file_version_t rescue{};
+    if (!szpont_lversion((file_ + ".txt.save").c_str(), &rescue)) {
+        if (load_file(file_ + ".txt.save", data, st, emergency_, parent) != FileResult::Ok ||
+            !same_version(rescue, emergency_) || !same_generation(parent, directory_->id) ||
+            st.st_uid != geteuid() || (st.st_mode & 077) || st.st_nlink != 1) {
+            error = "Unverified nano emergency file kept: " + file_ + ".txt.save";
+            return false;
+        }
+    }
+    if (!buffer.text.empty() && buffer.text.back() != '\n' && buffer.text.size() < SzpontUI::max_text_bytes &&
+        !data.empty() && data.back() == '\n') {
+        data.pop_back();
+        if (!data.empty() && data.back() == '\r') data.pop_back();
+    }
+    if (!nano_text(buffer, data)) {
+        error = "Invalid or unsupported nano text. Recovery kept: " + file_ + ".txt";
+        return false;
+    }
+    line = h.line;
+    column = h.column;
+    if (nano_current()) return true;
+    error = "nano file changed while reading. Recovery kept: " + file_ + ".txt";
+    return false;
+}
+
+bool RecoveryStore::remove_nano(std::string &error) {
+    if (!nano_file_.filesystem) return true;
+    if (!nano_current() || !directory_->publish(file_ + ".txt", nullptr, nano_file_, nullptr, &file_, &lease_))
+        return recovery_error(error, "nano cleanup", EAGAIN);
+    nano_file_ = {};
+    return !fsync(directory_->fd) || recovery_error(error, "nano folder sync");
+}
+
 bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *requested, bool require_identity,
                           const SessionBase *session, const std::string &only, unsigned long inode) {
     if (fd_ >= 0 || !prepare(error)) return false;
@@ -3014,7 +3145,11 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
     std::tuple<int, time_t, long, unsigned long> best{};
     while (auto *entry = readdir(dir)) {
         std::string name(entry->d_name);
-        if (name.size() != 14 || name.compare(0, 8, "session-")) continue;
+        const bool nano = name.compare(0, 8, "nanojob-") == 0;
+        if (name.size() != 14 || (!nano && name.compare(0, 8, "session-"))) continue;
+        // Offer external results independently of a path-based draft claim:
+        // the original may have another unsaved revision in a regular lease.
+        if (nano && requested && (session || !only.empty())) continue;
         if (!only.empty() && name != only) continue;
         auto base = directory_->path + "/" + name;
         if (!directory_->valid()) { recovery_error(error, "folder check", EAGAIN); break; }
@@ -3032,7 +3167,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         Recovery latest;
         unsigned long newest = 0;
         timespec modified{};
-        file_version_t stage{};
+        file_version_t stage{}, candidate_nano{}, emergency{};
         unsigned long newest_sum{};
         for (unsigned slot = 0; slot < 3; ++slot) {
             const bool staging = slot == 2;
@@ -3069,6 +3204,23 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         // Save As can leave the previous path in the older slot. Never
         // claim that slot independently of the current session document.
         normalize_path(latest.document.path);
+        if (nano && (newest != 1 || (requested && latest.document.path != requested->path))) { close(lease); continue; }
+        if (nano) {
+            // Validate before ranking so one bad or unavailable companion
+            // never suppresses recovery of the other drafts in this folder.
+            RecoveryStore transfer;
+            transfer.directory_ = directory_;
+            transfer.file_ = base;
+            transfer.lease_ = token;
+            transfer.fd_ = dup(lease);
+            if (transfer.fd_ < 0) { close(lease); continue; }
+            bool valid = transfer.read_nano(latest.buffer, latest.line, latest.column, error);
+            if (!valid) { close(lease); continue; }
+            latest.nano = true;
+            // Keep the exact validated companion version for guarded cleanup.
+            candidate_nano = transfer.nano_file_;
+            emergency = transfer.emergency_;
+        }
         const auto &intent = latest.document.unresolved;
         const bool destination = requested && intent && intent->target.path == requested->path;
         const auto *origin = session && requested ? requested->draft_origin.get() : nullptr;
@@ -3099,6 +3251,8 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         fd_ = lease;
         file_ = base;
         lease_ = token;
+        nano_file_ = candidate_nano;
+        emergency_ = emergency;
         slots_[0] = slots[0];
         slots_[1] = slots[1];
         // The previous process may have stopped on either side of rename.
@@ -3129,6 +3283,11 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         return recovery_error(error, "session check", EAGAIN);
     }
     state_ = pending_->applied ? RecoveryState::SyncPending : RecoveryState::Unpublished;
+    if (item.nano && !nano_current()) return recovery_error(error, "nano version check", EAGAIN);
+    if (nano_emergency()) {
+        item.detach();
+        return true;
+    }
     review_ = item.review;
     if (auto intent = item.document.unresolved) {
         Directory parent(folder(intent->target.path));
@@ -3427,6 +3586,7 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
 
 bool RecoveryStore::remove(std::string &error) {
     error.clear();
+    if (!remove_nano(error)) return false;
     if (!sync_lease(error)) return false;
     if (pending_ && !reconcile(error)) return false;
     if (fd_ < 0) return true;
@@ -3499,6 +3659,40 @@ bool changes(const Lines &base, const Lines &other, size_t side, std::vector<Edi
         a = x;
         b = y;
     }
+    return true;
+}
+
+bool nano_text(Buffer &buffer, std::string_view bytes) {
+    // The transport has no BOM. A leading U+FEFF is document content.
+    if (!SzpontUI::Utf8::valid(bytes) || bytes.find('\0') != bytes.npos) return false;
+    auto next = normalize_lines(bytes, buffer.encoding);
+    if (next.text == buffer.text) return true;
+    next.preferred = buffer.preferred;
+    next.converted = buffer.converted;
+    next.endings.assign(next.endings.size(), buffer.preferred);
+    if (buffer.endings.find_first_not_of(buffer.preferred) != buffer.endings.npos) {
+        Lines before, after;
+        std::vector<Edit> edits;
+        if (!split_lines(buffer, before) || !split_lines(next, after)) return false;
+        for (auto *lines : {&before, &after})
+            for (auto &line : *lines) if (line.ending) line.ending = Buffer::lf;
+        if (!changes(before, after, 2, edits)) return false;
+        // Carry tags across equal lines and paired replacements. Only new
+        // lines inherit the preferred separator, just like typed newlines.
+        size_t a = 0, b = 0;
+        auto copy = [&](size_t count) {
+            for (size_t i = 0; i < count; ++i)
+                if (a + i < buffer.endings.size() && b + i < next.endings.size())
+                    next.endings[b + i] = buffer.endings[a + i];
+        };
+        for (auto &edit : edits) {
+            copy(edit.start - a + std::min(edit.end - edit.start, edit.inserted));
+            b += edit.start - a + edit.inserted;
+            a = edit.end;
+        }
+        copy(before.size() - a);
+    }
+    buffer = std::move(next);
     return true;
 }
 
@@ -5802,6 +5996,22 @@ void FileJob::run() {
     case Operation::ClearVersions:
         if (!RecoveryStore::versions(*this)) failed_profile("Versions");
         break;
+    case Operation::StageNano:
+        if (!nano_store->stage_nano(*this) && error.empty()) error = "Cannot prepare private nano recovery files.";
+        break;
+    case Operation::ReadNano: {
+        const auto before = buffer.text;
+        if (!nano_store->read_nano(buffer, start_line, start_column, error) && error.empty())
+            error = "nano file changed while reading. Recovery kept.";
+        // nano can report a successful exit after the user abandons a
+        // failed in-place write. Never auto-import a possible short write.
+        if (error.empty()) {
+            struct statfs fs{};
+            confirm = (buffer.text.size() < before.size() && !before.compare(0, buffer.text.size(), buffer.text)) ||
+                      statfs(path.c_str(), &fs) || (fs.f_blocks && !fs.f_bavail);
+        }
+        break;
+    }
     case Operation::ApplyDocument:
         if (!(patch ? patch->apply(*this) : transfer(*this)) && error.empty()) error = "Cannot apply the selected changes.";
         break;
@@ -5916,7 +6126,7 @@ void FileJob::run() {
         }
         [[fallthrough]];
     case Operation::CompareDocument:
-        if (op == Operation::CompareDocument && (source_tab || version_preview)) {
+        if (op == Operation::CompareDocument && (source_tab || version_preview || nano_store)) {
             if (version_preview && !RecoveryStore::versions(*this)) { failed_profile("Versions"); break; }
             if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
             break;
@@ -6261,7 +6471,8 @@ void FileJob::run() {
     case Operation::Publish:
         if (base->preview) { error = "A preview cannot be a recovery snapshot."; break; }
         store->set_review(review);
-        store->checkpoint(*base, buffer, error);
+        if (store->checkpoint(*base, buffer, error) && nano_store && !nano_store->nano_emergency())
+            nano_store->remove(error);
         recovery_state = store->state();
         break;
     case Operation::Claim: {
@@ -6311,7 +6522,7 @@ void DocumentIO::submit(std::unique_ptr<FileJob> job) {
              (job->op == Operation::Compare || job->op == Operation::CompareDocument)) ||
             ((op == Operation::Open || op == Operation::Reload) &&
              (job->op == Operation::Open || job->op == Operation::Reload)) ||
-            (op == Operation::Publish && (*it)->store == job->store &&
+            (op == Operation::Publish && !(*it)->nano_store && (*it)->store == job->store &&
              (job->op == Operation::Publish || job->op == Operation::Remove));
         if (obsolete) it = pending_.erase(it);
         else ++it;

@@ -238,6 +238,8 @@ struct ConflictReview {
 };
 
 struct Recovery {
+    bool nano{};
+    size_t line{}, column{};
     std::shared_ptr<const ConflictReview> review;
     Document document;
     Buffer buffer;
@@ -267,6 +269,10 @@ public:
     ~RecoveryStore();
     bool publish(const Document &document, const Buffer &buffer, std::string &error);
     bool checkpoint(const Document &document, const Buffer &buffer, std::string &error);
+    bool stage_nano(FileJob &job);
+    bool read_nano(Buffer &buffer, size_t &line, size_t &column, std::string &error);
+    bool nano_current() const;
+    bool nano_emergency() const { return emergency_.filesystem != 0; }
     void set_review(std::shared_ptr<const ConflictReview> review) { review_ = std::move(review); }
     void moved(const std::shared_ptr<const Document> &before, const std::shared_ptr<Document> &after);
     bool current_intent() const;
@@ -303,6 +309,8 @@ private:
     std::shared_ptr<Directory> directory_;
     std::string file_;
     file_version_t lease_{}, slots_[2]{};
+    file_version_t nano_file_{}, emergency_{};
+    bool remove_nano(std::string &error);
     int fd_{-1};
     unsigned long sequence_{0};
 };
@@ -475,7 +483,7 @@ struct MoveRequest {
     bool keep{};
     std::shared_ptr<Document> rebound;
 };
-enum class Operation { CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, CheckRescue, PublishRescue,
+enum class Operation { StageNano, ReadNano, CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch, CheckRescue, PublishRescue,
                        Page, EditRange, Export, Collection, Reveal, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument,
@@ -494,6 +502,7 @@ struct FileJob {
     file_version_t destination_parent{};
     std::shared_ptr<const Document> base;
     std::shared_ptr<RecoveryStore> store;
+    std::shared_ptr<RecoveryStore> nano_store;
     std::string path, error;
     Buffer buffer;
     unsigned long owner{}; // Zero denotes an unassigned workspace request.
