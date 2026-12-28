@@ -21,6 +21,13 @@ public:
     void set_word_wrap(bool enabled);
     bool line_numbers() const { return line_numbers_; }
     void set_line_numbers(bool enabled);
+    // Ctrl+F11 toggles the display without changing the document or view.
+    bool show_invisibles() const { return show_invisibles_; }
+    void set_show_invisibles(bool enabled);
+    // Ctrl+F12 / Ctrl+Shift+F12 select the next / previous unusual character,
+    // wrapping at the document edges. Includes tabs; skips ordinary spaces and LF.
+    // The selection contains exactly one UTF-8 scalar, even inside a grapheme.
+    bool navigate_invisible(bool backwards = false);
     // Ctrl+[Shift+]Tab traverses focus while the editor owns Tab.
     enum class IndentMode { Disabled, Tabs, Spaces };
     void set_indent_mode(IndentMode mode, size_t spaces = 4, bool auto_indent = true);
@@ -159,7 +166,7 @@ private:
     bool auto_indent_{true};
     std::vector<Edit> undo_, redo_;
     size_t cursor_{0}, anchor_{0}, first_row_{0}, first_column_{0};
-    bool dragging_{false}, line_numbers_{false}, dragging_lines_{false};
+    bool dragging_{false}, line_numbers_{false}, dragging_lines_{false}, show_invisibles_{false};
     size_t drag_line_{0};
     Point drag_point_{};
     Timer drag_timer_{40, [this] { scroll_drag(); }};

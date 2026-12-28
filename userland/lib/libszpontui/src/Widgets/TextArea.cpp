@@ -4,12 +4,15 @@
 #include <SzpontUI/Theme/Theme.hpp>
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
+#include "TextAreaInvisibles.hpp"
 #include <X11/keysym.h>
 #include <algorithm>
 #include <cstdlib>
 #include <unordered_set>
 
 namespace SzpontUI {
+
+using Invisible = TextAreaInvisibles::Kind;
 
 TextArea::TextArea() : Widget("TextArea") {
     set_focusable(true);
@@ -84,6 +87,41 @@ void TextArea::set_line_numbers(bool enabled) {
     // Reflow around the old top byte without moving the logical selection.
     ensure_layout();
     update();
+}
+
+void TextArea::set_show_invisibles(bool enabled) {
+    if (show_invisibles_ == enabled) return;
+    show_invisibles_ = enabled;
+    update();
+}
+
+bool TextArea::navigate_invisible(bool backwards) {
+    const size_t origin = backwards ? std::min(anchor_, cursor_) : std::max(anchor_, cursor_);
+    size_t pos = origin;
+    for (size_t scanned = 0; scanned < text_.size();) {
+        if (backwards) pos = Utf8::previous(text_, pos ? pos : text_.size());
+        else if (pos == text_.size()) pos = 0;
+        size_t end = pos;
+        const auto kind = TextAreaInvisibles::classify(StringUtils::decode_utf8(text_, end));
+        if (TextAreaInvisibles::problem(kind)) {
+            anchor_ = pos;
+            move(end, true, true);
+            return true;
+        }
+        scanned += end - pos;
+        if (!backwards) pos = end;
+    }
+    return false;
+}
+
+static size_t cluster_start(std::string_view text, size_t pos) {
+    return Utf8::grapheme_boundary(text, pos) ? pos : Utf8::previous_grapheme(text, pos);
+}
+
+static bool invisible_selection(std::string_view text, size_t anchor, size_t cursor) {
+    if (anchor >= cursor || cursor > text.size() || Utf8::continuation(text[anchor])) return false;
+    auto kind = TextAreaInvisibles::classify(StringUtils::decode_utf8(text, anchor));
+    return anchor == cursor && TextAreaInvisibles::problem(kind);
 }
 
 int TextArea::gutter_width(int pitch) const {
@@ -201,9 +239,9 @@ TextArea::ViewState TextArea::view_state() {
 }
 
 bool TextArea::restore_view(const ViewState &state) {
-    for (auto offset : {state.anchor, state.cursor, state.top}) {
-        if (offset > text_.size() || !Utf8::grapheme_boundary(text_, offset)) return false;
-    }
+    if (!Utf8::grapheme_boundary(text_, state.top)) return false;
+    if ((!Utf8::grapheme_boundary(text_, state.anchor) || !Utf8::grapheme_boundary(text_, state.cursor)) &&
+        !invisible_selection(text_, state.anchor, state.cursor)) return false;
     cancel_drag();
     ensure_layout();
     anchor_ = state.anchor;
@@ -265,11 +303,22 @@ void TextArea::reveal_cursor() {
     auto col = column();
     if (col < first_column_) first_column_ = col;
     if (col > first_column_ + wrap_columns_) first_column_ = col - wrap_columns_;
+    // When stepping back across the left edge, revealing only the trailing
+    // caret would leave the entire selected marker off screen.
+    if (invisible_selection(text_, anchor_, cursor_)) {
+        const size_t span = text_[anchor_] == '\t' ? std::min<size_t>(4, wrap_columns_) : 1;
+        first_column_ = std::min(first_column_, col - std::min(col, span));
+    }
 }
 
 void TextArea::move(size_t position, bool extend, bool upstream, bool pointer) {
     if (!pointer && dragging_) cancel_drag();
     cursor_ = std::min(text_.size(), position);
+    // A diagnostic selection can be inside a cluster. Resume ordinary
+    // grapheme selection when extending it with the keyboard or mouse.
+    if (extend && !Utf8::grapheme_boundary(text_, anchor_) &&
+        !invisible_selection(text_, anchor_, cursor_))
+        anchor_ = cursor_ < anchor_ ? Utf8::grapheme_ceil(text_, anchor_) : cluster_start(text_, anchor_);
     upstream_ = upstream;
     preferred_column_ = std::string::npos;
     if (!extend) anchor_ = cursor_;
@@ -360,8 +409,9 @@ void TextArea::apply(Edit &edit, Direction direction, std::string_view input,
     index_matches();
     // Inserting a joiner or deleting a separator can merge the surrounding
     // clusters. Snap only the displayed selection, never the history splice.
-    anchor_ = Utf8::grapheme_ceil(text_, selection.anchor);
-    move(Utf8::grapheme_ceil(text_, selection.cursor), true, selection.upstream);
+    const bool exact = invisible_selection(text_, selection.anchor, selection.cursor);
+    anchor_ = exact ? selection.anchor : Utf8::grapheme_ceil(text_, selection.anchor);
+    move(exact ? selection.cursor : Utf8::grapheme_ceil(text_, selection.cursor), true, selection.upstream);
     on_changed();
 }
 
@@ -679,6 +729,41 @@ size_t TextArea::replace_matches(std::string_view replacement, bool all) {
     return count;
 }
 
+// Use primitives instead of font glyphs: a missing glyph or a proportional
+// fallback must never change the advance of the source cell.
+static void draw_invisible(Painter &painter, Rect cell, Invisible kind, bool embedded) {
+    auto &theme = current_theme();
+    const Color ink = kind == Invisible::Space || kind == Invisible::LineEnd || kind == Invisible::Tab
+        ? theme.text_secondary() : theme.accent();
+    const int x = cell.x + cell.width / 2, y = cell.y + cell.height / 2;
+    const int r = std::max(1, std::min({ui_px(3), (cell.width - 2) / 2, cell.height / 5}));
+    const int stroke = std::max(1, ui_px(1));
+    if (embedded) {
+        // Mark a joiner/selector below the glyph, leaving the cluster intact.
+        painter.fill_rect({x - r, cell.bottom() - ui_px(5), 2 * r + 1, ui_px(2)}, ink);
+    } else if (kind == Invisible::Space) {
+        painter.fill_rect({x - stroke, y - stroke, 2 * stroke, 2 * stroke}, ink);
+    } else if (kind == Invisible::Tab) {
+        const int tip = cell.right() - stroke - 1;
+        painter.draw_line({cell.x + stroke, y}, {tip, y}, ink, stroke);
+        painter.draw_line({tip - r, y - r}, {tip, y}, ink, stroke);
+        painter.draw_line({tip - r, y + r}, {tip, y}, ink, stroke);
+    } else if (kind == Invisible::LineEnd) {
+        painter.draw_line({x + r, y - 2 * r}, {x + r, y}, ink, stroke);
+        painter.draw_line({x + r, y}, {x - r, y}, ink, stroke);
+        painter.draw_line({x, y - r}, {x - r, y}, ink, stroke);
+        painter.draw_line({x, y + r}, {x - r, y}, ink, stroke);
+    } else if (kind == Invisible::NoBreak) {
+        painter.draw_rounded_rect({x - r, y - r, 2 * r + 1, 2 * r + 1}, r, ink, stroke);
+    } else if (kind == Invisible::UnicodeSpace) {
+        painter.fill_rect({x - r, y + r, 2 * r + 1, stroke}, ink);
+    } else {
+        painter.draw_rect({x - r, y - 2 * r, 2 * r + 1, 4 * r + 1}, ink, stroke);
+        if (kind == Invisible::Control)
+            painter.draw_line({x - r, y + 2 * r}, {x + r, y - 2 * r}, ink, stroke);
+    }
+}
+
 void TextArea::on_paint(Painter &painter) {
     ensure_layout();
     auto &theme = current_theme();
@@ -688,6 +773,7 @@ void TextArea::on_paint(Painter &painter) {
     const int row_height = line_height(), char_width = column_width();
     const auto terminal_font = theme.mono_font();
     auto sel_start = std::min(cursor_, anchor_), sel_end = std::max(cursor_, anchor_);
+    if (sel_start != sel_end) sel_start = cluster_start(text_, sel_start);
     painter.fill_rounded_rect(area, theme.corner_radius_input(), theme.control_bg());
     if (const int gutter = gutter_width(char_width)) {
         const int divider = inner.x + gutter - ui_px(7);
@@ -710,33 +796,51 @@ void TextArea::on_paint(Painter &painter) {
         inner.width -= gutter;
     }
     const size_t last_col = first_column_ + std::max(1, inner.width / char_width + 1);
+    struct Marker { Rect cell; Invisible kind; bool embedded; };
+    std::vector<Marker> markers;
     painter.push_clip(inner);
     const size_t caret_row = cursor_row();
     for (size_t row = first_row_, y = 0; row < rows().size() && y < static_cast<size_t>(inner.height);
          ++row, y += row_height) {
         const size_t base = rows()[row], limit = row_end(row);
-        auto start = at_column(base, limit, first_column_), end = wrap_ ? limit : at_column(base, limit, last_col);
+        auto start = at_column(base, limit, first_column_);
         size_t visual_start = col_from(base, start), column = visual_start;
+        if (start == limit && visual_start < first_column_) continue;
+        const int text_x = inner.x + (static_cast<int>(visual_start) - static_cast<int>(first_column_)) * char_width;
+        Rect row_rect{text_x, inner.y + static_cast<int>(y), inner.width + ui_px(24), row_height};
+        markers.clear();
         std::string visible;
         bool composite = false;
-        for (auto i = start; i < end;) {
+        size_t end = start;
+        while (end < limit && column < last_col) {
+            const size_t i = end;
             auto next = Utf8::next_grapheme(text_, i);
-            if (text_[i] == '\t') {
-                size_t spaces = advance_column('\t', column) - column;
-                visible.append(spaces, ' ');
-                column += spaces;
-            } else if (text_[i] == '\r') {
-                visible += ' ';
-                ++column;
-            } else {
-                composite |= next != Utf8::next(text_, i);
-                visible.append(text_, i, next - i);
-                ++column;
+            const size_t after = advance_column(text_[i], column);
+            size_t pos = i;
+            auto kind = TextAreaInvisibles::classify(StringUtils::decode_utf8(text_, pos));
+            const bool embedded = pos != next;
+            composite |= embedded;
+            if (show_invisibles_) {
+                auto marker = kind;
+                while (pos < next && !TextAreaInvisibles::problem(marker)) {
+                    auto part = TextAreaInvisibles::classify(StringUtils::decode_utf8(text_, pos));
+                    if (TextAreaInvisibles::problem(part)) marker = part;
+                }
+                if (marker != Invisible::Text) {
+                    const int x = text_x + static_cast<int>(column - visual_start) * char_width;
+                    markers.push_back({{x, row_rect.y, static_cast<int>(after - column) * char_width, row_height},
+                                       marker, embedded});
+                }
             }
-            i = next;
+            if (!embedded && kind != Invisible::Text) {
+                // Standalone zero-width controls still occupy one editor cell.
+                visible.append(after - column, ' ');
+            } else {
+                visible.append(text_, i, next - i);
+            }
+            column = after;
+            end = next;
         }
-        int text_x = inner.x + (static_cast<int>(visual_start) - static_cast<int>(first_column_)) * char_width;
-        Rect row_rect{text_x, inner.y + static_cast<int>(y), inner.width + ui_px(24), row_height};
         auto hit = std::lower_bound(matches_.begin(), matches_.end(), start);
         if (hit != matches_.begin() && (hit - 1)->end > start) --hit;
         size_t offset = start, col = visual_start;
@@ -754,10 +858,12 @@ void TextArea::on_paint(Painter &painter) {
                                std::max(ui_px(3), last - x), ui_px(2)}, theme.accent());
         }
         if (sel_start < sel_end && sel_end > start && sel_start <= end) {
-            size_t a = sel_start <= start ? visual_start : col_from(base, sel_start);
-            size_t b = sel_end > end ? column + (text_[end] == '\n') : col_from(base, sel_end);
-            painter.fill_rect({text_x + static_cast<int>(a - visual_start) * char_width, row_rect.y,
-                               static_cast<int>(b - a) * char_width, row_height}, theme.surface_active());
+            offset = start;
+            col = visual_start;
+            const int a = advance(sel_start);
+            int b = advance(std::min(end, sel_end));
+            if (sel_end > end && text_[end] == '\n') b += char_width;
+            painter.fill_rect({text_x + a, row_rect.y, b - a, row_height}, theme.surface_active());
         }
         // A fallback font can give a ZWJ sequence several advances. Keep
         // subsequent cells aligned with hit testing even in that case.
@@ -768,7 +874,9 @@ void TextArea::on_paint(Painter &painter) {
             Rect cell{text_x, row_rect.y, char_width, row_height};
             for (size_t i = start, col = visual_start; i < end;) {
                 const size_t next = Utf8::next_grapheme(text_, i);
-                if (text_[i] != '\t' && text_[i] != '\r') {
+                size_t pos = i;
+                auto kind = TextAreaInvisibles::classify(StringUtils::decode_utf8(text_, pos));
+                if (kind == Invisible::Text || pos != next) {
                     painter.push_clip(cell);
                     painter.draw_text(cell, std::string_view(text_).substr(i, next - i),
                                       terminal_font, theme.text_primary());
@@ -779,11 +887,34 @@ void TextArea::on_paint(Painter &painter) {
                 i = next;
             }
         }
+        for (const auto &marker : markers) {
+            auto cell = marker.cell;
+            if (marker.kind == Invisible::Tab) {
+                const int right = std::min(cell.right(), inner.right());
+                cell.x = std::max(cell.x, inner.x);
+                cell.width = right - cell.x;
+            }
+            if (!cell.is_empty()) draw_invisible(painter, cell, marker.kind, marker.embedded);
+        }
+        if (show_invisibles_ && end == limit && end < text_.size() && text_[end] == '\n') {
+            // Use the right inset at a full row, never add a wrap column.
+            const auto edge = wrap_ ? std::min(column, wrap_columns_) : column;
+            const int x = text_x + static_cast<int>(edge - visual_start) * char_width;
+            if (x < inner.right()) {
+                painter.pop_clip();
+                painter.push_clip({inner.x, inner.y, inner.width + ui_px(6), inner.height});
+                draw_invisible(painter, {x, row_rect.y, std::min(char_width, inner.right() + ui_px(6) - x),
+                                         row_height}, Invisible::LineEnd, false);
+                painter.pop_clip();
+                painter.push_clip(inner);
+            }
+        }
         if (is_focused() && row == caret_row && cursor_ >= start && cursor_ <= end) {
-            auto caret = col_from(base, cursor_);
-            if (wrap_) caret = std::min(caret, wrap_columns_);
-            painter.fill_rect({text_x + static_cast<int>(caret - visual_start) * char_width,
-                               row_rect.y + ui_px(2), ui_px(2), row_height - ui_px(4)}, theme.accent());
+            offset = start;
+            col = visual_start;
+            int caret = advance(cursor_);
+            if (wrap_) caret = std::min(caret, static_cast<int>(wrap_columns_) * char_width);
+            painter.fill_rect({text_x + caret, row_rect.y + ui_px(2), ui_px(2), row_height - ui_px(4)}, theme.accent());
         }
     }
     painter.pop_clip();
@@ -1156,7 +1287,11 @@ void TextArea::on_key_down(KeyEvent &event) {
     const auto key = event.keysym();
     const bool ctrl = event.modifiers().ctrl, shift = event.modifiers().shift;
     const bool alt = event.modifiers().alt, meta = event.modifiers().meta;
-    if (ctrl && alt && !meta && !shift && (key == XK_Up || key == XK_Down)) {
+    if (ctrl && !alt && !meta && !shift && key == XK_F11) {
+        set_show_invisibles(!show_invisibles_);
+    } else if (ctrl && !alt && !meta && key == XK_F12) {
+        navigate_invisible(shift);
+    } else if (ctrl && alt && !meta && !shift && (key == XK_Up || key == XK_Down)) {
         edit_lines(key == XK_Up ? LineAction::SortAscending : LineAction::SortDescending);
     } else if (alt && !meta && !ctrl && (key == XK_Up || key == XK_Down)) {
         if (shift) edit_lines(key == XK_Up ? LineAction::DuplicateUp : LineAction::Duplicate);
@@ -1183,7 +1318,8 @@ void TextArea::on_key_down(KeyEvent &event) {
             if (anchor_ == cursor_) anchor_ = step();
             replace_selection({});
         } else if (!ctrl && !shift && cursor_ != anchor_) {
-            move(backward ? std::min(cursor_, anchor_) : std::max(cursor_, anchor_), false);
+            move(backward ? cluster_start(text_, std::min(cursor_, anchor_))
+                          : Utf8::grapheme_ceil(text_, std::max(cursor_, anchor_)), false);
         } else {
             move(step(), shift, ctrl && !backward);
         }
