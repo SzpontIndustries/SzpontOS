@@ -92,7 +92,7 @@ struct ViewerProfile {
     }
 };
 
-enum class DefaultsAction { Start, Reload, Save, Reset, Retry, Discard };
+enum class DefaultsAction { Start, Observe, Reload, Save, Reset, Retry, Discard };
 
 struct DefaultsPending {
     file_version_t directory{}, record{};

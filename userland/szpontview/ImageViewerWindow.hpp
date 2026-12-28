@@ -132,7 +132,14 @@ private:
         bool fit{true};
         float zoom{1};
         double pan_x{}, pan_y{};
+        bool local{}; // Travel with the render revision, including cancellation.
     };
+    struct SlotView {
+        std::string path;
+        file_version_t version;
+        Presentation presentation;
+    };
+    std::map<size_t, SlotView> slot_views_;
     struct NamedList {
         int slot{-1};
         std::string name;
@@ -533,12 +540,20 @@ private:
     std::shared_ptr<SzpontUI::Button> play_button_, delay_button_, loop_button_;
     std::shared_ptr<SzpontUI::Button> direction_button_, defaults_button_;
     ViewerProfile defaults_;
+    SzpontUI::TimerId defaults_timer_{};
+    bool local_delay_{}, local_loop_{}, local_direction_{};
+    bool defaults_deferred_{}, defaults_review_{}, defaults_retry_{};
     std::optional<DefaultsPending> pending_defaults_;
     std::string defaults_error_;
     bool defaults_busy_{}, defer_defaults_close_{}, playback_forward_{true};
     void read_defaults();
+    void observe_defaults(bool opening = false);
+    bool defaults_blocked() const;
+    void update_defaults_button();
+    ViewerPreferences current_preferences() const;
+    void manage_defaults();
     void show_defaults();
-    void save_defaults(DefaultsAction action, ViewerPreferences desired = {}, bool closing = false);
+    void save_defaults(DefaultsAction action, ViewerPreferences desired = {});
     void finish_defaults(const class ViewerPreferencesJournal &task, DefaultsAction action);
     void apply_defaults();
     int slide_seconds_{5};

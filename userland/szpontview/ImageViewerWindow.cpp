@@ -1174,6 +1174,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Loop off", [this] { toggle_loop(); });
     loop_button_ = controls_.back();
     button("Forward", [this] {
+        local_direction_ = true;
         playback_forward_ = !playback_forward_;
         direction_button_->set_text(playback_forward_ ? "Forward" : "Reverse");
     });
@@ -1302,7 +1303,11 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
                 return false;
             }
             if (pending_defaults_ && !defer_defaults && worker_available()) {
-                save_defaults(DefaultsAction::Retry, {}, true);
+                confirm_->present("Defaults not confirmed", defaults_error_ + "\nReview the intent before closing?",
+                    "Review", [this] { show_defaults(); }, "Keep and close", [this] {
+                        defer_defaults_close_ = true;
+                        close();
+                    });
                 return false;
             }
             return true;
@@ -1319,6 +1324,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     });
     worker_ = std::make_unique<Worker>();
     if (worker_->started) {
+        defaults_timer_ = Application::instance()->set_interval(1200, [this] { observe_defaults(); });
         thumbnails_ = std::make_unique<Worker>();
         if (thumbnails_->started)
             Application::instance()->watch_fd(thumbnails_->fd, [this] { receive_tile(); });
@@ -1338,6 +1344,7 @@ ImageViewerWindow::~ImageViewerWindow() {
 }
 
 void ImageViewerWindow::stop_worker() {
+    if (defaults_timer_) Application::instance()->cancel_timer(std::exchange(defaults_timer_, 0));
     if (!worker_ || worker_->stopping) return;
     end_comparison(false);
     cancel_slide_timer();
@@ -4338,6 +4345,7 @@ struct ImageViewerWindow::PresetWindow final : Window {
         if (collection) return owner.choose_batch(preset);
         if (next == current.frame) return;
         owner.view_.history.push(next);
+        owner.view_.local = true;
         owner.view_.fit = true;
         owner.view_.pan_x = owner.view_.pan_y = 0;
         owner.is_dragging_ = false;
@@ -6107,6 +6115,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
             return;
         }
         job.view = *doc.restored;
+        job.view.local = true;
     }
     if (job.document->inspection) {
         job.document->inspection->inspect(generation);
@@ -6403,15 +6412,17 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     doc->position = position;
     doc->mode = mode;
     doc->remaining = remaining;
-    if (owner || mode == OpenMode::Paths || mode == OpenMode::Selection || doc->path != current_file_) {
+    observe_defaults(true);
+    if (owner || mode == OpenMode::Paths || mode == OpenMode::Selection || doc->path != current_file_ ||
+        mode == OpenMode::Next || mode == OpenMode::Previous || mode == OpenMode::Slide ||
+        (doc->collection && current_ && position != current_->position)) {
         view_ = {};
-        if (!owner && mode != OpenMode::Recover) {
-            view_.fit = defaults_.values.fit;
-            view_.zoom = defaults_.values.zoom;
-        }
+    }
+    if (!view_.local) {
+        view_.fit = defaults_.values.fit;
+        view_.zoom = defaults_.values.zoom;
     }
     view_.history = {};
-    view_.pan_x = view_.pan_y = 0;
     if (mode == OpenMode::Inspect) {
         session->ticket = worker_->generation.load();
         session->profile_generation = profile_generation_;
@@ -6420,6 +6431,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     } else if (mode == OpenMode::Resume) {
         doc->resumed_draft = std::move(session->draft);
         static_cast<Presentation &>(view_) = session->view;
+        view_.local = true;
         doc->resumed_list = session->named;
         doc->report = session->report();
     }
@@ -6804,6 +6816,14 @@ void ImageViewerWindow::receive_render() try {
                 notice_ += "Unreadable images: " + std::to_string(doc.skipped);
             }
             if (changed_dir || (current_ && !current_->collection)) checkpoint(true);
+            // Remember only successful, explicit presentations. Use the final
+            // decoded slot (navigation may have skipped unreadable entries).
+            if (changed_dir || doc.layout) slot_views_.clear();
+            else if (current_ && current_->collection && current_->position != doc.position) {
+                if (painted_.local)
+                    slot_views_.insert_or_assign(current_->position, SlotView{current_file_, displayed_.token(), painted_});
+                else slot_views_.erase(current_->position);
+            }
             if (changed_dir) {
                 merge_undo_.reset();
                 draft_ = std::move(loading_->resumed_draft);
@@ -6890,6 +6910,13 @@ void ImageViewerWindow::receive_render() try {
         if (slide) awaiting_paint_ = playback_ == Playback::Playing;
         if (edited) update_title();
         if (opened) {
+            auto saved = slot_views_.find(doc.position);
+            if (!view_.local && doc.collection && saved != slot_views_.end() &&
+                saved->second.path == doc.path && ViewerProfile::exact(displayed_.token(), saved->second.version)) {
+                static_cast<Presentation &>(view_) = saved->second.presentation;
+                request_render();
+            }
+            update_defaults_button();
             for (size_t i = 0; i < strip_.size(); ++i) {
                 auto &tile = strip_[i];
                 if (tile.path == current_file_ && tile.ready && !tile.version.matches(displayed_)) {
@@ -7104,21 +7131,64 @@ void ImageViewerWindow::toggle_slides() {
     update();
 }
 
-void ImageViewerWindow::apply_defaults() {
-    const auto &p = defaults_.values;
-    // With an empty canvas the zoom buttons configure the next saved view.
-    // Never replace an open document's presentation or pending render.
-    if (!current_ && !loading_) {
-        view_.fit = painted_.fit = p.fit;
-        view_.zoom = painted_.zoom = p.zoom;
+ViewerPreferences ImageViewerWindow::current_preferences() const {
+    return {view_.fit, view_.fit ? 1.f : view_.zoom, slide_seconds_, loop_slides_, playback_forward_};
+}
+
+bool ImageViewerWindow::defaults_blocked() const {
+    return refresh_blocked() || defaults_busy_ || outstanding_ || profile_busy_ || is_dragging_ ||
+           previewing_ || receiving_files_ || pending_sync_ || (batch_window_ && batch_window_->is_visible()) ||
+           (current_ && (view_.fit != painted_.fit || view_.zoom != painted_.zoom ||
+                         view_.pan_x != painted_.pan_x || view_.pan_y != painted_.pan_y));
+}
+
+void ImageViewerWindow::update_defaults_button() {
+    if (defaults_busy_) return;
+    if (!view_.local && !local_delay_ && !local_loop_ && !local_direction_) defaults_review_ = false;
+    defaults_button_->set_text(!defaults_error_.empty() ? "Defaults !" :
+                               defaults_review_ ? "Review…" : "Defaults…");
+}
+
+void ImageViewerWindow::observe_defaults(bool opening) {
+    if (!worker_available() || closing_ || defaults_busy_ ||
+        (!opening && defaults_blocked())) return;
+    ViewerPreferencesJournal probe;
+    probe.run(DefaultsAction::Observe, defaults_, {}, {}, defaults_retry_ || bool(pending_defaults_));
+    // Keep an explicitly reviewed intent available for retry/discard until a
+    // complete, committed profile is visible again. A local cleanup error
+    // still requires an explicit sync even after the intent has disappeared.
+    if (pending_defaults_ && (!probe.actual || pending_defaults_->cleanup)) return;
+    if (probe.actual || !probe.error.empty()) {
+        // An open needs the latest baseline immediately, but must not queue
+        // a render for the document it is about to replace.
+        if (opening) defaults_deferred_ = true;
+        finish_defaults(probe, DefaultsAction::Observe);
+        update();
     }
-    slide_seconds_ = p.seconds;
-    loop_slides_ = p.loop;
-    playback_forward_ = p.forward;
+    if (!opening && defaults_deferred_ && !defaults_retry_ && !defaults_.damaged) {
+        apply_defaults();
+        update();
+    }
+}
+
+void ImageViewerWindow::apply_defaults() {
+    defaults_deferred_ = false;
+    const auto &p = defaults_.values;
+    const auto before = current_preferences();
+    if (!view_.local && (before.fit != p.fit || before.zoom != p.zoom || view_.pan_x || view_.pan_y)) {
+        view_.fit = p.fit;
+        view_.zoom = p.zoom;
+        view_.pan_x = view_.pan_y = 0;
+        if (current_) request_render();
+        else painted_ = view_;
+    }
+    if (!local_delay_) slide_seconds_ = p.seconds;
+    if (!local_loop_) loop_slides_ = p.loop;
+    if (!local_direction_) playback_forward_ = p.forward;
     delay_button_->set_text("Delay " + std::to_string(slide_seconds_) + "s");
     loop_button_->set_text(loop_slides_ ? "Loop on" : "Loop off");
     direction_button_->set_text(playback_forward_ ? "Forward" : "Reverse");
-    if (slide_timer_) {
+    if (slide_timer_ && before.seconds != slide_seconds_) {
         cancel_slide_timer();
         awaiting_paint_ = true;
     }
@@ -7136,27 +7206,43 @@ void ImageViewerWindow::read_defaults() {
 }
 
 void ImageViewerWindow::finish_defaults(const ViewerPreferencesJournal &task, DefaultsAction action) {
+    const bool reviewed_intent = pending_defaults_.has_value();
     pending_defaults_ = task.pending;
-    defaults_error_ = task.error;
-    if (task.actual && (task.error.empty() || action == DefaultsAction::Start || action == DefaultsAction::Reload)) {
+    const bool observing = action == DefaultsAction::Observe;
+    const bool saved = action == DefaultsAction::Save || action == DefaultsAction::Reset;
+    // Keep a failed write visible until an explicit reload, even if polling
+    // has already picked up the winning writer's values for new images.
+    const bool repair = observing && !defaults_error_.empty() && !defaults_retry_ && !defaults_.damaged &&
+                        !reviewed_intent;
+    if (!repair) defaults_error_ = task.error;
+    defaults_retry_ = !repair && !task.error.empty() && (observing || action == DefaultsAction::Start);
+    if (task.actual && task.error.empty() && !task.pending) {
+        auto previous = defaults_.values;
         defaults_ = *task.actual;
         if (defaults_.damaged) {
-            if (defaults_error_.empty()) defaults_error_ = "Invalid viewer preferences · Defaults to review";
+            defaults_.values = previous;
+            defaults_error_ = "Invalid viewer preferences · Defaults to review";
         } else {
-            if (action != DefaultsAction::Save) apply_defaults();
-            if (action != DefaultsAction::Start && defaults_error_.empty()) {
-                bool saved = action == DefaultsAction::Save || action == DefaultsAction::Reset;
+            const auto &p = defaults_.values;
+            if (action != DefaultsAction::Start && action != DefaultsAction::Save &&
+                ((view_.local && (previous.fit != p.fit || previous.zoom != p.zoom)) ||
+                 (local_delay_ && previous.seconds != p.seconds) || (local_loop_ && previous.loop != p.loop) ||
+                 (local_direction_ && previous.forward != p.forward))) defaults_review_ = true;
+            if (action == DefaultsAction::Start || (!defaults_deferred_ && !defaults_blocked())) apply_defaults();
+            else defaults_deferred_ = true;
+            if (!observing && action != DefaultsAction::Start && defaults_error_.empty()) {
                 notice_ = (saved ? "Saved defaults: " : "Reloaded defaults: ") + defaults_.values.describe();
             }
         }
     }
-    if (!defaults_error_.empty()) notice_.clear();
-    defaults_button_->set_text(defaults_error_.empty() ? "Defaults…" : "Defaults !");
+    if (!observing && !defaults_error_.empty()) notice_.clear();
+    update_defaults_button();
 }
 
 void ImageViewerWindow::show_defaults() {
-    if (defaults_busy_ || refresh_blocked() || !worker_available()) return;
+    if (defaults_blocked() || !worker_available()) return;
     stop_slides();
+    observe_defaults();
     auto reload = [this] { save_defaults(DefaultsAction::Reload); };
     auto reset = [this] { save_defaults(DefaultsAction::Reset); };
     if (pending_defaults_) {
@@ -7184,16 +7270,42 @@ void ImageViewerWindow::show_defaults() {
                           "Reload", reload);
         return;
     }
-    ViewerPreferences desired{view_.fit, view_.fit ? 1.f : view_.zoom, slide_seconds_, loop_slides_, playback_forward_};
-    confirm_->present("Defaults for new images", "Saved: " + defaults_.values.describe() +
-                      "\nCurrent: " + desired.describe() + "\nSystem: " + ViewerPreferences{}.describe(),
-                      "Save current", [this, desired] { save_defaults(DefaultsAction::Save, desired); }, "Reset", reset);
+    if (view_.local || local_delay_ || local_loop_ || local_direction_) {
+        std::string fields;
+        if (view_.local) fields += " Zoom/pan";
+        if (local_delay_) fields += " Delay";
+        if (local_loop_) fields += " Loop";
+        if (local_direction_) fields += " Direction";
+        confirm_->present(defaults_review_ ? "Account defaults changed" : "Local viewer settings",
+                          "Local:" + fields + "\nCurrent: " + current_preferences().describe() +
+                          "\nAccount: " + defaults_.values.describe(), "Keep local…", [this] {
+            defaults_review_ = false;
+            update_defaults_button();
+            manage_defaults();
+        }, "Use account", [this] {
+            view_.local = local_delay_ = local_loop_ = local_direction_ = false;
+            if (current_ && current_->collection) slot_views_.erase(current_->position);
+            apply_defaults();
+            painted_.local = false;
+            update_defaults_button();
+            update();
+        });
+        return;
+    }
+    manage_defaults();
 }
 
-void ImageViewerWindow::save_defaults(DefaultsAction action, ViewerPreferences desired, bool closing) {
+void ImageViewerWindow::manage_defaults() {
+    auto desired = current_preferences();
+    confirm_->present("Defaults for new images", "Saved: " + defaults_.values.describe() +
+                      "\nCurrent: " + desired.describe() + "\nSystem: " + ViewerPreferences{}.describe(),
+                      "Save current", [this, desired] { save_defaults(DefaultsAction::Save, desired); },
+                      "Reset", [this] { save_defaults(DefaultsAction::Reset); });
+}
+
+void ImageViewerWindow::save_defaults(DefaultsAction action, ViewerPreferences desired) {
     auto task = std::make_shared<ViewerPreferencesJournal>();
     defaults_busy_ = true;
-    if (closing) closing_ = true;
     defaults_button_->set_text(action == DefaultsAction::Reload ? "Reading…" : "Saving…");
     dispatch([task, base = defaults_, previous = pending_defaults_, desired, action] {
         task->error = task->run(action, base, desired, previous);
@@ -7202,21 +7314,12 @@ void ImageViewerWindow::save_defaults(DefaultsAction action, ViewerPreferences d
         defaults_busy_ = false;
         if (error) task->error = "Viewer defaults publication unconfirmed";
         finish_defaults(*task, action);
-        if (closing_ && !defaults_error_.empty()) {
-            closing_ = false;
-            if (pending_defaults_ && !confirm_->is_visible()) {
-                confirm_->present("Defaults not confirmed", defaults_error_ + "\nClose without confirming storage?",
-                    "Retry", [this] { save_defaults(DefaultsAction::Retry, {}, true); }, "Keep and close", [this] {
-                        defer_defaults_close_ = true;
-                        close();
-                    });
-            }
-        }
         update();
     });
 }
 
 void ImageViewerWindow::change_delay() {
+    local_delay_ = true;
     const auto &delays = ViewerPreferences::delays;
     auto next = std::upper_bound(std::begin(delays), std::end(delays), slide_seconds_);
     slide_seconds_ = next == std::end(delays) ? delays[0] : *next;
@@ -7229,6 +7332,7 @@ void ImageViewerWindow::change_delay() {
 }
 
 void ImageViewerWindow::toggle_loop() {
+    local_loop_ = true;
     loop_slides_ = !loop_slides_;
     loop_button_->set_text(loop_slides_ ? "Loop on" : "Loop off");
 }
@@ -7774,6 +7878,7 @@ void ImageViewerWindow::zoom_comparison(double factor) {
 
 void ImageViewerWindow::zoom_in() {
     if (comparison_) return zoom_comparison(1.25);
+    view_.local = true;
     view_.fit = false;
     view_.zoom *= 1.25f;
     if (view_.zoom > 10.0f) view_.zoom = 10.0f;
@@ -7782,6 +7887,7 @@ void ImageViewerWindow::zoom_in() {
 
 void ImageViewerWindow::zoom_out() {
     if (comparison_) return zoom_comparison(0.8);
+    view_.local = true;
     view_.fit = false;
     view_.zoom /= 1.25f;
     if (view_.zoom < 0.1f) view_.zoom = 0.1f;
@@ -7790,6 +7896,7 @@ void ImageViewerWindow::zoom_out() {
 
 void ImageViewerWindow::zoom_fit() {
     if (comparison_) return zoom_comparison(0);
+    view_.local = true;
     view_.fit = true;
     view_.pan_x = 0;
     view_.pan_y = 0;
@@ -7798,6 +7905,7 @@ void ImageViewerWindow::zoom_fit() {
 
 void ImageViewerWindow::zoom_actual() {
     if (comparison_) return zoom_comparison(1);
+    view_.local = true;
     view_.fit = false;
     view_.zoom = 1.0f;
     view_.pan_x = 0;
@@ -7919,6 +8027,7 @@ void ImageViewerWindow::edit_orientation(Edit edit) {
     view_.pan_x = after.flip_x ? -x : x;
     view_.pan_y = after.flip_y ? -y : y;
     if (!(previous.resize == next.resize) || !(previous.crop == next.crop)) {
+        view_.local = true;
         view_.fit = true;
         view_.pan_x = view_.pan_y = 0;
     }
@@ -8359,6 +8468,7 @@ void ImageViewerWindow::on_mouse_move(MouseEvent &event) {
             request_render();
             return;
         }
+        view_.local = true;
         view_.pan_x = drag_start_pan_x_ + (p.x - drag_start_mouse_.x);
         view_.pan_y = drag_start_pan_y_ + (p.y - drag_start_mouse_.y);
         request_render();

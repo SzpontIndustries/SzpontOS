@@ -157,11 +157,56 @@ public:
     std::optional<DefaultsPending> pending;
     std::string error;
 
+    // UI-side probe: never wait for a publisher or replay its intent. The
+    // settings coordinator covers multi-file imports; the intent and exact
+    // target versions bracket a single viewer publication.
+    void poll(const Profile &known, bool force) {
+        SzpontUI::ProfileIO::CommittedRead account;
+        error = "Account settings busy or awaiting repair";
+        if (!account.begin()) return;
+        auto clear = [&] {
+            file_version_t intent{};
+            return szpont_lversion(path.c_str(), &intent) && errno == ENOENT;
+        };
+        error = "Pending viewer defaults · Reload to review";
+        if (!clear()) return;
+        const auto target = root + "/" + name + ".conf";
+        Profile next;
+        next.directory = account.versions()[0];
+        error = "Cannot verify viewer defaults · Reload to review";
+        if (szpont_lversion(target.c_str(), &next.version)) {
+            if (errno != ENOENT) return;
+            next.version = {};
+        } else if (!next.version.filesystem) return;
+        if (!force && Profile::same(next.directory, known.directory) && Profile::exact(next.version, known.version)) {
+            error.clear();
+            return;
+        }
+        if (next.version.filesystem) {
+            int fd = open(target.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+            if (fd < 0) return;
+            auto expected = next.version;
+            bool ok = Profile::load(fd, next);
+            file_version_t now{};
+            if (close(fd) || !ok || !Profile::exact(expected, next.version) ||
+                szpont_lversion(target.c_str(), &now) || !Profile::exact(now, expected)) return;
+        }
+        if (!clear() || !account.stable()) return;
+        actual = next;
+        error.clear();
+    }
+
     std::string run(Action action, const Profile &expected, ViewerPreferences desired,
-                    const std::optional<DefaultsPending> &previous) {
+                    const std::optional<DefaultsPending> &previous, bool force = false) {
+        if (action == Action::Observe) {
+            poll(expected, force);
+            return error;
+        }
         bool read = action == Action::Reload || action == Action::Start;
         bool saving = action == Action::Save || action == Action::Reset;
         pending = previous;
+        SzpontUI::ProfileIO::CommittedRead account;
+        if (!account.begin()) return "Account settings busy or awaiting repair";
         File target(name), guard(journal);
         auto state = target.open_locked(!read);
         if (state == Read::Missing && !previous) { actual.emplace(); return {}; }
@@ -178,12 +223,11 @@ public:
             if (previous && previous->cleanup && !read) return "New defaults intent found; reload to review";
             if (previous && !Profile::exact(previous->record, record) && action != Action::Reload)
                 return "Defaults intent changed; reload before continuing";
+            if (saving) return "Another defaults save is pending; reload to review";
             pending = DefaultsPending{parent, record, wanted};
             if (read) return "Unresolved defaults publication";
             if (action == Action::Discard && !previous) return "Reload before discarding defaults";
-            auto result = resolve(target, action == Action::Discard);
-            if (saving && result.empty()) return "Earlier defaults resolved; reload before saving";
-            return result;
+            return resolve(target, action == Action::Discard);
         }
         if (state != Read::Missing) return "Invalid or unreadable defaults intent";
         if (previous) {
